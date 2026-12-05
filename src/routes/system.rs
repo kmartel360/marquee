@@ -16,7 +16,7 @@ use axum::{
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::IntervalStream;
+use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
 
 use crate::{
     auth::extractor::AuthUser,
@@ -62,8 +62,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/fs/browse", get(browse_fs))
 }
 
-/// Authenticated SSE endpoint with 15s heartbeat comments and `X-Accel-Buffering: no`.
-pub async fn sse_events(_auth: AuthUser) -> impl IntoResponse {
+/// Authenticated SSE endpoint streaming live `EventBus` events plus 15s heartbeats
+/// with `X-Accel-Buffering: no`.
+pub async fn sse_events(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthUser,
+) -> impl IntoResponse {
     let initial = futures::stream::once(async {
         Ok::<Event, Infallible>(
             Event::default()
@@ -72,12 +76,23 @@ pub async fn sse_events(_auth: AuthUser) -> impl IntoResponse {
         )
     });
 
+    let rx = state.events.subscribe();
+    let live_events = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(ev) => {
+            let name = ev.event_name();
+            let data = serde_json::to_string(&ev).unwrap_or_default();
+            Some(Ok::<Event, Infallible>(Event::default().event(name).data(data)))
+        }
+        Err(_) => None,
+    });
+
     let ticks = IntervalStream::new(tokio::time::interval(Duration::from_secs(15))).map(|_| {
         Ok::<Event, Infallible>(Event::default().comment("heartbeat"))
     });
 
+    let merged = futures::stream::select(live_events, ticks);
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        Box::pin(initial.chain(ticks));
+        Box::pin(initial.chain(merged));
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()

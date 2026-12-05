@@ -14,6 +14,7 @@ use marquee::{
     config::{Config, LogFormat, parse_public_url, parse_trusted_proxies},
     crypto::SecretKey,
     db,
+    events::{EventBus, ScanJobStore},
     http_client::HttpClientFactory,
     logging::LogReloadHandle,
     middleware::rate_limit::new_auth_rate_limiter,
@@ -95,6 +96,8 @@ impl TestApp {
             jwks_cache: JwksCache::new(),
             tasks,
             log_reload,
+            events: EventBus::new(),
+            scan_jobs: ScanJobStore::new(),
         });
 
         let router = build_router(state.clone());

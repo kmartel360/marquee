@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod db;
 pub mod diagnostics;
 pub mod error;
+pub mod events;
 pub mod http_client;
 pub mod library;
 pub mod logging;

@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::IntoResponse,
     routing::{delete, get, post},
 };
 use chrono::Utc;
@@ -15,12 +17,16 @@ use uuid::Uuid;
 
 use crate::{
     auth::extractor::AuthUser,
-    db::entities::{libraries, media_files, media_items, root_folders, version_targets},
+    db::entities::{
+        episodes, libraries, media_files, media_items, root_folders, seasons, version_targets,
+    },
     error::AppError,
+    events::{AppEvent, ScanJobStatus},
     library::{
         MediaType,
         fs::{PathHealth, inspect_path},
-        scanner::{self, ScanSummary},
+        parser::make_sort_title,
+        scanner::{self, ScanProgressCtx, ScanSummary},
         tmdb,
     },
     routes::AppState,
@@ -65,6 +71,12 @@ struct AddRootFolderRequest {
     is_default: bool,
 }
 
+#[derive(Deserialize)]
+struct ScanQuery {
+    #[serde(default)]
+    background: bool,
+}
+
 #[derive(Serialize)]
 struct MetadataSettingsView {
     tmdb_configured: bool,
@@ -81,6 +93,26 @@ struct TestTmdbRequest {
 }
 
 #[derive(Deserialize)]
+struct TmdbSearchQuery {
+    media_type: String,
+    q: String,
+    year: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct AddMediaItemRequest {
+    media_type: String,
+    tmdb_id: i32,
+    /// One or more library IDs to create Version Targets for (e.g. Movies 1080p + 4K Movies).
+    library_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct FixMatchRequest {
+    tmdb_id: i32,
+}
+
+#[derive(Deserialize)]
 struct LibraryItemsQuery {
     library_id: Option<String>,
     media_type: Option<String>,
@@ -90,6 +122,7 @@ struct LibraryItemsQuery {
 #[derive(Serialize)]
 struct MediaFileView {
     id: String,
+    episode_id: Option<String>,
     relative_path: String,
     size_bytes: i64,
     resolution: Option<String>,
@@ -113,23 +146,54 @@ struct VersionTargetView {
 }
 
 #[derive(Serialize)]
+struct EpisodeView {
+    id: String,
+    season_number: i32,
+    episode_number: i32,
+    absolute_number: Option<i32>,
+    title: Option<String>,
+    overview: Option<String>,
+    air_date: Option<String>,
+    runtime_mins: Option<i32>,
+    has_file: bool,
+}
+
+#[derive(Serialize)]
+struct SeasonView {
+    id: String,
+    season_number: i32,
+    name: Option<String>,
+    overview: Option<String>,
+    poster_url: Option<String>,
+    air_date: Option<String>,
+    episodes: Vec<EpisodeView>,
+}
+
+#[derive(Serialize)]
 struct MediaItemView {
     id: String,
     media_type: String,
     tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    imdb_id: Option<String>,
     title: String,
     year: Option<i32>,
     overview: Option<String>,
     poster_url: Option<String>,
     backdrop_url: Option<String>,
+    runtime_mins: Option<i32>,
+    genres: Vec<String>,
+    content_rating: Option<String>,
     status: String,
     versions: Vec<VersionTargetView>,
+    seasons: Vec<SeasonView>,
 }
 
 pub fn libraries_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_libraries).post(create_library))
         .route("/scan-all", post(scan_all_libraries))
+        .route("/scan/status", get(list_scan_jobs))
         .route("/{id}", delete(delete_library))
         .route("/{id}/root-folders", post(add_root_folder))
         .route("/{id}/root-folders/{rf_id}", delete(delete_root_folder))
@@ -138,14 +202,24 @@ pub fn libraries_router() -> Router<Arc<AppState>> {
 
 pub fn library_items_router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/items", get(list_media_items))
+        .route("/tmdb/search", get(search_tmdb))
+        .route("/items", get(list_media_items).post(add_media_item))
         .route("/items/{id}", get(get_media_item))
+        .route("/items/{id}/match", post(fix_match_media_item))
 }
 
 pub fn metadata_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_metadata_settings).put(save_metadata_settings))
         .route("/tmdb/test", post(test_tmdb_key))
+}
+
+async fn list_scan_jobs(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<ScanJobStatus>>, AppError> {
+    auth.require_permission("library.view")?;
+    Ok(Json(state.scan_jobs.list().await))
 }
 
 async fn list_libraries(
@@ -312,7 +386,9 @@ async fn add_root_folder(
 
     let path = body.path.trim().to_string();
     if path.is_empty() {
-        return Err(AppError::BadRequest("Root folder path is required".to_string()));
+        return Err(AppError::BadRequest(
+            "Root folder path is required".to_string(),
+        ));
     }
 
     let rf = root_folders::ActiveModel {
@@ -324,7 +400,9 @@ async fn add_root_folder(
     }
     .insert(&state.db)
     .await
-    .map_err(|e| AppError::Conflict(format!("Root folder '{path}' already exists or failed: {e}")))?;
+    .map_err(|e| {
+        AppError::Conflict(format!("Root folder '{path}' already exists or failed: {e}"))
+    })?;
 
     let health = inspect_path(&rf.path);
     Ok((
@@ -358,7 +436,8 @@ async fn scan_single_library(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<String>,
-) -> Result<Json<ScanSummary>, AppError> {
+    Query(query): Query<ScanQuery>,
+) -> Result<impl IntoResponse, AppError> {
     auth.require_permission("library.manage")?;
     let Some(lib) = libraries::Entity::find_by_id(&id)
         .one(&state.db)
@@ -368,16 +447,91 @@ async fn scan_single_library(
         return Err(AppError::NotFound);
     };
 
-    let summary = scanner::scan_library(&state.db, &state.secret_key, &state.http_client, &lib)
-        .await
-        .map_err(AppError::Internal)?;
-    Ok(Json(summary))
+    let job_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    state
+        .scan_jobs
+        .start(job_id.clone(), Some(lib.id.clone()), lib.name.clone())
+        .await;
+    state.events.publish(AppEvent::ScanStarted {
+        job_id: job_id.clone(),
+        library_id: Some(lib.id.clone()),
+        library_name: lib.name.clone(),
+    });
+
+    let progress = ScanProgressCtx {
+        job_id: job_id.clone(),
+        events: state.events.clone(),
+        jobs: state.scan_jobs.clone(),
+    };
+
+    if query.background {
+        let state_bg = state.clone();
+        let job_bg = job_id.clone();
+        tokio::spawn(async move {
+            match scanner::scan_library(
+                &state_bg.db,
+                &state_bg.secret_key,
+                &state_bg.http_client,
+                &lib,
+                Some(&progress),
+            )
+            .await
+            {
+                Ok(summary) => {
+                    state_bg.scan_jobs.complete(&job_bg, summary.clone()).await;
+                    state_bg.events.publish(AppEvent::ScanCompleted {
+                        job_id: job_bg,
+                        library_id: Some(lib.id),
+                        library_name: lib.name,
+                        summary,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    state_bg.scan_jobs.fail(&job_bg, msg.clone()).await;
+                    state_bg.events.publish(AppEvent::ScanFailed {
+                        job_id: job_bg,
+                        library_id: Some(lib.id),
+                        library_name: lib.name,
+                        error: msg,
+                    });
+                }
+            }
+        });
+
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "job_id": job_id, "status": "running" })),
+        )
+            .into_response());
+    }
+
+    let summary = scanner::scan_library(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        &lib,
+        Some(&progress),
+    )
+    .await
+    .map_err(AppError::Internal)?;
+
+    state.scan_jobs.complete(&job_id, summary.clone()).await;
+    state.events.publish(AppEvent::ScanCompleted {
+        job_id,
+        library_id: Some(lib.id),
+        library_name: lib.name,
+        summary: summary.clone(),
+    });
+
+    Ok((StatusCode::OK, Json(summary)).into_response())
 }
 
 async fn scan_all_libraries(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<Json<ScanSummary>, AppError> {
+    Query(query): Query<ScanQuery>,
+) -> Result<impl IntoResponse, AppError> {
     auth.require_permission("library.manage")?;
     let libs = libraries::Entity::find()
         .filter(libraries::Column::Enabled.eq(true))
@@ -385,17 +539,99 @@ async fn scan_all_libraries(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    let job_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    state
+        .scan_jobs
+        .start(job_id.clone(), None, "All Libraries".to_string())
+        .await;
+    state.events.publish(AppEvent::ScanStarted {
+        job_id: job_id.clone(),
+        library_id: None,
+        library_name: "All Libraries".to_string(),
+    });
+
+    let progress = ScanProgressCtx {
+        job_id: job_id.clone(),
+        events: state.events.clone(),
+        jobs: state.scan_jobs.clone(),
+    };
+
+    if query.background {
+        let state_bg = state.clone();
+        let job_bg = job_id.clone();
+        tokio::spawn(async move {
+            let mut total = ScanSummary::default();
+            for lib in libs {
+                match scanner::scan_library(
+                    &state_bg.db,
+                    &state_bg.secret_key,
+                    &state_bg.http_client,
+                    &lib,
+                    Some(&progress),
+                )
+                .await
+                {
+                    Ok(s) => {
+                        total.libraries_scanned += s.libraries_scanned;
+                        total.items_discovered += s.items_discovered;
+                        total.files_indexed += s.files_indexed;
+                        total.tmdb_enriched += s.tmdb_enriched;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        state_bg.scan_jobs.fail(&job_bg, msg.clone()).await;
+                        state_bg.events.publish(AppEvent::ScanFailed {
+                            job_id: job_bg,
+                            library_id: Some(lib.id),
+                            library_name: lib.name,
+                            error: msg,
+                        });
+                        return;
+                    }
+                }
+            }
+            state_bg.scan_jobs.complete(&job_bg, total.clone()).await;
+            state_bg.events.publish(AppEvent::ScanCompleted {
+                job_id: job_bg,
+                library_id: None,
+                library_name: "All Libraries".to_string(),
+                summary: total,
+            });
+        });
+
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "job_id": job_id, "status": "running" })),
+        )
+            .into_response());
+    }
+
     let mut total = ScanSummary::default();
     for lib in libs {
-        let s = scanner::scan_library(&state.db, &state.secret_key, &state.http_client, &lib)
-            .await
-            .map_err(AppError::Internal)?;
+        let s = scanner::scan_library(
+            &state.db,
+            &state.secret_key,
+            &state.http_client,
+            &lib,
+            Some(&progress),
+        )
+        .await
+        .map_err(AppError::Internal)?;
         total.libraries_scanned += s.libraries_scanned;
         total.items_discovered += s.items_discovered;
         total.files_indexed += s.files_indexed;
         total.tmdb_enriched += s.tmdb_enriched;
     }
-    Ok(Json(total))
+
+    state.scan_jobs.complete(&job_id, total.clone()).await;
+    state.events.publish(AppEvent::ScanCompleted {
+        job_id,
+        library_id: None,
+        library_name: "All Libraries".to_string(),
+        summary: total.clone(),
+    });
+
+    Ok((StatusCode::OK, Json(total)).into_response())
 }
 
 async fn get_metadata_settings(
@@ -438,6 +674,253 @@ async fn test_tmdb_key(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn search_tmdb(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<TmdbSearchQuery>,
+) -> Result<Json<Vec<tmdb::TmdbSearchResult>>, AppError> {
+    auth.require_permission("library.view")?;
+    let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?
+    else {
+        return Err(AppError::BadRequest(
+            "TMDB API key is not configured. Add one in Settings → Libraries.".to_string(),
+        ));
+    };
+
+    let q = query.q.trim();
+    if q.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+
+    let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+    let mt = MediaType::parse(&query.media_type).unwrap_or(MediaType::Movies);
+    let results = match mt {
+        MediaType::Movies => tmdb::search_movie(&state.http_client, &base, &api_key, q, query.year)
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(e.to_string()))?,
+        _ => tmdb::search_tv(&state.http_client, &base, &api_key, q, query.year)
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(e.to_string()))?,
+    };
+
+    Ok(Json(results))
+}
+
+async fn add_media_item(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<AddMediaItemRequest>,
+) -> Result<(StatusCode, Json<MediaItemView>), AppError> {
+    auth.require_permission("library.manage")?;
+    let media_type = MediaType::parse(&body.media_type)
+        .filter(|m| m.is_video())
+        .ok_or_else(|| AppError::BadRequest("media_type must be movies, tv, or anime".to_string()))?;
+
+    let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?
+    else {
+        return Err(AppError::BadRequest(
+            "TMDB API key is required to add titles by TMDB ID".to_string(),
+        ));
+    };
+    let tmdb_base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+
+    let type_str = media_type.as_str();
+    let now = Utc::now().fixed_offset();
+
+    // Reuse existing unified media_item if already present.
+    let item_id = match media_items::Entity::find()
+        .filter(media_items::Column::MediaType.eq(type_str))
+        .filter(media_items::Column::TmdbId.eq(body.tmdb_id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    {
+        Some(existing) => existing.id,
+        None => {
+            let id = Uuid::new_v4().to_string();
+            media_items::ActiveModel {
+                id: Set(id.clone()),
+                media_type: Set(type_str.to_string()),
+                tmdb_id: Set(Some(body.tmdb_id)),
+                tvdb_id: Set(None),
+                imdb_id: Set(None),
+                title: Set(format!("TMDB #{}", body.tmdb_id)),
+                sort_title: Set(format!("tmdb {}", body.tmdb_id)),
+                year: Set(None),
+                overview: Set(None),
+                status: Set("unknown".to_string()),
+                poster_url: Set(None),
+                backdrop_url: Set(None),
+                runtime_mins: Set(None),
+                genres: Set(None),
+                content_rating: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+            id
+        }
+    };
+
+    // Enrich deep metadata + seasons/episodes from TMDB.
+    match media_type {
+        MediaType::Movies => {
+            scanner::enrich_movie_details(
+                &state.db,
+                &state.http_client,
+                &tmdb_base,
+                &api_key,
+                &item_id,
+                body.tmdb_id,
+            )
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(format!("TMDB movie lookup failed: {e}")))?;
+        }
+        _ => {
+            scanner::enrich_tv_details_and_seasons(
+                &state.db,
+                &state.http_client,
+                &tmdb_base,
+                &api_key,
+                &item_id,
+                body.tmdb_id,
+            )
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(format!("TMDB TV lookup failed: {e}")))?;
+        }
+    }
+
+    let item = media_items::Entity::find_by_id(&item_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+
+    // Create requested Version Targets (one per selected library).
+    for lib_id in &body.library_ids {
+        let Some(lib) = libraries::Entity::find_by_id(lib_id)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            continue;
+        };
+        let Some(rf) = root_folders::Entity::find()
+            .filter(root_folders::Column::LibraryId.eq(&lib.id))
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            continue;
+        };
+
+        let existing_vt = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.eq(&item.id))
+            .filter(version_targets::Column::LibraryId.eq(&lib.id))
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        if existing_vt.is_none() {
+            let folder_name = match item.year {
+                Some(y) => format!("{} ({y})", item.title),
+                None => item.title.clone(),
+            };
+            let folder_path = format!("{}/{}", rf.path.trim_end_matches('/'), folder_name);
+            version_targets::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                media_item_id: Set(item.id.clone()),
+                library_id: Set(lib.id),
+                root_folder_id: Set(rf.id),
+                label: Set(lib.default_tier),
+                folder_path: Set(folder_path),
+                quality_profile_id: Set(None),
+                monitored: Set(true),
+                monitor_preset: Set("all".to_string()),
+                edition: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        }
+    }
+
+    let view = build_media_item_view(&state, item, true).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn fix_match_media_item(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<FixMatchRequest>,
+) -> Result<Json<MediaItemView>, AppError> {
+    auth.require_permission("library.manage")?;
+
+    let Some(item) = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?
+    else {
+        return Err(AppError::BadRequest(
+            "TMDB API key is required for Fix Match".to_string(),
+        ));
+    };
+    let tmdb_base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+
+    let mt = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
+    match mt {
+        MediaType::Movies => {
+            scanner::enrich_movie_details(
+                &state.db,
+                &state.http_client,
+                &tmdb_base,
+                &api_key,
+                &item.id,
+                body.tmdb_id,
+            )
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(format!("TMDB movie lookup failed: {e}")))?;
+        }
+        _ => {
+            scanner::enrich_tv_details_and_seasons(
+                &state.db,
+                &state.http_client,
+                &tmdb_base,
+                &api_key,
+                &item.id,
+                body.tmdb_id,
+            )
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(format!("TMDB TV lookup failed: {e}")))?;
+        }
+    }
+
+    let refreshed = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+
+    let _ = make_sort_title(&refreshed.title);
+    Ok(Json(build_media_item_view(&state, refreshed, true).await?))
+}
+
 async fn list_media_items(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -470,25 +953,13 @@ async fn list_media_items(
             continue;
         }
 
-        let versions = load_versions_for_item(&state, &item.id).await?;
+        let view = build_media_item_view(&state, item, false).await?;
         if let Some(lib_id) = query.library_id.as_deref().filter(|s| !s.is_empty())
-            && !versions.iter().any(|v| v.library_id == lib_id)
+            && !view.versions.iter().any(|v| v.library_id == lib_id)
         {
             continue;
         }
-
-        out.push(MediaItemView {
-            id: item.id,
-            media_type: item.media_type,
-            tmdb_id: item.tmdb_id,
-            title: item.title,
-            year: item.year,
-            overview: item.overview,
-            poster_url: item.poster_url,
-            backdrop_url: item.backdrop_url,
-            status: item.status,
-            versions,
-        });
+        out.push(view);
     }
 
     Ok(Json(out))
@@ -508,32 +979,23 @@ async fn get_media_item(
         return Err(AppError::NotFound);
     };
 
-    let versions = load_versions_for_item(&state, &item.id).await?;
-    Ok(Json(MediaItemView {
-        id: item.id,
-        media_type: item.media_type,
-        tmdb_id: item.tmdb_id,
-        title: item.title,
-        year: item.year,
-        overview: item.overview,
-        poster_url: item.poster_url,
-        backdrop_url: item.backdrop_url,
-        status: item.status,
-        versions,
-    }))
+    Ok(Json(build_media_item_view(&state, item, true).await?))
 }
 
-async fn load_versions_for_item(
+async fn build_media_item_view(
     state: &AppState,
-    media_item_id: &str,
-) -> Result<Vec<VersionTargetView>, AppError> {
+    item: media_items::Model,
+    include_seasons: bool,
+) -> Result<MediaItemView, AppError> {
     let targets = version_targets::Entity::find()
-        .filter(version_targets::Column::MediaItemId.eq(media_item_id))
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    let mut out = Vec::with_capacity(targets.len());
+    let mut versions = Vec::with_capacity(targets.len());
+    let mut owned_episode_ids: HashSet<String> = HashSet::new();
+
     for t in targets {
         let files = media_files::Entity::find()
             .filter(media_files::Column::VersionTargetId.eq(&t.id))
@@ -541,29 +1003,104 @@ async fn load_versions_for_item(
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
-        out.push(VersionTargetView {
+        let mut file_views = Vec::with_capacity(files.len());
+        for f in files {
+            if let Some(ep_id) = &f.episode_id {
+                owned_episode_ids.insert(ep_id.clone());
+            }
+            file_views.push(MediaFileView {
+                id: f.id,
+                episode_id: f.episode_id,
+                relative_path: f.relative_path,
+                size_bytes: f.size_bytes,
+                resolution: f.resolution,
+                video_codec: f.video_codec,
+                hdr_format: f.hdr_format,
+                audio_codec: f.audio_codec,
+                audio_channels: f.audio_channels,
+                release_group: f.release_group,
+                quality_source: f.quality_source,
+            });
+        }
+
+        versions.push(VersionTargetView {
             id: t.id,
             library_id: t.library_id,
             label: t.label,
             folder_path: t.folder_path,
             monitored: t.monitored,
             edition: t.edition,
-            files: files
-                .into_iter()
-                .map(|f| MediaFileView {
-                    id: f.id,
-                    relative_path: f.relative_path,
-                    size_bytes: f.size_bytes,
-                    resolution: f.resolution,
-                    video_codec: f.video_codec,
-                    hdr_format: f.hdr_format,
-                    audio_codec: f.audio_codec,
-                    audio_channels: f.audio_channels,
-                    release_group: f.release_group,
-                    quality_source: f.quality_source,
-                })
-                .collect(),
+            files: file_views,
         });
     }
-    Ok(out)
+
+    let mut season_views = Vec::new();
+    if include_seasons {
+        let season_rows = seasons::Entity::find()
+            .filter(seasons::Column::MediaItemId.eq(&item.id))
+            .order_by_asc(seasons::Column::SeasonNumber)
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        for s in season_rows {
+            let ep_rows = episodes::Entity::find()
+                .filter(episodes::Column::SeasonId.eq(&s.id))
+                .order_by_asc(episodes::Column::EpisodeNumber)
+                .all(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+
+            season_views.push(SeasonView {
+                id: s.id,
+                season_number: s.season_number,
+                name: s.name,
+                overview: s.overview,
+                poster_url: s.poster_url,
+                air_date: s.air_date,
+                episodes: ep_rows
+                    .into_iter()
+                    .map(|e| {
+                        let has_file = owned_episode_ids.contains(&e.id);
+                        EpisodeView {
+                            id: e.id,
+                            season_number: e.season_number,
+                            episode_number: e.episode_number,
+                            absolute_number: e.absolute_number,
+                            title: e.title,
+                            overview: e.overview,
+                            air_date: e.air_date,
+                            runtime_mins: e.runtime_mins,
+                            has_file,
+                        }
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    let genres: Vec<String> = item
+        .genres
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    Ok(MediaItemView {
+        id: item.id,
+        media_type: item.media_type,
+        tmdb_id: item.tmdb_id,
+        tvdb_id: item.tvdb_id,
+        imdb_id: item.imdb_id,
+        title: item.title,
+        year: item.year,
+        overview: item.overview,
+        poster_url: item.poster_url,
+        backdrop_url: item.backdrop_url,
+        runtime_mins: item.runtime_mins,
+        genres,
+        content_rating: item.content_rating,
+        status: item.status,
+        versions,
+        seasons: season_views,
+    })
 }

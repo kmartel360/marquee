@@ -24,6 +24,57 @@ pub struct TmdbSearchResult {
     pub backdrop_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TmdbMovieDetails {
+    pub tmdb_id: i32,
+    pub imdb_id: Option<String>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub genres: Vec<String>,
+    pub content_rating: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TmdbSeasonSummary {
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub air_date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TmdbEpisodeSummary {
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub runtime_mins: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TmdbTvDetails {
+    pub tmdb_id: i32,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub genres: Vec<String>,
+    pub content_rating: Option<String>,
+    pub seasons: Vec<TmdbSeasonSummary>,
+}
+
 #[derive(Deserialize)]
 struct TmdbPagedMovies {
     results: Vec<TmdbMovieRaw>,
@@ -52,6 +103,112 @@ struct TmdbTvRaw {
     overview: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TmdbGenre {
+    name: String,
+}
+
+#[derive(Default, Deserialize)]
+struct TmdbExternalIds {
+    imdb_id: Option<String>,
+    tvdb_id: Option<i32>,
+}
+
+#[derive(Default, Deserialize)]
+struct TmdbReleaseDatesWrapper {
+    #[serde(default)]
+    results: Vec<TmdbReleaseCountry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbReleaseCountry {
+    iso_3166_1: String,
+    #[serde(default)]
+    release_dates: Vec<TmdbReleaseEntry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbReleaseEntry {
+    certification: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TmdbMovieDetailRaw {
+    id: i32,
+    title: String,
+    release_date: Option<String>,
+    overview: Option<String>,
+    status: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    runtime: Option<i32>,
+    imdb_id: Option<String>,
+    #[serde(default)]
+    genres: Vec<TmdbGenre>,
+    #[serde(default)]
+    external_ids: TmdbExternalIds,
+    #[serde(default)]
+    release_dates: TmdbReleaseDatesWrapper,
+}
+
+#[derive(Default, Deserialize)]
+struct TmdbContentRatingsWrapper {
+    #[serde(default)]
+    results: Vec<TmdbContentRatingEntry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbContentRatingEntry {
+    iso_3166_1: String,
+    rating: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TmdbSeasonRaw {
+    season_number: i32,
+    name: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    air_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TmdbTvDetailRaw {
+    id: i32,
+    name: String,
+    first_air_date: Option<String>,
+    overview: Option<String>,
+    status: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    #[serde(default)]
+    episode_run_time: Vec<i32>,
+    #[serde(default)]
+    genres: Vec<TmdbGenre>,
+    #[serde(default)]
+    external_ids: TmdbExternalIds,
+    #[serde(default)]
+    content_ratings: TmdbContentRatingsWrapper,
+    #[serde(default)]
+    seasons: Vec<TmdbSeasonRaw>,
+}
+
+#[derive(Deserialize)]
+struct TmdbSeasonDetailRaw {
+    #[serde(default)]
+    episodes: Vec<TmdbEpisodeRaw>,
+}
+
+#[derive(Deserialize)]
+struct TmdbEpisodeRaw {
+    season_number: Option<i32>,
+    episode_number: i32,
+    name: Option<String>,
+    overview: Option<String>,
+    air_date: Option<String>,
+    runtime: Option<i32>,
 }
 
 pub async fn load_api_key(
@@ -164,6 +321,155 @@ pub async fn search_tv(
         .collect())
 }
 
+pub async fn movie_details(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tmdb_id: i32,
+) -> Result<TmdbMovieDetails> {
+    let client = http.default_client()?;
+    let url = format!("{}/movie/{tmdb_id}", base_url.trim_end_matches('/'));
+    let res = build_tmdb_get(&client, &url, api_key)
+        .query(&[("append_to_response", "external_ids,release_dates")])
+        .send()
+        .await
+        .context("TMDB movie details failed")?;
+
+    if !res.status().is_success() {
+        bail!("TMDB movie/{tmdb_id} returned HTTP {}", res.status());
+    }
+
+    let raw: TmdbMovieDetailRaw = res.json().await.context("Invalid TMDB movie detail JSON")?;
+    let content_rating = raw
+        .release_dates
+        .results
+        .iter()
+        .find(|c| c.iso_3166_1 == "US")
+        .and_then(|c| {
+            c.release_dates
+                .iter()
+                .filter_map(|r| r.certification.as_deref())
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let imdb_id = raw
+        .external_ids
+        .imdb_id
+        .or(raw.imdb_id)
+        .filter(|s| !s.trim().is_empty());
+
+    Ok(TmdbMovieDetails {
+        tmdb_id: raw.id,
+        imdb_id,
+        title: raw.title,
+        year: parse_year(raw.release_date.as_deref()),
+        overview: raw.overview.filter(|s| !s.is_empty()),
+        status: normalize_status(raw.status.as_deref()),
+        poster_url: raw.poster_path.map(|p| format!("{TMDB_IMAGE_BASE}{p}")),
+        backdrop_url: raw.backdrop_path.map(|p| format!("{TMDB_BACKDROP_BASE}{p}")),
+        runtime_mins: raw.runtime.filter(|&r| r > 0),
+        genres: raw.genres.into_iter().map(|g| g.name).collect(),
+        content_rating,
+    })
+}
+
+pub async fn tv_details(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tmdb_id: i32,
+) -> Result<TmdbTvDetails> {
+    let client = http.default_client()?;
+    let url = format!("{}/tv/{tmdb_id}", base_url.trim_end_matches('/'));
+    let res = build_tmdb_get(&client, &url, api_key)
+        .query(&[("append_to_response", "external_ids,content_ratings")])
+        .send()
+        .await
+        .context("TMDB TV details failed")?;
+
+    if !res.status().is_success() {
+        bail!("TMDB tv/{tmdb_id} returned HTTP {}", res.status());
+    }
+
+    let raw: TmdbTvDetailRaw = res.json().await.context("Invalid TMDB TV detail JSON")?;
+    let content_rating = raw
+        .content_ratings
+        .results
+        .iter()
+        .find(|c| c.iso_3166_1 == "US")
+        .and_then(|c| c.rating.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(TmdbTvDetails {
+        tmdb_id: raw.id,
+        tvdb_id: raw.external_ids.tvdb_id,
+        imdb_id: raw.external_ids.imdb_id.filter(|s| !s.trim().is_empty()),
+        title: raw.name,
+        year: parse_year(raw.first_air_date.as_deref()),
+        overview: raw.overview.filter(|s| !s.is_empty()),
+        status: normalize_status(raw.status.as_deref()),
+        poster_url: raw.poster_path.map(|p| format!("{TMDB_IMAGE_BASE}{p}")),
+        backdrop_url: raw.backdrop_path.map(|p| format!("{TMDB_BACKDROP_BASE}{p}")),
+        runtime_mins: raw.episode_run_time.into_iter().find(|&r| r > 0),
+        genres: raw.genres.into_iter().map(|g| g.name).collect(),
+        content_rating,
+        seasons: raw
+            .seasons
+            .into_iter()
+            .map(|s| TmdbSeasonSummary {
+                season_number: s.season_number,
+                name: s.name,
+                overview: s.overview.filter(|o| !o.is_empty()),
+                poster_url: s.poster_path.map(|p| format!("{TMDB_IMAGE_BASE}{p}")),
+                air_date: s.air_date.filter(|d| !d.is_empty()),
+            })
+            .collect(),
+    })
+}
+
+pub async fn tv_season_episodes(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tmdb_id: i32,
+    season_number: i32,
+) -> Result<Vec<TmdbEpisodeSummary>> {
+    let client = http.default_client()?;
+    let url = format!(
+        "{}/tv/{tmdb_id}/season/{season_number}",
+        base_url.trim_end_matches('/')
+    );
+    let res = build_tmdb_get(&client, &url, api_key)
+        .send()
+        .await
+        .context("TMDB season episodes failed")?;
+
+    if !res.status().is_success() {
+        bail!(
+            "TMDB tv/{tmdb_id}/season/{season_number} returned HTTP {}",
+            res.status()
+        );
+    }
+
+    let raw: TmdbSeasonDetailRaw = res.json().await.context("Invalid TMDB season JSON")?;
+    Ok(raw
+        .episodes
+        .into_iter()
+        .map(|e| TmdbEpisodeSummary {
+            season_number: e.season_number.unwrap_or(season_number),
+            episode_number: e.episode_number,
+            title: e.name.filter(|s| !s.is_empty()),
+            overview: e.overview.filter(|s| !s.is_empty()),
+            air_date: e.air_date.filter(|s| !s.is_empty()),
+            runtime_mins: e.runtime.filter(|&r| r > 0),
+        })
+        .collect())
+}
+
 /// Supports both TMDB v3 API keys (query param) and v4 Read Access Tokens (Bearer JWT).
 fn build_tmdb_get(client: &reqwest::Client, url: &str, key: &str) -> reqwest::RequestBuilder {
     let trimmed = key.trim();
@@ -176,4 +482,14 @@ fn build_tmdb_get(client: &reqwest::Client, url: &str, key: &str) -> reqwest::Re
 
 fn parse_year(date: Option<&str>) -> Option<i32> {
     date.and_then(|d| d.get(0..4)).and_then(|y| y.parse().ok())
+}
+
+fn normalize_status(raw: Option<&str>) -> String {
+    match raw.unwrap_or("").to_ascii_lowercase().as_str() {
+        "released" => "released".to_string(),
+        "in production" | "post production" | "planned" | "rumored" => "announced".to_string(),
+        "returning series" => "continuing".to_string(),
+        "ended" | "canceled" => "ended".to_string(),
+        _ => "released".to_string(),
+    }
 }

@@ -16,6 +16,7 @@ use marquee::{
     config::Config,
     crypto::SecretKey,
     db,
+    events::{EventBus, ScanJobStore},
     http_client::HttpClientFactory,
     logging::{self, LogReloadHandle},
     middleware::rate_limit::new_auth_rate_limiter,
@@ -116,6 +117,8 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
         jwks_cache: JwksCache::new(),
         tasks,
         log_reload,
+        events: EventBus::new(),
+        scan_jobs: ScanJobStore::new(),
     });
 
     let app = routes::build_router(state);

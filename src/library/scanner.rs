@@ -9,7 +9,10 @@ use uuid::Uuid;
 
 use crate::{
     crypto::SecretKey,
-    db::entities::{libraries, media_files, media_items, root_folders, version_targets},
+    db::entities::{
+        episodes, libraries, media_files, media_items, root_folders, seasons, version_targets,
+    },
+    events::{AppEvent, EventBus, ScanJobStore},
     http_client::HttpClientFactory,
     library::{
         MediaType,
@@ -26,12 +29,43 @@ pub struct ScanSummary {
     pub tmdb_enriched: usize,
 }
 
+#[derive(Clone)]
+pub struct ScanProgressCtx {
+    pub job_id: String,
+    pub events: EventBus,
+    pub jobs: ScanJobStore,
+}
+
+impl ScanProgressCtx {
+    async fn report(
+        &self,
+        library_id: &str,
+        library_name: &str,
+        processed: usize,
+        total: usize,
+        current_title: &str,
+    ) {
+        self.jobs
+            .update_progress(&self.job_id, processed, total, current_title.to_string())
+            .await;
+        self.events.publish(AppEvent::ScanProgress {
+            job_id: self.job_id.clone(),
+            library_id: library_id.to_string(),
+            library_name: library_name.to_string(),
+            processed,
+            total,
+            current_title: current_title.to_string(),
+        });
+    }
+}
+
 /// Non-destructive, read-only scan of a single library's root folders.
 pub async fn scan_library(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
     http: &HttpClientFactory,
     library: &libraries::Model,
+    progress: Option<&ScanProgressCtx>,
 ) -> Result<ScanSummary> {
     let mut summary = ScanSummary {
         libraries_scanned: 1,
@@ -42,8 +76,6 @@ pub async fn scan_library(
         return Ok(summary);
     };
 
-    // Phase 1A actively scans video libraries (movies, tv, anime); non-video libraries
-    // (music, books, audiobooks) are stored and ready for future phase scanners.
     if !media_type.is_video() {
         return Ok(summary);
     }
@@ -73,6 +105,7 @@ pub async fn scan_library(
                     root_path,
                     tmdb_key.as_deref(),
                     &tmdb_base,
+                    progress,
                     &mut summary,
                 )
                 .await?;
@@ -87,6 +120,7 @@ pub async fn scan_library(
                     media_type,
                     tmdb_key.as_deref(),
                     &tmdb_base,
+                    progress,
                     &mut summary,
                 )
                 .await?;
@@ -115,12 +149,12 @@ async fn scan_movies_root(
     root_path: &Path,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
+    progress: Option<&ScanProgressCtx>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
     let mut files = Vec::new();
     collect_video_files(root_path, 0, 3, &mut files);
 
-    // Group files by their immediate movie folder (or file stem if directly inside root).
     let mut grouped: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for f in files {
         let folder = f
@@ -131,7 +165,8 @@ async fn scan_movies_root(
         grouped.entry(folder).or_default().push(f);
     }
 
-    for (folder, movie_files) in grouped {
+    let total = grouped.len();
+    for (idx, (folder, movie_files)) in grouped.into_iter().enumerate() {
         let hint_name = folder
             .file_name()
             .and_then(|n| n.to_str())
@@ -142,6 +177,11 @@ async fn scan_movies_root(
         } else {
             parsed.title.clone()
         };
+
+        if let Some(p) = progress {
+            p.report(&library.id, &library.name, idx + 1, total, &fallback_title)
+                .await;
+        }
 
         let tmdb_hit = match tmdb_key {
             Some(key) => tmdb::search_movie(http, tmdb_base, key, &fallback_title, parsed.year)
@@ -156,9 +196,14 @@ async fn scan_movies_root(
             MediaType::Movies,
             &fallback_title,
             parsed.year,
-            tmdb_hit,
+            tmdb_hit.clone(),
         )
         .await?;
+
+        if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
+            let _ = enrich_movie_details(db, http, tmdb_base, key, &item_id, hit.tmdb_id).await;
+        }
+
         summary.items_discovered += 1;
         if enriched {
             summary.tmdb_enriched += 1;
@@ -175,7 +220,7 @@ async fn scan_movies_root(
         .await?;
 
         for file_path in movie_files {
-            upsert_media_file(db, &target_id, root_path, &file_path).await?;
+            upsert_media_file(db, &target_id, None, root_path, &file_path).await?;
             summary.files_indexed += 1;
         }
     }
@@ -193,18 +238,21 @@ async fn scan_series_root(
     media_type: MediaType,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
+    progress: Option<&ScanProgressCtx>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
     let Ok(entries) = std::fs::read_dir(root_path) else {
         return Ok(());
     };
 
-    for entry in entries.flatten() {
-        let show_dir = entry.path();
-        if !show_dir.is_dir() {
-            continue;
-        }
+    let show_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
 
+    let total = show_dirs.len();
+    for (idx, show_dir) in show_dirs.into_iter().enumerate() {
         let mut episode_files = Vec::new();
         collect_video_files(&show_dir, 0, 3, &mut episode_files);
         if episode_files.is_empty() {
@@ -222,6 +270,11 @@ async fn scan_series_root(
             parsed.title.clone()
         };
 
+        if let Some(p) = progress {
+            p.report(&library.id, &library.name, idx + 1, total, &fallback_title)
+                .await;
+        }
+
         let tmdb_hit = match tmdb_key {
             Some(key) => tmdb::search_tv(http, tmdb_base, key, &fallback_title, parsed.year)
                 .await
@@ -230,8 +283,20 @@ async fn scan_series_root(
             None => None,
         };
 
-        let (item_id, enriched) =
-            upsert_media_item(db, media_type, &fallback_title, parsed.year, tmdb_hit).await?;
+        let (item_id, enriched) = upsert_media_item(
+            db,
+            media_type,
+            &fallback_title,
+            parsed.year,
+            tmdb_hit.clone(),
+        )
+        .await?;
+
+        if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
+            let _ = enrich_tv_details_and_seasons(db, http, tmdb_base, key, &item_id, hit.tmdb_id)
+                .await;
+        }
+
         summary.items_discovered += 1;
         if enriched {
             summary.tmdb_enriched += 1;
@@ -248,12 +313,257 @@ async fn scan_series_root(
         .await?;
 
         for ep_file in episode_files {
-            upsert_media_file(db, &target_id, root_path, &ep_file).await?;
+            let fname = ep_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let ep_parsed = parse_release_name(fname);
+            let episode_id = match (ep_parsed.season, ep_parsed.episode, ep_parsed.absolute_episode) {
+                (Some(s_num), Some(e_num), _) => {
+                    ensure_season_and_episode(db, &item_id, s_num, e_num, None).await.ok()
+                }
+                (None, None, Some(abs)) => {
+                    ensure_season_and_episode(db, &item_id, 1, abs, Some(abs)).await.ok()
+                }
+                _ => None,
+            };
+
+            upsert_media_file(db, &target_id, episode_id.as_deref(), root_path, &ep_file).await?;
             summary.files_indexed += 1;
         }
     }
 
     Ok(())
+}
+
+/// Fetches deep TMDB movie details and updates the `media_items` row.
+pub async fn enrich_movie_details(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+) -> Result<()> {
+    let details = tmdb::movie_details(http, tmdb_base, tmdb_key, tmdb_id).await?;
+    let Some(existing) = media_items::Entity::find_by_id(media_item_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let mut active: media_items::ActiveModel = existing.into();
+    active.tmdb_id = Set(Some(details.tmdb_id));
+    active.imdb_id = Set(details.imdb_id);
+    active.title = Set(details.title.clone());
+    active.sort_title = Set(make_sort_title(&details.title));
+    active.year = Set(details.year);
+    active.overview = Set(details.overview);
+    active.status = Set(details.status);
+    active.poster_url = Set(details.poster_url);
+    active.backdrop_url = Set(details.backdrop_url);
+    active.runtime_mins = Set(details.runtime_mins);
+    active.genres = Set(serde_json::to_string(&details.genres).ok());
+    active.content_rating = Set(details.content_rating);
+    active.updated_at = Set(Utc::now().fixed_offset());
+    active.update(db).await?;
+    Ok(())
+}
+
+/// Fetches deep TMDB TV details + all seasons & episodes and upserts them into DB.
+pub async fn enrich_tv_details_and_seasons(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+) -> Result<()> {
+    let details = tmdb::tv_details(http, tmdb_base, tmdb_key, tmdb_id).await?;
+    let Some(existing) = media_items::Entity::find_by_id(media_item_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let mut active: media_items::ActiveModel = existing.into();
+    active.tmdb_id = Set(Some(details.tmdb_id));
+    active.tvdb_id = Set(details.tvdb_id);
+    active.imdb_id = Set(details.imdb_id);
+    active.title = Set(details.title.clone());
+    active.sort_title = Set(make_sort_title(&details.title));
+    active.year = Set(details.year);
+    active.overview = Set(details.overview);
+    active.status = Set(details.status);
+    active.poster_url = Set(details.poster_url);
+    active.backdrop_url = Set(details.backdrop_url);
+    active.runtime_mins = Set(details.runtime_mins);
+    active.genres = Set(serde_json::to_string(&details.genres).ok());
+    active.content_rating = Set(details.content_rating);
+    active.updated_at = Set(Utc::now().fixed_offset());
+    active.update(db).await?;
+
+    for s in details.seasons {
+        let season_id = upsert_season(db, media_item_id, &s).await?;
+        if let Ok(eps) = tmdb::tv_season_episodes(
+            http,
+            tmdb_base,
+            tmdb_key,
+            tmdb_id,
+            s.season_number,
+        )
+        .await
+        {
+            for ep in eps {
+                upsert_episode(db, media_item_id, &season_id, &ep).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn upsert_season(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    s: &tmdb::TmdbSeasonSummary,
+) -> Result<String> {
+    if let Some(existing) = seasons::Entity::find()
+        .filter(seasons::Column::MediaItemId.eq(media_item_id))
+        .filter(seasons::Column::SeasonNumber.eq(s.season_number))
+        .one(db)
+        .await?
+    {
+        let id = existing.id.clone();
+        let mut active: seasons::ActiveModel = existing.into();
+        active.name = Set(s.name.clone());
+        active.overview = Set(s.overview.clone());
+        active.poster_url = Set(s.poster_url.clone());
+        active.air_date = Set(s.air_date.clone());
+        active.update(db).await?;
+        return Ok(id);
+    }
+
+    let id = Uuid::new_v4().to_string();
+    seasons::ActiveModel {
+        id: Set(id.clone()),
+        media_item_id: Set(media_item_id.to_string()),
+        season_number: Set(s.season_number),
+        name: Set(s.name.clone()),
+        overview: Set(s.overview.clone()),
+        poster_url: Set(s.poster_url.clone()),
+        air_date: Set(s.air_date.clone()),
+    }
+    .insert(db)
+    .await?;
+    Ok(id)
+}
+
+async fn upsert_episode(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    season_id: &str,
+    ep: &tmdb::TmdbEpisodeSummary,
+) -> Result<String> {
+    if let Some(existing) = episodes::Entity::find()
+        .filter(episodes::Column::MediaItemId.eq(media_item_id))
+        .filter(episodes::Column::SeasonNumber.eq(ep.season_number))
+        .filter(episodes::Column::EpisodeNumber.eq(ep.episode_number))
+        .one(db)
+        .await?
+    {
+        let id = existing.id.clone();
+        let mut active: episodes::ActiveModel = existing.into();
+        active.title = Set(ep.title.clone());
+        active.overview = Set(ep.overview.clone());
+        active.air_date = Set(ep.air_date.clone());
+        active.runtime_mins = Set(ep.runtime_mins);
+        active.update(db).await?;
+        return Ok(id);
+    }
+
+    let id = Uuid::new_v4().to_string();
+    episodes::ActiveModel {
+        id: Set(id.clone()),
+        media_item_id: Set(media_item_id.to_string()),
+        season_id: Set(season_id.to_string()),
+        season_number: Set(ep.season_number),
+        episode_number: Set(ep.episode_number),
+        absolute_number: Set(None),
+        title: Set(ep.title.clone()),
+        overview: Set(ep.overview.clone()),
+        air_date: Set(ep.air_date.clone()),
+        runtime_mins: Set(ep.runtime_mins),
+    }
+    .insert(db)
+    .await?;
+    Ok(id)
+}
+
+async fn ensure_season_and_episode(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    season_number: i32,
+    episode_number: i32,
+    absolute_number: Option<i32>,
+) -> Result<String> {
+    if let Some(existing) = episodes::Entity::find()
+        .filter(episodes::Column::MediaItemId.eq(media_item_id))
+        .filter(episodes::Column::SeasonNumber.eq(season_number))
+        .filter(episodes::Column::EpisodeNumber.eq(episode_number))
+        .one(db)
+        .await?
+    {
+        return Ok(existing.id);
+    }
+
+    let season_id = match seasons::Entity::find()
+        .filter(seasons::Column::MediaItemId.eq(media_item_id))
+        .filter(seasons::Column::SeasonNumber.eq(season_number))
+        .one(db)
+        .await?
+    {
+        Some(s) => s.id,
+        None => {
+            let sid = Uuid::new_v4().to_string();
+            seasons::ActiveModel {
+                id: Set(sid.clone()),
+                media_item_id: Set(media_item_id.to_string()),
+                season_number: Set(season_number),
+                name: Set(Some(if season_number == 0 {
+                    "Specials".to_string()
+                } else {
+                    format!("Season {season_number}")
+                })),
+                overview: Set(None),
+                poster_url: Set(None),
+                air_date: Set(None),
+            }
+            .insert(db)
+            .await?;
+            sid
+        }
+    };
+
+    let ep_id = Uuid::new_v4().to_string();
+    episodes::ActiveModel {
+        id: Set(ep_id.clone()),
+        media_item_id: Set(media_item_id.to_string()),
+        season_id: Set(season_id),
+        season_number: Set(season_number),
+        episode_number: Set(episode_number),
+        absolute_number: Set(absolute_number),
+        title: Set(Some(format!("Episode {episode_number}"))),
+        overview: Set(None),
+        air_date: Set(None),
+        runtime_mins: Set(None),
+    }
+    .insert(db)
+    .await?;
+
+    Ok(ep_id)
 }
 
 async fn upsert_media_item(
@@ -266,7 +576,6 @@ async fn upsert_media_item(
     let now = Utc::now().fixed_offset();
     let type_str = media_type.as_str();
 
-    // 1. Deduplicate by (media_type, tmdb_id) so 1080p + 4K libraries share ONE media_item!
     if let Some(hit) = &tmdb_hit
         && let Some(existing) = media_items::Entity::find()
             .filter(media_items::Column::MediaType.eq(type_str))
@@ -284,7 +593,6 @@ async fn upsert_media_item(
     let year = tmdb_hit.as_ref().and_then(|h| h.year).or(fallback_year);
     let sort_title = make_sort_title(&title);
 
-    // 2. Fallback deduplication by (media_type, sort_title, year) when TMDB isn't configured.
     let existing_by_name = media_items::Entity::find()
         .filter(media_items::Column::MediaType.eq(type_str))
         .filter(media_items::Column::SortTitle.eq(&sort_title))
@@ -294,7 +602,6 @@ async fn upsert_media_item(
     if let Some(existing) = existing_by_name
         && (existing.year == year || existing.year.is_none() || year.is_none())
     {
-        // Enrich existing un-matched item if we now have a TMDB hit.
         if existing.tmdb_id.is_none()
             && let Some(hit) = tmdb_hit
         {
@@ -383,6 +690,7 @@ async fn upsert_version_target(
 async fn upsert_media_file(
     db: &DatabaseConnection,
     version_target_id: &str,
+    episode_id: Option<&str>,
     root_path: &Path,
     file_path: &Path,
 ) -> Result<()> {
@@ -392,13 +700,17 @@ async fn upsert_media_file(
         .to_string_lossy()
         .replace('\\', "/");
 
-    if media_files::Entity::find()
+    if let Some(existing) = media_files::Entity::find()
         .filter(media_files::Column::VersionTargetId.eq(version_target_id))
         .filter(media_files::Column::RelativePath.eq(&rel))
         .one(db)
         .await?
-        .is_some()
     {
+        if existing.episode_id.is_none() && episode_id.is_some() {
+            let mut active: media_files::ActiveModel = existing.into();
+            active.episode_id = Set(episode_id.map(str::to_string));
+            active.update(db).await?;
+        }
         return Ok(());
     }
 
@@ -414,7 +726,7 @@ async fn upsert_media_file(
     media_files::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         version_target_id: Set(version_target_id.to_string()),
-        episode_id: Set(None),
+        episode_id: Set(episode_id.map(str::to_string)),
         relative_path: Set(rel),
         size_bytes: Set(size_bytes),
         resolution: Set(parsed.resolution),

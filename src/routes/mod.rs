@@ -35,6 +35,7 @@ use crate::{
     crypto::SecretKey,
     db::{self, DbEngine},
     error::AppError,
+    events::{EventBus, ScanJobStore},
     http_client::HttpClientFactory,
     logging::LogReloadHandle,
     middleware::{
@@ -66,6 +67,8 @@ pub struct AppState {
     pub jwks_cache: JwksCache,
     pub tasks: TaskRegistry,
     pub log_reload: LogReloadHandle,
+    pub events: EventBus,
+    pub scan_jobs: ScanJobStore,
 }
 
 #[derive(Serialize)]
