@@ -18,6 +18,7 @@ use crate::{
     library::{
         MediaType,
         lifecycle::{derive_quality_tier, derive_version_label, match_profile_for_quality_tier},
+        mediainfo::{self, ProbedMediaInfo},
         parser::{is_video_file, make_sort_title, parse_release_name},
         tmdb,
     },
@@ -89,6 +90,7 @@ pub async fn scan_library(
         .await?;
 
     let all_profiles = quality_profiles::Entity::find().all(db).await?;
+    let probe_enabled = mediainfo::ffprobe_available().await;
     let tmdb_key = tmdb::load_api_key(db, secret_key).await.ok().flatten();
     let tmdb_base = tmdb::load_base_url(db, secret_key).await;
 
@@ -109,6 +111,7 @@ pub async fn scan_library(
                     root_path,
                     &all_profiles,
                     monitor_new_items,
+                    probe_enabled,
                     tmdb_key.as_deref(),
                     &tmdb_base,
                     progress,
@@ -126,6 +129,7 @@ pub async fn scan_library(
                     media_type,
                     &all_profiles,
                     monitor_new_items,
+                    probe_enabled,
                     tmdb_key.as_deref(),
                     &tmdb_base,
                     progress,
@@ -157,6 +161,7 @@ async fn scan_movies_root(
     root_path: &Path,
     all_profiles: &[quality_profiles::Model],
     monitor_new_items: bool,
+    probe_enabled: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
     progress: Option<&ScanProgressCtx>,
@@ -222,7 +227,12 @@ async fn scan_movies_root(
         // Group files inside the same movie folder by (edition, matched_profile_id / resolution)
         // so same-folder multi-version setups (e.g. 1080p + 4K + 4K Extended) become distinct Version Targets.
         type VersionBucketKey = (String, Option<String>, String);
-        type VersionBucketValue = (Option<String>, Option<String>, Option<String>, Vec<PathBuf>);
+        type VersionBucketValue = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Vec<(PathBuf, Option<ProbedMediaInfo>)>,
+        );
         let mut version_buckets: BTreeMap<VersionBucketKey, VersionBucketValue> = BTreeMap::new();
 
         for file_path in movie_files {
@@ -232,7 +242,20 @@ async fn scan_movies_root(
                 .unwrap_or("");
             let fp = parse_release_name(fname);
             let edition = fp.edition.clone().or_else(|| parsed.edition.clone());
-            let tier = derive_quality_tier(fp.resolution.as_deref(), fp.quality_source.as_deref());
+
+            let pre_probed = if probe_enabled && fp.resolution.is_none() {
+                mediainfo::probe_file(&file_path).await
+            } else {
+                None
+            };
+            let effective_resolution = pre_probed
+                .as_ref()
+                .and_then(|p| p.resolution.clone())
+                .or(fp.resolution.clone());
+            let tier = derive_quality_tier(
+                effective_resolution.as_deref(),
+                fp.quality_source.as_deref(),
+            );
 
             // Use explicit library default profile if set; otherwise match from the existing file's quality tier.
             let matched_profile = match library
@@ -251,17 +274,21 @@ async fn scan_movies_root(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let res_key = fp
-                .resolution
+            let res_key = effective_resolution
                 .as_deref()
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
             let bucket_key = (edition_key, profile_id.clone(), res_key);
             let entry = version_buckets.entry(bucket_key).or_insert_with(|| {
-                (edition, profile_id, profile_name.or(fp.resolution), Vec::new())
+                (
+                    edition,
+                    profile_id,
+                    profile_name.or(effective_resolution),
+                    Vec::new(),
+                )
             });
-            entry.3.push(file_path);
+            entry.3.push((file_path, pre_probed));
         }
 
         for (_key, (edition, profile_id, label_hint, bucket_files)) in version_buckets {
@@ -279,8 +306,17 @@ async fn scan_movies_root(
             )
             .await?;
 
-            for file_path in bucket_files {
-                upsert_media_file(db, &target_id, None, root_path, &file_path).await?;
+            for (file_path, pre_probed) in bucket_files {
+                upsert_media_file(
+                    db,
+                    &target_id,
+                    None,
+                    root_path,
+                    &file_path,
+                    probe_enabled,
+                    pre_probed,
+                )
+                .await?;
                 summary.files_indexed += 1;
             }
         }
@@ -299,6 +335,7 @@ async fn scan_series_root(
     media_type: MediaType,
     all_profiles: &[quality_profiles::Model],
     monitor_new_items: bool,
+    probe_enabled: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
     progress: Option<&ScanProgressCtx>,
@@ -420,7 +457,16 @@ async fn scan_series_root(
                 _ => None,
             };
 
-            upsert_media_file(db, &target_id, episode_id.as_deref(), root_path, &ep_file).await?;
+            upsert_media_file(
+                db,
+                &target_id,
+                episode_id.as_deref(),
+                root_path,
+                &ep_file,
+                probe_enabled,
+                None,
+            )
+            .await?;
             summary.files_indexed += 1;
         }
     }
@@ -867,6 +913,8 @@ async fn upsert_media_file(
     episode_id: Option<&str>,
     root_path: &Path,
     file_path: &Path,
+    probe_enabled: bool,
+    pre_probed: Option<ProbedMediaInfo>,
 ) -> Result<()> {
     let rel = file_path
         .strip_prefix(root_path)
@@ -874,15 +922,47 @@ async fn upsert_media_file(
         .to_string_lossy()
         .replace('\\', "/");
 
+    let size_bytes = std::fs::metadata(file_path)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
     if let Some(existing) = media_files::Entity::find()
         .filter(media_files::Column::VersionTargetId.eq(version_target_id))
         .filter(media_files::Column::RelativePath.eq(&rel))
         .one(db)
         .await?
     {
-        if existing.episode_id.is_none() && episode_id.is_some() {
-            let mut active: media_files::ActiveModel = existing.into();
-            active.episode_id = Set(episode_id.map(str::to_string));
+        let needs_episode_link = existing.episode_id.is_none() && episode_id.is_some();
+        let needs_probe = probe_enabled
+            && (existing.media_info_json.is_none() || existing.size_bytes != size_bytes);
+
+        if needs_episode_link || needs_probe {
+            let mut active: media_files::ActiveModel = existing.clone().into();
+            if needs_episode_link {
+                active.episode_id = Set(episode_id.map(str::to_string));
+            }
+            if needs_probe {
+                let probed = match pre_probed {
+                    Some(p) => Some(p),
+                    None => mediainfo::probe_file(file_path).await,
+                };
+                if let Some(p) = probed {
+                    let res = p.resolution.clone().or(existing.resolution.clone());
+                    let tier = derive_quality_tier(
+                        res.as_deref(),
+                        existing.quality_source.as_deref(),
+                    );
+                    active.size_bytes = Set(size_bytes);
+                    active.resolution = Set(res);
+                    active.video_codec = Set(p.video_codec.clone().or(existing.video_codec));
+                    active.hdr_format = Set(p.hdr_format.clone().or(existing.hdr_format));
+                    active.audio_codec = Set(p.audio_codec.clone().or(existing.audio_codec));
+                    active.audio_channels =
+                        Set(p.audio_channels.clone().or(existing.audio_channels));
+                    active.quality_tier = Set(tier.or(existing.quality_tier));
+                    active.media_info_json = Set(serde_json::to_string(&p).ok());
+                }
+            }
             active.update(db).await?;
         }
         return Ok(());
@@ -894,12 +974,39 @@ async fn upsert_media_file(
         .unwrap_or(&rel)
         .to_string();
     let parsed = parse_release_name(&filename);
-    let size_bytes = std::fs::metadata(file_path)
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
 
-    let quality_tier = crate::library::lifecycle::derive_quality_tier(
-        parsed.resolution.as_deref(),
+    let probed = match pre_probed {
+        Some(p) => Some(p),
+        None if probe_enabled => mediainfo::probe_file(file_path).await,
+        None => None,
+    };
+
+    let resolution = probed
+        .as_ref()
+        .and_then(|p| p.resolution.clone())
+        .or(parsed.resolution);
+    let video_codec = probed
+        .as_ref()
+        .and_then(|p| p.video_codec.clone())
+        .or(parsed.video_codec);
+    let hdr_format = probed
+        .as_ref()
+        .and_then(|p| p.hdr_format.clone())
+        .or(parsed.hdr_format);
+    let audio_codec = probed
+        .as_ref()
+        .and_then(|p| p.audio_codec.clone())
+        .or(parsed.audio_codec);
+    let audio_channels = probed
+        .as_ref()
+        .and_then(|p| p.audio_channels.clone())
+        .or(parsed.audio_channels);
+    let media_info_json = probed
+        .as_ref()
+        .and_then(|p| serde_json::to_string(p).ok());
+
+    let quality_tier = derive_quality_tier(
+        resolution.as_deref(),
         parsed.quality_source.as_deref(),
     );
 
@@ -909,18 +1016,18 @@ async fn upsert_media_file(
         episode_id: Set(episode_id.map(str::to_string)),
         relative_path: Set(rel),
         size_bytes: Set(size_bytes),
-        resolution: Set(parsed.resolution),
-        video_codec: Set(parsed.video_codec),
-        hdr_format: Set(parsed.hdr_format),
-        audio_codec: Set(parsed.audio_codec),
-        audio_channels: Set(parsed.audio_channels),
+        resolution: Set(resolution),
+        video_codec: Set(video_codec),
+        hdr_format: Set(hdr_format),
+        audio_codec: Set(audio_codec),
+        audio_channels: Set(audio_channels),
         release_group: Set(parsed.release_group),
         quality_source: Set(parsed.quality_source),
         quality_tier: Set(quality_tier),
         custom_format_score: Set(None),
         edition: Set(parsed.edition),
         original_filename: Set(Some(filename)),
-        media_info_json: Set(None),
+        media_info_json: Set(media_info_json),
         discovered_at: Set(Utc::now().fixed_offset()),
     }
     .insert(db)

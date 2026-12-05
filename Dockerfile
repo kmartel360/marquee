@@ -38,7 +38,7 @@ LABEL org.opencontainers.image.title="Marquee" \
 
 RUN apt-get update \
     && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata gosu curl \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata gosu curl ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 marquee \
     && useradd -u 1000 -g 1000 -d /config -s /usr/sbin/nologin marquee \
