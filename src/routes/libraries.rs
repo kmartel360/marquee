@@ -454,6 +454,7 @@ pub fn library_items_router() -> Router<Arc<AppState>> {
         )
         .route("/items/{id}/match", post(fix_match_media_item))
         .route("/items/{id}/refresh", post(refresh_media_item))
+        .route("/items/{id}/rescan", post(rescan_media_item))
         .route("/items/{id}/versions", post(add_version_target))
         .route(
             "/items/{id}/versions/{vt_id}",
@@ -1021,6 +1022,7 @@ async fn scan_all_libraries(
                         total.libraries_scanned += s.libraries_scanned;
                         total.items_discovered += s.items_discovered;
                         total.files_indexed += s.files_indexed;
+                        total.files_pruned += s.files_pruned;
                         total.tmdb_enriched += s.tmdb_enriched;
                     }
                     Err(err) => {
@@ -1068,6 +1070,7 @@ async fn scan_all_libraries(
         total.libraries_scanned += s.libraries_scanned;
         total.items_discovered += s.items_discovered;
         total.files_indexed += s.files_indexed;
+        total.files_pruned += s.files_pruned;
         total.tmdb_enriched += s.tmdb_enriched;
     }
 
@@ -1967,6 +1970,49 @@ async fn refresh_media_item(
         .ok_or(AppError::NotFound)?;
 
     Ok(Json(build_media_item_view(&state, refreshed, true).await?))
+}
+
+#[derive(Serialize)]
+struct RescanMediaItemResponse {
+    item: MediaItemView,
+    summary: scanner::RescanItemSummary,
+}
+
+async fn rescan_media_item(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<RescanMediaItemResponse>, AppError> {
+    auth.require_permission("library.manage")?;
+
+    let Some(item) = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let summary = scanner::rescan_media_item(&state.db, &item.id)
+        .await
+        .map_err(AppError::Internal)?;
+
+    state.events.publish(AppEvent::MediaUpdated {
+        media_item_id: item.id.clone(),
+        reason: "rescanned".to_string(),
+    });
+
+    let refreshed = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+
+    let view = build_media_item_view(&state, refreshed, true).await?;
+    Ok(Json(RescanMediaItemResponse {
+        item: view,
+        summary,
+    }))
 }
 
 async fn add_version_target(

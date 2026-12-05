@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileVideo,
   Film,
+  FolderSearch,
   FolderSync,
   HardDrive,
   Layers,
@@ -144,6 +145,9 @@ interface TmdbResult {
 
 interface OrganizePlan {
   media_file_id: string
+  version_target_id: string
+  version_label: string
+  root_folder_path: string
   current_relative_path: string
   target_relative_path: string
   status: string
@@ -253,6 +257,7 @@ const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
 const activeVersionId = ref<string>('')
 const refreshing = ref(false)
+const rescanning = ref(false)
 
 // TV season accordion & filter state
 const expandedSeasons = ref<Record<string, boolean>>({})
@@ -290,6 +295,7 @@ const matching = ref(false)
 
 // Organize / Rename state
 const showOrganize = ref(false)
+const organizeScopeMode = ref<'all' | 'version'>('all')
 const organizePreview = ref<OrganizePreview | null>(null)
 const loadingOrganize = ref(false)
 const applyingOrganize = ref(false)
@@ -585,12 +591,14 @@ function initExpandedSeasons(seasons: SeasonItem[]) {
   expandedSeasons.value = next
 }
 
-async function load() {
-  error.value = null
+async function load(opts?: { preserveOrganize?: boolean }) {
+  if (!opts?.preserveOrganize) {
+    error.value = null
+    showOrganize.value = false
+    organizePreview.value = null
+    organizeNotice.value = null
+  }
   showFixMatch.value = false
-  showOrganize.value = false
-  organizePreview.value = null
-  organizeNotice.value = null
   try {
     const [loaded, libs, profs] = await Promise.all([
       apiFetch<MediaItemDetail>(`/api/v1/library/items/${route.params.id}`),
@@ -647,6 +655,39 @@ async function refreshMetadata() {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Refresh failed'
   } finally {
     refreshing.value = false
+  }
+}
+
+async function rescanFolder() {
+  if (!item.value) return
+  rescanning.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<{
+      item: MediaItemDetail
+      summary: { folders_scanned: number; files_indexed: number; files_pruned: number }
+    }>(`/api/v1/library/items/${item.value.id}/rescan`, {
+      method: 'POST',
+    })
+    item.value = res.item
+    if (
+      res.item.versions.length > 0 &&
+      !res.item.versions.some((v) => v.id === activeVersionId.value)
+    ) {
+      activeVersionId.value = res.item.versions[0].id
+    }
+    initExpandedSeasons(res.item.seasons)
+    const prunedPart =
+      res.summary.files_pruned > 0 ? `, ${res.summary.files_pruned} missing removed` : ''
+    notice.value = `Rescanned ${res.summary.folders_scanned} folder(s): ${res.summary.files_indexed} file(s) found${prunedPart}.`
+    if (showOrganize.value) {
+      await loadOrganizePreview()
+    }
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Folder rescan failed'
+  } finally {
+    rescanning.value = false
   }
 }
 
@@ -961,16 +1002,33 @@ function toggleEdit() {
   }
 }
 
-async function loadOrganizePreview() {
+function organizeScopePayload(): Record<string, string> {
+  if (!item.value) return {}
+  if (organizeScopeMode.value === 'version' && activeVersion.value) {
+    return { version_target_id: activeVersion.value.id }
+  }
+  return { media_item_id: item.value.id }
+}
+
+async function setOrganizeScopeMode(mode: 'all' | 'version') {
+  if (organizeScopeMode.value === mode) return
+  organizeScopeMode.value = mode
+  organizeNotice.value = null
+  await loadOrganizePreview()
+}
+
+async function loadOrganizePreview(opts?: { preserveError?: boolean }) {
   if (!item.value) return
   loadingOrganize.value = true
-  error.value = null
+  if (!opts?.preserveError) {
+    error.value = null
+  }
   try {
     organizePreview.value = await apiFetch<OrganizePreview>(
       '/api/v1/media-management/organize/preview',
       {
         method: 'POST',
-        body: JSON.stringify({ media_item_id: item.value.id }),
+        body: JSON.stringify(organizeScopePayload()),
       },
     )
   } catch (err) {
@@ -986,20 +1044,23 @@ async function applyOrganize() {
   error.value = null
   organizeNotice.value = null
   try {
-    const res = await apiFetch<{ renamed: number; sidecars_moved: number; failed: number; errors: string[] }>(
-      '/api/v1/media-management/organize/apply',
-      {
-        method: 'POST',
-        body: JSON.stringify({ media_item_id: item.value.id }),
-      },
-    )
-    organizeNotice.value = `Renamed ${res.renamed} file(s)${res.sidecars_moved > 0 ? ` and ${res.sidecars_moved} sidecar(s)` : ''}.`
+    const res = await apiFetch<{
+      renamed: number
+      sidecars_moved: number
+      skipped: number
+      failed: number
+      errors: string[]
+    }>('/api/v1/media-management/organize/apply', {
+      method: 'POST',
+      body: JSON.stringify(organizeScopePayload()),
+    })
+    organizeNotice.value = `Renamed ${res.renamed} file(s)${res.sidecars_moved > 0 ? ` and ${res.sidecars_moved} sidecar(s)` : ''}${res.failed > 0 ? ` (${res.failed} failed)` : ''}.`
     if (res.errors.length > 0) {
       error.value = res.errors.join(' · ')
     }
-    await load()
+    await load({ preserveOrganize: true })
     showOrganize.value = true
-    await loadOrganizePreview()
+    await loadOrganizePreview({ preserveError: res.errors.length > 0 })
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to rename files'
   } finally {
@@ -1014,7 +1075,12 @@ onMounted(() => {
 onBeforeUnmount(() => {
   eventSource?.close()
 })
-watch(() => route.params.id, load)
+watch(() => route.params.id, () => load())
+watch(activeVersionId, () => {
+  if (showOrganize.value && organizeScopeMode.value === 'version') {
+    loadOrganizePreview()
+  }
+})
 </script>
 
 <template>
@@ -1153,6 +1219,11 @@ watch(() => route.params.id, load)
                     <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshing }" />
                     Refresh
                   </Button>
+                  <Button v-if="canManage" size="sm" variant="outline" :disabled="rescanning" @click="rescanFolder">
+                    <LoaderCircle v-if="rescanning" class="size-3.5 animate-spin" />
+                    <FolderSearch v-else class="size-3.5" />
+                    {{ rescanning ? 'Rescanning…' : 'Rescan Folder' }}
+                  </Button>
                   <Button size="sm" variant="outline" @click="toggleOrganize">
                     <FolderSync class="size-3.5" />
                     Organize / Rename
@@ -1247,7 +1318,36 @@ watch(() => route.params.id, load)
                 Preview and apply your Media Management naming templates to this title's files and sidecars.
               </CardDescription>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <div
+                v-if="item.versions.length > 1"
+                class="flex items-center gap-0.5 rounded-md border bg-muted/40 p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  class="rounded px-2 py-1 transition-colors cursor-pointer"
+                  :class="
+                    organizeScopeMode === 'all'
+                      ? 'bg-primary text-primary-foreground font-medium'
+                      : 'text-muted-foreground hover:text-foreground'
+                  "
+                  @click="setOrganizeScopeMode('all')"
+                >
+                  All Versions ({{ item.versions.length }})
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-2 py-1 transition-colors cursor-pointer"
+                  :class="
+                    organizeScopeMode === 'version'
+                      ? 'bg-primary text-primary-foreground font-medium'
+                      : 'text-muted-foreground hover:text-foreground'
+                  "
+                  @click="setOrganizeScopeMode('version')"
+                >
+                  {{ activeVersion?.label ?? 'Active Version' }}
+                </button>
+              </div>
               <Button
                 v-if="organizePreview && organizePreview.changes_count > 0"
                 size="sm"
@@ -1280,9 +1380,18 @@ watch(() => route.params.id, load)
                   class="space-y-1 p-2.5"
                 >
                   <div class="flex items-center justify-between gap-2">
-                    <span class="font-mono text-[11px] text-muted-foreground break-all">
-                      {{ plan.current_relative_path }}
-                    </span>
+                    <div class="flex min-w-0 items-center gap-1.5">
+                      <Badge
+                        v-if="item.versions.length > 1"
+                        variant="outline"
+                        class="shrink-0 text-[10px]"
+                      >
+                        {{ plan.version_label }}
+                      </Badge>
+                      <span class="font-mono text-[11px] text-muted-foreground break-all">
+                        {{ plan.current_relative_path }}
+                      </span>
+                    </div>
                     <Badge
                       :variant="plan.status === 'ready' ? 'success' : 'destructive'"
                       class="shrink-0 text-[10px] uppercase"
@@ -1300,8 +1409,11 @@ watch(() => route.params.id, load)
                   <div v-if="plan.reason" class="text-[11px] text-destructive">{{ plan.reason }}</div>
                 </div>
               </div>
+              <p v-else-if="organizePreview.total_files === 0" class="text-muted-foreground">
+                No indexed files found for {{ organizeScopeMode === 'version' ? 'this version' : 'this title' }}.
+              </p>
               <p v-else class="text-muted-foreground">
-                All files for this title already match your configured naming templates.
+                All {{ organizePreview.total_files }} indexed file(s) already match your configured naming templates.
               </p>
             </template>
           </CardContent>

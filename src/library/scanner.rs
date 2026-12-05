@@ -29,7 +29,15 @@ pub struct ScanSummary {
     pub libraries_scanned: usize,
     pub items_discovered: usize,
     pub files_indexed: usize,
+    pub files_pruned: usize,
     pub tmdb_enriched: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RescanItemSummary {
+    pub folders_scanned: usize,
+    pub files_indexed: usize,
+    pub files_pruned: usize,
 }
 
 #[derive(Clone)]
@@ -96,10 +104,14 @@ pub async fn scan_library(
 
     for rf in roots {
         let root_path = Path::new(&rf.path);
-        if !root_path.is_dir() {
-            tracing::warn!(path = %rf.path, "root folder missing during read-only scan");
+        if !root_path.is_dir() || std::fs::read_dir(root_path).is_err() {
+            tracing::warn!(path = %rf.path, "root folder missing or unreadable during scan");
             continue;
         }
+
+        // Reconcile previously indexed files that no longer exist on disk before scanning,
+        // so moved/renamed folders can be reused cleanly without leaving ghost file records.
+        summary.files_pruned += prune_missing_files_for_root(db, &rf.id, root_path).await?;
 
         match media_type {
             MediaType::Movies => {
@@ -139,14 +151,314 @@ pub async fn scan_library(
             }
             _ => {}
         }
+
+        // Clean up any stale duplicate empty version targets whose old folders no longer exist.
+        cleanup_stale_duplicate_targets_for_root(db, &rf.id).await?;
     }
 
     tracing::info!(
         library = %library.name,
         items = summary.items_discovered,
         files = summary.files_indexed,
+        files_pruned = summary.files_pruned,
         tmdb_enriched = summary.tmdb_enriched,
-        "completed read-only library scan"
+        "completed library scan"
+    );
+
+    Ok(summary)
+}
+
+/// Rescan only the folder(s) belonging to a single `media_item` (all of its version targets),
+/// pruning missing files and indexing any new/updated files without scanning the entire library.
+pub async fn rescan_media_item(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+) -> Result<RescanItemSummary> {
+    let Some(item) = media_items::Entity::find_by_id(media_item_id)
+        .one(db)
+        .await?
+    else {
+        anyhow::bail!("Media item not found");
+    };
+
+    let targets = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
+        .all(db)
+        .await?;
+
+    let mut summary = RescanItemSummary::default();
+    if targets.is_empty() {
+        return Ok(summary);
+    }
+
+    let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
+    let all_profiles = quality_profiles::Entity::find().all(db).await?;
+    let probe_enabled = mediainfo::ffprobe_available().await;
+
+    let lib_ids: Vec<String> = targets.iter().map(|t| t.library_id.clone()).collect();
+    let rf_ids: Vec<String> = targets.iter().map(|t| t.root_folder_id.clone()).collect();
+
+    let libs_map: std::collections::HashMap<String, libraries::Model> =
+        libraries::Entity::find()
+            .filter(libraries::Column::Id.is_in(lib_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|l| (l.id.clone(), l))
+            .collect();
+
+    let rfs_map: std::collections::HashMap<String, root_folders::Model> =
+        root_folders::Entity::find()
+            .filter(root_folders::Column::Id.is_in(rf_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+
+    // 1. Prune missing files for each version target (only when its root folder is mounted/readable).
+    for target in &targets {
+        let Some(rf) = rfs_map.get(&target.root_folder_id) else {
+            continue;
+        };
+        let root_path = Path::new(&rf.path);
+        if !root_path.is_dir() || std::fs::read_dir(root_path).is_err() {
+            tracing::warn!(path = %rf.path, "root folder missing or unreadable during item rescan");
+            continue;
+        }
+        let existing_files = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.eq(&target.id))
+            .all(db)
+            .await?;
+        for f in existing_files {
+            if !root_path.join(&f.relative_path).is_file() {
+                media_files::Entity::delete_by_id(&f.id).exec(db).await?;
+                summary.files_pruned += 1;
+            }
+        }
+    }
+
+    // 2. Rescan each unique (library_id, root_folder_id, folder_path) for this item.
+    let mut visited_folders: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    let mut touched_root_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for target in &targets {
+        let Some(library) = libs_map.get(&target.library_id) else {
+            continue;
+        };
+        let Some(rf) = rfs_map.get(&target.root_folder_id) else {
+            continue;
+        };
+        let root_path = Path::new(&rf.path);
+        if !root_path.is_dir() || std::fs::read_dir(root_path).is_err() {
+            continue;
+        }
+        touched_root_ids.insert(rf.id.clone());
+
+        let folder_key = (
+            library.id.clone(),
+            rf.id.clone(),
+            target.folder_path.clone(),
+        );
+        if !visited_folders.insert(folder_key) {
+            continue;
+        }
+
+        let folder = PathBuf::from(&target.folder_path);
+        if !folder.exists() {
+            continue;
+        }
+        summary.folders_scanned += 1;
+
+        match media_type {
+            MediaType::Movies => {
+                let mut movie_files = Vec::new();
+                if folder.is_dir() {
+                    collect_video_files(&folder, 0, 2, &mut movie_files);
+                } else if folder.is_file() && is_video_file(&folder) {
+                    movie_files.push(folder.clone());
+                }
+                if movie_files.is_empty() {
+                    continue;
+                }
+
+                let hint_name = folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&item.title);
+                let parsed = parse_release_name(hint_name);
+
+                type VersionBucketKey = (String, Option<String>, String);
+                type VersionBucketValue = (
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Vec<(PathBuf, Option<ProbedMediaInfo>)>,
+                );
+                let mut version_buckets: BTreeMap<VersionBucketKey, VersionBucketValue> =
+                    BTreeMap::new();
+
+                let is_multi_file_folder = movie_files.len() > 1;
+                for file_path in movie_files {
+                    let fname = file_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    let fp = parse_release_name(fname);
+                    let edition = fp.edition.clone().or_else(|| parsed.edition.clone());
+
+                    let pre_probed = if probe_enabled && fp.resolution.is_none() {
+                        mediainfo::probe_file(&file_path).await
+                    } else {
+                        None
+                    };
+                    let effective_resolution = pre_probed
+                        .as_ref()
+                        .and_then(|p| p.resolution.clone())
+                        .or(fp.resolution.clone());
+                    let tier = derive_quality_tier(
+                        effective_resolution.as_deref(),
+                        fp.quality_source.as_deref(),
+                    );
+
+                    let default_profile = library
+                        .default_quality_profile_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|pid| all_profiles.iter().find(|p| p.id == pid));
+                    let matched_profile = if is_multi_file_folder && tier.is_some() {
+                        match_profile_for_quality_tier(&all_profiles, "movies", tier.as_deref())
+                            .or(default_profile)
+                    } else {
+                        default_profile.or_else(|| {
+                            match_profile_for_quality_tier(&all_profiles, "movies", tier.as_deref())
+                        })
+                    };
+
+                    let profile_id = matched_profile.map(|p| p.id.clone());
+                    let profile_name = matched_profile.map(|p| p.name.clone());
+                    let edition_key = edition
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let res_key = effective_resolution
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+
+                    let bucket_key = (edition_key, profile_id.clone(), res_key);
+                    let entry = version_buckets.entry(bucket_key).or_insert_with(|| {
+                        (
+                            edition,
+                            profile_id,
+                            profile_name.or(effective_resolution),
+                            Vec::new(),
+                        )
+                    });
+                    entry.3.push((file_path, pre_probed));
+                }
+
+                let multi_bucket = version_buckets.len() > 1;
+                for ((_, _, res_key), (edition, profile_id, label_hint, bucket_files)) in
+                    version_buckets
+                {
+                    let mut label =
+                        derive_version_label(label_hint.as_deref(), None, &library.name);
+                    if multi_bucket
+                        && !res_key.is_empty()
+                        && !label.to_ascii_lowercase().contains(&res_key)
+                    {
+                        label = format!("{label} ({res_key})");
+                    }
+                    let target_id = upsert_version_target(
+                        db,
+                        &item.id,
+                        library,
+                        rf,
+                        &folder.to_string_lossy(),
+                        edition.as_deref(),
+                        profile_id.as_deref(),
+                        &label,
+                        target.monitored,
+                    )
+                    .await?;
+
+                    for (file_path, pre_probed) in bucket_files {
+                        upsert_media_file(
+                            db,
+                            &target_id,
+                            None,
+                            root_path,
+                            &file_path,
+                            probe_enabled,
+                            pre_probed,
+                        )
+                        .await?;
+                        summary.files_indexed += 1;
+                    }
+                }
+            }
+            MediaType::Tv | MediaType::Anime => {
+                if !folder.is_dir() {
+                    continue;
+                }
+                let mut episode_files = Vec::new();
+                collect_video_files(&folder, 0, 3, &mut episode_files);
+                for ep_file in episode_files {
+                    let fname = ep_file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    let ep_parsed = parse_release_name(fname);
+                    let episode_id = match (
+                        ep_parsed.season,
+                        ep_parsed.episode,
+                        ep_parsed.absolute_episode,
+                    ) {
+                        (Some(s_num), Some(e_num), _) => {
+                            ensure_season_and_episode(db, &item.id, s_num, e_num, None)
+                                .await
+                                .ok()
+                        }
+                        (None, None, Some(abs)) => {
+                            ensure_season_and_episode(db, &item.id, 1, abs, Some(abs))
+                                .await
+                                .ok()
+                        }
+                        _ => None,
+                    };
+
+                    upsert_media_file(
+                        db,
+                        &target.id,
+                        episode_id.as_deref(),
+                        root_path,
+                        &ep_file,
+                        probe_enabled,
+                        None,
+                    )
+                    .await?;
+                    summary.files_indexed += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for rf_id in touched_root_ids {
+        cleanup_stale_duplicate_targets_for_root(db, &rf_id).await?;
+    }
+
+    tracing::info!(
+        media_item_id = %item.id,
+        title = %item.title,
+        folders_scanned = summary.folders_scanned,
+        files_indexed = summary.files_indexed,
+        files_pruned = summary.files_pruned,
+        "completed single-item folder rescan"
     );
 
     Ok(summary)
@@ -235,6 +547,7 @@ async fn scan_movies_root(
         );
         let mut version_buckets: BTreeMap<VersionBucketKey, VersionBucketValue> = BTreeMap::new();
 
+        let is_multi_file_folder = movie_files.len() > 1;
         for file_path in movie_files {
             let fname = file_path
                 .file_name()
@@ -257,14 +570,20 @@ async fn scan_movies_root(
                 fp.quality_source.as_deref(),
             );
 
-            // Use explicit library default profile if set; otherwise match from the existing file's quality tier.
-            let matched_profile = match library
+            // For multi-version folders (e.g. 1080p + 4K in the same directory), prefer matching
+            // each file's detected quality tier so distinct versions don't collapse into one target.
+            let default_profile = library
                 .default_quality_profile_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
-            {
-                Some(pid) => all_profiles.iter().find(|p| p.id == pid),
-                None => match_profile_for_quality_tier(all_profiles, "movies", tier.as_deref()),
+                .and_then(|pid| all_profiles.iter().find(|p| p.id == pid));
+            let matched_profile = if is_multi_file_folder && tier.is_some() {
+                match_profile_for_quality_tier(all_profiles, "movies", tier.as_deref())
+                    .or(default_profile)
+            } else {
+                default_profile.or_else(|| {
+                    match_profile_for_quality_tier(all_profiles, "movies", tier.as_deref())
+                })
             };
 
             let profile_id = matched_profile.map(|p| p.id.clone());
@@ -291,8 +610,15 @@ async fn scan_movies_root(
             entry.3.push((file_path, pre_probed));
         }
 
-        for (_key, (edition, profile_id, label_hint, bucket_files)) in version_buckets {
-            let label = derive_version_label(label_hint.as_deref(), None, &library.name);
+        let multi_bucket = version_buckets.len() > 1;
+        for ((_, _, res_key), (edition, profile_id, label_hint, bucket_files)) in version_buckets {
+            let mut label = derive_version_label(label_hint.as_deref(), None, &library.name);
+            if multi_bucket
+                && !res_key.is_empty()
+                && !label.to_ascii_lowercase().contains(&res_key)
+            {
+                label = format!("{label} ({res_key})");
+            }
             let target_id = upsert_version_target(
                 db,
                 &item_id,
@@ -874,16 +1200,50 @@ async fn upsert_version_target(
     let existing_list = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(media_item_id))
         .filter(version_targets::Column::LibraryId.eq(&library.id))
-        .filter(version_targets::Column::FolderPath.eq(folder_path))
+        .filter(version_targets::Column::RootFolderId.eq(&rf.id))
         .all(db)
         .await?;
 
     let ed_key = edition.unwrap_or("").trim().to_ascii_lowercase();
-    if let Some(existing) = existing_list.into_iter().find(|t| {
-        t.edition.as_deref().unwrap_or("").trim().to_ascii_lowercase() == ed_key
+    let label_key = label.trim().to_ascii_lowercase();
+
+    // 1. Exact match on folder + edition + profile + label.
+    if let Some(existing) = existing_list.iter().find(|t| {
+        t.folder_path == folder_path
+            && t.edition.as_deref().unwrap_or("").trim().to_ascii_lowercase() == ed_key
             && t.quality_profile_id.as_deref() == quality_profile_id
+            && t.label.trim().to_ascii_lowercase() == label_key
     }) {
-        return Ok(existing.id);
+        return Ok(existing.id.clone());
+    }
+
+    // 2. If the folder was moved/renamed externally on disk, reuse an existing matching target
+    // whose old folder no longer exists and which has no remaining indexed files.
+    for candidate in &existing_list {
+        let same_identity = candidate
+            .edition
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            == ed_key
+            && candidate.quality_profile_id.as_deref() == quality_profile_id
+            && candidate.label.trim().to_ascii_lowercase() == label_key;
+        if !same_identity || Path::new(&candidate.folder_path).exists() {
+            continue;
+        }
+        let remaining_files = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.eq(&candidate.id))
+            .all(db)
+            .await?;
+        if remaining_files.is_empty() {
+            let id = candidate.id.clone();
+            let mut active: version_targets::ActiveModel = candidate.clone().into();
+            active.folder_path = Set(folder_path.to_string());
+            active.updated_at = Set(Utc::now().fixed_offset());
+            active.update(db).await?;
+            return Ok(id);
+        }
     }
 
     let now = Utc::now().fixed_offset();
@@ -908,6 +1268,109 @@ async fn upsert_version_target(
     .await?;
 
     Ok(id)
+}
+
+/// Remove `media_files` rows under a root folder whose paths no longer exist on disk.
+async fn prune_missing_files_for_root(
+    db: &DatabaseConnection,
+    root_folder_id: &str,
+    root_path: &Path,
+) -> Result<usize> {
+    let targets = version_targets::Entity::find()
+        .filter(version_targets::Column::RootFolderId.eq(root_folder_id))
+        .all(db)
+        .await?;
+    if targets.is_empty() {
+        return Ok(0);
+    }
+
+    let target_ids: Vec<String> = targets.into_iter().map(|t| t.id).collect();
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+        .all(db)
+        .await?;
+
+    let mut pruned = 0;
+    for f in files {
+        let full = root_path.join(&f.relative_path);
+        if !full.is_file() {
+            media_files::Entity::delete_by_id(&f.id).exec(db).await?;
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
+}
+
+/// Remove stale empty duplicate `version_targets` whose old folders no longer exist on disk
+/// when another target for the same `(media_item_id, library_id, root_folder_id, edition, quality_profile_id)`
+/// already holds files.
+async fn cleanup_stale_duplicate_targets_for_root(
+    db: &DatabaseConnection,
+    root_folder_id: &str,
+) -> Result<usize> {
+    let targets = version_targets::Entity::find()
+        .filter(version_targets::Column::RootFolderId.eq(root_folder_id))
+        .all(db)
+        .await?;
+    if targets.len() <= 1 {
+        return Ok(0);
+    }
+
+    let target_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+        .all(db)
+        .await?;
+
+    let mut file_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for f in files {
+        *file_counts.entry(f.version_target_id).or_insert(0) += 1;
+    }
+
+    type IdentityKey = (String, String, String, Option<String>);
+    let mut populated_keys: std::collections::HashSet<IdentityKey> =
+        std::collections::HashSet::new();
+    for t in &targets {
+        if file_counts.get(&t.id).copied().unwrap_or(0) > 0 {
+            populated_keys.insert((
+                t.media_item_id.clone(),
+                t.library_id.clone(),
+                t.edition
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase(),
+                t.quality_profile_id.clone(),
+            ));
+        }
+    }
+
+    let mut removed = 0;
+    for t in targets {
+        if file_counts.get(&t.id).copied().unwrap_or(0) > 0 {
+            continue;
+        }
+        if Path::new(&t.folder_path).exists() {
+            continue;
+        }
+        let key = (
+            t.media_item_id.clone(),
+            t.library_id.clone(),
+            t.edition
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
+            t.quality_profile_id.clone(),
+        );
+        if populated_keys.contains(&key) {
+            version_targets::Entity::delete_by_id(&t.id).exec(db).await?;
+            removed += 1;
+        }
+    }
+
+    Ok(removed)
 }
 
 async fn upsert_media_file(

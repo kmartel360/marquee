@@ -306,3 +306,240 @@ async fn media_management_settings_import_hardlink_sidecars_recycle_and_organize
     assert!(renamed_sub.is_file());
     assert!(!dest_path.exists());
 }
+
+#[tokio::test]
+async fn scan_prunes_moved_files_and_organizes_multi_version_same_folder() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let movies_dir = tmp.path().join("movies");
+    let old_folder = movies_dir.join("Spider.Man.Brand.New.Day.2026.m1080p.BluRay.x264-GeneMige");
+    fs::create_dir_all(&old_folder).unwrap();
+
+    let f_1080p =
+        old_folder.join("Spider-Man - Brand New Day (2026) [BluRay-1080p][AC3 5.1][H.264]-GeneMige.mkv");
+    let f_4k = old_folder.join("Spider.Man.Brand.New.Day.2026.2160p.UHD.BluRay.REMUX.mkv");
+    fs::write(&f_1080p, b"fake-1080p").unwrap();
+    fs::write(&f_4k, b"fake-4k-remux").unwrap();
+
+    // Create a Movies library pointing at `movies_dir`
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [movies_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // 1. Initial scan discovers both versions as distinct version targets
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let scan1 = body_json(res).await;
+    assert_eq!(scan1["files_indexed"], 2);
+    assert_eq!(scan1["files_pruned"], 0);
+
+    let items = media_items::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    let item_id = items[0].id.clone();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items/{item_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let detail1 = body_json(res).await;
+    assert_eq!(detail1["versions"].as_array().unwrap().len(), 2);
+
+    // 2. Organize preview + apply renames BOTH files into the new folder and cleans up the old folder
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/organize/preview")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "media_item_id": item_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let preview = body_json(res).await;
+    assert_eq!(preview["total_files"], 2);
+    assert_eq!(preview["changes_count"], 2);
+    assert!(preview["items"][0]["version_label"].as_str().is_some());
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/organize/apply")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "media_item_id": item_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let applied = body_json(res).await;
+    assert_eq!(applied["renamed"], 2);
+    assert_eq!(applied["failed"], 0);
+    assert!(!old_folder.exists(), "old folder should be removed once empty");
+
+    // 3. Simulate external file move back into the old folder, then rescan:
+    // ghost media_files row must be pruned so total files stays 2 (not 3!).
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items/{item_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let detail2 = body_json(res).await;
+    let first_rel = detail2["versions"][0]["files"][0]["relative_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let current_file = movies_dir.join(&first_rel);
+    fs::create_dir_all(&old_folder).unwrap();
+    let moved_back = old_folder.join(current_file.file_name().unwrap());
+    fs::rename(&current_file, &moved_back).unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let scan2 = body_json(res).await;
+    assert_eq!(scan2["files_pruned"], 1);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items/{item_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let detail3 = body_json(res).await;
+    let total_files: usize = detail3["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["files"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(total_files, 2, "rescan must prune missing ghost file rows");
+
+    // 4. Single-item Rescan Folder: delete one file on disk, drop an unrelated movie in root,
+    // call POST /api/v1/library/items/{id}/rescan, and verify only this item's folder is rescanned.
+    fs::remove_file(&moved_back).unwrap();
+    let other_movie = movies_dir.join("Unrelated Movie (2025)");
+    fs::create_dir_all(&other_movie).unwrap();
+    fs::write(other_movie.join("Unrelated.Movie.2025.1080p.WEB-DL.mkv"), b"other").unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/library/items/{item_id}/rescan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let rescan_body = body_json(res).await;
+    assert_eq!(rescan_body["summary"]["files_pruned"], 1);
+    assert_eq!(rescan_body["summary"]["files_indexed"], 1);
+
+    let total_files_after: usize = rescan_body["item"]["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["files"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(total_files_after, 1);
+
+    // Unrelated movie folder must NOT have been scanned into media_items
+    let all_items = media_items::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(all_items.len(), 1);
+}

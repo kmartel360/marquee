@@ -76,6 +76,8 @@ pub struct OrganizeFilePlan {
     pub media_item_id: String,
     pub media_title: String,
     pub version_target_id: String,
+    pub version_label: String,
+    pub root_folder_path: String,
     pub current_relative_path: String,
     pub target_relative_path: String,
     pub current_full_path: String,
@@ -212,8 +214,15 @@ pub async fn import_downloaded_file(
 
     let root_path = PathBuf::from(&root.path);
     let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
-    let (target_folder_path, dest_path) =
-        compute_destination_paths(&root_path, media_type, config, &ctx, ext);
+    let (target_folder_path, dest_path) = compute_destination_paths(
+        &root_path,
+        media_type,
+        item.use_season_folders,
+        &item.series_type,
+        config,
+        &ctx,
+        ext,
+    );
 
     if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent)
@@ -466,8 +475,15 @@ pub async fn preview_organize(
         };
 
         let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
-        let (target_folder, target_full) =
-            compute_destination_paths(&root_path, media_type, config, &ctx, ext);
+        let (target_folder, target_full) = compute_destination_paths(
+            &root_path,
+            media_type,
+            item.use_season_folders,
+            &item.series_type,
+            config,
+            &ctx,
+            ext,
+        );
         let target_rel = target_full
             .strip_prefix(&root_path)
             .unwrap_or(&target_full)
@@ -522,6 +538,8 @@ pub async fn preview_organize(
             media_item_id: item.id.clone(),
             media_title: item.title.clone(),
             version_target_id: target.id.clone(),
+            version_label: target.label.clone(),
+            root_folder_path: root.path.clone(),
             current_relative_path: current_rel,
             target_relative_path: target_rel,
             current_full_path: current_full.to_string_lossy().to_string(),
@@ -533,7 +551,11 @@ pub async fn preview_organize(
         });
     }
 
-    plans.sort_by(|a, b| a.current_relative_path.cmp(&b.current_relative_path));
+    plans.sort_by(|a, b| {
+        a.version_label
+            .cmp(&b.version_label)
+            .then_with(|| a.current_relative_path.cmp(&b.current_relative_path))
+    });
 
     let total_files = plans.len();
     let changes_count = plans.iter().filter(|p| p.status == "ready").count();
@@ -633,11 +655,11 @@ pub async fn execute_organize(
 
         // Update `version_targets.folder_path`
         if let Some(target) = targets.get(&plan.version_target_id) {
-            if target.folder_path != plan.target_folder_path
-                && let Ok(Some(fresh)) =
-                    version_targets::Entity::find_by_id(&plan.version_target_id)
-                        .one(db)
-                        .await
+            if let Ok(Some(fresh)) =
+                version_targets::Entity::find_by_id(&plan.version_target_id)
+                    .one(db)
+                    .await
+                && fresh.folder_path != plan.target_folder_path
             {
                 let mut active: version_targets::ActiveModel = fresh.into();
                 active.folder_path = Set(plan.target_folder_path.clone());
@@ -732,6 +754,8 @@ async fn load_scoped_targets(
 fn compute_destination_paths(
     root_path: &Path,
     media_type: MediaType,
+    use_season_folders: bool,
+    series_type: &str,
     config: &MediaManagementConfig,
     ctx: &NamingContext,
     ext: &str,
@@ -740,15 +764,22 @@ fn compute_destination_paths(
         MediaType::Tv | MediaType::Anime => {
             let series_folder = render_series_folder(config, ctx);
             let target_folder = root_path.join(&series_folder);
-            let season_num = ctx.season.unwrap_or(1);
-            let season_folder = render_season_folder(config, season_num);
-            let kind = if media_type == MediaType::Anime {
+            let kind = if media_type == MediaType::Anime || series_type.eq_ignore_ascii_case("anime")
+            {
                 EpisodeFormatKind::Anime
+            } else if series_type.eq_ignore_ascii_case("daily") {
+                EpisodeFormatKind::Daily
             } else {
                 EpisodeFormatKind::Standard
             };
             let filename = render_episode_filename(config, ctx, kind, ext);
-            let full = target_folder.join(season_folder).join(filename);
+            let full = if use_season_folders {
+                let season_num = ctx.season.unwrap_or(1);
+                let season_folder = render_season_folder(config, season_num);
+                target_folder.join(season_folder).join(filename)
+            } else {
+                target_folder.join(filename)
+            };
             (target_folder, full)
         }
         _ => {
