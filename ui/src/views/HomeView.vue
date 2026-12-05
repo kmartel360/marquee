@@ -168,11 +168,11 @@ const missingCount = computed(() => items.value.filter((i) => isItemMissing(i)).
 const posterGridClass = computed(() => {
   switch (displayOpts.density) {
     case 1:
-      return 'grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7'
+      return 'grid grid-cols-[repeat(auto-fill,minmax(118px,1fr))] gap-2.5'
     case 3:
-      return 'grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+      return 'grid grid-cols-[repeat(auto-fill,minmax(185px,1fr))] gap-4'
     default:
-      return 'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+      return 'grid grid-cols-[repeat(auto-fill,minmax(148px,1fr))] gap-3.5'
   }
 })
 
@@ -471,7 +471,7 @@ watch(activeLibraryId, () => {
 
 <template>
   <AppShell :title="pageTitle">
-    <div class="mx-auto max-w-[1440px] space-y-4">
+    <div class="w-full space-y-4">
       <!-- Top Summary & Actions Row -->
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="min-w-0">
@@ -1023,11 +1023,11 @@ watch(activeLibraryId, () => {
                   </div>
                 </div>
 
-                <div class="p-2.5">
-                  <p class="truncate text-sm font-medium">{{ item.title }}</p>
-                  <div class="mt-1 flex items-center justify-between text-xs text-muted-foreground">
+                <div class="p-2">
+                  <p class="truncate text-xs font-medium leading-snug">{{ item.title }}</p>
+                  <div class="mt-0.5 flex items-center justify-between text-[11px] text-muted-foreground">
                     <span>{{ item.year || '—' }}</span>
-                    <span v-if="item.media_type === 'movies' && getItemSizeBytes(item) > 0" class="font-mono text-[11px]">
+                    <span v-if="item.media_type === 'movies' && getItemSizeBytes(item) > 0" class="font-mono text-[10px]">
                       {{ formatBytes(getItemSizeBytes(item)) }}
                     </span>
                     <span v-else class="capitalize">{{ item.status || item.media_type }}</span>
@@ -1037,7 +1037,7 @@ watch(activeLibraryId, () => {
             </div>
 
             <!-- VIEW 2: OVERVIEW CARDS -->
-            <div v-else-if="viewMode === 'overview'" class="grid grid-cols-1 gap-3 xl:grid-cols-2">
+            <div v-else-if="viewMode === 'overview'" class="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
               <div
                 v-for="item in group.items"
                 :key="item.id"
@@ -1270,7 +1270,7 @@ watch(activeLibraryId, () => {
       v-if="selectMode"
       class="fixed inset-x-0 bottom-0 z-40 border-t bg-card/95 px-4 py-2.5 backdrop-blur-xs md:left-60"
     >
-      <div class="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 text-xs">
+      <div class="flex w-full flex-wrap items-center justify-between gap-2 text-xs">
         <div class="flex items-center gap-3">
           <span class="font-semibold">{{ selectedIds.size }} selected</span>
           <button type="button" class="cursor-pointer text-primary hover:underline" @click="selectAllVisible">

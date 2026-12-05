@@ -831,7 +831,7 @@ watch(() => route.params.id, load)
 
 <template>
   <AppShell :title="item?.title ?? 'Media Details'">
-    <div class="mx-auto max-w-6xl space-y-6">
+    <div class="w-full space-y-6">
       <div
         v-if="notice"
         class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
@@ -955,7 +955,7 @@ watch(() => route.params.id, load)
                   </div>
                 </div>
 
-                <p v-if="item.overview" class="max-w-3xl text-sm leading-relaxed text-muted-foreground">
+                <p v-if="item.overview" class="max-w-4xl text-sm leading-relaxed text-muted-foreground">
                   {{ item.overview }}
                 </p>
 
@@ -1159,7 +1159,7 @@ watch(() => route.params.id, load)
         </Card>
 
         <!-- Main Content + Right Metadata Rail -->
-        <div class="grid gap-6 lg:grid-cols-[1fr_260px]">
+        <div class="grid gap-6 lg:grid-cols-[1fr_280px] xl:grid-cols-[1fr_320px]">
           <div class="min-w-0 space-y-6">
             <!-- Version Target Switcher + Active Version Files -->
             <section class="space-y-3">
