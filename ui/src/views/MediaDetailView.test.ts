@@ -284,7 +284,10 @@ describe('MediaDetailView', () => {
     // Incomplete Season 2 starts expanded, completed Season 1 starts collapsed
     expect(wrapper.text()).toContain('Hello, Ms. Cobel')
     expect(wrapper.text()).toContain('2160p WEB-DL DV')
+    expect(wrapper.text()).toContain('Season 02/Severance - S02E01.mkv')
     expect(wrapper.text()).not.toContain('Good News About Hell')
+    // TV files are shown under their episodes rather than dumped in a top-level file list
+    expect(wrapper.text()).not.toContain('Season 01/Severance - S01E01.mkv')
 
     // Filtering to "Missing" hides S02E01 and keeps S02E02
     const missingBtn = wrapper.findAll('button').find((b) => b.text() === 'Missing')
@@ -293,11 +296,12 @@ describe('MediaDetailView', () => {
     expect(wrapper.text()).not.toContain('Hello, Ms. Cobel')
     expect(wrapper.text()).toContain('Goodbye, Mrs. Selvig')
 
-    // Expanding Season 1 reveals its episodes (when filter back to All)
+    // Expanding Season 1 reveals its episodes and their attached files (when filter back to All)
     const allBtn = wrapper.findAll('button').find((b) => b.text() === 'All')
     await allBtn!.trigger('click')
     const s1Header = wrapper.findAll('button').find((b) => b.text().includes('Season 1'))
     await s1Header!.trigger('click')
     expect(wrapper.text()).toContain('Good News About Hell')
+    expect(wrapper.text()).toContain('Season 01/Severance - S01E01.mkv')
   })
 })

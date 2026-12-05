@@ -335,6 +335,27 @@ const activeVersionEpisodeFiles = computed(() => {
   return map
 })
 
+const activeVersionEpisodeFileList = computed(() => {
+  const map = new Map<string, MediaFile[]>()
+  if (!activeVersion.value) return map
+  for (const f of activeVersion.value.files) {
+    if (!f.episode_id) continue
+    const list = map.get(f.episode_id)
+    if (list) list.push(f)
+    else map.set(f.episode_id, [f])
+  }
+  return map
+})
+
+const unmatchedSeriesFiles = computed(() => {
+  if (!isSeries.value || !activeVersion.value) return []
+  return activeVersion.value.files.filter((f) => !f.episode_id)
+})
+
+function filesForEpisode(episodeId: string): MediaFile[] {
+  return activeVersionEpisodeFileList.value.get(episodeId) ?? []
+}
+
 const tmdbExternalUrl = computed(() => {
   if (!item.value?.tmdb_id) return null
   const kind = item.value.media_type === 'movies' ? 'movie' : 'tv'
@@ -1374,8 +1395,15 @@ watch(() => route.params.id, load)
                   </CardDescription>
                 </CardHeader>
 
-                <CardContent class="divide-y text-xs">
-                  <div v-for="f in activeVersion.files" :key="f.id" class="space-y-2 py-3 first:pt-0 last:pb-0">
+                <CardContent v-if="!isSeries || unmatchedSeriesFiles.length > 0" class="divide-y text-xs">
+                  <p v-if="isSeries" class="pb-2 text-[11px] font-medium text-muted-foreground">
+                    Unmatched Files ({{ unmatchedSeriesFiles.length }})
+                  </p>
+                  <div
+                    v-for="f in isSeries ? unmatchedSeriesFiles : activeVersion.files"
+                    :key="f.id"
+                    class="space-y-2 py-3 first:pt-0 last:pb-0"
+                  >
                     <div class="flex items-start justify-between gap-3">
                       <div class="flex items-start gap-2 font-mono">
                         <FileVideo class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
@@ -1397,7 +1425,7 @@ watch(() => route.params.id, load)
                     </div>
                   </div>
 
-                  <p v-if="activeVersion.files.length === 0" class="py-4 text-muted-foreground">
+                  <p v-if="!isSeries && activeVersion.files.length === 0" class="py-4 text-muted-foreground">
                     No media files on disk yet for this version target.
                   </p>
                 </CardContent>
@@ -1484,50 +1512,76 @@ watch(() => route.params.id, load)
                   <div
                     v-for="ep in filteredEpisodesForSeason(s)"
                     :key="ep.id"
-                    class="flex items-center justify-between gap-3 py-2"
+                    class="space-y-1.5 py-2.5"
                   >
-                    <div class="flex min-w-0 items-center gap-2">
-                      <button
-                        v-if="canManage && activeVersion"
-                        type="button"
-                        class="shrink-0 text-muted-foreground hover:text-foreground cursor-pointer"
-                        @click="updateMonitoring({ episode_ids: [ep.id], monitored: !(epStatusForActive(ep)?.monitored ?? true) })"
-                      >
-                        <BookmarkCheck
-                          v-if="epStatusForActive(ep)?.monitored ?? true"
-                          class="size-3.5 text-emerald-400"
-                        />
-                        <Bookmark v-else class="size-3.5 opacity-40" />
-                      </button>
-                      <div class="min-w-0">
-                        <span class="font-mono text-muted-foreground">
-                          S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
-                        </span>
-                        <span class="ml-2 font-medium">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
-                        <span v-if="ep.air_date" class="ml-2 text-muted-foreground">{{ ep.air_date }}</span>
+                    <div class="flex items-center justify-between gap-3">
+                      <div class="flex min-w-0 items-center gap-2">
+                        <button
+                          v-if="canManage && activeVersion"
+                          type="button"
+                          class="shrink-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                          @click="updateMonitoring({ episode_ids: [ep.id], monitored: !(epStatusForActive(ep)?.monitored ?? true) })"
+                        >
+                          <BookmarkCheck
+                            v-if="epStatusForActive(ep)?.monitored ?? true"
+                            class="size-3.5 text-emerald-400"
+                          />
+                          <Bookmark v-else class="size-3.5 opacity-40" />
+                        </button>
+                        <div class="min-w-0">
+                          <span class="font-mono text-muted-foreground">
+                            S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
+                          </span>
+                          <span class="ml-2 font-medium">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
+                          <span v-if="ep.air_date" class="ml-2 text-muted-foreground">{{ ep.air_date }}</span>
+                        </div>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <Badge
+                          v-if="episodeQualityLabel(ep)"
+                          variant="secondary"
+                          class="text-[10px]"
+                        >
+                          {{ episodeQualityLabel(ep) }}
+                        </Badge>
+                        <Badge :variant="episodeHasFile(ep) ? 'success' : 'outline'" class="text-[10px]">
+                          {{ episodeHasFile(ep) ? 'On Disk' : 'Missing' }}
+                        </Badge>
+                        <Button
+                          v-if="canManage && activeVersion"
+                          size="icon"
+                          variant="ghost"
+                          class="size-6"
+                          title="Interactive Search for episode"
+                          @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number })"
+                        >
+                          <Search class="size-3" />
+                        </Button>
                       </div>
                     </div>
-                    <div class="flex shrink-0 items-center gap-1.5">
-                      <Badge
-                        v-if="episodeQualityLabel(ep)"
-                        variant="secondary"
-                        class="text-[10px]"
-                      >
-                        {{ episodeQualityLabel(ep) }}
-                      </Badge>
-                      <Badge :variant="episodeHasFile(ep) ? 'success' : 'outline'" class="text-[10px]">
-                        {{ episodeHasFile(ep) ? 'On Disk' : 'Missing' }}
-                      </Badge>
-                      <Button
-                        v-if="canManage && activeVersion"
-                        size="icon"
-                        variant="ghost"
-                        class="size-6"
-                        title="Interactive Search for episode"
-                        @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number })"
-                      >
-                        <Search class="size-3" />
-                      </Button>
+
+                    <!-- Episode file details tucked directly under the episode -->
+                    <div
+                      v-for="f in filesForEpisode(ep.id)"
+                      :key="f.id"
+                      class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 pl-6 text-[11px]"
+                    >
+                      <div class="flex min-w-0 items-center gap-1.5 font-mono text-muted-foreground">
+                        <FileVideo class="size-3 shrink-0" />
+                        <span class="truncate" :title="f.relative_path">{{ f.relative_path }}</span>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <Badge v-if="f.video_codec" variant="outline" class="px-1.5 py-0 text-[10px]">
+                          {{ f.video_codec }}
+                        </Badge>
+                        <Badge v-if="f.audio_codec" variant="outline" class="px-1.5 py-0 text-[10px]">
+                          {{ f.audio_codec }}{{ f.audio_channels ? ` ${f.audio_channels}` : '' }}
+                        </Badge>
+                        <Badge v-if="f.release_group" variant="secondary" class="px-1.5 py-0 text-[10px]">
+                          -{{ f.release_group }}
+                        </Badge>
+                        <span class="font-mono text-muted-foreground">{{ formatSize(f.size_bytes) }}</span>
+                      </div>
                     </div>
                   </div>
                 </CardContent>

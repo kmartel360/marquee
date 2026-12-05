@@ -59,6 +59,7 @@ struct LibraryView {
     default_monitor_preset: String,
     default_minimum_availability: String,
     default_use_season_folders: bool,
+    monitor_on_scan: bool,
     enabled: bool,
     root_folders: Vec<RootFolderView>,
 }
@@ -78,6 +79,8 @@ struct CreateLibraryRequest {
     #[serde(default = "default_true")]
     default_use_season_folders: bool,
     #[serde(default)]
+    monitor_on_scan: bool,
+    #[serde(default)]
     root_paths: Vec<String>,
 }
 
@@ -95,6 +98,8 @@ struct UpdateLibraryRequest {
     default_minimum_availability: Option<String>,
     #[serde(default)]
     default_use_season_folders: Option<bool>,
+    #[serde(default)]
+    monitor_on_scan: Option<bool>,
     #[serde(default)]
     enabled: Option<bool>,
 }
@@ -118,8 +123,8 @@ struct AddRootFolderRequest {
 struct ScanQuery {
     #[serde(default)]
     background: bool,
-    #[serde(default = "default_true")]
-    monitor_new: bool,
+    #[serde(default)]
+    monitor_new: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -486,6 +491,7 @@ async fn list_libraries(
             default_monitor_preset: lib.default_monitor_preset,
             default_minimum_availability: lib.default_minimum_availability,
             default_use_season_folders: lib.default_use_season_folders,
+            monitor_on_scan: lib.monitor_on_scan,
             enabled: lib.enabled,
             root_folders: rfs
                 .into_iter()
@@ -580,6 +586,7 @@ async fn create_library(
         default_monitor_preset: Set(default_monitor_preset),
         default_minimum_availability: Set(default_minimum_availability),
         default_use_season_folders: Set(body.default_use_season_folders),
+        monitor_on_scan: Set(body.monitor_on_scan),
         enabled: Set(true),
         created_at: Set(now),
         updated_at: Set(now),
@@ -630,6 +637,7 @@ async fn create_library(
             default_monitor_preset: created.default_monitor_preset,
             default_minimum_availability: created.default_minimum_availability,
             default_use_season_folders: created.default_use_season_folders,
+            monitor_on_scan: created.monitor_on_scan,
             enabled: created.enabled,
             root_folders: rf_views,
         }),
@@ -693,6 +701,9 @@ async fn update_library(
     if let Some(sf) = body.default_use_season_folders {
         active.default_use_season_folders = Set(sf);
     }
+    if let Some(mos) = body.monitor_on_scan {
+        active.monitor_on_scan = Set(mos);
+    }
     if let Some(enabled) = body.enabled {
         active.enabled = Set(enabled);
     }
@@ -727,6 +738,7 @@ async fn update_library(
         default_monitor_preset: updated.default_monitor_preset,
         default_minimum_availability: updated.default_minimum_availability,
         default_use_season_folders: updated.default_use_season_folders,
+        monitor_on_scan: updated.monitor_on_scan,
         enabled: updated.enabled,
         root_folders: rfs
             .into_iter()
@@ -858,10 +870,11 @@ async fn scan_single_library(
         jobs: state.scan_jobs.clone(),
     };
 
+    let monitor_new = query.monitor_new.unwrap_or(lib.monitor_on_scan);
+
     if query.background {
         let state_bg = state.clone();
         let job_bg = job_id.clone();
-        let monitor_new = query.monitor_new;
         tokio::spawn(async move {
             match scanner::scan_library(
                 &state_bg.db,
@@ -908,7 +921,7 @@ async fn scan_single_library(
         &state.http_client,
         &lib,
         Some(&progress),
-        query.monitor_new,
+        monitor_new,
     )
     .await
     .map_err(AppError::Internal)?;
@@ -956,10 +969,11 @@ async fn scan_all_libraries(
     if query.background {
         let state_bg = state.clone();
         let job_bg = job_id.clone();
-        let monitor_new = query.monitor_new;
+        let monitor_override = query.monitor_new;
         tokio::spawn(async move {
             let mut total = ScanSummary::default();
             for lib in libs {
+                let monitor_new = monitor_override.unwrap_or(lib.monitor_on_scan);
                 match scanner::scan_library(
                     &state_bg.db,
                     &state_bg.secret_key,
@@ -1007,13 +1021,14 @@ async fn scan_all_libraries(
 
     let mut total = ScanSummary::default();
     for lib in libs {
+        let monitor_new = query.monitor_new.unwrap_or(lib.monitor_on_scan);
         let s = scanner::scan_library(
             &state.db,
             &state.secret_key,
             &state.http_client,
             &lib,
             Some(&progress),
-            query.monitor_new,
+            monitor_new,
         )
         .await
         .map_err(AppError::Internal)?;

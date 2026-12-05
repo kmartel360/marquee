@@ -13,6 +13,7 @@ pub struct Model {
     pub default_monitor_preset: String,
     pub default_minimum_availability: String,
     pub default_use_season_folders: bool,
+    pub monitor_on_scan: bool,
     pub enabled: bool,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
