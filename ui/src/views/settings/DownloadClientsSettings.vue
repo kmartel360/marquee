@@ -86,7 +86,7 @@ const editingClientId = ref<string | null>(null)
 const editingHasSecret = ref(false)
 const clientType = ref<'qbittorrent' | 'transmission' | 'deluge' | 'sabnzbd' | 'nzbget'>('qbittorrent')
 const name = ref('qBittorrent')
-const baseUrl = ref('http://192.168.0.19:8080')
+const baseUrl = ref('http://qbittorrent:8080')
 const username = ref('admin')
 const secret = ref('')
 const catMovies = ref('marquee-movies')
@@ -121,7 +121,7 @@ function selectPreset(kind: 'qbittorrent' | 'transmission' | 'deluge' | 'sabnzbd
   clientType.value = kind
   if (!editingClientId.value) {
     name.value = presets[kind].label
-    baseUrl.value = `http://192.168.0.19:${presets[kind].port}`
+    baseUrl.value = `http://${kind}:${presets[kind].port}`
     username.value = presets[kind].needsUser ? (kind === 'nzbget' ? 'nzbget' : 'admin') : ''
     secret.value = ''
   }
@@ -525,7 +525,7 @@ function formatSpeed(bps: number): string {
             </div>
             <div class="space-y-1.5">
               <Label>Base URL</Label>
-              <Input v-model="baseUrl" placeholder="http://192.168.0.19:8080" />
+              <Input v-model="baseUrl" placeholder="http://qbittorrent:8080" />
             </div>
             <div v-if="presets[clientType].needsUser" class="space-y-1.5">
               <Label>Username</Label>
@@ -682,7 +682,7 @@ function formatSpeed(bps: number): string {
           <div class="grid gap-3 sm:grid-cols-3">
             <div class="space-y-1.5">
               <Label>Client Host (or * for all)</Label>
-              <Input v-model="mapHost" placeholder="* or 192.168.0.19" />
+              <Input v-model="mapHost" placeholder="* or download-client-host" />
             </div>
             <div class="space-y-1.5">
               <Label>Remote Path (Client sees)</Label>

@@ -41,7 +41,8 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
         .form(&[("username", username), ("password", password)])
         .send()
         .await
-        .with_context(|| format!("qBittorrent login request failed at {url}"))?;
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("qBittorrent login request failed at {}", crate::indexers::client::redact_url_secrets(&url)))?;
 
     if !res.status().is_success() {
         bail!("qBittorrent login returned HTTP {}", res.status());
@@ -72,7 +73,11 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
         req = req.header(COOKIE, c);
     }
 
-    let res = req.send().await.context("qBittorrent version probe failed")?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("qBittorrent version probe failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent version endpoint returned HTTP {}", res.status());
     }
@@ -108,7 +113,11 @@ pub async fn add_download(
     if let Some(c) = &cookie {
         req = req.header(COOKIE, c);
     }
-    let res = req.send().await.context("qBittorrent add torrent failed")?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("qBittorrent add torrent failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent add returned HTTP {}", res.status());
     }
@@ -132,7 +141,11 @@ pub async fn fetch_queue(
         req = req.header(COOKIE, c);
     }
 
-    let res = req.send().await.context("qBittorrent queue fetch failed")?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("qBittorrent queue fetch failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent torrents/info returned HTTP {}", res.status());
     }

@@ -393,9 +393,27 @@ async fn get_queue(
 async fn grab(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    Json(body): Json<GrabReleaseRequest>,
+    Json(mut body): Json<GrabReleaseRequest>,
 ) -> Result<(StatusCode, Json<GrabReleaseResponse>), AppError> {
     auth.require_permission("queue.manage")?;
+
+    // Resolve opaque release_token so raw unredacted indexer download URLs are used server-side.
+    if let Some(token) = body.release_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(target) = state.release_tokens.resolve(token).await {
+            body.download_url = target.raw_download_url;
+            if body.protocol.trim().is_empty() {
+                body.protocol = target.protocol;
+            }
+            if body.title.trim().is_empty() {
+                body.title = target.title;
+            }
+        } else if body.download_url.trim().is_empty() || body.download_url.contains("REDACTED") {
+            return Err(AppError::BadRequest(
+                "Release token expired. Please run the search again.".to_string(),
+            ));
+        }
+    }
+
     let release_title = body.title.clone();
     let res = grab_release(&state.db, &state.secret_key, &state.http_client, body)
         .await

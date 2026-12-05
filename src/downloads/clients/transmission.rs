@@ -43,7 +43,10 @@ async fn rpc_call(
         req.send()
     };
 
-    let mut res = send(None).await.context("Transmission RPC request failed")?;
+    let mut res = send(None)
+        .await
+        .map_err(|e| e.without_url())
+        .context("Transmission RPC request failed")?;
     if res.status() == StatusCode::CONFLICT {
         let sid = res
             .headers()
@@ -53,6 +56,7 @@ async fn rpc_call(
             .context("Transmission 409 missing X-Transmission-Session-Id header")?;
         res = send(Some(&sid))
             .await
+            .map_err(|e| e.without_url())
             .context("Transmission RPC retry failed")?;
     }
 

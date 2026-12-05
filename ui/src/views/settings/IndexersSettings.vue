@@ -34,6 +34,7 @@ interface QualityProfileLite {
 }
 
 interface ScoredRelease {
+  release_token: string
   release: {
     indexer_name: string
     protocol: string
@@ -241,6 +242,7 @@ async function grabRelease(row: ScoredRelease) {
     const res = await apiFetch<{ client_name: string; category: string }>('/api/v1/downloads/grab', {
       method: 'POST',
       body: JSON.stringify({
+        release_token: row.release_token,
         protocol: row.release.protocol,
         download_url: row.release.download_url,
         title: row.release.title,

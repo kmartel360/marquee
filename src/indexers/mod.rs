@@ -155,10 +155,13 @@ pub struct RawRelease {
     pub info_url: Option<String>,
     pub size_bytes: Option<u64>,
     pub publish_date: Option<String>,
+    /// Age in hours computed from `publish_date` (when parseable).
+    pub age_hours: Option<f64>,
     pub categories: Vec<i32>,
     pub seeders: Option<i32>,
     pub peers: Option<i32>,
     pub download_volume_factor: Option<f64>,
+    pub language: Option<String>,
     pub imdb_id: Option<String>,
     pub tmdb_id: Option<i32>,
     pub tvdb_id: Option<i32>,

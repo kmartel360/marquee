@@ -38,6 +38,7 @@ async fn rpc_call(
     let res = req
         .send()
         .await
+        .map_err(|e| e.without_url())
         .with_context(|| format!("NZBGet RPC '{method}' failed"))?;
     if !res.status().is_success() {
         bail!("NZBGet RPC '{method}' returned HTTP {}", res.status());

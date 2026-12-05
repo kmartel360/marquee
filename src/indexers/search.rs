@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     crypto::SecretKey,
     db::entities::{custom_formats, indexers, media_items, quality_profiles, version_targets},
+    downloads::manager::{GrabReleaseRequest, grab_release},
     http_client::HttpClientFactory,
+    library::parser::{ParsedRelease, parse_release_name},
     quality::{
-        CustomFormat, QualityProfile,
+        CustomFormat, QualityProfile, resolve_quality_name,
         scorer::{ReleaseEvaluation, score_release},
     },
 };
@@ -61,6 +63,9 @@ pub struct ScoredRelease {
     /// Opaque server-side token referencing the raw download URL (valid for 30 minutes).
     pub release_token: String,
     pub release: RawRelease,
+    pub parsed: ParsedRelease,
+    pub quality: String,
+    pub languages: Vec<String>,
     pub indexer_priority: i32,
     pub evaluation: Option<ReleaseEvaluation>,
     pub edition_match: Option<bool>,
@@ -77,12 +82,157 @@ pub struct InteractiveSearchResponse {
     pub releases: Vec<ScoredRelease>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoSearchGrabResult {
+    pub title: String,
+    pub indexer_name: String,
+    pub protocol: String,
+    pub quality: String,
+    pub custom_format_score: i32,
+    pub size_bytes: Option<u64>,
+    pub client_id: String,
+    pub client_name: String,
+    pub client_type: String,
+    pub category: String,
+    pub external_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoSearchResponse {
+    pub query_used: String,
+    pub profile_id: Option<String>,
+    pub profile_name: Option<String>,
+    pub indexer_statuses: Vec<IndexerSearchStatus>,
+    pub total_found: usize,
+    pub accepted_count: usize,
+    pub grabbed: Option<AutoSearchGrabResult>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Interactive,
+    Automatic,
+}
+
 pub async fn run_interactive_search(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
     http: &HttpClientFactory,
     release_tokens: &ReleaseTokenStore,
     req: InteractiveSearchRequest,
+) -> Result<InteractiveSearchResponse> {
+    run_search_internal(db, secret_key, http, release_tokens, req, SearchMode::Interactive).await
+}
+
+pub async fn run_automatic_search(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http: &HttpClientFactory,
+    release_tokens: &ReleaseTokenStore,
+    req: InteractiveSearchRequest,
+) -> Result<AutoSearchResponse> {
+    let media_type = if let Some(item_id) = req.media_item_id.as_deref().filter(|s| !s.is_empty()) {
+        media_items::Entity::find_by_id(item_id)
+            .one(db)
+            .await?
+            .map(|m| m.media_type)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| match req.search_type.as_deref() {
+        Some("tvsearch") => "tv".to_string(),
+        _ => "movies".to_string(),
+    });
+
+    let search = run_search_internal(db, secret_key, http, release_tokens, req, SearchMode::Automatic).await?;
+    let total_found = search.releases.len();
+    let accepted_count = search.releases.iter().filter(|r| r.accepted).count();
+    let queried_count = search.indexer_statuses.len();
+
+    let Some(best) = search.releases.iter().find(|r| r.accepted) else {
+        let message = if queried_count == 0 {
+            "No indexers enabled for automatic search.".to_string()
+        } else if total_found == 0 {
+            format!("No releases found across {queried_count} indexer(s).")
+        } else {
+            format!(
+                "Found {total_found} release(s) across {queried_count} indexer(s), but none met your quality profile or edition requirements."
+            )
+        };
+        return Ok(AutoSearchResponse {
+            query_used: search.query_used,
+            profile_id: search.profile_id,
+            profile_name: search.profile_name,
+            indexer_statuses: search.indexer_statuses,
+            total_found,
+            accepted_count,
+            grabbed: None,
+            message,
+        });
+    };
+
+    let target = release_tokens
+        .resolve(&best.release_token)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Failed to resolve release download target"))?;
+
+    let grab_res = grab_release(
+        db,
+        secret_key,
+        http,
+        GrabReleaseRequest {
+            protocol: target.protocol.clone(),
+            release_token: Some(best.release_token.clone()),
+            download_url: target.raw_download_url,
+            title: best.release.title.clone(),
+            media_type: Some(media_type),
+            client_id: None,
+        },
+    )
+    .await?;
+
+    let cf_score = best
+        .evaluation
+        .as_ref()
+        .map(|e| e.custom_format_score)
+        .unwrap_or(0);
+    let message = format!(
+        "Grabbed '{}' ({}) from {} → {}.",
+        best.release.title, best.quality, best.release.indexer_name, grab_res.client_name
+    );
+
+    Ok(AutoSearchResponse {
+        query_used: search.query_used,
+        profile_id: search.profile_id,
+        profile_name: search.profile_name,
+        indexer_statuses: search.indexer_statuses,
+        total_found,
+        accepted_count,
+        grabbed: Some(AutoSearchGrabResult {
+            title: best.release.title.clone(),
+            indexer_name: best.release.indexer_name.clone(),
+            protocol: best.release.protocol.clone(),
+            quality: best.quality.clone(),
+            custom_format_score: cf_score,
+            size_bytes: best.release.size_bytes,
+            client_id: grab_res.client_id,
+            client_name: grab_res.client_name,
+            client_type: grab_res.client_type,
+            category: grab_res.category,
+            external_id: grab_res.external_id,
+        }),
+        message,
+    })
+}
+
+async fn run_search_internal(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http: &HttpClientFactory,
+    release_tokens: &ReleaseTokenStore,
+    req: InteractiveSearchRequest,
+    mode: SearchMode,
 ) -> Result<InteractiveSearchResponse> {
     let mut params = SearchQueryParams {
         search_type: req.search_type.clone().unwrap_or_else(|| "search".to_string()),
@@ -148,10 +298,17 @@ pub async fn run_interactive_search(
         Vec::new()
     };
 
-    // Load enabled interactive indexers
-    let active_indexers = indexers::Entity::find()
-        .filter(indexers::Column::Enabled.eq(true))
-        .filter(indexers::Column::EnableInteractiveSearch.eq(true))
+    // Load enabled indexers for the requested search mode
+    let mut indexer_query = indexers::Entity::find().filter(indexers::Column::Enabled.eq(true));
+    indexer_query = match mode {
+        SearchMode::Interactive => {
+            indexer_query.filter(indexers::Column::EnableInteractiveSearch.eq(true))
+        }
+        SearchMode::Automatic => {
+            indexer_query.filter(indexers::Column::EnableAutomaticSearch.eq(true))
+        }
+    };
+    let active_indexers = indexer_query
         .order_by_asc(indexers::Column::Priority)
         .all(db)
         .await?;
@@ -274,6 +431,16 @@ pub async fn run_interactive_search(
             eval
         });
 
+        let parsed = evaluation
+            .as_ref()
+            .map(|e| e.parsed.clone())
+            .unwrap_or_else(|| parse_release_name(&rel.title));
+        let quality = evaluation
+            .as_ref()
+            .map(|e| e.quality.clone())
+            .unwrap_or_else(|| resolve_quality_name(&parsed));
+        let languages = resolve_release_languages(rel.language.as_deref(), &parsed);
+
         let expected_edition = req
             .edition
             .as_deref()
@@ -308,6 +475,9 @@ pub async fn run_interactive_search(
         scored.push(ScoredRelease {
             release_token,
             release: sanitized,
+            parsed,
+            quality,
+            languages,
             indexer_priority,
             evaluation,
             edition_match,
@@ -352,4 +522,31 @@ pub async fn run_interactive_search(
         indexer_statuses: statuses,
         releases: scored,
     })
+}
+
+fn resolve_release_languages(indexer_lang: Option<&str>, parsed: &ParsedRelease) -> Vec<String> {
+    let mut langs: Vec<String> = Vec::new();
+    if let Some(raw) = indexer_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        for part in raw.split([',', '/', '|']) {
+            let cleaned = part.trim();
+            if !cleaned.is_empty() && !langs.iter().any(|l| l.eq_ignore_ascii_case(cleaned)) {
+                langs.push(cleaned.to_string());
+            }
+        }
+    }
+    if langs.is_empty() {
+        langs = parsed.languages.clone();
+    } else {
+        for lang in &parsed.languages {
+            if !lang.eq_ignore_ascii_case("English")
+                && !langs.iter().any(|l| l.eq_ignore_ascii_case(lang))
+            {
+                langs.push(lang.clone());
+            }
+        }
+    }
+    if langs.is_empty() {
+        langs.push("English".to_string());
+    }
+    langs
 }

@@ -32,7 +32,8 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
         }))
         .send()
         .await
-        .with_context(|| format!("Deluge auth.login failed at {url}"))?;
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("Deluge auth.login failed at {}", crate::indexers::client::redact_url_secrets(&url)))?;
 
     if !res.status().is_success() {
         bail!("Deluge auth.login returned HTTP {}", res.status());
@@ -74,6 +75,7 @@ async fn rpc_call(
     let res = req
         .send()
         .await
+        .map_err(|e| e.without_url())
         .with_context(|| format!("Deluge RPC '{method}' failed"))?;
     if !res.status().is_success() {
         bail!("Deluge RPC '{method}' returned HTTP {}", res.status());

@@ -29,7 +29,8 @@ async fn sab_get(
         .query(&query)
         .send()
         .await
-        .with_context(|| format!("SABnzbd request failed at {url}"))?;
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("SABnzbd request failed at {}", crate::indexers::client::redact_url_secrets(&url)))?;
     if !res.status().is_success() {
         bail!("SABnzbd returned HTTP {}", res.status());
     }

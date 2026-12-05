@@ -19,8 +19,14 @@ use super::{
 #[derive(Debug, Clone, Deserialize)]
 pub struct GrabReleaseRequest {
     /// `torrent` | `usenet` | `torznab` | `newznab`
+    #[serde(default)]
     pub protocol: String,
+    /// Optional server-side opaque token returned by interactive search (preferred over `download_url`).
+    #[serde(default)]
+    pub release_token: Option<String>,
+    #[serde(default)]
     pub download_url: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub media_type: Option<String>,

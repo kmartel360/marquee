@@ -81,7 +81,7 @@ const tokenLabel = computed(() =>
 )
 
 const urlPlaceholder = computed(() =>
-  form.value.server_type === 'plex' ? 'http://192.168.1.10:32400' : 'http://192.168.1.10:8096',
+  form.value.server_type === 'plex' ? 'http://plex:32400' : 'http://jellyfin:8096',
 )
 
 async function load() {

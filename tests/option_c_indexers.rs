@@ -74,10 +74,12 @@ async fn newznab_torznab_caps_interactive_search_scoring_and_backoff() {
     <item>
       <title>Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR</title>
       <guid>nzb-remux-1</guid>
-      <link>https://nzb.example/get/1.nzb</link>
-      <enclosure url="https://nzb.example/get/1.nzb" length="72000000000" type="application/x-nzb"/>
+      <pubDate>Sat, 05 Dec 2026 12:00:00 +0000</pubDate>
+      <link>https://nzb.example/get/1.nzb?apikey=secret123</link>
+      <enclosure url="https://nzb.example/get/1.nzb?apikey=secret123" length="72000000000" type="application/x-nzb"/>
       <newznab:attr name="category" value="2045"/>
       <newznab:attr name="size" value="72000000000"/>
+      <newznab:attr name="language" value="English"/>
     </item>
     <item>
       <title>Dune.Part.Two.2024.2160p.WEB-DL.HDCAM-BADGRP</title>
@@ -248,6 +250,13 @@ async fn newznab_torznab_caps_interactive_search_scoring_and_backoff() {
 
     // #1: Remux-2160p with DV+HDR10 + TrueHD Atmos (+2000, accepted)
     assert_eq!(releases[0]["accepted"], true);
+    assert_eq!(releases[0]["quality"], "Remux-2160p");
+    assert_eq!(releases[0]["languages"][0], "English");
+    assert!(releases[0]["release"]["age_hours"].as_f64().is_some());
+    assert!(releases[0]["release"]["download_url"]
+        .as_str()
+        .unwrap()
+        .contains("REDACTED"));
     assert_eq!(releases[0]["evaluation"]["quality"], "Remux-2160p");
     assert_eq!(releases[0]["evaluation"]["custom_format_score"], 2000);
 
@@ -322,4 +331,102 @@ async fn newznab_torznab_caps_interactive_search_scoring_and_backoff() {
     let reset = body_json(res).await;
     assert_eq!(reset["healthy"], true);
     assert_eq!(reset["consecutive_failures"], 0);
+
+    // Register a mock SABnzbd client so auto-search can grab the top accepted NZB release
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "addurl"))
+        .and(query_param("name", "https://nzb.example/get/1.nzb?apikey=secret123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_auto1"]
+        })))
+        .mount(&mock)
+        .await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "SAB Mock",
+                        "client_type": "sabnzbd",
+                        "base_url": format!("{}/sab", mock.uri()),
+                        "secret": "sab-api-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // Run Auto Search -> should grab top accepted Remux-2160p release using unredacted URL
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/auto-search")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "query": "Dune Part Two 2024",
+                        "search_type": "movie",
+                        "quality_profile_id": remux_profile_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let auto_res = body_json(res).await;
+    assert_eq!(auto_res["total_found"], 4);
+    assert_eq!(auto_res["accepted_count"], 2);
+    assert_eq!(auto_res["grabbed"]["quality"], "Remux-2160p");
+    assert_eq!(auto_res["grabbed"]["custom_format_score"], 2000);
+    assert_eq!(auto_res["grabbed"]["client_name"], "SAB Mock");
+    assert_eq!(auto_res["grabbed"]["external_id"], "SABnzbd_nzo_auto1");
+
+    // Run Auto Search with an unmatched edition -> should return grabbed: null
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/auto-search")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "query": "Dune Part Two 2024",
+                        "search_type": "movie",
+                        "quality_profile_id": remux_profile_id,
+                        "edition": "Director's Cut"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let auto_none = body_json(res).await;
+    assert!(auto_none["grabbed"].is_null());
+    assert_eq!(auto_none["accepted_count"], 0);
 }

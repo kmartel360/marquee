@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 import MediaDetailView from './MediaDetailView.vue'
 
 function makeRouter() {
@@ -303,5 +304,228 @@ describe('MediaDetailView', () => {
     await s1Header!.trigger('click')
     expect(wrapper.text()).toContain('Good News About Hell')
     expect(wrapper.text()).toContain('Season 01/Severance - S01E01.mkv')
+  })
+
+  it('offers Auto Search and Interactive Search on movie detail and renders source, age, size, language, quality, and score', async () => {
+    const auth = useAuthStore()
+    auth.user = {
+      id: 'u-1',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['library.view', 'library.manage', 'queue.manage'],
+    } as never
+
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/v1/library/items/movie-1')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(MOCK_MOVIE), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+      }
+      if (url.includes('/api/v1/indexers/auto-search')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              query_used: 'Dune: Part Two',
+              profile_name: 'Remux 2160p',
+              indexer_statuses: [],
+              total_found: 2,
+              accepted_count: 1,
+              grabbed: {
+                title: 'Dune.Part.Two.2024.2160p.REMUX-FraMeSToR',
+                indexer_name: 'NZBgeek',
+                protocol: 'newznab',
+                quality: 'Remux-2160p',
+                custom_format_score: 2000,
+                size_bytes: 72 * 1024 * 1024 * 1024,
+                client_name: 'SABnzbd',
+                category: 'marquee-movies',
+              },
+              message: "Grabbed 'Dune.Part.Two.2024.2160p.REMUX-FraMeSToR' (Remux-2160p) from NZBgeek → SABnzbd.",
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        )
+      }
+      if (url.includes('/api/v1/indexers/search')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              query_used: 'Dune: Part Two',
+              profile_id: 'prof-1',
+              profile_name: 'Remux 2160p',
+              indexer_statuses: [
+                {
+                  indexer_id: 'idx-1',
+                  indexer_name: 'NZBgeek',
+                  protocol: 'newznab',
+                  status: 'ok',
+                  results_count: 1,
+                  elapsed_ms: 142,
+                  error: null,
+                },
+              ],
+              releases: [
+                {
+                  release_token: 'tok-1',
+                  release: {
+                    indexer_id: 'idx-1',
+                    indexer_name: 'NZBgeek',
+                    protocol: 'newznab',
+                    title: 'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.MULTi.DV.TrueHD.Atmos-FraMeSToR',
+                    guid: 'guid-1',
+                    download_url: 'https://nzb.example/1?apikey=REDACTED',
+                    info_url: 'https://nzb.example/details/1',
+                    size_bytes: 72 * 1024 * 1024 * 1024,
+                    publish_date: 'Sat, 05 Dec 2026 12:00:00 +0000',
+                    age_hours: 48,
+                    seeders: null,
+                    peers: null,
+                    download_volume_factor: null,
+                    language: 'English',
+                  },
+                  parsed: {
+                    resolution: '2160p',
+                    quality_source: 'REMUX',
+                    video_codec: 'HEVC',
+                    hdr_format: 'DV',
+                    audio_codec: 'TrueHD Atmos',
+                    audio_channels: '7.1',
+                    edition: null,
+                    release_group: 'FraMeSToR',
+                    languages: ['Multi'],
+                  },
+                  quality: 'Remux-2160p',
+                  languages: ['English', 'Multi'],
+                  indexer_priority: 25,
+                  evaluation: {
+                    quality: 'Remux-2160p',
+                    quality_rank: 0,
+                    quality_allowed: true,
+                    custom_format_score: 2000,
+                    matched_formats: [
+                      { id: 'cf-1', name: 'DV HDR10', score: 1500 },
+                      { id: 'cf-2', name: 'TrueHD Atmos', score: 500 },
+                    ],
+                    accepted: true,
+                    rejection_reasons: [],
+                  },
+                  edition_match: true,
+                  accepted: true,
+                  rejection_reasons: [],
+                },
+                {
+                  release_token: 'tok-2',
+                  release: {
+                    indexer_id: 'idx-1',
+                    indexer_name: 'NZBgeek',
+                    protocol: 'newznab',
+                    title: 'Dune.Part.Two.2024.720p.HDCAM-BADGRP',
+                    guid: 'guid-2',
+                    download_url: 'https://nzb.example/2?apikey=REDACTED',
+                    info_url: null,
+                    size_bytes: 2 * 1024 * 1024 * 1024,
+                    publish_date: 'Sat, 05 Dec 2026 10:00:00 +0000',
+                    age_hours: 50,
+                    seeders: null,
+                    peers: null,
+                    download_volume_factor: null,
+                    language: 'English',
+                  },
+                  parsed: {
+                    resolution: '720p',
+                    quality_source: null,
+                    video_codec: null,
+                    hdr_format: null,
+                    audio_codec: null,
+                    audio_channels: null,
+                    edition: null,
+                    release_group: 'BADGRP',
+                    languages: ['English'],
+                  },
+                  quality: 'HDTV-720p',
+                  languages: ['English'],
+                  indexer_priority: 25,
+                  evaluation: {
+                    quality: 'HDTV-720p',
+                    quality_rank: null,
+                    quality_allowed: false,
+                    custom_format_score: -10000,
+                    matched_formats: [],
+                    accepted: false,
+                    rejection_reasons: ["Quality 'HDTV-720p' is not allowed in profile 'Remux 2160p'"],
+                  },
+                  edition_match: false,
+                  accepted: false,
+                  rejection_reasons: ["Quality 'HDTV-720p' is not allowed in profile 'Remux 2160p'"],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        )
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+    })
+
+    const router = makeRouter()
+    await router.push('/media/movie-1')
+    await router.isReady()
+
+    const wrapper = mount(MediaDetailView, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    // Open Search menu -> shows both Auto Search and Interactive Search
+    const searchBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Search')
+    expect(searchBtn).toBeTruthy()
+    await searchBtn!.trigger('click')
+    expect(wrapper.text()).toContain('Auto Search')
+    expect(wrapper.text()).toContain('Interactive Search')
+
+    // Trigger Auto Search
+    const autoBtn = wrapper.findAll('button').find((b) => b.text().includes('Auto Search'))
+    await autoBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Grabbed')
+    expect(wrapper.text()).toContain('SABnzbd')
+
+    // Re-open Search menu and trigger Interactive Search
+    await searchBtn!.trigger('click')
+    const interactiveBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Interactive Search'))
+    await interactiveBtn!.trigger('click')
+    await flushPromises()
+
+    // Verify all requested details render in the modal
+    expect(wrapper.text()).toContain('NZB')
+    expect(wrapper.text()).toContain('NZBgeek')
+    expect(wrapper.text()).toContain('2d')
+    expect(wrapper.text()).toContain('72.00 GB')
+    expect(wrapper.text()).toContain('English')
+    expect(wrapper.text()).toContain('Multi')
+    expect(wrapper.text()).toContain('Remux-2160p')
+    expect(wrapper.text()).toContain('+2000')
+    expect(wrapper.text()).toContain('DV HDR10 +1500')
+
+    // By default, filters by profile (rejected release hidden)
+    expect(wrapper.text()).toContain('Matching Profile (1)')
+    expect(wrapper.text()).not.toContain('Dune.Part.Two.2024.720p.HDCAM-BADGRP')
+
+    // Clicking "Show All" reveals rejected releases too
+    const showAllBtn = wrapper.findAll('button').find((b) => b.text().includes('Show All (2)'))
+    expect(showAllBtn).toBeTruthy()
+    await showAllBtn!.trigger('click')
+    expect(wrapper.text()).toContain('Dune.Part.Two.2024.720p.HDCAM-BADGRP')
   })
 })

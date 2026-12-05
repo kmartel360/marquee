@@ -24,6 +24,7 @@ import {
   Tv,
   Wrench,
   X,
+  Zap,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -161,27 +162,84 @@ interface OrganizePreview {
 interface ScoredRelease {
   release_token: string
   release: {
+    indexer_id: string
     indexer_name: string
     protocol: string
     title: string
+    guid: string
+    download_url: string
+    info_url: string | null
     size_bytes: number | null
+    publish_date: string | null
+    age_hours: number | null
     seeders: number | null
-    download_url: string | null
-    magnet_url: string | null
+    peers: number | null
+    download_volume_factor: number | null
+    language: string | null
   }
+  parsed: {
+    resolution: string | null
+    quality_source: string | null
+    video_codec: string | null
+    hdr_format: string | null
+    audio_codec: string | null
+    audio_channels: string | null
+    edition: string | null
+    release_group: string | null
+    languages: string[]
+  }
+  quality: string
+  languages: string[]
+  indexer_priority: number
   evaluation: {
-    quality_tier: string | null
-    total_format_score: number
+    quality: string
+    quality_rank: number | null
+    quality_allowed: boolean
+    custom_format_score: number
+    matched_formats: { id: string; name: string; score: number }[]
+    accepted: boolean
+    rejection_reasons: string[]
   } | null
   edition_match?: boolean | null
   accepted: boolean
   rejection_reasons: string[]
 }
 
+interface IndexerSearchStatus {
+  indexer_id: string
+  indexer_name: string
+  protocol: string
+  status: string
+  results_count: number
+  elapsed_ms: number
+  error: string | null
+}
+
 interface InteractiveSearchResponse {
   query_used: string
+  profile_id: string | null
   profile_name: string | null
+  indexer_statuses: IndexerSearchStatus[]
   releases: ScoredRelease[]
+}
+
+interface AutoSearchResponse {
+  query_used: string
+  profile_name: string | null
+  indexer_statuses: IndexerSearchStatus[]
+  total_found: number
+  accepted_count: number
+  grabbed: {
+    title: string
+    indexer_name: string
+    protocol: string
+    quality: string
+    custom_format_score: number
+    size_bytes: number | null
+    client_name: string
+    category: string
+  } | null
+  message: string
 }
 
 const route = useRoute()
@@ -237,12 +295,17 @@ const loadingOrganize = ref(false)
 const applyingOrganize = ref(false)
 const organizeNotice = ref<string | null>(null)
 
-// Interactive Search Modal
+// Interactive & Auto Search state
+const showSearchMenu = ref(false)
+const autoSearching = ref(false)
 const showSearchModal = ref(false)
 const searchContextLabel = ref('')
 const searchingReleases = ref(false)
 const searchResp = ref<InteractiveSearchResponse | null>(null)
 const grabbingToken = ref<string | null>(null)
+const releaseFilterText = ref('')
+const showAllReleases = ref(false)
+const releaseSort = ref<'best' | 'score' | 'size' | 'age' | 'seeders'>('best')
 
 let eventSource: EventSource | null = null
 
@@ -368,12 +431,71 @@ const imdbExternalUrl = computed(() => {
 })
 
 function formatSize(bytes: number | null | undefined): string {
-  if (!bytes || bytes <= 0) return '0 B'
+  if (!bytes || bytes <= 0) return '—'
   const gb = bytes / (1024 * 1024 * 1024)
   if (gb >= 1) return `${gb.toFixed(2)} GB`
   const mb = bytes / (1024 * 1024)
   return `${mb.toFixed(1)} MB`
 }
+
+function formatAge(ageHours: number | null | undefined): string {
+  if (ageHours == null || !Number.isFinite(ageHours) || ageHours < 0) return '—'
+  if (ageHours < 1) return '< 1h'
+  if (ageHours < 24) return `${Math.round(ageHours)}h`
+  const days = ageHours / 24
+  if (days < 365) return `${Math.round(days)}d`
+  return `${(days / 365).toFixed(1)}y`
+}
+
+function protocolLabel(protocol: string): string {
+  const lower = protocol.toLowerCase()
+  if (lower === 'newznab' || lower === 'usenet') return 'NZB'
+  if (lower === 'torznab' || lower === 'torrent') return 'Torrent'
+  return protocol.toUpperCase()
+}
+
+function formatScore(score: number): string {
+  return score > 0 ? `+${score}` : String(score)
+}
+
+const rejectedReleaseCount = computed(
+  () => (searchResp.value?.releases ?? []).filter((r) => !r.accepted).length,
+)
+
+const displayedReleases = computed(() => {
+  const list = searchResp.value?.releases ?? []
+  const filterByProfile = Boolean(searchResp.value?.profile_id) && !showAllReleases.value
+  const q = releaseFilterText.value.trim().toLowerCase()
+  const filtered = list.filter((r) => {
+    if (filterByProfile && !r.accepted) return false
+    if (!q) return true
+    return (
+      r.release.title.toLowerCase().includes(q) ||
+      r.release.indexer_name.toLowerCase().includes(q) ||
+      (r.evaluation?.quality || r.quality || '').toLowerCase().includes(q) ||
+      (r.languages ?? []).some((l) => l.toLowerCase().includes(q))
+    )
+  })
+
+  if (releaseSort.value === 'best') return filtered
+
+  return [...filtered].sort((a, b) => {
+    switch (releaseSort.value) {
+      case 'score':
+        return (
+          (b.evaluation?.custom_format_score ?? 0) - (a.evaluation?.custom_format_score ?? 0)
+        )
+      case 'size':
+        return (b.release.size_bytes ?? 0) - (a.release.size_bytes ?? 0)
+      case 'age':
+        return (a.release.age_hours ?? Number.MAX_SAFE_INTEGER) - (b.release.age_hours ?? Number.MAX_SAFE_INTEGER)
+      case 'seeders':
+        return (b.release.seeders ?? -1) - (a.release.seeders ?? -1)
+      default:
+        return 0
+    }
+  })
+})
 
 function versionBytes(v: VersionTarget): number {
   return v.files.reduce((sum, f) => sum + f.size_bytes, 0)
@@ -678,14 +800,52 @@ async function confirmDeleteMedia() {
   }
 }
 
+async function runAutoSearch(
+  vt: VersionTarget,
+  opts?: { season?: number; episode?: number },
+) {
+  if (!item.value) return
+  showSearchMenu.value = false
+  autoSearching.value = true
+  error.value = null
+  notice.value = null
+
+  try {
+    const res = await apiFetch<AutoSearchResponse>('/api/v1/indexers/auto-search', {
+      method: 'POST',
+      body: JSON.stringify({
+        media_item_id: item.value.id,
+        search_type: isMovie.value ? 'movie' : 'tvsearch',
+        season: opts?.season,
+        episode: opts?.episode,
+        quality_profile_id: vt.quality_profile_id || undefined,
+        edition: vt.edition || undefined,
+      }),
+    })
+    if (res.grabbed) {
+      notice.value = res.message
+    } else {
+      notice.value = res.message || 'Auto search completed with no matching releases.'
+    }
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Auto search failed'
+  } finally {
+    autoSearching.value = false
+  }
+}
+
 async function openInteractiveSearch(
   vt: VersionTarget,
   opts?: { season?: number; episode?: number },
 ) {
   if (!item.value) return
+  showSearchMenu.value = false
   showSearchModal.value = true
   searchingReleases.value = true
   searchResp.value = null
+  releaseFilterText.value = ''
+  showAllReleases.value = false
+  releaseSort.value = 'best'
   error.value = null
   const epSuffix =
     opts?.season !== undefined && opts?.episode !== undefined
@@ -717,9 +877,8 @@ async function openInteractiveSearch(
 
 async function grabRelease(rel: ScoredRelease) {
   if (!item.value) return
-  const downloadUrl = rel.release.download_url || rel.release.magnet_url
-  if (!downloadUrl) {
-    error.value = 'Release has no download URL or magnet link.'
+  if (!rel.release_token && !rel.release.download_url) {
+    error.value = 'Release has no download URL.'
     return
   }
   grabbingToken.value = rel.release_token
@@ -729,8 +888,9 @@ async function grabRelease(rel: ScoredRelease) {
     const res = await apiFetch<{ client_name: string }>('/api/v1/downloads/grab', {
       method: 'POST',
       body: JSON.stringify({
+        release_token: rel.release_token,
         protocol: rel.release.protocol,
-        download_url: downloadUrl,
+        download_url: rel.release.download_url,
         title: rel.release.title,
         media_type: item.value.media_type,
       }),
@@ -1365,16 +1525,56 @@ watch(() => route.params.id, load)
                       <Badge v-else-if="activeVersion.quality_profile_name" variant="secondary" class="text-[10px]">
                         {{ activeVersion.quality_profile_name }}
                       </Badge>
-                      <Button
-                        v-if="canManage"
-                        size="sm"
-                        variant="outline"
-                        class="h-7 text-xs"
-                        @click="openInteractiveSearch(activeVersion)"
-                      >
-                        <Search class="size-3" />
-                        Search
-                      </Button>
+                      <div v-if="canManage" class="relative">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          class="h-7 text-xs"
+                          :disabled="autoSearching"
+                          @click="showSearchMenu = !showSearchMenu"
+                        >
+                          <LoaderCircle v-if="autoSearching" class="size-3 animate-spin" />
+                          <Search v-else class="size-3" />
+                          {{ autoSearching ? 'Searching…' : 'Search' }}
+                          <ChevronDown class="size-3 opacity-70" />
+                        </Button>
+                        <div
+                          v-if="showSearchMenu"
+                          class="fixed inset-0 z-30"
+                          @click="showSearchMenu = false"
+                        />
+                        <div
+                          v-if="showSearchMenu"
+                          class="absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-xl"
+                        >
+                          <button
+                            type="button"
+                            class="flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent cursor-pointer"
+                            @click="runAutoSearch(activeVersion)"
+                          >
+                            <Zap class="mt-0.5 size-3.5 shrink-0 text-amber-400" />
+                            <div>
+                              <div class="font-medium">Auto Search</div>
+                              <div class="text-[11px] text-muted-foreground">
+                                Grab the best matching release automatically
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            class="flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent cursor-pointer"
+                            @click="openInteractiveSearch(activeVersion)"
+                          >
+                            <Search class="mt-0.5 size-3.5 shrink-0 text-primary" />
+                            <div>
+                              <div class="font-medium">Interactive Search</div>
+                              <div class="text-[11px] text-muted-foreground">
+                                Browse releases, compare scores &amp; pick manually
+                              </div>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
                       <Button
                         v-if="canManage && item.versions.length > 1"
                         size="icon"
@@ -1552,6 +1752,17 @@ watch(() => route.params.id, load)
                           size="icon"
                           variant="ghost"
                           class="size-6"
+                          title="Auto Search for episode"
+                          :disabled="autoSearching"
+                          @click="runAutoSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number })"
+                        >
+                          <Zap class="size-3 text-amber-400" />
+                        </Button>
+                        <Button
+                          v-if="canManage && activeVersion"
+                          size="icon"
+                          variant="ghost"
+                          class="size-6"
                           title="Interactive Search for episode"
                           @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number })"
                         >
@@ -1703,65 +1914,294 @@ watch(() => route.params.id, load)
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       @click.self="showSearchModal = false"
     >
-      <Card class="max-h-[85vh] w-full max-w-3xl overflow-y-auto shadow-2xl">
-        <CardHeader class="flex-row items-center justify-between gap-2">
-          <div>
+      <Card class="flex max-h-[88vh] w-full max-w-6xl flex-col overflow-hidden shadow-2xl">
+        <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 border-b pb-3">
+          <div class="min-w-0 space-y-1">
             <CardTitle class="text-base">Interactive Search — {{ searchContextLabel }}</CardTitle>
-            <CardDescription v-if="searchResp">
-              Query: <span class="font-mono">{{ searchResp.query_used }}</span>
-              <span v-if="searchResp.profile_name"> · Profile: {{ searchResp.profile_name }}</span>
+            <CardDescription v-if="searchResp" class="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span>Query: <span class="font-mono text-foreground">{{ searchResp.query_used }}</span></span>
+              <span v-if="searchResp.profile_name">· Profile: <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span></span>
+              <span>· {{ searchResp.releases.length }} release(s)</span>
             </CardDescription>
+            <div v-if="searchResp?.indexer_statuses?.length" class="flex flex-wrap gap-1.5 pt-1">
+              <Badge
+                v-for="st in searchResp.indexer_statuses"
+                :key="st.indexer_id || st.indexer_name"
+                :variant="st.status === 'ok' ? 'secondary' : 'destructive'"
+                class="text-[10px]"
+                :title="st.error || undefined"
+              >
+                {{ st.indexer_name }}:
+                {{ st.status === 'ok' ? `${st.results_count} (${st.elapsed_ms}ms)` : st.status }}
+              </Badge>
+            </div>
           </div>
           <Button size="icon" variant="ghost" @click="showSearchModal = false">
             <X class="size-4" />
           </Button>
         </CardHeader>
-        <CardContent class="space-y-3">
-          <div v-if="searchingReleases" class="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+
+        <CardContent class="flex-1 space-y-3 overflow-y-auto pt-4">
+          <div v-if="searchingReleases" class="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
             <LoaderCircle class="size-4 animate-spin" />
             Searching configured indexers…
           </div>
-          <div v-else-if="searchResp && searchResp.releases.length === 0" class="py-8 text-center text-xs text-muted-foreground">
+
+          <div v-else-if="searchResp && searchResp.releases.length === 0" class="py-12 text-center text-xs text-muted-foreground">
             No releases returned by your configured indexers.
           </div>
-          <div v-else-if="searchResp" class="divide-y rounded-md border text-xs">
-            <div
-              v-for="rel in searchResp.releases.slice(0, 50)"
-              :key="rel.release_token"
-              class="flex items-center justify-between gap-3 p-2.5"
-            >
-              <div class="min-w-0 space-y-1">
-                <p class="truncate font-mono font-medium" :title="rel.release.title">
-                  {{ rel.release.title }}
-                </p>
-                <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <Badge variant="outline" class="text-[10px]">{{ rel.release.indexer_name }}</Badge>
-                  <Badge v-if="rel.evaluation?.quality_tier" variant="secondary" class="text-[10px]">
-                    {{ rel.evaluation.quality_tier }}
-                  </Badge>
-                  <span v-if="rel.evaluation">Score: {{ rel.evaluation.total_format_score }}</span>
-                  <span v-if="rel.release.size_bytes">{{ formatSize(rel.release.size_bytes) }}</span>
-                  <span v-if="rel.release.seeders !== null">{{ rel.release.seeders }} seeds</span>
-                  <Badge v-if="rel.edition_match === true" variant="success" class="text-[10px]">
-                    Edition Match
-                  </Badge>
-                  <Badge v-if="!rel.accepted" variant="destructive" class="text-[10px]">
-                    {{ rel.rejection_reasons[0] || 'Rejected' }}
-                  </Badge>
+
+          <template v-else-if="searchResp">
+            <!-- Filter & Sort Bar -->
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <Input
+                  v-model="releaseFilterText"
+                  placeholder="Filter title, indexer, quality, language…"
+                  class="h-8 w-64 text-xs"
+                />
+                <div
+                  v-if="searchResp.profile_id"
+                  class="flex items-center gap-1 rounded-md border bg-card p-0.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    class="rounded px-2.5 py-1 transition-colors cursor-pointer"
+                    :class="
+                      !showAllReleases
+                        ? 'bg-primary text-primary-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground'
+                    "
+                    @click="showAllReleases = false"
+                  >
+                    Matching Profile ({{ searchResp.releases.length - rejectedReleaseCount }})
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded px-2.5 py-1 transition-colors cursor-pointer"
+                    :class="
+                      showAllReleases
+                        ? 'bg-primary text-primary-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground'
+                    "
+                    @click="showAllReleases = true"
+                  >
+                    Show All ({{ searchResp.releases.length }})
+                  </button>
                 </div>
               </div>
+              <div class="flex items-center gap-2 text-xs">
+                <span class="text-muted-foreground">Sort:</span>
+                <select
+                  v-model="releaseSort"
+                  class="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                >
+                  <option value="best">Best Match</option>
+                  <option value="score">Score (High → Low)</option>
+                  <option value="size">Size (Large → Small)</option>
+                  <option value="age">Age (Newest)</option>
+                  <option value="seeders">Seeders (High → Low)</option>
+                </select>
+              </div>
+            </div>
+
+            <div v-if="displayedReleases.length === 0" class="space-y-2 py-8 text-center text-xs text-muted-foreground">
+              <p v-if="searchResp.profile_id && !showAllReleases && rejectedReleaseCount > 0">
+                No releases matched profile <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span>
+                ({{ rejectedReleaseCount }} rejected release{{ rejectedReleaseCount === 1 ? '' : 's' }} hidden).
+              </p>
+              <p v-else>
+                No releases match the current filter.
+              </p>
               <Button
+                v-if="searchResp.profile_id && !showAllReleases && rejectedReleaseCount > 0"
                 size="sm"
-                :variant="rel.accepted ? 'default' : 'outline'"
-                class="shrink-0 h-7 text-xs"
-                :disabled="grabbingToken === rel.release_token"
-                @click="grabRelease(rel)"
+                variant="outline"
+                class="h-7 text-xs"
+                @click="showAllReleases = true"
               >
-                <Download class="size-3" />
-                {{ grabbingToken === rel.release_token ? 'Grabbing…' : 'Grab' }}
+                Show All ({{ searchResp.releases.length }})
               </Button>
             </div>
-          </div>
+
+            <div v-else class="overflow-x-auto rounded-md border">
+              <table class="w-full text-left text-xs">
+                <thead class="border-b bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground">
+                  <tr>
+                    <th class="px-3 py-2">Source</th>
+                    <th class="px-3 py-2">Age</th>
+                    <th class="px-3 py-2">Title</th>
+                    <th class="px-3 py-2">Size</th>
+                    <th class="px-3 py-2">Language</th>
+                    <th class="px-3 py-2">Quality</th>
+                    <th class="px-3 py-2">Score</th>
+                    <th class="px-3 py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y">
+                  <tr
+                    v-for="rel in displayedReleases.slice(0, 100)"
+                    :key="rel.release_token"
+                    class="align-top transition-colors hover:bg-muted/20"
+                    :class="!rel.accepted ? 'opacity-75' : ''"
+                  >
+                    <!-- Source -->
+                    <td class="px-3 py-2.5 whitespace-nowrap">
+                      <div class="flex flex-col gap-1">
+                        <div class="flex items-center gap-1.5">
+                          <Badge
+                            variant="outline"
+                            class="px-1.5 py-0 text-[10px] font-semibold uppercase"
+                            :class="
+                              protocolLabel(rel.release.protocol) === 'NZB'
+                                ? 'border-sky-500/40 bg-sky-500/10 text-sky-400'
+                                : 'border-violet-500/40 bg-violet-500/10 text-violet-400'
+                            "
+                          >
+                            {{ protocolLabel(rel.release.protocol) }}
+                          </Badge>
+                          <span class="font-medium">{{ rel.release.indexer_name }}</span>
+                        </div>
+                        <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <span v-if="rel.release.seeders !== null">
+                            {{ rel.release.seeders }}<span v-if="rel.release.peers !== null"> / {{ rel.release.peers }}</span> peers
+                          </span>
+                          <Badge
+                            v-if="rel.release.download_volume_factor === 0"
+                            variant="secondary"
+                            class="bg-emerald-500/15 px-1 py-0 text-[9px] text-emerald-400"
+                          >
+                            FL
+                          </Badge>
+                        </div>
+                      </div>
+                    </td>
+
+                    <!-- Age -->
+                    <td
+                      class="px-3 py-2.5 whitespace-nowrap font-mono text-muted-foreground"
+                      :title="rel.release.publish_date || undefined"
+                    >
+                      {{ formatAge(rel.release.age_hours) }}
+                    </td>
+
+                    <!-- Title & Details -->
+                    <td class="px-3 py-2.5 max-w-md">
+                      <div class="flex items-start gap-1.5">
+                        <p class="font-mono font-medium break-all leading-snug" :title="rel.release.title">
+                          {{ rel.release.title }}
+                        </p>
+                        <a
+                          v-if="rel.release.info_url"
+                          :href="rel.release.info_url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
+                          title="Open indexer details"
+                        >
+                          <ExternalLink class="size-3" />
+                        </a>
+                      </div>
+                      <div class="mt-1 flex flex-wrap items-center gap-1">
+                        <Badge v-if="rel.edition_match === true" variant="success" class="px-1.5 py-0 text-[10px]">
+                          Edition Match
+                        </Badge>
+                        <Badge v-if="rel.parsed?.hdr_format" variant="outline" class="px-1.5 py-0 text-[10px]">
+                          {{ rel.parsed.hdr_format }}
+                        </Badge>
+                        <Badge v-if="rel.parsed?.audio_codec" variant="outline" class="px-1.5 py-0 text-[10px]">
+                          {{ rel.parsed.audio_codec }}
+                        </Badge>
+                        <Badge v-if="rel.parsed?.release_group" variant="secondary" class="px-1.5 py-0 text-[10px]">
+                          -{{ rel.parsed.release_group }}
+                        </Badge>
+                      </div>
+                      <div
+                        v-if="!rel.accepted && rel.rejection_reasons.length > 0"
+                        class="mt-1 text-[11px] text-destructive"
+                      >
+                        {{ rel.rejection_reasons.join(' · ') }}
+                      </div>
+                    </td>
+
+                    <!-- Size -->
+                    <td class="px-3 py-2.5 whitespace-nowrap font-mono">
+                      {{ formatSize(rel.release.size_bytes) }}
+                    </td>
+
+                    <!-- Language -->
+                    <td class="px-3 py-2.5 whitespace-nowrap">
+                      <div class="flex flex-wrap gap-1">
+                        <Badge
+                          v-for="lang in (rel.languages?.length ? rel.languages : ['English'])"
+                          :key="lang"
+                          variant="outline"
+                          class="px-1.5 py-0 text-[10px]"
+                        >
+                          {{ lang }}
+                        </Badge>
+                      </div>
+                    </td>
+
+                    <!-- Quality -->
+                    <td class="px-3 py-2.5 whitespace-nowrap">
+                      <Badge variant="secondary" class="text-[10px]">
+                        {{ rel.evaluation?.quality || rel.quality || 'Unknown' }}
+                      </Badge>
+                    </td>
+
+                    <!-- Score -->
+                    <td class="px-3 py-2.5">
+                      <div v-if="rel.evaluation" class="space-y-1">
+                        <span
+                          class="font-mono font-semibold"
+                          :class="
+                            rel.evaluation.custom_format_score > 0
+                              ? 'text-emerald-400'
+                              : rel.evaluation.custom_format_score < 0
+                                ? 'text-destructive'
+                                : 'text-muted-foreground'
+                          "
+                        >
+                          {{ formatScore(rel.evaluation.custom_format_score) }}
+                        </span>
+                        <div
+                          v-if="rel.evaluation.matched_formats?.length"
+                          class="flex flex-wrap gap-1 max-w-44"
+                        >
+                          <Badge
+                            v-for="mf in rel.evaluation.matched_formats"
+                            :key="mf.id"
+                            variant="outline"
+                            class="px-1 py-0 text-[9px]"
+                            :class="mf.score < 0 ? 'border-destructive/40 text-destructive' : ''"
+                          >
+                            {{ mf.name }} {{ formatScore(mf.score) }}
+                          </Badge>
+                        </div>
+                      </div>
+                      <span v-else class="text-muted-foreground">—</span>
+                    </td>
+
+                    <!-- Action -->
+                    <td class="px-3 py-2.5 whitespace-nowrap text-right">
+                      <Button
+                        size="sm"
+                        :variant="rel.accepted ? 'default' : 'outline'"
+                        class="h-7 text-xs"
+                        :disabled="grabbingToken === rel.release_token"
+                        :title="rel.accepted ? 'Grab release' : 'Override rejection and grab release'"
+                        @click="grabRelease(rel)"
+                      >
+                        <Download class="size-3" />
+                        {{ grabbingToken === rel.release_token ? 'Grabbing…' : 'Grab' }}
+                      </Button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
         </CardContent>
       </Card>
     </div>

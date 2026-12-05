@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use quick_xml::{Reader, events::Event};
 use url::Url;
 
@@ -278,6 +279,7 @@ pub fn parse_rss_xml(
     let mut seeders: Option<i32> = None;
     let mut peers: Option<i32> = None;
     let mut download_volume_factor: Option<f64> = None;
+    let mut language: Option<String> = None;
     let mut imdb_id: Option<String> = None;
     let mut tmdb_id: Option<i32> = None;
     let mut tvdb_id: Option<i32> = None;
@@ -299,6 +301,7 @@ pub fn parse_rss_xml(
                     seeders = None;
                     peers = None;
                     download_volume_factor = None;
+                    language = None;
                     imdb_id = None;
                     tmdb_id = None;
                     tvdb_id = None;
@@ -312,6 +315,7 @@ pub fn parse_rss_xml(
                         &mut seeders,
                         &mut peers,
                         &mut download_volume_factor,
+                        &mut language,
                         &mut imdb_id,
                         &mut tmdb_id,
                         &mut tvdb_id,
@@ -331,6 +335,7 @@ pub fn parse_rss_xml(
                         &mut seeders,
                         &mut peers,
                         &mut download_volume_factor,
+                        &mut language,
                         &mut imdb_id,
                         &mut tmdb_id,
                         &mut tvdb_id,
@@ -382,6 +387,7 @@ pub fn parse_rss_xml(
                         } else {
                             dl_url.clone()
                         };
+                        let age_hours = publish_date.as_deref().and_then(compute_age_hours);
                         releases.push(RawRelease {
                             indexer_id: indexer_id.to_string(),
                             indexer_name: indexer_name.to_string(),
@@ -392,10 +398,12 @@ pub fn parse_rss_xml(
                             info_url: info_url.clone(),
                             size_bytes,
                             publish_date: publish_date.clone(),
+                            age_hours,
                             categories: categories.clone(),
                             seeders,
                             peers,
                             download_volume_factor,
+                            language: language.clone(),
                             imdb_id: imdb_id.clone(),
                             tmdb_id,
                             tvdb_id,
@@ -424,6 +432,7 @@ fn handle_item_attrs(
     seeders: &mut Option<i32>,
     peers: &mut Option<i32>,
     download_volume_factor: &mut Option<f64>,
+    language: &mut Option<String>,
     imdb_id: &mut Option<String>,
     tmdb_id: &mut Option<i32>,
     tvdb_id: &mut Option<i32>,
@@ -468,6 +477,11 @@ fn handle_item_attrs(
                     *download_volume_factor = Some(f);
                 }
             }
+            "language" | "subs" => {
+                if name.eq_ignore_ascii_case("language") && !val.trim().is_empty() {
+                    *language = Some(val.trim().to_string());
+                }
+            }
             "imdb" | "imdbid" => {
                 let normalized = if val.starts_with("tt") {
                     val
@@ -489,6 +503,15 @@ fn handle_item_attrs(
             _ => {}
         }
     }
+}
+
+fn compute_age_hours(pub_date: &str) -> Option<f64> {
+    let trimmed = pub_date.trim();
+    let parsed = DateTime::parse_from_rfc2822(trimmed)
+        .or_else(|_| DateTime::parse_from_rfc3339(trimmed))
+        .ok()?;
+    let secs = (Utc::now() - parsed.with_timezone(&Utc)).num_seconds().max(0);
+    Some(secs as f64 / 3600.0)
 }
 
 fn local_name(bytes: &[u8]) -> &str {

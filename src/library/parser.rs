@@ -21,6 +21,7 @@ pub struct ParsedRelease {
     pub audio_channels: Option<String>,
     pub edition: Option<String>,
     pub release_group: Option<String>,
+    pub languages: Vec<String>,
 }
 
 pub fn is_video_file(path: &Path) -> bool {
@@ -146,6 +147,7 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
     };
 
     let edition = extract_edition(stem);
+    let languages = extract_languages(&upper);
     let (season, episode) = extract_season_episode(&upper);
     let year = extract_year(stem);
     let release_group = extract_release_group(stem);
@@ -170,6 +172,7 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
         audio_channels,
         edition,
         release_group,
+        languages,
     }
 }
 
@@ -187,6 +190,77 @@ fn has_token(upper: &str, token: &str) -> bool {
     upper
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|part| part == token)
+}
+
+pub fn extract_languages(upper: &str) -> Vec<String> {
+    let mut langs: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        if !langs.iter().any(|l| l.eq_ignore_ascii_case(name)) {
+            langs.push(name.to_string());
+        }
+    };
+
+    if has_token(upper, "MULTI") || has_token(upper, "MULTILINGUAL") {
+        push_unique("Multi");
+    }
+    if upper.contains("DUAL.AUDIO")
+        || upper.contains("DUAL AUDIO")
+        || upper.contains("DUAL-AUDIO")
+        || has_token(upper, "DUALAUDIO")
+    {
+        push_unique("Dual Audio");
+    }
+
+    const TOKEN_MAP: &[(&[&str], &str)] = &[
+        (&["ENGLISH", "ENG"], "English"),
+        (&["FRENCH", "TRUEFRENCH", "VFF", "VFQ", "VFI", "VF2", "SUBFRENCH", "FRA", "FRE"], "French"),
+        (&["GERMAN", "DEUTSCH", "DL", "GER", "DEU"], "German"),
+        (&["SPANISH", "ESPANOL", "CASTELLANO", "LATINO", "SPA", "ESP"], "Spanish"),
+        (&["ITALIAN", "ITALIANO", "ITA"], "Italian"),
+        (&["JAPANESE", "JAP", "JPN"], "Japanese"),
+        (&["KOREAN", "KOR"], "Korean"),
+        (&["CHINESE", "MANDARIN", "CANTONESE", "CHI", "ZHO"], "Chinese"),
+        (&["RUSSIAN", "RUS"], "Russian"),
+        (&["PORTUGUESE", "BRAZILIAN", "POR", "PTBR"], "Portuguese"),
+        (&["POLISH", "POL", "PLDUB", "LEKTOR"], "Polish"),
+        (&["DUTCH", "FLEMISH", "NLD", "DUT"], "Dutch"),
+        (&["SWEDISH", "SWE"], "Swedish"),
+        (&["NORWEGIAN", "NOR"], "Norwegian"),
+        (&["DANISH", "DAN"], "Danish"),
+        (&["FINNISH", "FIN"], "Finnish"),
+        (&["HINDI", "HIN"], "Hindi"),
+        (&["ARABIC", "ARA"], "Arabic"),
+        (&["TURKISH", "TUR"], "Turkish"),
+        (&["CZECH", "CZE", "CES"], "Czech"),
+        (&["HUNGARIAN", "HUN"], "Hungarian"),
+        (&["GREEK", "GRE", "ELL"], "Greek"),
+        (&["HEBREW", "HEB"], "Hebrew"),
+        (&["THAI", "THA"], "Thai"),
+        (&["VIETNAMESE", "VIE"], "Vietnamese"),
+        (&["UKRAINIAN", "UKR"], "Ukrainian"),
+    ];
+
+    for (tokens, label) in TOKEN_MAP {
+        // Avoid matching "DL" from "WEB-DL" as German
+        if *label == "German" {
+            if ["GERMAN", "DEUTSCH", "GER", "DEU"]
+                .iter()
+                .any(|t| has_token(upper, t))
+            {
+                push_unique(label);
+            }
+            continue;
+        }
+        if tokens.iter().any(|t| has_token(upper, t)) {
+            push_unique(label);
+        }
+    }
+
+    if langs.is_empty() {
+        langs.push("English".to_string());
+    }
+
+    langs
 }
 
 fn extract_edition(stem: &str) -> Option<String> {
