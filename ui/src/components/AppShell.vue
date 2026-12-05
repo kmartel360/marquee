@@ -2,9 +2,10 @@
 import {
   BookOpen,
   Clapperboard,
+  Download,
   Film,
   Headphones,
-  House,
+  LayoutDashboard,
   LogOut,
   Moon,
   Music,
@@ -96,8 +97,8 @@ async function handleLogout() {
                 : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
             "
           >
-            <House class="size-4" />
-            All Media
+            <LayoutDashboard class="size-4" />
+            Dashboard
           </RouterLink>
 
           <div v-if="libraries.length > 0" class="pt-3">
@@ -117,6 +118,24 @@ async function handleLogout() {
             >
               <component :is="iconForType(lib.media_type)" class="size-4 shrink-0" />
               <span class="truncate">{{ lib.name }}</span>
+            </RouterLink>
+          </div>
+
+          <div class="pt-3">
+            <p class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Activity
+            </p>
+            <RouterLink
+              to="/queue"
+              class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
+              :class="
+                route.path === '/queue'
+                  ? 'bg-accent text-accent-foreground font-medium'
+                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+              "
+            >
+              <Download class="size-4 shrink-0" />
+              <span>Downloads &amp; Queue</span>
             </RouterLink>
           </div>
 

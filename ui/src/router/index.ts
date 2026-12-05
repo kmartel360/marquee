@@ -1,9 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { getBasePath } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
+import DashboardView from '@/views/DashboardView.vue'
 import HomeView from '@/views/HomeView.vue'
 import LoginView from '@/views/LoginView.vue'
 import MediaDetailView from '@/views/MediaDetailView.vue'
+import QueueView from '@/views/QueueView.vue'
 import SearchView from '@/views/SearchView.vue'
 import SetupView from '@/views/SetupView.vue'
 import AppearanceSettings from '@/views/settings/AppearanceSettings.vue'
@@ -25,7 +27,13 @@ const router = createRouter({
     {
       path: '/',
       name: 'home',
-      component: HomeView,
+      component: DashboardView,
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/queue',
+      name: 'queue',
+      component: QueueView,
       meta: { requiresAuth: true },
     },
     {
