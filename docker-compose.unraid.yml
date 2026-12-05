@@ -19,3 +19,7 @@ services:
       # - MARQUEE_SECRET_KEY=<32-byte-base64-or-64-char-hex>
     volumes:
       - /mnt/user/appdata/marquee:/config
+      # Unified TRaSH-Guides data mount (enables atomic moves & hardlinks across torrents/media):
+      - /mnt/user/data:/data
+      # Or mount read-only while testing initial library scans:
+      # - /mnt/user/data:/data:ro

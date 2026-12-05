@@ -74,7 +74,43 @@ async fn root_serves_embedded_spa_html_with_security_headers() {
     let body = res.into_body().collect().await.unwrap().to_bytes();
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("<div id=\"app\"></div>"));
+    assert!(html.contains("<base href=\"/\">"));
     assert!(html.contains("window.__MARQUEE_BASE__"));
+}
+
+#[tokio::test]
+async fn nested_spa_route_injects_base_href_and_missing_asset_returns_404() {
+    let app = TestApp::new().await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/settings/libraries")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&body);
+    let base_pos = html.find("<base href=\"/\">").expect("base href present");
+    let asset_pos = html.find("./assets/").expect("asset link present");
+    assert!(base_pos < asset_pos, "<base href> must precede asset tags");
+
+    let missing_asset = app
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/assets/does-not-exist.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

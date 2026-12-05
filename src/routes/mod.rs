@@ -175,13 +175,20 @@ async fn static_or_spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) ->
         return asset_response(path, content.data.into_owned());
     }
 
+    // Never serve index.html for missing static asset files (prevents MIME mismatch errors).
+    if path.starts_with("assets/") || path.ends_with(".js") || path.ends_with(".css") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     match UiAssets::get("index.html") {
         Some(index) => {
             let html = String::from_utf8_lossy(&index.data);
             let base_json = serde_json::to_string(&state.config.base_path)
                 .unwrap_or_else(|_| "\"\"".to_string());
+            let base_href = format!("{}/", state.config.base_path);
+            let with_base = html.replacen("<head>", &format!("<head><base href=\"{base_href}\">"), 1);
             let inject = format!("<script>window.__MARQUEE_BASE__={base_json};</script></head>");
-            let rendered = html.replacen("</head>", &inject, 1);
+            let rendered = with_base.replacen("</head>", &inject, 1);
 
             let mut res = (StatusCode::OK, rendered).into_response();
             res.headers_mut().insert(
