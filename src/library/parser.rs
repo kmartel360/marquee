@@ -40,10 +40,7 @@ pub fn is_video_file(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if lower.contains("sample") || lower.ends_with("-trailer") || lower.contains(".trailer") {
-        return false;
-    }
-    true
+    !(lower.contains("sample") || lower.ends_with("-trailer") || lower.contains(".trailer"))
 }
 
 /// Fast, zero-dependency release & media filename parser.
