@@ -1,0 +1,313 @@
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::{
+    auth::extractor::AuthUser,
+    db::entities::indexers,
+    error::AppError,
+    indexers::{
+        IndexerCapabilities, IndexerView, client,
+        search::{InteractiveSearchRequest, InteractiveSearchResponse, run_interactive_search},
+    },
+    routes::AppState,
+};
+
+#[derive(Deserialize)]
+struct UpsertIndexerRequest {
+    name: String,
+    /// `newznab` | `torznab`
+    protocol: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    categories: Vec<i32>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    enable_rss: bool,
+    #[serde(default = "default_true")]
+    enable_interactive_search: bool,
+    #[serde(default = "default_true")]
+    enable_automatic_search: bool,
+    #[serde(default = "default_priority")]
+    priority: i32,
+    #[serde(default = "default_rate_limit")]
+    rate_limit_per_min: i32,
+    #[serde(default = "default_min_seeders")]
+    minimum_seeders: i32,
+    #[serde(default)]
+    use_proxy: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_priority() -> i32 {
+    25
+}
+
+fn default_rate_limit() -> i32 {
+    30
+}
+
+fn default_min_seeders() -> i32 {
+    1
+}
+
+#[derive(Deserialize)]
+struct TestIndexerRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(list_indexers).post(create_indexer))
+        .route("/{id}", axum::routing::put(update_indexer).delete(delete_indexer))
+        .route("/{id}/reset-health", post(reset_indexer_health))
+        .route("/test", post(test_indexer_connection))
+        .route("/search", post(interactive_search))
+}
+
+async fn list_indexers(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<IndexerView>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = indexers::Entity::find()
+        .order_by_asc(indexers::Column::Priority)
+        .order_by_asc(indexers::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(rows.into_iter().map(IndexerView::from_model).collect()))
+}
+
+async fn create_indexer(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpsertIndexerRequest>,
+) -> Result<(StatusCode, Json<IndexerView>), AppError> {
+    auth.require_permission("system.settings")?;
+    validate_indexer_input(&body)?;
+
+    let api_key_enc = match body.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(state.secret_key.encrypt(raw).map_err(AppError::Internal)?),
+        None => None,
+    };
+
+    let now = Utc::now().fixed_offset();
+    let inserted = indexers::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(body.name.trim().to_string()),
+        protocol: Set(body.protocol.to_ascii_lowercase()),
+        base_url: Set(body.base_url.trim().trim_end_matches('/').to_string()),
+        api_key_enc: Set(api_key_enc),
+        categories_json: Set(
+            serde_json::to_string(&body.categories).map_err(|e| AppError::Internal(e.into()))?
+        ),
+        enabled: Set(body.enabled),
+        enable_rss: Set(body.enable_rss),
+        enable_interactive_search: Set(body.enable_interactive_search),
+        enable_automatic_search: Set(body.enable_automatic_search),
+        priority: Set(body.priority.clamp(1, 50)),
+        rate_limit_per_min: Set(body.rate_limit_per_min.max(1)),
+        minimum_seeders: Set(body.minimum_seeders.max(0)),
+        use_proxy: Set(body.use_proxy),
+        tags_json: Set(
+            serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?
+        ),
+        total_queries: Set(0),
+        total_failures: Set(0),
+        consecutive_failures: Set(0),
+        avg_response_ms: Set(0),
+        last_error: Set(None),
+        backoff_until: Set(None),
+        last_checked_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Failed to create indexer: {e}")))?;
+
+    Ok((StatusCode::CREATED, Json(IndexerView::from_model(inserted))))
+}
+
+async fn update_indexer(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertIndexerRequest>,
+) -> Result<Json<IndexerView>, AppError> {
+    auth.require_permission("system.settings")?;
+    validate_indexer_input(&body)?;
+
+    let Some(existing) = indexers::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let mut active: indexers::ActiveModel = existing.into();
+    active.name = Set(body.name.trim().to_string());
+    active.protocol = Set(body.protocol.to_ascii_lowercase());
+    active.base_url = Set(body.base_url.trim().trim_end_matches('/').to_string());
+    if let Some(raw) = body.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        active.api_key_enc = Set(Some(
+            state.secret_key.encrypt(raw).map_err(AppError::Internal)?,
+        ));
+    }
+    active.categories_json =
+        Set(serde_json::to_string(&body.categories).map_err(|e| AppError::Internal(e.into()))?);
+    active.enabled = Set(body.enabled);
+    active.enable_rss = Set(body.enable_rss);
+    active.enable_interactive_search = Set(body.enable_interactive_search);
+    active.enable_automatic_search = Set(body.enable_automatic_search);
+    active.priority = Set(body.priority.clamp(1, 50));
+    active.rate_limit_per_min = Set(body.rate_limit_per_min.max(1));
+    active.minimum_seeders = Set(body.minimum_seeders.max(0));
+    active.use_proxy = Set(body.use_proxy);
+    active.tags_json =
+        Set(serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?);
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Failed to update indexer: {e}")))?;
+
+    Ok(Json(IndexerView::from_model(updated)))
+}
+
+async fn delete_indexer(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = indexers::Entity::delete_by_id(&id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if res.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reset_indexer_health(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<IndexerView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let Some(existing) = indexers::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let mut active: indexers::ActiveModel = existing.into();
+    active.consecutive_failures = Set(0);
+    active.last_error = Set(None);
+    active.backoff_until = Set(None);
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(IndexerView::from_model(updated)))
+}
+
+async fn test_indexer_connection(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<TestIndexerRequest>,
+) -> Result<Json<IndexerCapabilities>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    let (base_url, api_key) = if let Some(id) = body.id.as_deref().filter(|s| !s.is_empty()) {
+        let Some(existing) = indexers::Entity::find_by_id(id)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            return Err(AppError::NotFound);
+        };
+        let decrypted = existing
+            .api_key_enc
+            .as_deref()
+            .and_then(|enc| state.secret_key.decrypt(enc).ok());
+        (existing.base_url, decrypted)
+    } else {
+        let url = body
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::BadRequest("Indexer URL is required".to_string()))?;
+        (url.to_string(), body.api_key)
+    };
+
+    let caps = client::test_indexer(&state.http_client, &base_url, api_key.as_deref())
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    Ok(Json(caps))
+}
+
+async fn interactive_search(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<InteractiveSearchRequest>,
+) -> Result<Json<InteractiveSearchResponse>, AppError> {
+    auth.require_permission("library.view")?;
+    let resp = run_interactive_search(&state.db, &state.secret_key, &state.http_client, body)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(resp))
+}
+
+fn validate_indexer_input(body: &UpsertIndexerRequest) -> Result<(), AppError> {
+    if body.name.trim().is_empty() {
+        return Err(AppError::BadRequest("Indexer name is required".to_string()));
+    }
+    let proto = body.protocol.to_ascii_lowercase();
+    if proto != "newznab" && proto != "torznab" {
+        return Err(AppError::BadRequest(
+            "Protocol must be 'newznab' or 'torznab'".to_string(),
+        ));
+    }
+    let url = body.base_url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(AppError::BadRequest(
+            "Base URL must start with http:// or https://".to_string(),
+        ));
+    }
+    Ok(())
+}

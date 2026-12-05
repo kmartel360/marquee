@@ -2,6 +2,7 @@ pub mod api_keys;
 pub mod audit_logs;
 pub mod custom_formats;
 pub mod episodes;
+pub mod indexers;
 pub mod libraries;
 pub mod media_files;
 pub mod media_items;

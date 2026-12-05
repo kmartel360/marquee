@@ -3,7 +3,7 @@ import {
   ArrowRight,
   Check,
   Film,
-  Loader2,
+  LoaderCircle,
   Plus,
   Search,
   Sparkles,
@@ -270,7 +270,7 @@ onBeforeUnmount(() => {
 <template>
   <div ref="containerRef" class="relative w-full max-w-md">
     <div class="relative flex items-center">
-      <Loader2
+      <LoaderCircle
         v-if="loading && showDropdown"
         class="pointer-events-none absolute left-3 size-4 animate-spin text-muted-foreground"
       />

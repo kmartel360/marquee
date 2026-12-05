@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import {
   Activity,
+  FileCode2,
   FolderKanban,
   KeyRound,
   Lock,
+  Radio,
   Server,
   SlidersHorizontal,
   Users,
@@ -16,7 +18,9 @@ const route = useRoute()
 const tabs = [
   { to: '/settings/general', label: 'General & Proxy', icon: Server },
   { to: '/settings/libraries', label: 'Libraries', icon: FolderKanban },
+  { to: '/settings/media-management', label: 'Media Management', icon: FileCode2 },
   { to: '/settings/quality', label: 'Quality & Formats', icon: SlidersHorizontal },
+  { to: '/settings/indexers', label: 'Indexers', icon: Radio },
   { to: '/settings/auth', label: 'Authentication', icon: KeyRound },
   { to: '/settings/iam', label: 'Users & Roles', icon: Users },
   { to: '/settings/security', label: 'Security & Audit', icon: Lock },

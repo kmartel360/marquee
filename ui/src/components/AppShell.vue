@@ -14,6 +14,7 @@ import {
 } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import GlobalSearch from '@/components/GlobalSearch.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { apiFetch } from '@/lib/api'
@@ -152,16 +153,19 @@ async function handleLogout() {
 
     <!-- Main shell -->
     <div class="flex min-w-0 flex-1 flex-col">
-      <header class="flex h-14 items-center justify-between border-b px-6">
-        <span class="text-sm font-medium">{{ title }}</span>
-        <div class="flex items-center gap-3">
-          <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
+      <header class="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b bg-background/95 px-4 backdrop-blur-xs md:px-6">
+        <span class="hidden shrink-0 text-sm font-medium sm:inline">{{ title }}</span>
+        <div class="flex min-w-0 flex-1 justify-center">
+          <GlobalSearch />
+        </div>
+        <div class="flex shrink-0 items-center gap-3">
+          <div class="hidden items-center gap-1.5 text-xs text-muted-foreground lg:flex">
             <ShieldCheck class="size-3.5 text-emerald-400" />
             <span>{{ auth.user?.username }}</span>
           </div>
           <Button variant="outline" size="sm" @click="handleLogout">
             <LogOut class="size-3.5" />
-            Sign Out
+            <span class="hidden sm:inline">Sign Out</span>
           </Button>
         </div>
       </header>

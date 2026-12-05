@@ -572,8 +572,6 @@ fn make_clean_title(title: &str) -> String {
         .map(|c| {
             if c.is_alphanumeric() || c.is_whitespace() {
                 c
-            } else if c == '&' {
-                ' '
             } else {
                 ' '
             }

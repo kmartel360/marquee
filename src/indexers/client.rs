@@ -1,0 +1,449 @@
+use anyhow::{Context, Result, bail};
+use quick_xml::{Reader, events::Event};
+
+use crate::{db::entities::indexers, http_client::HttpClientFactory};
+
+use super::{IndexerCapabilities, IndexerCategory, RawRelease, SearchQueryParams};
+
+/// Build the canonical Newznab/Torznab `/api` URL from a configured base URL.
+pub fn build_api_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/api") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/api")
+    }
+}
+
+/// Probe an indexer via `?t=caps` and parse its capabilities XML.
+pub async fn test_indexer(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<IndexerCapabilities> {
+    let client = http.default_client()?;
+    let url = build_api_url(base_url);
+    let mut params: Vec<(&str, String)> = vec![("t", "caps".to_string())];
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        params.push(("apikey", key.to_string()));
+    }
+
+    let res = client
+        .get(&url)
+        .query(&params)
+        .header("User-Agent", "Marquee/0.1")
+        .send()
+        .await
+        .with_context(|| format!("Failed to connect to indexer at {url}"))?;
+
+    if !res.status().is_success() {
+        bail!("Indexer returned HTTP {}", res.status());
+    }
+
+    let xml = res.text().await.context("Failed to read indexer caps XML")?;
+    check_newznab_error(&xml)?;
+    parse_caps_xml(&xml)
+}
+
+/// Execute a Newznab/Torznab search query and parse the returned RSS XML items.
+pub async fn search_indexer(
+    http: &HttpClientFactory,
+    indexer: &indexers::Model,
+    api_key: Option<&str>,
+    query: &SearchQueryParams,
+) -> Result<Vec<RawRelease>> {
+    let client = http.default_client()?;
+    let url = build_api_url(&indexer.base_url);
+
+    let search_type = if query.search_type.is_empty() {
+        "search"
+    } else {
+        query.search_type.as_str()
+    };
+
+    let mut params: Vec<(&str, String)> = vec![("t", search_type.to_string())];
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        params.push(("apikey", key.to_string()));
+    }
+    if let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("q", q.to_string()));
+    }
+    if let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("imdbid", imdb.trim_start_matches("tt").to_string()));
+    }
+    if let Some(tmdb) = query.tmdb_id {
+        params.push(("tmdbid", tmdb.to_string()));
+    }
+    if let Some(tvdb) = query.tvdb_id {
+        params.push(("tvdbid", tvdb.to_string()));
+    }
+    if let Some(season) = query.season {
+        params.push(("season", season.to_string()));
+    }
+    if let Some(ep) = query.episode {
+        params.push(("ep", ep.to_string()));
+    }
+
+    let cats = if !query.categories.is_empty() {
+        query.categories.clone()
+    } else {
+        serde_json::from_str::<Vec<i32>>(&indexer.categories_json).unwrap_or_default()
+    };
+    if !cats.is_empty() {
+        let joined = cats
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        params.push(("cat", joined));
+    }
+    if let Some(limit) = query.limit {
+        params.push(("limit", limit.to_string()));
+    }
+
+    let res = client
+        .get(&url)
+        .query(&params)
+        .header("User-Agent", "Marquee/0.1")
+        .send()
+        .await
+        .with_context(|| format!("Indexer '{}' request failed", indexer.name))?;
+
+    if !res.status().is_success() {
+        bail!("Indexer '{}' returned HTTP {}", indexer.name, res.status());
+    }
+
+    let xml = res
+        .text()
+        .await
+        .with_context(|| format!("Failed to read XML from '{}'", indexer.name))?;
+    check_newznab_error(&xml)?;
+    parse_rss_xml(&xml, &indexer.id, &indexer.name, &indexer.protocol)
+}
+
+/// Detect standard Newznab/Torznab `<error code="..." description="..."/>` responses.
+fn check_newznab_error(xml: &str) -> Result<()> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()).eq_ignore_ascii_case("error") {
+                    let mut code = String::new();
+                    let mut desc = String::new();
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        let val = attr.unescape_value().unwrap_or_default().to_string();
+                        if key.eq_ignore_ascii_case("code") {
+                            code = val;
+                        } else if key.eq_ignore_ascii_case("description") {
+                            desc = val;
+                        }
+                    }
+                    bail!("Indexer error (code {code}): {desc}");
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => bail!("Malformed XML from indexer: {err}"),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(())
+}
+
+pub fn parse_caps_xml(xml: &str) -> Result<IndexerCapabilities> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut caps = IndexerCapabilities::default();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                match tag.as_str() {
+                    "search" => {
+                        caps.search_available = attr_str(&e, "available")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                    }
+                    "movie-search" => {
+                        caps.movie_search_available = attr_str(&e, "available")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                    }
+                    "tv-search" => {
+                        caps.tv_search_available = attr_str(&e, "available")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                    }
+                    "category" | "subcat" => {
+                        if let (Some(id_s), Some(name)) = (attr_str(&e, "id"), attr_str(&e, "name"))
+                            && let Ok(id) = id_s.parse::<i32>()
+                        {
+                            caps.categories.push(IndexerCategory { id, name });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => bail!("Failed to parse caps XML: {err}"),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(caps)
+}
+
+pub fn parse_rss_xml(
+    xml: &str,
+    indexer_id: &str,
+    indexer_name: &str,
+    protocol: &str,
+) -> Result<Vec<RawRelease>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut releases = Vec::new();
+
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut guid = String::new();
+    let mut link = String::new();
+    let mut enclosure_url = String::new();
+    let mut info_url: Option<String> = None;
+    let mut size_bytes: Option<u64> = None;
+    let mut publish_date: Option<String> = None;
+    let mut categories: Vec<i32> = Vec::new();
+    let mut seeders: Option<i32> = None;
+    let mut peers: Option<i32> = None;
+    let mut download_volume_factor: Option<f64> = None;
+    let mut imdb_id: Option<String> = None;
+    let mut tmdb_id: Option<i32> = None;
+    let mut tvdb_id: Option<i32> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "item" {
+                    in_item = true;
+                    title.clear();
+                    guid.clear();
+                    link.clear();
+                    enclosure_url.clear();
+                    info_url = None;
+                    size_bytes = None;
+                    publish_date = None;
+                    categories.clear();
+                    seeders = None;
+                    peers = None;
+                    download_volume_factor = None;
+                    imdb_id = None;
+                    tmdb_id = None;
+                    tvdb_id = None;
+                } else if in_item {
+                    handle_item_attrs(
+                        &tag,
+                        &e,
+                        &mut enclosure_url,
+                        &mut size_bytes,
+                        &mut categories,
+                        &mut seeders,
+                        &mut peers,
+                        &mut download_volume_factor,
+                        &mut imdb_id,
+                        &mut tmdb_id,
+                        &mut tvdb_id,
+                    );
+                    current_tag = tag;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_item {
+                    let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                    handle_item_attrs(
+                        &tag,
+                        &e,
+                        &mut enclosure_url,
+                        &mut size_bytes,
+                        &mut categories,
+                        &mut seeders,
+                        &mut peers,
+                        &mut download_volume_factor,
+                        &mut imdb_id,
+                        &mut tmdb_id,
+                        &mut tvdb_id,
+                    );
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if in_item {
+                    let text = e.unescape().unwrap_or_default().trim().to_string();
+                    if !text.is_empty() {
+                        match current_tag.as_str() {
+                            "title" => title = text,
+                            "guid" => guid = text,
+                            "link" => link = text,
+                            "comments" => info_url = Some(text),
+                            "pubdate" => publish_date = Some(text),
+                            "size" => {
+                                if let Ok(s) = text.parse::<u64>() {
+                                    size_bytes = Some(s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if in_item
+                    && let Ok(text) = std::str::from_utf8(e.as_ref())
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && current_tag == "title" {
+                        title = trimmed.to_string();
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "item" && in_item {
+                    in_item = false;
+                    if !title.is_empty() {
+                        let dl_url = if !enclosure_url.is_empty() {
+                            enclosure_url.clone()
+                        } else {
+                            link.clone()
+                        };
+                        let final_guid = if !guid.is_empty() {
+                            guid.clone()
+                        } else {
+                            dl_url.clone()
+                        };
+                        releases.push(RawRelease {
+                            indexer_id: indexer_id.to_string(),
+                            indexer_name: indexer_name.to_string(),
+                            protocol: protocol.to_string(),
+                            title: title.clone(),
+                            guid: final_guid,
+                            download_url: dl_url,
+                            info_url: info_url.clone(),
+                            size_bytes,
+                            publish_date: publish_date.clone(),
+                            categories: categories.clone(),
+                            seeders,
+                            peers,
+                            download_volume_factor,
+                            imdb_id: imdb_id.clone(),
+                            tmdb_id,
+                            tvdb_id,
+                        });
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => bail!("Failed to parse RSS XML: {err}"),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(releases)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_item_attrs(
+    tag: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    enclosure_url: &mut String,
+    size_bytes: &mut Option<u64>,
+    categories: &mut Vec<i32>,
+    seeders: &mut Option<i32>,
+    peers: &mut Option<i32>,
+    download_volume_factor: &mut Option<f64>,
+    imdb_id: &mut Option<String>,
+    tmdb_id: &mut Option<i32>,
+    tvdb_id: &mut Option<i32>,
+) {
+    if tag == "enclosure" {
+        if let Some(u) = attr_str(e, "url") {
+            *enclosure_url = u;
+        }
+        if size_bytes.is_none()
+            && let Some(len) = attr_str(e, "length").and_then(|v| v.parse::<u64>().ok())
+        {
+            *size_bytes = Some(len);
+        }
+    } else if tag == "attr"
+        && let (Some(name), Some(val)) = (attr_str(e, "name"), attr_str(e, "value"))
+    {
+        match name.to_ascii_lowercase().as_str() {
+            "category" => {
+                if let Ok(c) = val.parse::<i32>()
+                    && !categories.contains(&c)
+                {
+                    categories.push(c);
+                }
+            }
+            "size" => {
+                if let Ok(s) = val.parse::<u64>() {
+                    *size_bytes = Some(s);
+                }
+            }
+            "seeders" => {
+                if let Ok(s) = val.parse::<i32>() {
+                    *seeders = Some(s);
+                }
+            }
+            "peers" => {
+                if let Ok(p) = val.parse::<i32>() {
+                    *peers = Some(p);
+                }
+            }
+            "downloadvolumefactor" => {
+                if let Ok(f) = val.parse::<f64>() {
+                    *download_volume_factor = Some(f);
+                }
+            }
+            "imdb" | "imdbid" => {
+                let normalized = if val.starts_with("tt") {
+                    val
+                } else {
+                    format!("tt{val}")
+                };
+                *imdb_id = Some(normalized);
+            }
+            "tmdbid" => {
+                if let Ok(id) = val.parse::<i32>() {
+                    *tmdb_id = Some(id);
+                }
+            }
+            "tvdbid" => {
+                if let Ok(id) = val.parse::<i32>() {
+                    *tvdb_id = Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn local_name(bytes: &[u8]) -> &str {
+    let s = std::str::from_utf8(bytes).unwrap_or("");
+    s.rsplit(':').next().unwrap_or(s)
+}
+
+fn attr_str(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if local_name(attr.key.as_ref()).eq_ignore_ascii_case(target) {
+            return attr.unescape_value().ok().map(|v| v.to_string());
+        }
+    }
+    None
+}

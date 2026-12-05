@@ -1,0 +1,325 @@
+mod common;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use common::{TestApp, body_json, extract_cookie_pair};
+use serde_json::json;
+use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path, query_param},
+};
+
+async fn setup_admin(app: &TestApp) -> String {
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "supersecurepassword"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    extract_cookie_pair(&res)
+}
+
+#[tokio::test]
+async fn newznab_torznab_caps_interactive_search_scoring_and_backoff() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Mock Newznab ?t=caps and ?t=movie
+    Mock::given(method("GET"))
+        .and(path("/usenet/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <searching>
+    <search available="yes"/>
+    <tv-search available="yes"/>
+    <movie-search available="yes"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies"/>
+    <category id="5000" name="TV"/>
+  </categories>
+</caps>"#,
+        ))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/usenet/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR</title>
+      <guid>nzb-remux-1</guid>
+      <link>https://nzb.example/get/1.nzb</link>
+      <enclosure url="https://nzb.example/get/1.nzb" length="72000000000" type="application/x-nzb"/>
+      <newznab:attr name="category" value="2045"/>
+      <newznab:attr name="size" value="72000000000"/>
+    </item>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.WEB-DL.HDCAM-BADGRP</title>
+      <guid>nzb-cam-2</guid>
+      <link>https://nzb.example/get/2.nzb</link>
+      <enclosure url="https://nzb.example/get/2.nzb" length="4000000000" type="application/x-nzb"/>
+    </item>
+  </channel>
+</rss>"#,
+        ))
+        .mount(&mock)
+        .await;
+
+    // 2. Mock Torznab ?t=movie (1 healthy high-seeder WEB-DL + 1 low-seeder Bluray)
+    Mock::given(method("GET"))
+        .and(path("/torrent/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H.265-NTb</title>
+      <guid>tor-webdl-1</guid>
+      <link>magnet:?xt=urn:btih:webdl1</link>
+      <size>18000000000</size>
+      <torznab:attr name="seeders" value="50"/>
+      <torznab:attr name="peers" value="62"/>
+      <torznab:attr name="downloadvolumefactor" value="0"/>
+    </item>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.BluRay.HEVC-LOWSEED</title>
+      <guid>tor-lowseed-2</guid>
+      <link>magnet:?xt=urn:btih:lowseed2</link>
+      <size>32000000000</size>
+      <torznab:attr name="seeders" value="1"/>
+      <torznab:attr name="peers" value="2"/>
+    </item>
+  </channel>
+</rss>"#,
+        ))
+        .mount(&mock)
+        .await;
+
+    // 3. Mock flaky indexer returning HTTP 500
+    Mock::given(method("GET"))
+        .and(path("/flaky/api"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&mock)
+        .await;
+
+    // Test ?t=caps endpoint directly
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/test")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "base_url": format!("{}/usenet", mock.uri()),
+                        "api_key": "secret-nzb-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let caps = body_json(res).await;
+    assert_eq!(caps["movie_search_available"], true);
+    assert_eq!(caps["categories"].as_array().unwrap().len(), 2);
+
+    // Create all 3 indexers
+    for (name, proto, sub, min_seeders) in [
+        ("NZBgeek Mock", "newznab", "usenet", 0),
+        ("Prowlarr Mock", "torznab", "torrent", 5),
+        ("Flaky Mock", "newznab", "flaky", 0),
+    ] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/indexers")
+                    .header("content-type", "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        json!({
+                            "name": name,
+                            "protocol": proto,
+                            "base_url": format!("{}/{sub}", mock.uri()),
+                            "api_key": "super-secret-api-key",
+                            "categories": [2000],
+                            "minimum_seeders": min_seeders
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created = body_json(res).await;
+        assert_eq!(created["has_api_key"], true);
+        assert!(created.get("api_key").is_none());
+        assert!(created.get("api_key_enc").is_none());
+    }
+
+    // Grab seeded "Remux 2160p" profile ID
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/quality/profiles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let profiles = body_json(res).await;
+    let remux_profile_id = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Remux 2160p")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Run Interactive Search #1
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/search")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "query": "Dune Part Two 2024",
+                        "search_type": "movie",
+                        "quality_profile_id": remux_profile_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let search = body_json(res).await;
+    let releases = search["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 4);
+
+    // #1: Remux-2160p with DV+HDR10 + TrueHD Atmos (+2000, accepted)
+    assert_eq!(releases[0]["accepted"], true);
+    assert_eq!(releases[0]["evaluation"]["quality"], "Remux-2160p");
+    assert_eq!(releases[0]["evaluation"]["custom_format_score"], 2000);
+
+    // #2: WEBDL-2160p (50 seeders, accepted)
+    assert_eq!(releases[1]["accepted"], true);
+    assert_eq!(releases[1]["evaluation"]["quality"], "WEBDL-2160p");
+    assert_eq!(releases[1]["release"]["seeders"], 50);
+
+    // #3 & #4: Rejected (low seeders + HDCAM)
+    assert_eq!(releases[2]["accepted"], false);
+    assert_eq!(releases[3]["accepted"], false);
+    let lowseed = releases
+        .iter()
+        .find(|r| r["release"]["guid"] == "tor-lowseed-2")
+        .unwrap();
+    assert!(
+        lowseed["rejection_reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("minimum required is 5")
+    );
+
+    // Run Interactive Search #2 -> Flaky indexer must be skipped due to automatic backoff!
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/search")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "query": "Dune Part Two 2024",
+                        "search_type": "movie"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let search2 = body_json(res).await;
+    let flaky_status = search2["indexer_statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["indexer_name"] == "Flaky Mock")
+        .unwrap();
+    assert_eq!(flaky_status["status"], "skipped_backoff");
+
+    // Reset health on Flaky Mock -> healthy becomes true again
+    let flaky_id = flaky_status["indexer_id"].as_str().unwrap();
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/indexers/{flaky_id}/reset-health"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let reset = body_json(res).await;
+    assert_eq!(reset["healthy"], true);
+    assert_eq!(reset["consecutive_failures"], 0);
+}

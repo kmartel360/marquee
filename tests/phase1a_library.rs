@@ -297,3 +297,163 @@ async fn libraries_fs_browser_tmdb_enrichment_and_multi_version_scan() {
     assert_eq!(items_after.as_array().unwrap().len(), 1);
     assert_eq!(items_after[0]["versions"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn unified_search_combines_local_library_and_tmdb_multi_search() {
+    let mock_tmdb = MockServer::start().await;
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Without TMDB configured, unified search still works cleanly.
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/library/search?q=dune")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    assert_eq!(body["tmdb_configured"], false);
+    assert_eq!(body["library"].as_array().unwrap().len(), 0);
+    assert_eq!(body["discover"].as_array().unwrap().len(), 0);
+
+    // 2. Configure TMDB mock + API key.
+    set_setting(
+        &app.state.db,
+        &app.state.secret_key,
+        SETTING_TMDB_BASE_URL,
+        &mock_tmdb.uri(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/metadata")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "tmdb_api_key": "test-key" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Mock movie details so we can add Dune: Part Two to the local library.
+    Mock::given(method("GET"))
+        .and(path("/movie/693134"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 693134,
+            "title": "Dune: Part Two",
+            "release_date": "2024-02-27",
+            "overview": "Paul Atreides unites with the Fremen.",
+            "status": "Released",
+            "poster_path": "/dune2.jpg",
+            "runtime": 166,
+            "genres": [{ "name": "Science Fiction" }]
+        })))
+        .mount(&mock_tmdb)
+        .await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": 693134,
+                        "library_ids": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = body_json(res).await;
+    let local_id = created["id"].as_str().unwrap().to_string();
+
+    // Mock /search/multi returning a movie (owned), a TV show (not owned), and a person (filtered out).
+    Mock::given(method("GET"))
+        .and(path("/search/multi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [
+                {
+                    "id": 693134,
+                    "media_type": "movie",
+                    "title": "Dune: Part Two",
+                    "release_date": "2024-02-27",
+                    "overview": "Paul Atreides unites with the Fremen.",
+                    "poster_path": "/dune2.jpg",
+                    "vote_average": 8.3
+                },
+                {
+                    "id": 90228,
+                    "media_type": "tv",
+                    "name": "Dune: Prophecy",
+                    "first_air_date": "2024-11-17",
+                    "overview": "Ten thousand years before Paul Atreides.",
+                    "poster_path": "/prophecy.jpg",
+                    "vote_average": 7.4
+                },
+                {
+                    "id": 999999,
+                    "media_type": "person",
+                    "name": "Frank Herbert"
+                }
+            ]
+        })))
+        .mount(&mock_tmdb)
+        .await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/library/search?q=dune")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    assert_eq!(body["tmdb_configured"], true);
+    assert!(body["tmdb_error"].is_null());
+
+    let lib = body["library"].as_array().unwrap();
+    assert_eq!(lib.len(), 1);
+    assert_eq!(lib[0]["id"], local_id);
+
+    let discover = body["discover"].as_array().unwrap();
+    // Person entry must be filtered out; 2 results remain.
+    assert_eq!(discover.len(), 2);
+    assert_eq!(discover[0]["tmdb_id"], 693134);
+    assert_eq!(discover[0]["media_type"], "movies");
+    assert_eq!(discover[0]["library_item_id"], local_id);
+    assert_eq!(discover[1]["tmdb_id"], 90228);
+    assert_eq!(discover[1]["media_type"], "tv");
+    assert!(discover[1]["library_item_id"].is_null());
+}

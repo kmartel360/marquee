@@ -766,6 +766,8 @@ async fn load_renaming_custom_formats(db: &DatabaseConnection, filename: &str) -
             description: row.description,
             include_when_renaming: row.include_when_renaming,
             conditions,
+            source: row.source,
+            external_id: row.external_id,
         };
         if crate::quality::scorer::matches_custom_format(filename, &parsed, &cf) {
             matched.push(cf.name);

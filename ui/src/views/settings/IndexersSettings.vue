@@ -1,0 +1,464 @@
+<script setup lang="ts">
+import { Check, Plus, Radio, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import { onMounted, ref } from 'vue'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ApiError, apiFetch } from '@/lib/api'
+
+interface IndexerItem {
+  id: string
+  name: string
+  protocol: string
+  base_url: string
+  has_api_key: boolean
+  categories: number[]
+  enabled: boolean
+  priority: number
+  rate_limit_per_min: number
+  minimum_seeders: number
+  total_queries: number
+  total_failures: number
+  consecutive_failures: number
+  avg_response_ms: number
+  last_error: string | null
+  backoff_until: string | null
+  healthy: boolean
+}
+
+interface QualityProfileLite {
+  id: string
+  name: string
+}
+
+interface ScoredRelease {
+  release: {
+    indexer_name: string
+    protocol: string
+    title: string
+    guid: string
+    download_url: string
+    size_bytes: number | null
+    seeders: number | null
+    peers: number | null
+  }
+  evaluation: {
+    quality: string
+    custom_format_score: number
+    matched_formats: { id: string; name: string; score: number }[]
+  } | null
+  accepted: boolean
+  rejection_reasons: string[]
+}
+
+interface SearchResponse {
+  query_used: string
+  profile_name: string | null
+  indexer_statuses: {
+    indexer_name: string
+    protocol: string
+    status: string
+    results_count: number
+    elapsed_ms: number
+    error: string | null
+  }[]
+  releases: ScoredRelease[]
+}
+
+const indexers = ref<IndexerItem[]>([])
+const profiles = ref<QualityProfileLite[]>([])
+const error = ref<string | null>(null)
+const notice = ref<string | null>(null)
+
+// Add Indexer Form
+const showAdd = ref(false)
+const name = ref('')
+const protocol = ref<'newznab' | 'torznab'>('newznab')
+const baseUrl = ref('')
+const apiKey = ref('')
+const categoriesText = ref('2000,5000')
+const priority = ref(25)
+const minSeeders = ref(1)
+const testing = ref(false)
+
+// Interactive Search
+const searchQuery = ref('')
+const searchType = ref<'search' | 'movie' | 'tvsearch'>('movie')
+const searchProfileId = ref('')
+const searching = ref(false)
+const searchResult = ref<SearchResponse | null>(null)
+
+async function load() {
+  error.value = null
+  try {
+    const [idx, prof] = await Promise.all([
+      apiFetch<IndexerItem[]>('/api/v1/indexers'),
+      apiFetch<QualityProfileLite[]>('/api/v1/quality/profiles'),
+    ])
+    indexers.value = idx
+    profiles.value = prof
+    if (!searchProfileId.value && prof.length > 0) {
+      searchProfileId.value = prof[0].id
+    }
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load indexers'
+  }
+}
+
+onMounted(load)
+
+function parseCategories(raw: string): number[] {
+  return raw
+    .split(',')
+    .map((s) => Number.parseInt(s.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n > 0)
+}
+
+async function testFormConnection() {
+  testing.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const caps = await apiFetch<{ categories: { id: number; name: string }[] }>(
+      '/api/v1/indexers/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          base_url: baseUrl.value.trim(),
+          api_key: apiKey.value.trim() || null,
+        }),
+      },
+    )
+    notice.value = `Connection OK — discovered ${caps.categories.length} categories.`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Indexer connection test failed'
+  } finally {
+    testing.value = false
+  }
+}
+
+async function createIndexer() {
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch('/api/v1/indexers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: name.value,
+        protocol: protocol.value,
+        base_url: baseUrl.value,
+        api_key: apiKey.value.trim() || null,
+        categories: parseCategories(categoriesText.value),
+        priority: Number(priority.value) || 25,
+        minimum_seeders: Number(minSeeders.value) || 0,
+      }),
+    })
+    name.value = ''
+    baseUrl.value = ''
+    apiKey.value = ''
+    showAdd.value = false
+    notice.value = 'Indexer saved (API key encrypted at rest).'
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add indexer'
+  }
+}
+
+async function testExisting(id: string) {
+  error.value = null
+  notice.value = null
+  try {
+    const caps = await apiFetch<{ categories: { id: number; name: string }[] }>(
+      '/api/v1/indexers/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+      },
+    )
+    notice.value = `Test passed (${caps.categories.length} categories reported).`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Indexer test failed'
+  }
+}
+
+async function resetHealth(id: string) {
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/indexers/${id}/reset-health`, { method: 'POST' })
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to reset health'
+  }
+}
+
+async function removeIndexer(id: string) {
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/indexers/${id}`, { method: 'DELETE' })
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete indexer'
+  }
+}
+
+async function runSearch() {
+  if (!searchQuery.value.trim()) return
+  searching.value = true
+  error.value = null
+  searchResult.value = null
+  try {
+    searchResult.value = await apiFetch<SearchResponse>('/api/v1/indexers/search', {
+      method: 'POST',
+      body: JSON.stringify({
+        query: searchQuery.value.trim(),
+        search_type: searchType.value,
+        quality_profile_id: searchProfileId.value || null,
+      }),
+    })
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Search failed'
+  } finally {
+    searching.value = false
+  }
+}
+
+function formatSize(bytes: number | null): string {
+  if (!bytes || bytes <= 0) return '—'
+  const gb = bytes / (1024 * 1024 * 1024)
+  if (gb >= 1) return `${gb.toFixed(2)} GB`
+  return `${(bytes / (1024 * 1024)).toFixed(0)} MB`
+}
+</script>
+
+<template>
+  <div class="space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="text-lg font-semibold">Indexers (Newznab & Torznab)</h2>
+        <p class="text-sm text-muted-foreground">
+          Connect Usenet (Newznab) and Torrent / Prowlarr / Jackett (Torznab) indexers directly with encrypted API keys and automatic health backoff.
+        </p>
+      </div>
+      <Button size="sm" @click="showAdd = !showAdd">
+        <Plus class="mr-1.5 size-4" />
+        Add Indexer
+      </Button>
+    </div>
+
+    <div
+      v-if="error"
+      class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+    >
+      {{ error }}
+    </div>
+    <div
+      v-if="notice"
+      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-400"
+    >
+      {{ notice }}
+    </div>
+
+    <!-- Add Indexer Form -->
+    <Card v-if="showAdd">
+      <CardHeader>
+        <CardTitle class="text-base">Add Native Indexer</CardTitle>
+        <CardDescription>Supports any Newznab or Torznab compatible endpoint (including Prowlarr/Jackett).</CardDescription>
+      </CardHeader>
+      <CardContent class="space-y-4">
+        <div class="grid gap-4 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <Label>Name</Label>
+            <Input v-model="name" placeholder="e.g. NZBgeek or Prowlarr 1337x" />
+          </div>
+          <div class="space-y-1.5">
+            <Label>Protocol</Label>
+            <select
+              v-model="protocol"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+            >
+              <option value="newznab">Newznab (Usenet)</option>
+              <option value="torznab">Torznab (Torrent / Prowlarr / Jackett)</option>
+            </select>
+          </div>
+          <div class="space-y-1.5">
+            <Label>Base URL</Label>
+            <Input v-model="baseUrl" placeholder="https://api.nzbgeek.info" />
+          </div>
+          <div class="space-y-1.5">
+            <Label>API Key</Label>
+            <Input v-model="apiKey" type="password" placeholder="Encrypted at rest" />
+          </div>
+          <div class="space-y-1.5">
+            <Label>Categories (comma-separated)</Label>
+            <Input v-model="categoriesText" placeholder="2000,5000" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div class="space-y-1.5">
+              <Label>Priority (1–50)</Label>
+              <Input v-model.number="priority" type="number" min="1" max="50" />
+            </div>
+            <div class="space-y-1.5">
+              <Label>Min Seeders</Label>
+              <Input v-model.number="minSeeders" type="number" min="0" />
+            </div>
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" :disabled="testing || !baseUrl" @click="testFormConnection">
+            <Radio class="mr-1.5 size-3.5" />
+            {{ testing ? 'Testing…' : 'Test Connection' }}
+          </Button>
+          <Button size="sm" @click="createIndexer">Save Indexer</Button>
+          <Button size="sm" variant="ghost" @click="showAdd = false">Cancel</Button>
+        </div>
+      </CardContent>
+    </Card>
+
+    <!-- Configured Indexers List -->
+    <div v-if="indexers.length === 0" class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+      No indexers configured yet. Add a Newznab or Torznab indexer to start searching releases.
+    </div>
+
+    <div v-else class="space-y-3">
+      <Card v-for="idx in indexers" :key="idx.id">
+        <CardContent class="flex flex-wrap items-center justify-between gap-3 py-4">
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center gap-2 font-medium">
+              {{ idx.name }}
+              <Badge variant="outline" class="uppercase text-[10px]">{{ idx.protocol }}</Badge>
+              <Badge :variant="idx.healthy ? 'secondary' : 'destructive'" class="text-[10px]">
+                {{ idx.healthy ? 'Healthy' : 'Backoff' }}
+              </Badge>
+              <span class="text-xs text-muted-foreground">Priority {{ idx.priority }}</span>
+            </div>
+            <div class="font-mono text-xs text-muted-foreground">{{ idx.base_url }}</div>
+            <div class="text-xs text-muted-foreground">
+              Queries: {{ idx.total_queries }} · Failures: {{ idx.total_failures }} · Avg:
+              {{ idx.avg_response_ms }}ms
+              <span v-if="idx.last_error" class="text-destructive"> — {{ idx.last_error }}</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <Button size="sm" variant="outline" @click="testExisting(idx.id)">Test</Button>
+            <Button v-if="!idx.healthy" size="sm" variant="outline" @click="resetHealth(idx.id)">
+              <RefreshCw class="mr-1 size-3.5" />
+              Reset
+            </Button>
+            <Button size="icon" variant="ghost" @click="removeIndexer(idx.id)">
+              <Trash2 class="size-4 text-muted-foreground" />
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+
+    <!-- Interactive Search Workbench -->
+    <Card>
+      <CardHeader>
+        <CardTitle class="text-base">Interactive Search</CardTitle>
+        <CardDescription>
+          Query all enabled indexers concurrently and inspect Quality Profile + Custom Format scoring and rejection reasons.
+        </CardDescription>
+      </CardHeader>
+      <CardContent class="space-y-4">
+        <div class="grid gap-3 sm:grid-cols-4">
+          <Input
+            v-model="searchQuery"
+            placeholder="e.g. Dune Part Two 2024"
+            class="sm:col-span-2"
+            @keyup.enter="runSearch"
+          />
+          <select
+            v-model="searchType"
+            class="h-9 rounded-md border border-input bg-background px-3 text-sm"
+          >
+            <option value="movie">Movies</option>
+            <option value="tvsearch">TV Shows</option>
+            <option value="search">General</option>
+          </select>
+          <select
+            v-model="searchProfileId"
+            class="h-9 rounded-md border border-input bg-background px-3 text-sm"
+          >
+            <option value="">No Quality Profile</option>
+            <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+        </div>
+
+        <Button size="sm" :disabled="searching || !searchQuery.trim()" @click="runSearch">
+          <Search class="mr-1.5 size-4" />
+          {{ searching ? 'Searching Indexers…' : 'Search All Indexers' }}
+        </Button>
+
+        <div v-if="searchResult" class="space-y-3">
+          <div class="flex flex-wrap gap-2 text-xs">
+            <Badge
+              v-for="st in searchResult.indexer_statuses"
+              :key="st.indexer_name"
+              :variant="st.status === 'ok' ? 'secondary' : 'destructive'"
+            >
+              {{ st.indexer_name }}: {{ st.status === 'ok' ? `${st.results_count} results (${st.elapsed_ms}ms)` : st.status }}
+            </Badge>
+          </div>
+
+          <div v-if="searchResult.releases.length === 0" class="text-sm text-muted-foreground">
+            No releases returned.
+          </div>
+
+          <div v-else class="overflow-x-auto rounded-md border">
+            <table class="w-full text-left text-xs">
+              <thead class="border-b bg-muted/40 text-muted-foreground">
+                <tr>
+                  <th class="px-3 py-2">Status</th>
+                  <th class="px-3 py-2">Release</th>
+                  <th class="px-3 py-2">Quality</th>
+                  <th class="px-3 py-2">CF Score</th>
+                  <th class="px-3 py-2">Size</th>
+                  <th class="px-3 py-2">Seeders</th>
+                  <th class="px-3 py-2">Indexer</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y">
+                <tr v-for="(row, i) in searchResult.releases" :key="i" class="hover:bg-muted/20">
+                  <td class="px-3 py-2 whitespace-nowrap">
+                    <Badge :variant="row.accepted ? 'default' : 'destructive'" class="gap-1 text-[10px]">
+                      <Check v-if="row.accepted" class="size-3" />
+                      <X v-else class="size-3" />
+                      {{ row.accepted ? 'OK' : 'Rejected' }}
+                    </Badge>
+                  </td>
+                  <td class="px-3 py-2 max-w-md">
+                    <div class="font-mono truncate" :title="row.release.title">{{ row.release.title }}</div>
+                    <div v-if="row.rejection_reasons.length" class="text-[11px] text-destructive">
+                      {{ row.rejection_reasons.join(' · ') }}
+                    </div>
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap">
+                    <Badge variant="outline">{{ row.evaluation?.quality || '—' }}</Badge>
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap font-semibold">
+                    {{
+                      row.evaluation
+                        ? row.evaluation.custom_format_score > 0
+                          ? `+${row.evaluation.custom_format_score}`
+                          : row.evaluation.custom_format_score
+                        : '—'
+                    }}
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap">{{ formatSize(row.release.size_bytes) }}</td>
+                  <td class="px-3 py-2 whitespace-nowrap">
+                    {{ row.release.seeders ?? '—' }}
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap">{{ row.release.indexer_name }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  </div>
+</template>

@@ -1,0 +1,295 @@
+mod common;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use chrono::Utc;
+use common::{TestApp, body_json, extract_cookie_pair};
+use marquee::db::entities::{media_items, root_folders, version_targets};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use serde_json::json;
+use std::fs;
+use tempfile::TempDir;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn setup_admin(app: &TestApp) -> String {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/setup")
+        .header("content-type", "application/json")
+        .header("x-requested-with", "Marquee")
+        .body(Body::from(
+            json!({
+                "username": "admin",
+                "password": "supersecurepassword"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    extract_cookie_pair(&res)
+}
+
+#[tokio::test]
+async fn media_management_settings_import_hardlink_sidecars_recycle_and_organize() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Fetch default settings & presets
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    assert_eq!(body["config"]["use_hardlinks"], true);
+    assert!(
+        body["previews"]["movie_folder"]
+            .as_str()
+            .unwrap()
+            .contains("Dune - Part Two (2024)")
+    );
+
+    // 2. Setup temp workspace (downloads, library root, recycle bin on same filesystem for hardlinks)
+    let tmp = TempDir::new().unwrap();
+    let downloads_dir = tmp.path().join("downloads");
+    let movies_dir = tmp.path().join("movies");
+    let recycle_dir = tmp.path().join("recycle");
+    fs::create_dir_all(&downloads_dir).unwrap();
+    fs::create_dir_all(&movies_dir).unwrap();
+
+    // Configure recycle bin & disable ffprobe for deterministic test speed
+    let mut cfg = body["config"].clone();
+    cfg["recycle_bin_path"] = json!(recycle_dir.to_string_lossy().to_string());
+    cfg["use_ffprobe"] = json!(false);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 3. Create a Movies library & a MediaItem + VersionTarget
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "4K",
+                        "root_paths": [movies_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_json = body_json(res).await;
+    let lib_id = lib_json["id"].as_str().unwrap().to_string();
+
+    let rf = root_folders::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(item_id.clone()),
+        media_type: Set("movies".to_string()),
+        tmdb_id: Set(Some(693134)),
+        tvdb_id: Set(None),
+        imdb_id: Set(Some("tt15239678".to_string())),
+        title: Set("Dune: Part Two".to_string()),
+        sort_title: Set("dune: part two".to_string()),
+        year: Set(Some(2024)),
+        overview: Set(None),
+        status: Set("released".to_string()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(Some(166)),
+        genres: Set(None),
+        content_rating: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let target_id = Uuid::new_v4().to_string();
+    version_targets::ActiveModel {
+        id: Set(target_id.clone()),
+        media_item_id: Set(item_id.clone()),
+        library_id: Set(lib_id.clone()),
+        root_folder_id: Set(rf.id.clone()),
+        label: Set("4K".to_string()),
+        folder_path: Set(movies_dir.join("old-folder").to_string_lossy().to_string()),
+        quality_profile_id: Set(None),
+        monitored: Set(true),
+        monitor_preset: Set("all".to_string()),
+        edition: Set(Some("IMAX".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // 4. Create a downloaded video file + sidecar subtitle
+    let dl_video = downloads_dir
+        .join("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.mkv");
+    let dl_sub = downloads_dir
+        .join("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.eng.srt");
+    fs::write(&dl_video, b"fake-video-content").unwrap();
+    fs::write(&dl_sub, b"1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+
+    // 5. Post-download import via API
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/import")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "source_path": dl_video.to_string_lossy(),
+                        "version_target_id": target_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let import_json = body_json(res).await;
+    assert_eq!(import_json["transfer_method"], "hardlink");
+    assert_eq!(
+        import_json["relative_path"],
+        "Dune - Part Two (2024) {tmdb-693134}/Dune - Part Two (2024) {edition-IMAX} [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][HEVC]-FraMeSToR.mkv"
+    );
+    assert_eq!(import_json["sidecars_imported"].as_array().unwrap().len(), 1);
+    let dest_path = std::path::PathBuf::from(import_json["destination_path"].as_str().unwrap());
+    assert!(dest_path.is_file());
+    let dest_sub = dest_path.with_file_name(
+        "Dune - Part Two (2024) {edition-IMAX} [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][HEVC]-FraMeSToR.eng.srt",
+    );
+    assert!(dest_sub.is_file());
+
+    // 6. Switch template to Plex preset and run Organize Preview + Apply
+    let mut plex_cfg = body["presets"]["plex"].clone();
+    plex_cfg["recycle_bin_path"] = json!(recycle_dir.to_string_lossy().to_string());
+    plex_cfg["use_ffprobe"] = json!(false);
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(plex_cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/organize/preview")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "library_id": lib_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let preview = body_json(res).await;
+    assert_eq!(preview["changes_count"], 1);
+    assert_eq!(
+        preview["items"][0]["target_relative_path"],
+        "Dune - Part Two (2024) {tmdb-693134}/Dune - Part Two (2024) {edition-IMAX}.mkv"
+    );
+    assert_eq!(preview["items"][0]["sidecars"].as_array().unwrap().len(), 1);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/organize/apply")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "library_id": lib_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let applied = body_json(res).await;
+    assert_eq!(applied["renamed"], 1);
+    assert_eq!(applied["sidecars_moved"], 1);
+    assert_eq!(applied["failed"], 0);
+
+    let renamed_video = movies_dir
+        .join("Dune - Part Two (2024) {tmdb-693134}")
+        .join("Dune - Part Two (2024) {edition-IMAX}.mkv");
+    let renamed_sub = movies_dir
+        .join("Dune - Part Two (2024) {tmdb-693134}")
+        .join("Dune - Part Two (2024) {edition-IMAX}.eng.srt");
+    assert!(renamed_video.is_file());
+    assert!(renamed_sub.is_file());
+    assert!(!dest_path.exists());
+}

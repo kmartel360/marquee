@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, Check, FileVideo, Layers, Search, Wrench } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, Check, FileVideo, FolderSync, Layers, Search, Wrench } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
@@ -84,6 +84,28 @@ const matchQuery = ref('')
 const matchResults = ref<TmdbResult[]>([])
 const matching = ref(false)
 
+// Organize / Rename state
+interface OrganizePlan {
+  media_file_id: string
+  current_relative_path: string
+  target_relative_path: string
+  status: string
+  reason: string | null
+  sidecars: { current_path: string; target_path: string }[]
+}
+interface OrganizePreview {
+  total_files: number
+  changes_count: number
+  conflicts_count: number
+  missing_count: number
+  items: OrganizePlan[]
+}
+const showOrganize = ref(false)
+const organizePreview = ref<OrganizePreview | null>(null)
+const loadingOrganize = ref(false)
+const applyingOrganize = ref(false)
+const organizeNotice = ref<string | null>(null)
+
 function formatSize(bytes: number): string {
   if (bytes <= 0) return '0 B'
   const gb = bytes / (1024 * 1024 * 1024)
@@ -136,6 +158,58 @@ async function applyFixMatch(tmdbId: number) {
   }
 }
 
+async function toggleOrganize() {
+  showOrganize.value = !showOrganize.value
+  if (showOrganize.value && item.value) {
+    await loadOrganizePreview()
+  }
+}
+
+async function loadOrganizePreview() {
+  if (!item.value) return
+  loadingOrganize.value = true
+  error.value = null
+  try {
+    organizePreview.value = await apiFetch<OrganizePreview>(
+      '/api/v1/media-management/organize/preview',
+      {
+        method: 'POST',
+        body: JSON.stringify({ media_item_id: item.value.id }),
+      },
+    )
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to preview rename'
+  } finally {
+    loadingOrganize.value = false
+  }
+}
+
+async function applyOrganize() {
+  if (!item.value) return
+  applyingOrganize.value = true
+  error.value = null
+  organizeNotice.value = null
+  try {
+    const res = await apiFetch<{ renamed: number; sidecars_moved: number; failed: number; errors: string[] }>(
+      '/api/v1/media-management/organize/apply',
+      {
+        method: 'POST',
+        body: JSON.stringify({ media_item_id: item.value.id }),
+      },
+    )
+    organizeNotice.value = `Renamed ${res.renamed} file(s)${res.sidecars_moved > 0 ? ` and ${res.sidecars_moved} sidecar(s)` : ''}.`
+    if (res.errors.length > 0) {
+      error.value = res.errors.join(' · ')
+    }
+    await load()
+    await loadOrganizePreview()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to rename files'
+  } finally {
+    applyingOrganize.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -149,10 +223,16 @@ onMounted(load)
             Back to Library
           </Button>
         </RouterLink>
-        <Button v-if="item" size="sm" variant="outline" @click="showFixMatch = !showFixMatch">
-          <Wrench class="size-3.5" />
-          Fix Match
-        </Button>
+        <div v-if="item" class="flex items-center gap-2">
+          <Button size="sm" variant="outline" @click="toggleOrganize">
+            <FolderSync class="size-3.5" />
+            Organize / Rename
+          </Button>
+          <Button size="sm" variant="outline" @click="showFixMatch = !showFixMatch">
+            <Wrench class="size-3.5" />
+            Fix Match
+          </Button>
+        </div>
       </div>
 
       <div
@@ -161,6 +241,72 @@ onMounted(load)
       >
         {{ error }}
       </div>
+
+      <!-- Organize / Rename Drawer -->
+      <Card v-if="showOrganize && item">
+        <CardHeader>
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <CardTitle class="text-base">Organize &amp; Rename Files</CardTitle>
+              <CardDescription>
+                Preview and apply your Media Management naming templates to this title's files and sidecars.
+              </CardDescription>
+            </div>
+            <Button
+              v-if="organizePreview && organizePreview.changes_count > 0"
+              size="sm"
+              :disabled="applyingOrganize"
+              @click="applyOrganize"
+            >
+              {{ applyingOrganize ? 'Renaming…' : `Rename ${organizePreview.changes_count} File(s)` }}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent class="space-y-3 text-xs">
+          <div
+            v-if="organizeNotice"
+            class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-emerald-300"
+          >
+            {{ organizeNotice }}
+          </div>
+          <p v-if="loadingOrganize" class="text-muted-foreground">Calculating rename preview…</p>
+          <template v-else-if="organizePreview">
+            <div
+              v-if="organizePreview.items.filter((p) => p.status !== 'unchanged').length > 0"
+              class="divide-y rounded-md border"
+            >
+              <div
+                v-for="plan in organizePreview.items.filter((p) => p.status !== 'unchanged')"
+                :key="plan.media_file_id"
+                class="space-y-1 p-2.5"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-mono text-[11px] text-muted-foreground break-all">
+                    {{ plan.current_relative_path }}
+                  </span>
+                  <Badge
+                    :variant="plan.status === 'ready' ? 'success' : 'destructive'"
+                    class="shrink-0 text-[10px] uppercase"
+                  >
+                    {{ plan.status }}
+                  </Badge>
+                </div>
+                <div class="flex items-start gap-1.5 font-mono text-[11px] text-emerald-300 break-all">
+                  <ArrowRight class="mt-0.5 size-3 shrink-0" />
+                  <span>{{ plan.target_relative_path }}</span>
+                </div>
+                <div v-if="plan.sidecars.length > 0" class="text-[11px] text-muted-foreground">
+                  + {{ plan.sidecars.length }} sidecar file(s)
+                </div>
+                <div v-if="plan.reason" class="text-[11px] text-destructive">{{ plan.reason }}</div>
+              </div>
+            </div>
+            <p v-else class="text-muted-foreground">
+              All files for this title already match your configured naming templates.
+            </p>
+          </template>
+        </CardContent>
+      </Card>
 
       <!-- Fix Match Drawer -->
       <Card v-if="showFixMatch && item">
