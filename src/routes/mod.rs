@@ -41,6 +41,7 @@ use crate::{
     error::AppError,
     events::{EventBus, ScanJobStore},
     http_client::HttpClientFactory,
+    indexers::ReleaseTokenStore,
     logging::LogReloadHandle,
     middleware::{
         proxy::proxy_context_middleware,
@@ -73,6 +74,7 @@ pub struct AppState {
     pub log_reload: LogReloadHandle,
     pub events: EventBus,
     pub scan_jobs: ScanJobStore,
+    pub release_tokens: ReleaseTokenStore,
 }
 
 #[derive(Serialize)]
@@ -194,12 +196,20 @@ async fn static_or_spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) ->
     match UiAssets::get("index.html") {
         Some(index) => {
             let html = String::from_utf8_lossy(&index.data);
-            let base_json = serde_json::to_string(&state.config.base_path)
-                .unwrap_or_else(|_| "\"\"".to_string());
-            let base_href = format!("{}/", state.config.base_path);
-            let with_base = html.replacen("<head>", &format!("<head><base href=\"{base_href}\">"), 1);
-            let inject = format!("<script>window.__MARQUEE_BASE__={base_json};</script></head>");
-            let rendered = with_base.replacen("</head>", &inject, 1);
+            let escaped_base = state
+                .config
+                .base_path
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let base_href = format!("{escaped_base}/");
+            let with_base = html.replacen(
+                "<head>",
+                &format!("<head><base href=\"{base_href}\"><meta name=\"marquee-base\" content=\"{escaped_base}\">"),
+                1,
+            );
+            let rendered = with_base;
 
             let mut res = (StatusCode::OK, rendered).into_response();
             res.headers_mut().insert(

@@ -75,7 +75,8 @@ async fn root_serves_embedded_spa_html_with_security_headers() {
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("<div id=\"app\"></div>"));
     assert!(html.contains("<base href=\"/\">"));
-    assert!(html.contains("window.__MARQUEE_BASE__"));
+    assert!(html.contains("<base href=\"/\">"));
+    assert!(html.contains("<meta name=\"marquee-base\" content=\"\">"));
 }
 
 #[tokio::test]

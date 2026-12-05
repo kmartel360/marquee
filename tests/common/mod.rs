@@ -16,6 +16,7 @@ use marquee::{
     db,
     events::{EventBus, ScanJobStore},
     http_client::HttpClientFactory,
+    indexers::ReleaseTokenStore,
     logging::LogReloadHandle,
     middleware::rate_limit::new_auth_rate_limiter,
     routes::{AppState, build_router},
@@ -98,6 +99,7 @@ impl TestApp {
             log_reload,
             events: EventBus::new(),
             scan_jobs: ScanJobStore::new(),
+            release_tokens: ReleaseTokenStore::new(),
         });
 
         let router = build_router(state.clone());

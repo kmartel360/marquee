@@ -201,7 +201,10 @@ async fn create_user(
     }
     .insert(&txn)
     .await
-    .map_err(|e| AppError::Conflict(format!("Unable to create user: {e}")))?;
+    .map_err(|e| {
+        tracing::warn!(error = ?e, username = %username, "failed to create user");
+        AppError::Conflict("Unable to create user (username or email may already exist)".to_string())
+    })?;
 
     let mut role_names = Vec::new();
     for r in matched_roles {
@@ -451,7 +454,10 @@ async fn create_role(
     }
     .insert(&state.db)
     .await
-    .map_err(|e| AppError::Conflict(format!("Unable to create role: {e}")))?;
+    .map_err(|e| {
+        tracing::warn!(error = ?e, "failed to create role");
+        AppError::Conflict("Unable to create role (role name may already exist)".to_string())
+    })?;
 
     Ok((StatusCode::CREATED, Json(role_to_view(created))))
 }

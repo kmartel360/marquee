@@ -109,20 +109,16 @@ impl RequestContext {
 }
 
 /// Resolves the true client IP from a trusted proxy.
-/// Prefers `CF-Connecting-IP` if valid, otherwise walks `X-Forwarded-For` right-to-left,
-/// stripping trusted proxy hops and stopping at the first untrusted IP to prevent spoofing.
+/// Walks `X-Forwarded-For` right-to-left first, stripping trusted proxy hops and stopping
+/// at the first untrusted IP to prevent spoofing (even if an attacker sends a forged
+/// `CF-Connecting-IP` header through a non-Cloudflare reverse proxy).
+/// Falls back to `CF-Connecting-IP` only when `X-Forwarded-For` is absent.
 fn resolve_trusted_client_ip(
     config: &RuntimeProxyConfig,
     peer_ip: IpAddr,
     cf_ip: Option<&str>,
     xff: Option<&str>,
 ) -> IpAddr {
-    if let Some(raw) = cf_ip
-        && let Ok(ip) = raw.trim().parse::<IpAddr>()
-    {
-        return ip;
-    }
-
     if let Some(raw) = xff {
         let parsed: Vec<IpAddr> = raw
             .split(',')
@@ -138,6 +134,12 @@ fn resolve_trusted_client_ip(
         if let Some(first) = parsed.first() {
             return *first;
         }
+    }
+
+    if let Some(raw) = cf_ip
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return ip;
     }
 
     peer_ip

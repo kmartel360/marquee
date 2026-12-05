@@ -147,7 +147,10 @@ async fn create_indexer(
     }
     .insert(&state.db)
     .await
-    .map_err(|e| AppError::BadRequest(format!("Failed to create indexer: {e}")))?;
+    .map_err(|e| {
+        tracing::warn!(error = ?e, "failed to create indexer");
+        AppError::BadRequest("Failed to create indexer (check for duplicate name or invalid settings)".to_string())
+    })?;
 
     Ok((StatusCode::CREATED, Json(IndexerView::from_model(inserted))))
 }
@@ -195,7 +198,10 @@ async fn update_indexer(
     let updated = active
         .update(&state.db)
         .await
-        .map_err(|e| AppError::BadRequest(format!("Failed to update indexer: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(error = ?e, indexer_id = %id, "failed to update indexer");
+            AppError::BadRequest("Failed to update indexer".to_string())
+        })?;
 
     Ok(Json(IndexerView::from_model(updated)))
 }
@@ -274,6 +280,9 @@ async fn test_indexer_connection(
         (url.to_string(), body.api_key)
     };
 
+    crate::http_client::reject_cloud_metadata_url(&base_url)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
     let caps = client::test_indexer(&state.http_client, &base_url, api_key.as_deref())
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
@@ -287,7 +296,13 @@ async fn interactive_search(
     Json(body): Json<InteractiveSearchRequest>,
 ) -> Result<Json<InteractiveSearchResponse>, AppError> {
     auth.require_permission("library.view")?;
-    let resp = run_interactive_search(&state.db, &state.secret_key, &state.http_client, body)
+    let resp = run_interactive_search(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        &state.release_tokens,
+        body,
+    )
         .await
         .map_err(AppError::Internal)?;
     Ok(Json(resp))
@@ -304,10 +319,7 @@ fn validate_indexer_input(body: &UpsertIndexerRequest) -> Result<(), AppError> {
         ));
     }
     let url = body.base_url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(AppError::BadRequest(
-            "Base URL must start with http:// or https://".to_string(),
-        ));
-    }
+    crate::http_client::reject_cloud_metadata_url(url)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(())
 }

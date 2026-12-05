@@ -17,7 +17,10 @@ use crate::{
     },
 };
 
-use super::{RawRelease, SearchQueryParams, client, record_failure, record_success};
+use super::{
+    CachedReleaseTarget, RawRelease, ReleaseTokenStore, SearchQueryParams, client, record_failure,
+    record_success,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InteractiveSearchRequest {
@@ -53,6 +56,8 @@ pub struct IndexerSearchStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScoredRelease {
+    /// Opaque server-side token referencing the raw download URL (valid for 30 minutes).
+    pub release_token: String,
     pub release: RawRelease,
     pub indexer_priority: i32,
     pub evaluation: Option<ReleaseEvaluation>,
@@ -73,6 +78,7 @@ pub async fn run_interactive_search(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
     http: &HttpClientFactory,
+    release_tokens: &ReleaseTokenStore,
     req: InteractiveSearchRequest,
 ) -> Result<InteractiveSearchResponse> {
     let mut params = SearchQueryParams {
@@ -266,6 +272,16 @@ pub async fn run_interactive_search(
         });
 
         let accepted = rejection_reasons.is_empty();
+        let release_token = release_tokens
+            .insert(CachedReleaseTarget {
+                indexer_id: rel.indexer_id.clone(),
+                protocol: rel.protocol.clone(),
+                title: rel.title.clone(),
+                raw_download_url: rel.download_url.clone(),
+                raw_guid: rel.guid.clone(),
+            })
+            .await;
+
         let mut sanitized = rel;
         sanitized.download_url = client::redact_url_secrets(&sanitized.download_url);
         sanitized.guid = client::redact_url_secrets(&sanitized.guid);
@@ -274,6 +290,7 @@ pub async fn run_interactive_search(
             .as_deref()
             .map(client::redact_url_secrets);
         scored.push(ScoredRelease {
+            release_token,
             release: sanitized,
             indexer_priority,
             evaluation,

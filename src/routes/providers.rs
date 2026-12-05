@@ -193,6 +193,8 @@ async fn oidc_test_discovery(
     Json(body): Json<OidcTestRequest>,
 ) -> Result<Json<oidc::OidcDiscoveryDoc>, AppError> {
     auth.require_permission("system.settings")?;
+    crate::http_client::reject_cloud_metadata_url(&body.issuer_url)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
     let doc = oidc::discover(&state.http_client, &body.issuer_url, body.allow_insecure_tls)
         .await
         .map_err(|e| AppError::ServiceUnavailable(format!("OIDC discovery failed: {e}")))?;
@@ -309,6 +311,8 @@ async fn jellyfin_test_connection(
     Json(body): Json<JellyfinTestRequest>,
 ) -> Result<Json<jellyfin::PublicServerInfo>, AppError> {
     auth.require_permission("system.settings")?;
+    crate::http_client::reject_cloud_metadata_url(&body.server_url)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
     let info = jellyfin::test_connection(
         &state.http_client,
         &body.server_url,

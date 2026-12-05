@@ -197,7 +197,10 @@ async fn create_profile(
     }
     .insert(&state.db)
     .await
-    .map_err(|e| AppError::BadRequest(format!("Failed to create quality profile: {e}")))?;
+    .map_err(|e| {
+        tracing::warn!(error = ?e, "failed to create quality profile");
+        AppError::BadRequest("Failed to create quality profile (name may already exist)".to_string())
+    })?;
 
     Ok((StatusCode::CREATED, Json(QualityProfile::from_model(inserted))))
 }
@@ -242,7 +245,10 @@ async fn update_profile(
     let updated = active
         .update(&state.db)
         .await
-        .map_err(|e| AppError::BadRequest(format!("Failed to update quality profile: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(error = ?e, profile_id = %id, "failed to update quality profile");
+            AppError::BadRequest("Failed to update quality profile".to_string())
+        })?;
 
     Ok(Json(QualityProfile::from_model(updated)))
 }

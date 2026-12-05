@@ -37,7 +37,7 @@ pub async fn security_headers_middleware(
     );
 
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors {}; base-uri 'self'; form-action 'self'",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors {}; base-uri 'self'; form-action 'self'",
         frame_ancestors
     );
     if let Ok(val) = HeaderValue::from_str(&csp) {

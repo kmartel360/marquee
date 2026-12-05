@@ -256,6 +256,18 @@ async fn indexer_search_redacts_apikey_and_passkey_from_release_urls() {
     assert!(dl.contains("t=get"));
     assert!(dl.contains("apikey=REDACTED"));
     assert!(dl.contains("passkey=REDACTED"));
+
+    // Server-side opaque release_token still resolves the raw URL for future download clients
+    let token = body["releases"][0]["release_token"].as_str().unwrap();
+    assert!(!token.is_empty());
+    let cached = app
+        .state
+        .release_tokens
+        .resolve(token)
+        .await
+        .expect("release token should resolve server-side");
+    assert!(cached.raw_download_url.contains("SUPER_SECRET_KEY_123"));
+    assert!(cached.raw_download_url.contains("TRACKER_PASSKEY_999"));
 }
 
 #[tokio::test]
@@ -360,4 +372,153 @@ async fn login_does_not_enumerate_disabled_accounts() {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     let err = body_json(res).await;
     assert_eq!(err["error"], "Invalid username or password");
+}
+
+#[tokio::test]
+async fn cf_connecting_ip_cannot_spoof_client_ip_when_xff_present() {
+    use axum::http::HeaderMap;
+    use marquee::{
+        config::parse_trusted_proxies,
+        middleware::proxy::RequestContext,
+        runtime_config::RuntimeProxyConfig,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let cfg = RuntimeProxyConfig {
+        public_url: None,
+        public_origin: None,
+        base_path: String::new(),
+        trusted_proxies: parse_trusted_proxies("172.16.0.0/12").unwrap(),
+        frame_ancestors: "'none'".to_string(),
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", "198.51.100.42".parse().unwrap());
+    headers.insert("cf-connecting-ip", "203.0.113.99".parse().unwrap());
+
+    let peer = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 5));
+    let ctx = RequestContext::from_runtime_headers(&cfg, peer, &headers);
+    assert_eq!(ctx.client_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)));
+}
+
+#[tokio::test]
+async fn csp_header_omits_unsafe_inline_in_script_src() {
+    let app = TestApp::new().await;
+    let res = app
+        .router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let csp = res
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .expect("CSP header must be present")
+        .to_str()
+        .unwrap();
+    assert!(
+        csp.contains("script-src 'self';"),
+        "expected strict script-src 'self' without 'unsafe-inline', got: {csp}"
+    );
+}
+
+#[tokio::test]
+async fn cloud_metadata_ssrf_urls_are_blocked() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "file:///etc/passwd",
+    ] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/indexers/test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(json!({ "base_url": blocked }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected {blocked} to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn import_rejects_files_inside_config_dir_and_system_dirs() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let secret_file = app.state.config.config_dir.join("secret.key");
+    for blocked in [
+        secret_file.to_string_lossy().to_string(),
+        "/etc/passwd".to_string(),
+    ] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/media-management/import")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        json!({
+                            "source_path": blocked,
+                            "version_target_id": "nonexistent"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn outbound_http_errors_do_not_leak_api_keys() {
+    let app = TestApp::new().await;
+    let secret = "ULTRA_SECRET_KEY_DO_NOT_LOG_987654";
+
+    // Connect to an unbound local port so reqwest fails with a transport error
+    let indexer_err = marquee::indexers::client::test_indexer(
+        &app.state.http_client,
+        "http://127.0.0.1:1",
+        Some(secret),
+    )
+    .await
+    .unwrap_err();
+    let indexer_debug = format!("{indexer_err:?}");
+    assert!(
+        !indexer_debug.contains(secret),
+        "indexer error chain leaked API key: {indexer_debug}"
+    );
+
+    let tmdb_err = marquee::library::tmdb::test_api_key(
+        &app.state.http_client,
+        "http://127.0.0.1:1",
+        secret,
+    )
+    .await
+    .unwrap_err();
+    let tmdb_debug = format!("{tmdb_err:?}");
+    assert!(
+        !tmdb_debug.contains(secret),
+        "TMDB error chain leaked API key: {tmdb_debug}"
+    );
 }

@@ -172,6 +172,7 @@ async fn import_file(
     Json(req): Json<ImportFileRequest>,
 ) -> Result<Json<ImportFileResult>, AppError> {
     auth.require_permission("library.manage")?;
+    validate_import_source_path(&req.source_path, &state.config.config_dir)?;
     let config = load_config(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?;
@@ -181,6 +182,34 @@ async fn import_file(
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     Ok(Json(result))
+}
+
+fn validate_import_source_path(raw_source: &str, config_dir: &std::path::Path) -> Result<(), AppError> {
+    let trimmed = raw_source.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("Source path is required".to_string()));
+    }
+    let src = std::path::Path::new(trimmed);
+    let canonical_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+
+    if let Ok(canonical_cfg) = std::fs::canonicalize(config_dir)
+        && canonical_src.starts_with(&canonical_cfg)
+    {
+        return Err(AppError::Forbidden(
+            "Importing files from the Marquee config directory is not allowed".to_string(),
+        ));
+    }
+
+    const BLOCKED_PREFIXES: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/root", "/var/run"];
+    for prefix in BLOCKED_PREFIXES {
+        if canonical_src.starts_with(std::path::Path::new(prefix)) {
+            return Err(AppError::Forbidden(
+                "Importing files from system directories is not allowed".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 async fn probe_file(

@@ -7,7 +7,15 @@ declare global {
 }
 
 export function getBasePath(): string {
-  const raw = window.__MARQUEE_BASE__ ?? ''
+  const fromWindow = window.__MARQUEE_BASE__
+  if (typeof fromWindow === 'string') {
+    return fromWindow.replace(/\/+$/, '')
+  }
+  const fromMeta =
+    typeof document !== 'undefined'
+      ? document.querySelector('meta[name="marquee-base"]')?.getAttribute('content')
+      : null
+  const raw = fromMeta ?? ''
   return raw.replace(/\/+$/, '')
 }
 

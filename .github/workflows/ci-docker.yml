@@ -27,12 +27,23 @@ jobs:
           cache: "npm"
           cache-dependency-path: "ui/package-lock.json"
 
-      - name: UI install, test, and build
+      - name: UI install, audit, test, and build
         working-directory: ui
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
           npm test
           npm run build
+
+      - name: Security scan (dependencies & secrets)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -80,6 +91,25 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
+      - name: Build Docker image for security scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: marquee:ci-scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy container image vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: marquee:ci-scan
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
@@ -89,4 +119,3 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max

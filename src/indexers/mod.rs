@@ -1,12 +1,57 @@
 pub mod client;
 pub mod search;
 
+use std::time::Duration;
+
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use moka::future::Cache;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
 use serde::{Deserialize, Serialize};
 
-use crate::db::entities::indexers;
+use crate::{crypto::generate_opaque_token, db::entities::indexers};
+
+/// Server-side cached release download target keyed by an opaque token so raw indexer
+/// download URLs (which often contain `apikey` / `passkey`) never need to be exposed to browsers.
+#[derive(Debug, Clone)]
+pub struct CachedReleaseTarget {
+    pub indexer_id: String,
+    pub protocol: String,
+    pub title: String,
+    pub raw_download_url: String,
+    pub raw_guid: String,
+}
+
+#[derive(Clone)]
+pub struct ReleaseTokenStore {
+    cache: Cache<String, CachedReleaseTarget>,
+}
+
+impl ReleaseTokenStore {
+    pub fn new() -> Self {
+        let cache = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(1800))
+            .build();
+        Self { cache }
+    }
+
+    pub async fn insert(&self, target: CachedReleaseTarget) -> String {
+        let token = generate_opaque_token();
+        self.cache.insert(token.clone(), target).await;
+        token
+    }
+
+    pub async fn resolve(&self, token: &str) -> Option<CachedReleaseTarget> {
+        self.cache.get(token).await
+    }
+}
+
+impl Default for ReleaseTokenStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexerView {
@@ -158,7 +203,7 @@ pub async fn record_failure(db: &DatabaseConnection, indexer_id: &str, err: &str
         4 => 15,
         _ => 60,
     };
-    let backoff_until = (now + Duration::minutes(backoff_mins)).fixed_offset();
+    let backoff_until = (now + ChronoDuration::minutes(backoff_mins)).fixed_offset();
 
     let mut active: indexers::ActiveModel = row.into();
     active.total_queries = Set(active.total_queries.unwrap() + 1);

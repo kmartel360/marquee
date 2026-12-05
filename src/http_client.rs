@@ -1,8 +1,47 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use reqwest::{Certificate, Client, Proxy};
+use url::Url;
+
+/// Rejects URLs targeting cloud instance metadata endpoints (AWS/GCP/Azure/OpenStack)
+/// or non-HTTP(S) schemes while still allowing normal homelab LAN/Docker addresses.
+pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
+    let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => bail!("Unsupported URL scheme '{other}'; expected http or https"),
+    }
+
+    let host = parsed
+        .host_str()
+        .context("URL is missing a host")?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+
+    if matches!(
+        host.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "[fd00:ec2::254]"
+            | "fd00:ec2::254"
+    ) {
+        bail!("Requests to cloud metadata endpoints are blocked");
+    }
+
+    if let Ok(IpAddr::V4(v4)) = host.parse::<IpAddr>()
+        && v4.octets()[0] == 169
+        && v4.octets()[1] == 254
+    {
+        bail!("Requests to link-local metadata addresses (169.254.0.0/16) are blocked");
+    }
+
+    Ok(())
+}
 
 /// Shared outbound HTTP client factory supporting:
 /// - Standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` (including SOCKS5 for Gluetun/VPN)

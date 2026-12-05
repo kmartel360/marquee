@@ -18,6 +18,7 @@ use marquee::{
     db,
     events::{EventBus, ScanJobStore},
     http_client::HttpClientFactory,
+    indexers::ReleaseTokenStore,
     logging::{self, LogReloadHandle},
     middleware::rate_limit::new_auth_rate_limiter,
     routes::{self, AppState},
@@ -119,6 +120,7 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
         log_reload,
         events: EventBus::new(),
         scan_jobs: ScanJobStore::new(),
+        release_tokens: ReleaseTokenStore::new(),
     });
 
     let app = routes::build_router(state);
