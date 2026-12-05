@@ -52,6 +52,7 @@ pub struct TmdbMovieDetails {
     pub runtime_mins: Option<i32>,
     pub genres: Vec<String>,
     pub content_rating: Option<String>,
+    pub original_language: Option<String>,
     pub in_cinemas_date: Option<String>,
     pub digital_release_date: Option<String>,
     pub physical_release_date: Option<String>,
@@ -92,6 +93,7 @@ pub struct TmdbTvDetails {
     pub runtime_mins: Option<i32>,
     pub genres: Vec<String>,
     pub content_rating: Option<String>,
+    pub original_language: Option<String>,
     pub seasons: Vec<TmdbSeasonSummary>,
 }
 
@@ -191,6 +193,7 @@ struct TmdbMovieDetailRaw {
     release_date: Option<String>,
     overview: Option<String>,
     status: Option<String>,
+    original_language: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
     runtime: Option<i32>,
@@ -232,6 +235,7 @@ struct TmdbTvDetailRaw {
     first_air_date: Option<String>,
     overview: Option<String>,
     status: Option<String>,
+    original_language: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
     #[serde(default)]
@@ -544,6 +548,10 @@ pub async fn movie_details(
         runtime_mins: raw.runtime.filter(|&r| r > 0),
         genres: raw.genres.into_iter().map(|g| g.name).collect(),
         content_rating,
+        original_language: raw
+            .original_language
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
         in_cinemas_date,
         digital_release_date,
         physical_release_date,
@@ -599,6 +607,10 @@ pub async fn tv_details(
         runtime_mins: raw.episode_run_time.into_iter().find(|&r| r > 0),
         genres: raw.genres.into_iter().map(|g| g.name).collect(),
         content_rating,
+        original_language: raw
+            .original_language
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
         seasons: raw
             .seasons
             .into_iter()

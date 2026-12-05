@@ -115,11 +115,23 @@ const activeLibraryId = computed(() =>
   typeof route.params.libraryId === 'string' ? route.params.libraryId : '',
 )
 
+const activeVirtualLibraryId = computed(() =>
+  typeof route.params.virtualLibraryId === 'string' ? route.params.virtualLibraryId : '',
+)
+
+const virtualLibraries = ref<{ id: string; name: string; media_type: string }[]>([])
+
 const activeLibrary = computed(() =>
   libraries.value.find((l) => l.id === activeLibraryId.value) ?? null,
 )
 
-const pageTitle = computed(() => activeLibrary.value?.name || 'All Media')
+const activeVirtualLibrary = computed(() =>
+  virtualLibraries.value.find((v) => v.id === activeVirtualLibraryId.value) ?? null,
+)
+
+const pageTitle = computed(
+  () => activeVirtualLibrary.value?.name || activeLibrary.value?.name || 'Library',
+)
 
 const hasTvItems = computed(() =>
   activeLibrary.value?.media_type === 'tv' ||
@@ -336,6 +348,7 @@ async function loadItems() {
   try {
     const params = new URLSearchParams()
     if (activeLibraryId.value) params.set('library_id', activeLibraryId.value)
+    if (activeVirtualLibraryId.value) params.set('virtual_library_id', activeVirtualLibraryId.value)
     const qs = params.toString()
     items.value = await apiFetch<LibraryMediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
   } catch (err) {
@@ -347,7 +360,12 @@ async function loadItems() {
 
 async function loadLibraries() {
   try {
-    libraries.value = await apiFetch<SearchLibraryOption[]>('/api/v1/libraries')
+    const [libs, vlibs] = await Promise.all([
+      apiFetch<SearchLibraryOption[]>('/api/v1/libraries'),
+      apiFetch<{ id: string; name: string; media_type: string }[]>('/api/v1/libraries/virtual').catch(() => []),
+    ])
+    libraries.value = libs
+    virtualLibraries.value = vlibs
   } catch {
     // ignore
   }
@@ -456,14 +474,15 @@ onBeforeUnmount(() => {
   if (noticeTimer) clearTimeout(noticeTimer)
 })
 
-watch(activeLibraryId, () => {
+watch([activeLibraryId, activeVirtualLibraryId], () => {
   selectedIds.value = new Set()
-  if (activeLibrary.value?.media_type === 'movies' && sortKey.value === 'progress') {
+  const mt = activeVirtualLibrary.value?.media_type || activeLibrary.value?.media_type
+  if (mt === 'movies' && sortKey.value === 'progress') {
     sortKey.value = 'title'
     sortDir.value = 'asc'
   }
-  if (activeLibrary.value?.media_type === 'movies' || activeLibrary.value?.media_type === 'tv' || activeLibrary.value?.media_type === 'anime') {
-    addType.value = activeLibrary.value.media_type
+  if (mt === 'movies' || mt === 'tv' || mt === 'anime') {
+    addType.value = mt
   }
   loadItems()
 })

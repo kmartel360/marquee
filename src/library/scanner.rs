@@ -505,6 +505,7 @@ pub async fn enrich_movie_details(
     active.runtime_mins = Set(details.runtime_mins);
     active.genres = Set(serde_json::to_string(&details.genres).ok());
     active.content_rating = Set(details.content_rating);
+    active.original_language = Set(details.original_language);
     active.in_cinemas_date = Set(details.in_cinemas_date);
     active.digital_release_date = Set(details.digital_release_date);
     active.physical_release_date = Set(details.physical_release_date);
@@ -549,6 +550,7 @@ pub async fn enrich_tv_details_summary(
     active.runtime_mins = Set(details.runtime_mins);
     active.genres = Set(serde_json::to_string(&details.genres).ok());
     active.content_rating = Set(details.content_rating);
+    active.original_language = Set(details.original_language);
     active.last_metadata_sync_at = Set(Some(now));
     active.updated_at = Set(now);
     active.update(db).await?;
@@ -837,6 +839,7 @@ async fn upsert_media_item(
         runtime_mins: Set(None),
         genres: Set(None),
         content_rating: Set(None),
+        original_language: Set(None),
         in_cinemas_date: Set(None),
         digital_release_date: Set(None),
         physical_release_date: Set(None),

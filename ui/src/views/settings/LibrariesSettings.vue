@@ -3,6 +3,7 @@ import {
   CircleCheck,
   Folder,
   KeyRound,
+  Layers,
   Library,
   Pencil,
   Play,
@@ -45,10 +46,62 @@ interface LibraryItem {
   root_folders: RootFolderItem[]
 }
 
+interface VirtualLibraryRules {
+  resolution?: string | null
+  hdr_format?: string | null
+  quality_profile_id?: string | null
+  language?: string | null
+  genre?: string | null
+  content_rating?: string | null
+  tags?: string[]
+  status?: string | null
+  library_ids?: string[]
+}
+
+interface VirtualLibraryItem {
+  id: string
+  name: string
+  media_type: string
+  rules: VirtualLibraryRules
+  enabled: boolean
+}
+
+const LANGUAGE_OPTIONS = [
+  { value: '', label: 'Any Language' },
+  { value: 'en', label: 'English (en)' },
+  { value: 'es', label: 'Spanish (es)' },
+  { value: 'ja', label: 'Japanese (ja)' },
+  { value: 'ko', label: 'Korean (ko)' },
+  { value: 'fr', label: 'French (fr)' },
+  { value: 'de', label: 'German (de)' },
+  { value: 'it', label: 'Italian (it)' },
+  { value: 'pt', label: 'Portuguese (pt)' },
+  { value: 'zh', label: 'Chinese (zh)' },
+  { value: 'hi', label: 'Hindi (hi)' },
+  { value: 'ru', label: 'Russian (ru)' },
+] as const
+
 const libraries = ref<LibraryItem[]>([])
+const virtualLibraries = ref<VirtualLibraryItem[]>([])
 const profiles = ref<QualityProfileOption[]>([])
 const tmdbConfigured = ref(false)
 const tmdbKey = ref('')
+
+// Unified Add / Edit Virtual Library modal state
+const vlModalMode = ref<'create' | 'edit' | null>(null)
+const editingVlId = ref<string | null>(null)
+const vlName = ref('')
+const vlMediaType = ref('any')
+const vlResolution = ref('')
+const vlHdr = ref('')
+const vlProfileId = ref('')
+const vlLanguage = ref('')
+const vlGenre = ref('')
+const vlRating = ref('')
+const vlTags = ref('')
+const vlStatus = ref('')
+const savingVl = ref(false)
+const vlError = ref<string | null>(null)
 
 // Unified Add / Edit Library modal state
 const modalMode = ref<'create' | 'edit' | null>(null)
@@ -96,16 +149,140 @@ const compatibleProfiles = computed(() =>
 async function load() {
   error.value = null
   try {
-    const [libs, meta, profs] = await Promise.all([
+    const [libs, vlibs, meta, profs] = await Promise.all([
       apiFetch<LibraryItem[]>('/api/v1/libraries'),
+      apiFetch<VirtualLibraryItem[]>('/api/v1/libraries/virtual'),
       apiFetch<{ tmdb_configured: boolean }>('/api/v1/settings/metadata'),
       apiFetch<QualityProfileOption[]>('/api/v1/quality/profiles'),
     ])
     libraries.value = libs
+    virtualLibraries.value = vlibs
     tmdbConfigured.value = meta.tmdb_configured
     profiles.value = profs
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load libraries'
+  }
+}
+
+function openCreateVlModal() {
+  vlModalMode.value = 'create'
+  editingVlId.value = null
+  vlName.value = ''
+  vlMediaType.value = 'movies'
+  vlResolution.value = ''
+  vlHdr.value = ''
+  vlProfileId.value = ''
+  vlLanguage.value = ''
+  vlGenre.value = ''
+  vlRating.value = ''
+  vlTags.value = ''
+  vlStatus.value = ''
+  vlError.value = null
+}
+
+function openEditVlModal(vl: VirtualLibraryItem) {
+  vlModalMode.value = 'edit'
+  editingVlId.value = vl.id
+  vlName.value = vl.name
+  vlMediaType.value = vl.media_type || 'any'
+  vlResolution.value = vl.rules.resolution ?? ''
+  vlHdr.value = vl.rules.hdr_format ?? ''
+  vlProfileId.value = vl.rules.quality_profile_id ?? ''
+  vlLanguage.value = vl.rules.language ?? ''
+  vlGenre.value = vl.rules.genre ?? ''
+  vlRating.value = vl.rules.content_rating ?? ''
+  vlTags.value = (vl.rules.tags ?? []).join(', ')
+  vlStatus.value = vl.rules.status ?? ''
+  vlError.value = null
+}
+
+function closeVlModal() {
+  vlModalMode.value = null
+  editingVlId.value = null
+  vlError.value = null
+}
+
+function summarizeVlRules(vl: VirtualLibraryItem): string[] {
+  const pills: string[] = []
+  if (vl.rules.resolution) pills.push(vl.rules.resolution)
+  if (vl.rules.hdr_format) {
+    pills.push(vl.rules.hdr_format === 'any_hdr' ? 'Any HDR' : vl.rules.hdr_format)
+  }
+  if (vl.rules.quality_profile_id) {
+    const pName = profiles.value.find((p) => p.id === vl.rules.quality_profile_id)?.name
+    if (pName) pills.push(pName)
+  }
+  if (vl.rules.language) {
+    const lang = LANGUAGE_OPTIONS.find((l) => l.value === vl.rules.language)?.label ?? vl.rules.language
+    pills.push(lang)
+  }
+  if (vl.rules.genre) pills.push(vl.rules.genre)
+  if (vl.rules.content_rating) pills.push(vl.rules.content_rating)
+  if (vl.rules.status) pills.push(vl.rules.status.replace('_', ' '))
+  for (const t of vl.rules.tags ?? []) pills.push(`#${t}`)
+  return pills
+}
+
+async function submitVlModal() {
+  const name = vlName.value.trim()
+  if (!name) {
+    vlError.value = 'Virtual library name is required.'
+    return
+  }
+  savingVl.value = true
+  vlError.value = null
+  notice.value = null
+  try {
+    const payload = {
+      name,
+      media_type: vlMediaType.value,
+      enabled: true,
+      rules: {
+        resolution: vlResolution.value || undefined,
+        hdr_format: vlHdr.value || undefined,
+        quality_profile_id: vlProfileId.value || undefined,
+        language: vlLanguage.value || undefined,
+        genre: vlGenre.value.trim() || undefined,
+        content_rating: vlRating.value.trim() || undefined,
+        tags: vlTags.value
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        status: vlStatus.value || undefined,
+      },
+    }
+
+    if (vlModalMode.value === 'create') {
+      await apiFetch('/api/v1/libraries/virtual', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+      notice.value = `Virtual library '${name}' created`
+    } else if (vlModalMode.value === 'edit' && editingVlId.value) {
+      await apiFetch(`/api/v1/libraries/virtual/${editingVlId.value}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      })
+      notice.value = `Updated virtual library '${name}'`
+    }
+    closeVlModal()
+    await load()
+  } catch (err) {
+    vlError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save virtual library'
+  } finally {
+    savingVl.value = false
+  }
+}
+
+async function deleteVirtualLibrary(vl: VirtualLibraryItem) {
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/libraries/virtual/${vl.id}`, { method: 'DELETE' })
+    notice.value = `Deleted virtual library '${vl.name}'`
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete virtual library'
   }
 }
 
@@ -467,6 +644,224 @@ async function scanLibrary(lib: LibraryItem) {
         </div>
       </CardContent>
     </Card>
+
+    <!-- Virtual Libraries -->
+    <Card>
+      <CardHeader class="flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <div>
+          <CardTitle class="flex items-center gap-2">
+            <Layers class="size-4" />
+            Virtual Libraries ({{ virtualLibraries.length }})
+          </CardTitle>
+          <CardDescription>
+            Create dynamic sidebar views filtered by resolution, HDR, language, genre, tags, or status — without duplicating files on disk.
+          </CardDescription>
+        </div>
+        <Button size="sm" variant="outline" @click="openCreateVlModal">
+          <Plus class="size-3.5" />
+          Add Virtual Library
+        </Button>
+      </CardHeader>
+
+      <CardContent>
+        <div v-if="virtualLibraries.length > 0" class="divide-y rounded-md border">
+          <div
+            v-for="vl in virtualLibraries"
+            :key="vl.id"
+            class="flex flex-wrap items-center justify-between gap-3 p-3.5"
+          >
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
+                <span>{{ vl.name }}</span>
+                <Badge variant="secondary" class="text-[10px] uppercase">{{ vl.media_type }}</Badge>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <Badge
+                  v-for="pill in summarizeVlRules(vl)"
+                  :key="pill"
+                  variant="outline"
+                  class="text-[10px] capitalize"
+                >
+                  {{ pill }}
+                </Badge>
+                <span v-if="summarizeVlRules(vl).length === 0" class="text-xs text-muted-foreground">
+                  Matches all {{ vl.media_type === 'any' ? 'media' : vl.media_type }}
+                </span>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <Button size="sm" variant="outline" @click="openEditVlModal(vl)">
+                <Pencil class="size-3.5" />
+                Edit
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                title="Delete virtual library"
+                @click="deleteVirtualLibrary(vl)"
+              >
+                <Trash2 class="size-4 text-destructive" />
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <p v-else class="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
+          No virtual libraries yet. Create smart views like <span class="font-medium text-foreground">4K Movies</span> or <span class="font-medium text-foreground">Spanish TV Shows</span> to pin them in your sidebar.
+        </p>
+      </CardContent>
+    </Card>
+
+    <!-- Unified Add / Edit Virtual Library Modal -->
+    <div
+      v-if="vlModalMode"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      @click.self="closeVlModal"
+    >
+      <Card class="max-h-[90vh] w-full max-w-xl overflow-y-auto shadow-2xl">
+        <CardHeader class="flex-row items-start justify-between gap-3">
+          <div>
+            <CardTitle class="text-base">
+              {{ vlModalMode === 'create' ? 'Add Virtual Library' : 'Edit Virtual Library' }}
+            </CardTitle>
+            <CardDescription>
+              Combine any filter rules below. Matching titles appear dynamically in this sidebar view.
+            </CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" @click="closeVlModal">
+            <X class="size-4" />
+          </Button>
+        </CardHeader>
+
+        <CardContent class="space-y-4">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div class="space-y-1">
+              <Label class="text-xs">Name</Label>
+              <Input v-model="vlName" placeholder="e.g. 4K Movies or Spanish TV Shows" class="h-9 text-sm" />
+            </div>
+            <div class="space-y-1">
+              <Label class="text-xs">Media Type</Label>
+              <select
+                v-model="vlMediaType"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+              >
+                <option value="any">Any</option>
+                <option value="movies">Movies</option>
+                <option value="tv">TV Shows</option>
+                <option value="anime">Anime</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid gap-3 border-t pt-3 sm:grid-cols-2">
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">Resolution</Label>
+              <select
+                v-model="vlResolution"
+                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Any Resolution</option>
+                <option value="2160p">4K (2160p)</option>
+                <option value="1080p">1080p</option>
+                <option value="720p">720p</option>
+                <option value="480p">SD (480p)</option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">HDR Format</Label>
+              <select
+                v-model="vlHdr"
+                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Any</option>
+                <option value="any_hdr">Any HDR</option>
+                <option value="DV">Dolby Vision (DV)</option>
+                <option value="HDR10+">HDR10+</option>
+                <option value="HDR10">HDR10</option>
+                <option value="HLG">HLG</option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">Language (Original or Audio Track)</Label>
+              <select
+                v-model="vlLanguage"
+                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option v-for="l in LANGUAGE_OPTIONS" :key="l.value" :value="l.value">
+                  {{ l.label }}
+                </option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">Quality Profile</Label>
+              <select
+                v-model="vlProfileId"
+                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Any Profile</option>
+                <option v-for="p in profiles" :key="p.id" :value="p.id">
+                  {{ p.name }}
+                </option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">Status</Label>
+              <select
+                v-model="vlStatus"
+                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Any Status</option>
+                <option value="on_disk">On Disk</option>
+                <option value="missing">Missing</option>
+                <option value="upgrade_wanted">Upgrade Wanted</option>
+                <option value="monitored">Monitored</option>
+                <option value="unmonitored">Unmonitored</option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">Genre (optional)</Label>
+              <Input v-model="vlGenre" class="h-8 text-xs" placeholder="e.g. Science Fiction, Drama" />
+            </div>
+
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">Content Rating (optional)</Label>
+              <Input v-model="vlRating" class="h-8 text-xs" placeholder="e.g. PG, PG-13, TV-MA" />
+            </div>
+
+            <div class="space-y-1">
+              <Label class="text-xs text-muted-foreground">Tags (comma-separated)</Label>
+              <Input v-model="vlTags" class="h-8 text-xs" placeholder="e.g. spanish, family, hdr" />
+            </div>
+          </div>
+
+          <div
+            v-if="vlError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+          >
+            {{ vlError }}
+          </div>
+
+          <div class="flex justify-end gap-2 pt-1">
+            <Button size="sm" variant="ghost" @click="closeVlModal">Cancel</Button>
+            <Button size="sm" :disabled="savingVl || !vlName.trim()" @click="submitVlModal">
+              {{
+                savingVl
+                  ? 'Saving…'
+                  : vlModalMode === 'create'
+                    ? 'Add Virtual Library'
+                    : 'Save Changes'
+              }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
 
     <!-- Unified Add / Edit Library Modal -->
     <div

@@ -9,6 +9,7 @@ mod m20260106_000001_media_lifecycle;
 mod m20260107_000001_library_monitor_on_scan;
 mod m20260108_000001_media_servers;
 mod m20260109_000001_notifications;
+mod m20260110_000001_virtual_libraries;
 
 pub struct Migrator;
 
@@ -25,6 +26,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260107_000001_library_monitor_on_scan::Migration),
             Box::new(m20260108_000001_media_servers::Migration),
             Box::new(m20260109_000001_notifications::Migration),
+            Box::new(m20260110_000001_virtual_libraries::Migration),
         ]
     }
 }

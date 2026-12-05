@@ -20,6 +20,7 @@ pub struct Model {
     pub runtime_mins: Option<i32>,
     pub genres: Option<String>,
     pub content_rating: Option<String>,
+    pub original_language: Option<String>,
     pub in_cinemas_date: Option<String>,
     pub digital_release_date: Option<String>,
     pub physical_release_date: Option<String>,

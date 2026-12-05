@@ -78,6 +78,7 @@ async fn start_mock_tmdb() -> String {
                     "first_air_date": "2020-01-01",
                     "overview": "A great test show.",
                     "status": "Returning Series",
+                    "original_language": "es",
                     "episode_run_time": [50],
                     "genres": [{"name": "Drama"}],
                     "external_ids": {"tvdb_id": 121361, "imdb_id": "tt0944947"},
@@ -728,4 +729,110 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
     assert_eq!(remaining_arr[0]["id"], shared_movie_id);
     assert_eq!(remaining_arr[0]["versions"].as_array().unwrap().len(), 1);
     assert_eq!(remaining_arr[0]["versions"][0]["library_id"], movies_4k_lib_id);
+
+    // 10. Virtual Libraries: create "4K Movies" and "Spanish TV Shows", verify dynamic filtering
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries/virtual")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "4K Movies",
+                        "media_type": "movies",
+                        "rules": { "resolution": "2160p" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let vl_4k_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries/virtual")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Spanish TV Shows",
+                        "media_type": "tv",
+                        "rules": { "language": "es" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let vl_es_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Query "4K Movies" virtual library -> should include shared_movie_id (4K profile)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items?virtual_library_id={vl_4k_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let vl_4k_items = body_json(res).await;
+    assert_eq!(vl_4k_items.as_array().unwrap().len(), 1);
+    assert_eq!(vl_4k_items[0]["id"], shared_movie_id);
+
+    // Query "Spanish TV Shows" virtual library -> should include tv_id (original_language = "es")
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items?virtual_library_id={vl_es_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let vl_es_items = body_json(res).await;
+    assert_eq!(vl_es_items.as_array().unwrap().len(), 1);
+    assert_eq!(vl_es_items[0]["id"], tv_id);
+
+    // Delete virtual library cleanly
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/libraries/virtual/{vl_es_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }

@@ -45,6 +45,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/virtual-library/:virtualLibraryId',
+      name: 'virtual-library',
+      component: HomeView,
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/media/:id',
       name: 'media-detail',
       component: MediaDetailView,

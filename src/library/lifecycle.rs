@@ -13,10 +13,58 @@ use crate::{
     library::{
         MediaType,
         media_management::load_config as load_media_management_config,
+        mediainfo::ProbedMediaInfo,
         naming::{NamingContext, render_movie_folder, render_series_folder},
     },
     quality::CANONICAL_QUALITIES,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VirtualLibraryRules {
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub hdr_format: Option<String>,
+    #[serde(default)]
+    pub quality_profile_id: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub content_rating: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub library_ids: Vec<String>,
+}
+
+pub fn language_aliases(code: &str) -> Vec<&'static str> {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" | "english" => vec!["en", "eng", "english"],
+        "es" | "spa" | "spanish" => vec!["es", "spa", "spanish"],
+        "ja" | "jpn" | "japanese" => vec!["ja", "jpn", "japanese"],
+        "ko" | "kor" | "korean" => vec!["ko", "kor", "korean"],
+        "fr" | "fra" | "fre" | "french" => vec!["fr", "fra", "fre", "french"],
+        "de" | "deu" | "ger" | "german" => vec!["de", "deu", "ger", "german"],
+        "it" | "ita" | "italian" => vec!["it", "ita", "italian"],
+        "pt" | "por" | "portuguese" => vec!["pt", "por", "portuguese"],
+        "zh" | "zho" | "chi" | "chinese" => vec!["zh", "zho", "chi", "chinese"],
+        "hi" | "hin" | "hindi" => vec!["hi", "hin", "hindi"],
+        "ru" | "rus" | "russian" => vec!["ru", "rus", "russian"],
+        _ => Vec::new(),
+    }
+}
+
+pub fn extract_audio_languages(media_info_json: Option<&str>) -> Vec<String> {
+    media_info_json
+        .and_then(|raw| serde_json::from_str::<ProbedMediaInfo>(raw).ok())
+        .map(|p| p.audio_languages)
+        .unwrap_or_default()
+}
 
 pub const VALID_MIN_AVAILABILITY: &[&str] = &["announced", "in_cinemas", "released"];
 pub const VALID_MONITOR_PRESETS: &[&str] = &[

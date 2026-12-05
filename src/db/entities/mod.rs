@@ -24,3 +24,4 @@ pub mod user_roles;
 pub mod users;
 pub mod version_target_episodes;
 pub mod version_targets;
+pub mod virtual_libraries;

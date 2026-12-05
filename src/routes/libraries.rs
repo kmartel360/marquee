@@ -20,7 +20,7 @@ use crate::{
     auth::extractor::AuthUser,
     db::entities::{
         episodes, import_exclusions, libraries, media_files, media_items, quality_profiles,
-        root_folders, seasons, version_target_episodes, version_targets,
+        root_folders, seasons, version_target_episodes, version_targets, virtual_libraries,
     },
     error::AppError,
     events::{AppEvent, ScanJobStatus},
@@ -28,7 +28,8 @@ use crate::{
         MediaType,
         fs::{PathHealth, inspect_path},
         lifecycle::{
-            apply_monitor_preset_to_target, compute_target_cutoff_met, derive_version_label,
+            VirtualLibraryRules, apply_monitor_preset_to_target, compute_target_cutoff_met,
+            derive_version_label, extract_audio_languages, language_aliases,
             normalize_min_availability, normalize_monitor_preset, normalize_series_type,
             normalize_tags, parse_tags_json, prune_orphaned_media_items, render_target_folder_path,
             resolve_quality_profile_id,
@@ -284,9 +285,34 @@ struct FixMatchRequest {
     tmdb_id: i32,
 }
 
+#[derive(Serialize)]
+struct VirtualLibraryView {
+    id: String,
+    name: String,
+    media_type: String,
+    rules: VirtualLibraryRules,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct UpsertVirtualLibraryRequest {
+    name: String,
+    #[serde(default = "default_any_media")]
+    media_type: String,
+    #[serde(default)]
+    rules: VirtualLibraryRules,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_any_media() -> String {
+    "any".to_string()
+}
+
 #[derive(Deserialize)]
 struct LibraryItemsQuery {
     library_id: Option<String>,
+    virtual_library_id: Option<String>,
     media_type: Option<String>,
     q: Option<String>,
 }
@@ -307,6 +333,7 @@ struct MediaFileView {
     quality_tier: Option<String>,
     custom_format_score: Option<i32>,
     edition: Option<String>,
+    audio_languages: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -378,6 +405,7 @@ struct MediaItemView {
     runtime_mins: Option<i32>,
     genres: Vec<String>,
     content_rating: Option<String>,
+    original_language: Option<String>,
     status: String,
     in_cinemas_date: Option<String>,
     digital_release_date: Option<String>,
@@ -400,6 +428,11 @@ struct MediaItemView {
 pub fn libraries_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_libraries).post(create_library))
+        .route("/virtual", get(list_virtual_libraries).post(create_virtual_library))
+        .route(
+            "/virtual/{id}",
+            patch(update_virtual_library).delete(delete_virtual_library),
+        )
         .route("/scan-all", post(scan_all_libraries))
         .route("/scan/status", get(list_scan_jobs))
         .route("/{id}", patch(update_library).delete(delete_library))
@@ -1592,6 +1625,7 @@ async fn add_media_item(
                 runtime_mins: Set(None),
                 genres: Set(None),
                 content_rating: Set(None),
+                original_language: Set(None),
                 in_cinemas_date: Set(None),
                 digital_release_date: Set(None),
                 physical_release_date: Set(None),
@@ -2289,6 +2323,302 @@ async fn fix_match_media_item(
     Ok(Json(build_media_item_view(&state, refreshed, true).await?))
 }
 
+async fn list_virtual_libraries(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<VirtualLibraryView>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = virtual_libraries::Entity::find()
+        .order_by_asc(virtual_libraries::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| VirtualLibraryView {
+                id: r.id,
+                name: r.name,
+                media_type: r.media_type,
+                rules: serde_json::from_str(&r.rules_json).unwrap_or_default(),
+                enabled: r.enabled,
+            })
+            .collect(),
+    ))
+}
+
+async fn create_virtual_library(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpsertVirtualLibraryRequest>,
+) -> Result<(StatusCode, Json<VirtualLibraryView>), AppError> {
+    auth.require_permission("system.settings")?;
+    let name = body.name.trim().to_string();
+    if name.is_empty() || name.len() > 128 {
+        return Err(AppError::BadRequest(
+            "Virtual library name must be between 1 and 128 characters".to_string(),
+        ));
+    }
+
+    let media_type = normalize_virtual_media_type(&body.media_type)?;
+    let mut rules = body.rules;
+    rules.tags = normalize_tags(&rules.tags);
+    let rules_json = serde_json::to_string(&rules).unwrap_or_else(|_| "{}".to_string());
+    let now = Utc::now().fixed_offset();
+
+    let created = virtual_libraries::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(name),
+        media_type: Set(media_type),
+        rules_json: Set(rules_json),
+        enabled: Set(body.enabled),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(VirtualLibraryView {
+            id: created.id,
+            name: created.name,
+            media_type: created.media_type,
+            rules,
+            enabled: created.enabled,
+        }),
+    ))
+}
+
+async fn update_virtual_library(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertVirtualLibraryRequest>,
+) -> Result<Json<VirtualLibraryView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let Some(existing) = virtual_libraries::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let name = body.name.trim().to_string();
+    if name.is_empty() || name.len() > 128 {
+        return Err(AppError::BadRequest(
+            "Virtual library name must be between 1 and 128 characters".to_string(),
+        ));
+    }
+    let media_type = normalize_virtual_media_type(&body.media_type)?;
+    let mut rules = body.rules;
+    rules.tags = normalize_tags(&rules.tags);
+    let rules_json = serde_json::to_string(&rules).unwrap_or_else(|_| "{}".to_string());
+
+    let mut active: virtual_libraries::ActiveModel = existing.into();
+    active.name = Set(name);
+    active.media_type = Set(media_type);
+    active.rules_json = Set(rules_json);
+    active.enabled = Set(body.enabled);
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(VirtualLibraryView {
+        id: updated.id,
+        name: updated.name,
+        media_type: updated.media_type,
+        rules,
+        enabled: updated.enabled,
+    }))
+}
+
+async fn delete_virtual_library(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = virtual_libraries::Entity::delete_by_id(&id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if res.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn normalize_virtual_media_type(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "any" || trimmed == "all" {
+        return Ok("any".to_string());
+    }
+    MediaType::parse(&trimmed)
+        .map(|m| m.as_str().to_string())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "media_type must be any, movies, tv, anime, music, audiobooks, or books".to_string(),
+            )
+        })
+}
+
+fn view_matches_virtual_library(
+    view: &MediaItemView,
+    vl_media_type: &str,
+    rules: &VirtualLibraryRules,
+) -> bool {
+    if vl_media_type != "any" && view.media_type != vl_media_type {
+        return false;
+    }
+
+    if !rules.library_ids.is_empty()
+        && !view
+            .versions
+            .iter()
+            .any(|v| rules.library_ids.iter().any(|id| id == &v.library_id))
+    {
+        return false;
+    }
+
+    if let Some(res) = rules.resolution.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let res_l = res.to_ascii_lowercase();
+        let has_res = view.versions.iter().any(|v| {
+            v.files.iter().any(|f| {
+                f.resolution
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&res_l))
+                    || f.quality_tier
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&res_l))
+            }) || v
+                .quality_profile_name
+                .as_deref()
+                .is_some_and(|p| {
+                    let pl = p.to_ascii_lowercase();
+                    (res_l == "2160p" && (pl.contains("4k") || pl.contains("2160") || pl.contains("ultra-hd")))
+                        || (res_l == "1080p" && pl.contains("1080"))
+                })
+        });
+        if !has_res {
+            return false;
+        }
+    }
+
+    if let Some(hdr) = rules.hdr_format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let hdr_l = hdr.to_ascii_lowercase();
+        let has_hdr = view.versions.iter().any(|v| {
+            v.files.iter().any(|f| {
+                f.hdr_format.as_deref().is_some_and(|h| {
+                    if hdr_l == "any_hdr" {
+                        !h.trim().is_empty()
+                    } else {
+                        h.to_ascii_lowercase().contains(&hdr_l)
+                    }
+                })
+            })
+        });
+        if !has_hdr {
+            return false;
+        }
+    }
+
+    if let Some(pid) = rules
+        .quality_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !view
+            .versions
+            .iter()
+            .any(|v| v.quality_profile_id.as_deref() == Some(pid))
+    {
+        return false;
+    }
+
+    if let Some(lang) = rules.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let lang_l = lang.to_ascii_lowercase();
+        let aliases = language_aliases(&lang_l);
+        let matches_token = |candidate: &str| {
+            let c = candidate.trim().to_ascii_lowercase();
+            c == lang_l || aliases.iter().any(|a| *a == c)
+        };
+        let orig_match = view
+            .original_language
+            .as_deref()
+            .is_some_and(matches_token);
+        let audio_match = view.versions.iter().any(|v| {
+            v.files
+                .iter()
+                .any(|f| f.audio_languages.iter().any(|al| matches_token(al)))
+        });
+        if !orig_match && !audio_match {
+            return false;
+        }
+    }
+
+    if let Some(genre) = rules.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let g_l = genre.to_ascii_lowercase();
+        if !view
+            .genres
+            .iter()
+            .any(|g| g.to_ascii_lowercase().contains(&g_l))
+        {
+            return false;
+        }
+    }
+
+    if let Some(rating) = rules
+        .content_rating
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !view
+            .content_rating
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(rating))
+    {
+        return false;
+    }
+
+    if !rules.tags.is_empty() {
+        let has_tag = rules.tags.iter().any(|wanted| {
+            view.tags.iter().any(|t| t.eq_ignore_ascii_case(wanted))
+                || view
+                    .versions
+                    .iter()
+                    .any(|v| v.tags.iter().any(|t| t.eq_ignore_ascii_case(wanted)))
+        });
+        if !has_tag {
+            return false;
+        }
+    }
+
+    if let Some(st) = rules.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let ok = match st {
+            "on_disk" => view.versions.iter().any(|v| !v.files.is_empty()),
+            "missing" => view.versions.iter().any(|v| v.files.is_empty()),
+            "upgrade_wanted" => view
+                .versions
+                .iter()
+                .any(|v| !v.files.is_empty() && !v.cutoff_met),
+            "monitored" => view.versions.iter().any(|v| v.monitored),
+            "unmonitored" => view.versions.iter().all(|v| !v.monitored),
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+
+    true
+}
+
 async fn list_media_items(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -2296,9 +2626,32 @@ async fn list_media_items(
 ) -> Result<Json<Vec<MediaItemView>>, AppError> {
     auth.require_permission("library.view")?;
 
+    let virtual_lib = if let Some(vl_id) = query
+        .virtual_library_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(vl) = virtual_libraries::Entity::find_by_id(vl_id)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            return Err(AppError::NotFound);
+        };
+        let rules: VirtualLibraryRules = serde_json::from_str(&vl.rules_json).unwrap_or_default();
+        Some((vl.media_type, rules))
+    } else {
+        None
+    };
+
     let mut items_query = media_items::Entity::find().order_by_asc(media_items::Column::SortTitle);
     if let Some(mt) = query.media_type.as_deref().filter(|s| !s.is_empty()) {
         items_query = items_query.filter(media_items::Column::MediaType.eq(mt));
+    } else if let Some((ref vl_mt, _)) = virtual_lib
+        && vl_mt != "any"
+    {
+        items_query = items_query.filter(media_items::Column::MediaType.eq(vl_mt.as_str()));
     }
 
     let items = items_query
@@ -2324,6 +2677,11 @@ async fn list_media_items(
         let view = build_media_item_view(&state, item, false).await?;
         if let Some(lib_id) = query.library_id.as_deref().filter(|s| !s.is_empty())
             && !view.versions.iter().any(|v| v.library_id == lib_id)
+        {
+            continue;
+        }
+        if let Some((ref vl_mt, ref vl_rules)) = virtual_lib
+            && !view_matches_virtual_library(&view, vl_mt, vl_rules)
         {
             continue;
         }
@@ -2422,6 +2780,7 @@ async fn build_media_item_view(
                 quality_tier: f.quality_tier,
                 custom_format_score: f.custom_format_score,
                 edition: f.edition,
+                audio_languages: extract_audio_languages(f.media_info_json.as_deref()),
             });
         }
 
@@ -2560,6 +2919,7 @@ async fn build_media_item_view(
         runtime_mins: item.runtime_mins,
         genres,
         content_rating: item.content_rating,
+        original_language: item.original_language,
         status: item.status,
         in_cinemas_date: item.in_cinemas_date,
         digital_release_date: item.digital_release_date,

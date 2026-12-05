@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { Ban, Download, FolderSync, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { Ban, Download, FolderSync, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -80,8 +80,10 @@ const loadingQueue = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
-// Add Client Form
-const showAdd = ref(false)
+// Add / Edit Client Modal
+const showClientModal = ref(false)
+const editingClientId = ref<string | null>(null)
+const editingHasSecret = ref(false)
 const clientType = ref<'qbittorrent' | 'transmission' | 'deluge' | 'sabnzbd' | 'nzbget'>('qbittorrent')
 const name = ref('qBittorrent')
 const baseUrl = ref('http://192.168.0.19:8080')
@@ -91,9 +93,13 @@ const catMovies = ref('marquee-movies')
 const catTv = ref('marquee-tv')
 const catAnime = ref('marquee-anime')
 const priority = ref(1)
+const enabled = ref(true)
 const addPaused = ref(false)
 const ignoreTls = ref(false)
 const testing = ref(false)
+const saving = ref(false)
+const modalError = ref<string | null>(null)
+const modalNotice = ref<string | null>(null)
 
 // Remote Path Mapping Form
 const mapHost = ref('*')
@@ -113,10 +119,67 @@ const presets: Record<
 
 function selectPreset(kind: 'qbittorrent' | 'transmission' | 'deluge' | 'sabnzbd' | 'nzbget') {
   clientType.value = kind
-  name.value = presets[kind].label
-  baseUrl.value = `http://192.168.0.19:${presets[kind].port}`
-  username.value = presets[kind].needsUser ? (kind === 'nzbget' ? 'nzbget' : 'admin') : ''
+  if (!editingClientId.value) {
+    name.value = presets[kind].label
+    baseUrl.value = `http://192.168.0.19:${presets[kind].port}`
+    username.value = presets[kind].needsUser ? (kind === 'nzbget' ? 'nzbget' : 'admin') : ''
+    secret.value = ''
+  }
+}
+
+function openAddModal() {
+  editingClientId.value = null
+  editingHasSecret.value = false
+  modalError.value = null
+  modalNotice.value = null
+  selectPreset('qbittorrent')
+  catMovies.value = 'marquee-movies'
+  catTv.value = 'marquee-tv'
+  catAnime.value = 'marquee-anime'
+  priority.value = 1
+  enabled.value = true
+  addPaused.value = false
+  ignoreTls.value = false
+  showClientModal.value = true
+}
+
+function openEditModal(c: DownloadClientItem) {
+  const validKind = (['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'] as const).includes(
+    c.client_type as 'qbittorrent',
+  )
+    ? (c.client_type as 'qbittorrent' | 'transmission' | 'deluge' | 'sabnzbd' | 'nzbget')
+    : 'qbittorrent'
+
+  editingClientId.value = c.id
+  editingHasSecret.value = c.has_secret
+  modalError.value = null
+  modalNotice.value = null
+  clientType.value = validKind
+  name.value = c.name
+  baseUrl.value = c.base_url
+  username.value = c.username ?? ''
   secret.value = ''
+  catMovies.value = c.category_movies
+  catTv.value = c.category_tv
+  catAnime.value = c.category_anime
+  priority.value = c.priority
+  enabled.value = c.enabled
+  addPaused.value = c.add_paused
+  ignoreTls.value = c.ignore_tls_errors
+  showClientModal.value = true
+}
+
+function closeClientModal() {
+  showClientModal.value = false
+  editingClientId.value = null
+  modalError.value = null
+  modalNotice.value = null
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && showClientModal.value) {
+    closeClientModal()
+  }
 }
 
 async function loadAll() {
@@ -147,37 +210,55 @@ async function refreshQueue() {
   }
 }
 
-onMounted(loadAll)
+onMounted(() => {
+  loadAll()
+  window.addEventListener('keydown', onKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+})
 
 async function testFormClient() {
   testing.value = true
-  error.value = null
-  notice.value = null
+  modalError.value = null
+  modalNotice.value = null
   try {
+    const payload =
+      editingClientId.value && !secret.value
+        ? { id: editingClientId.value }
+        : {
+            client_type: clientType.value,
+            base_url: baseUrl.value,
+            username: username.value || null,
+            secret: secret.value || null,
+            ignore_tls_errors: ignoreTls.value,
+          }
     const res = await apiFetch<{ message: string }>('/api/v1/downloads/clients/test', {
       method: 'POST',
-      body: JSON.stringify({
-        client_type: clientType.value,
-        base_url: baseUrl.value,
-        username: username.value || null,
-        secret: secret.value || null,
-        ignore_tls_errors: ignoreTls.value,
-      }),
+      body: JSON.stringify(payload),
     })
-    notice.value = res.message
+    modalNotice.value = res.message
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
+    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
   } finally {
     testing.value = false
   }
 }
 
 async function saveClient() {
+  saving.value = true
+  modalError.value = null
+  modalNotice.value = null
   error.value = null
   notice.value = null
   try {
-    await apiFetch('/api/v1/downloads/clients', {
-      method: 'POST',
+    const isEdit = Boolean(editingClientId.value)
+    const url = isEdit
+      ? `/api/v1/downloads/clients/${encodeURIComponent(editingClientId.value!)}`
+      : '/api/v1/downloads/clients'
+    await apiFetch(url, {
+      method: isEdit ? 'PUT' : 'POST',
       body: JSON.stringify({
         name: name.value,
         client_type: clientType.value,
@@ -188,16 +269,21 @@ async function saveClient() {
         category_tv: catTv.value,
         category_anime: catAnime.value,
         priority: Number(priority.value) || 1,
+        enabled: enabled.value,
         add_paused: addPaused.value,
         ignore_tls_errors: ignoreTls.value,
       }),
     })
-    showAdd.value = false
+    closeClientModal()
     secret.value = ''
-    notice.value = 'Download client saved (credentials encrypted at rest).'
+    notice.value = isEdit
+      ? 'Download client updated.'
+      : 'Download client saved (credentials encrypted at rest).'
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save client'
+    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save client'
+  } finally {
+    saving.value = false
   }
 }
 
@@ -341,18 +427,85 @@ function formatSpeed(bps: number): string {
     <!-- TAB 1: CLIENTS -->
     <div v-if="activeTab === 'clients'" class="space-y-4">
       <div class="flex justify-end">
-        <Button size="sm" @click="showAdd = !showAdd">
+        <Button size="sm" @click="openAddModal">
           <Plus class="mr-1.5 size-4" />
           Add Download Client
         </Button>
       </div>
 
-      <Card v-if="showAdd">
-        <CardHeader>
-          <CardTitle class="text-base">Add Download Client</CardTitle>
-          <CardDescription>Choose from the Core 5 Torrent & Usenet clients.</CardDescription>
+      <div
+        v-if="clients.length === 0"
+        class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground"
+      >
+        No download clients configured yet. Add qBittorrent, Transmission, Deluge, SABnzbd, or NZBGet to start grabbing releases.
+      </div>
+
+      <div v-else class="space-y-3">
+        <Card v-for="c in clients" :key="c.id" :class="!c.enabled ? 'opacity-65' : ''">
+          <CardContent class="flex flex-wrap items-center justify-between gap-3 py-4">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2 font-medium">
+                {{ c.name }}
+                <Badge variant="outline" class="uppercase text-[10px]">{{ c.client_type }}</Badge>
+                <Badge variant="secondary" class="uppercase text-[10px]">{{ c.protocol }}</Badge>
+                <Badge v-if="!c.enabled" variant="outline" class="text-[10px] text-muted-foreground">Disabled</Badge>
+                <span class="text-xs text-muted-foreground">Priority {{ c.priority }}</span>
+              </div>
+              <div class="font-mono text-xs text-muted-foreground">{{ c.base_url }}</div>
+              <div class="text-xs text-muted-foreground">
+                Categories: {{ c.category_movies }} / {{ c.category_tv }} / {{ c.category_anime }}
+                <span v-if="c.last_error" class="text-destructive"> — {{ c.last_error }}</span>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <Button size="sm" variant="outline" @click="testExisting(c.id)">Test</Button>
+              <Button size="sm" variant="outline" @click="openEditModal(c)">
+                <Pencil class="size-3.5" />
+                Edit
+              </Button>
+              <Button size="icon" variant="ghost" title="Delete client" @click="removeClient(c.id)">
+                <Trash2 class="size-4 text-muted-foreground" />
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+
+    <!-- Add / Edit Download Client Modal -->
+    <div
+      v-if="showClientModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      @click.self="closeClientModal"
+    >
+      <Card class="max-h-[90vh] w-full max-w-2xl overflow-y-auto shadow-2xl">
+        <CardHeader class="flex-row items-start justify-between gap-3 space-y-0">
+          <div>
+            <CardTitle class="text-base">
+              {{ editingClientId ? 'Edit Download Client' : 'Add Download Client' }}
+            </CardTitle>
+            <CardDescription>
+              {{ editingClientId ? 'Update client connection, categories, or priority.' : 'Choose from the Core 5 Torrent & Usenet clients.' }}
+            </CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" class="size-8" aria-label="Close modal" @click="closeClientModal">
+            <X class="size-4" />
+          </Button>
         </CardHeader>
         <CardContent class="space-y-4">
+          <div
+            v-if="modalError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {{ modalError }}
+          </div>
+          <div
+            v-if="modalNotice"
+            class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+          >
+            {{ modalNotice }}
+          </div>
+
           <div class="flex flex-wrap gap-1.5">
             <Button
               v-for="(info, key) in presets"
@@ -380,7 +533,11 @@ function formatSpeed(bps: number): string {
             </div>
             <div class="space-y-1.5">
               <Label>{{ presets[clientType].secretLabel }}</Label>
-              <Input v-model="secret" type="password" placeholder="Encrypted at rest" />
+              <Input
+                v-model="secret"
+                type="password"
+                :placeholder="editingClientId && editingHasSecret ? 'Leave blank to keep existing secret' : 'Encrypted at rest'"
+              />
             </div>
             <div class="space-y-1.5">
               <Label>Movies Category</Label>
@@ -401,58 +558,33 @@ function formatSpeed(bps: number): string {
           </div>
 
           <div class="flex flex-wrap gap-4 text-sm">
-            <label class="flex items-center gap-2">
-              <input v-model="addPaused" type="checkbox" class="rounded" />
+            <label class="flex cursor-pointer items-center gap-2">
+              <input v-model="enabled" type="checkbox" class="accent-primary" />
+              Enabled
+            </label>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input v-model="addPaused" type="checkbox" class="accent-primary" />
               Add downloads paused
             </label>
-            <label class="flex items-center gap-2">
-              <input v-model="ignoreTls" type="checkbox" class="rounded" />
+            <label class="flex cursor-pointer items-center gap-2">
+              <input v-model="ignoreTls" type="checkbox" class="accent-primary" />
               Allow self-signed HTTPS certificate
             </label>
           </div>
 
-          <div class="flex flex-wrap gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-4">
             <Button size="sm" variant="outline" :disabled="testing" @click="testFormClient">
               {{ testing ? 'Testing…' : 'Test Connection' }}
             </Button>
-            <Button size="sm" @click="saveClient">Save Client</Button>
-            <Button size="sm" variant="ghost" @click="showAdd = false">Cancel</Button>
+            <div class="flex items-center gap-2">
+              <Button size="sm" variant="ghost" @click="closeClientModal">Cancel</Button>
+              <Button size="sm" :disabled="saving" @click="saveClient">
+                {{ saving ? 'Saving…' : editingClientId ? 'Save Changes' : 'Save Client' }}
+              </Button>
+            </div>
           </div>
         </CardContent>
       </Card>
-
-      <div
-        v-if="clients.length === 0"
-        class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground"
-      >
-        No download clients configured yet. Add qBittorrent, Transmission, Deluge, SABnzbd, or NZBGet to start grabbing releases.
-      </div>
-
-      <div v-else class="space-y-3">
-        <Card v-for="c in clients" :key="c.id">
-          <CardContent class="flex flex-wrap items-center justify-between gap-3 py-4">
-            <div class="space-y-1">
-              <div class="flex flex-wrap items-center gap-2 font-medium">
-                {{ c.name }}
-                <Badge variant="outline" class="uppercase text-[10px]">{{ c.client_type }}</Badge>
-                <Badge variant="secondary" class="uppercase text-[10px]">{{ c.protocol }}</Badge>
-                <span class="text-xs text-muted-foreground">Priority {{ c.priority }}</span>
-              </div>
-              <div class="font-mono text-xs text-muted-foreground">{{ c.base_url }}</div>
-              <div class="text-xs text-muted-foreground">
-                Categories: {{ c.category_movies }} / {{ c.category_tv }} / {{ c.category_anime }}
-                <span v-if="c.last_error" class="text-destructive"> — {{ c.last_error }}</span>
-              </div>
-            </div>
-            <div class="flex items-center gap-2">
-              <Button size="sm" variant="outline" @click="testExisting(c.id)">Test</Button>
-              <Button size="icon" variant="ghost" @click="removeClient(c.id)">
-                <Trash2 class="size-4 text-muted-foreground" />
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
     </div>
 
     <!-- TAB 2: LIVE QUEUE -->

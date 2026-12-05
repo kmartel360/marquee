@@ -5,8 +5,10 @@ import {
   Download,
   Film,
   Headphones,
+  Layers,
   LayoutDashboard,
   LogOut,
+  Menu,
   Moon,
   Music,
   Settings,
@@ -14,8 +16,9 @@ import {
   Sparkles,
   Sun,
   Tv,
+  X,
 } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import { Badge } from '@/components/ui/badge'
@@ -30,6 +33,13 @@ interface SidebarLibrary {
   media_type: string
 }
 
+interface SidebarVirtualLibrary {
+  id: string
+  name: string
+  media_type: string
+  enabled: boolean
+}
+
 defineProps<{
   title: string
 }>()
@@ -39,13 +49,38 @@ const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const libraries = ref<SidebarLibrary[]>([])
+const virtualLibraries = ref<SidebarVirtualLibrary[]>([])
+const mobileNavOpen = ref(false)
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && mobileNavOpen.value) {
+    mobileNavOpen.value = false
+  }
+}
+
+watch(
+  () => route.path,
+  () => {
+    mobileNavOpen.value = false
+  },
+)
 
 onMounted(async () => {
+  window.addEventListener('keydown', onKeydown)
   try {
-    libraries.value = await apiFetch<SidebarLibrary[]>('/api/v1/libraries')
+    const [libs, vlibs] = await Promise.all([
+      apiFetch<SidebarLibrary[]>('/api/v1/libraries'),
+      apiFetch<SidebarVirtualLibrary[]>('/api/v1/libraries/virtual').catch(() => []),
+    ])
+    libraries.value = libs
+    virtualLibraries.value = vlibs.filter((v) => v.enabled)
   } catch {
     // Sidebar gracefully degrades if user lacks library.view
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
 })
 
 function iconForType(t: string) {
@@ -75,15 +110,36 @@ async function handleLogout() {
 
 <template>
   <div class="flex min-h-screen bg-background text-foreground">
-    <!-- Sidebar -->
-    <aside class="hidden w-60 shrink-0 flex-col border-r bg-card/50 md:flex">
-      <div class="flex h-14 items-center gap-2.5 border-b px-4">
-        <slot name="sidebar-header">
-          <div class="flex size-8 items-center justify-center rounded-md border bg-card">
-            <Clapperboard class="size-4" />
-          </div>
-          <span class="font-semibold tracking-tight">Marquee</span>
-        </slot>
+    <!-- Mobile Backdrop -->
+    <div
+      v-if="mobileNavOpen"
+      class="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs md:hidden"
+      @click="mobileNavOpen = false"
+    />
+
+    <!-- Responsive Sidebar (slide-over drawer on mobile, static rail on md+) -->
+    <aside
+      class="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] shrink-0 flex-col border-r bg-card shadow-xl transition-transform duration-200 ease-out md:static md:z-auto md:w-60 md:translate-x-0 md:bg-card/50 md:shadow-none"
+      :class="mobileNavOpen ? 'translate-x-0' : '-translate-x-full'"
+    >
+      <div class="flex h-14 items-center justify-between gap-2.5 border-b px-4">
+        <div class="flex min-w-0 items-center gap-2.5">
+          <slot name="sidebar-header">
+            <div class="flex size-8 shrink-0 items-center justify-center rounded-md border bg-card">
+              <Clapperboard class="size-4" />
+            </div>
+            <span class="truncate font-semibold tracking-tight">Marquee</span>
+          </slot>
+        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          class="size-8 shrink-0 md:hidden"
+          aria-label="Close navigation menu"
+          @click="mobileNavOpen = false"
+        >
+          <X class="size-4" />
+        </Button>
       </div>
 
       <nav class="flex-1 space-y-1 overflow-y-auto p-3">
@@ -118,6 +174,26 @@ async function handleLogout() {
             >
               <component :is="iconForType(lib.media_type)" class="size-4 shrink-0" />
               <span class="truncate">{{ lib.name }}</span>
+            </RouterLink>
+          </div>
+
+          <div v-if="virtualLibraries.length > 0" class="pt-3">
+            <p class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Virtual Libraries
+            </p>
+            <RouterLink
+              v-for="vl in virtualLibraries"
+              :key="vl.id"
+              :to="`/virtual-library/${vl.id}`"
+              class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
+              :class="
+                route.path === `/virtual-library/${vl.id}`
+                  ? 'bg-accent text-accent-foreground font-medium'
+                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+              "
+            >
+              <Layers class="size-4 shrink-0" />
+              <span class="truncate">{{ vl.name }}</span>
             </RouterLink>
           </div>
 
@@ -180,8 +256,19 @@ async function handleLogout() {
 
     <!-- Main shell -->
     <div class="flex min-w-0 flex-1 flex-col">
-      <header class="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b bg-background/95 px-4 backdrop-blur-xs md:px-6">
-        <span class="hidden shrink-0 text-sm font-medium sm:inline">{{ title }}</span>
+      <header class="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b bg-background/95 px-3 backdrop-blur-xs sm:gap-4 md:px-6">
+        <div class="flex shrink-0 items-center gap-2">
+          <Button
+            variant="ghost"
+            size="icon"
+            class="size-8 md:hidden"
+            aria-label="Open navigation menu"
+            @click="mobileNavOpen = true"
+          >
+            <Menu class="size-4" />
+          </Button>
+          <span class="hidden shrink-0 text-sm font-medium sm:inline">{{ title }}</span>
+        </div>
         <div class="flex min-w-0 flex-1 justify-center">
           <GlobalSearch />
         </div>
@@ -208,7 +295,7 @@ async function handleLogout() {
         </div>
       </header>
 
-      <main class="flex-1 p-6">
+      <main class="flex-1 p-4 md:p-6">
         <slot />
       </main>
     </div>

@@ -12,6 +12,9 @@ pub struct ProbedMediaInfo {
     pub audio_codec: Option<String>,
     pub audio_channels: Option<String>,
     pub runtime_secs: Option<u64>,
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default)]
     pub subtitle_languages: Vec<String>,
 }
 
@@ -112,11 +115,26 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
                 info.video_codec = classify_video_codec(stream.codec_name.as_deref());
                 info.hdr_format = classify_hdr(stream);
             }
-            Some("audio") if info.audio_codec.is_none() => {
-                info.audio_codec =
-                    classify_audio_codec(stream.codec_name.as_deref(), stream.profile.as_deref());
-                info.audio_channels =
-                    classify_audio_channels(stream.channels, stream.channel_layout.as_deref());
+            Some("audio") => {
+                if info.audio_codec.is_none() {
+                    info.audio_codec = classify_audio_codec(
+                        stream.codec_name.as_deref(),
+                        stream.profile.as_deref(),
+                    );
+                    info.audio_channels =
+                        classify_audio_channels(stream.channels, stream.channel_layout.as_deref());
+                }
+                if let Some(lang) = stream
+                    .tags
+                    .as_ref()
+                    .and_then(|t| t.get("language"))
+                    .and_then(|v| v.as_str())
+                {
+                    let lang = lang.trim().to_ascii_lowercase();
+                    if !lang.is_empty() && !info.audio_languages.contains(&lang) {
+                        info.audio_languages.push(lang);
+                    }
+                }
             }
             Some("subtitle") => {
                 if let Some(lang) = stream

@@ -146,6 +146,7 @@ async fn media_management_settings_import_hardlink_sidecars_recycle_and_organize
         runtime_mins: Set(Some(166)),
         genres: Set(None),
         content_rating: Set(None),
+        original_language: Set(None),
         in_cinemas_date: Set(None),
         digital_release_date: Set(None),
         physical_release_date: Set(None),

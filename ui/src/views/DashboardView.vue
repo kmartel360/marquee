@@ -131,15 +131,42 @@ const totalSpeedBps = computed(() =>
   activeQueueItems.value.reduce((s, i) => s + (i.download_speed_bps || 0), 0),
 )
 
-const unhealthyClientsCount = computed(() =>
-  (queue.value?.clients ?? []).filter((c) => !c.ok).length,
-)
+interface HealthWarning {
+  source: string
+  message: string
+  to: string
+}
+
+const healthWarnings = computed<HealthWarning[]>(() => {
+  const list: HealthWarning[] = []
+  for (const c of queue.value?.clients ?? []) {
+    if (!c.ok) {
+      list.push({
+        source: c.client_name,
+        message: c.error || 'Download client unreachable',
+        to: '/settings/downloads',
+      })
+    }
+  }
+  for (const idx of indexers.value) {
+    if (idx.enabled && idx.last_error) {
+      list.push({
+        source: idx.name,
+        message: idx.last_error,
+        to: '/settings/indexers',
+      })
+    }
+  }
+  return list
+})
 
 const unhealthyIndexersCount = computed(() =>
   indexers.value.filter((idx) => idx.enabled && Boolean(idx.last_error)).length,
 )
 
-const totalWarnings = computed(() => unhealthyClientsCount.value + unhealthyIndexersCount.value)
+const totalWarnings = computed(() => healthWarnings.value.length)
+
+const healthCardTarget = computed(() => healthWarnings.value[0]?.to ?? '/settings/system')
 
 const recentlyAdded = computed(() => {
   const filtered = items.value.filter((i) => {
@@ -547,7 +574,11 @@ onBeforeUnmount(() => {
               <p class="mt-1 truncate text-xs text-muted-foreground">Indexed media on disk</p>
             </Card>
 
-            <RouterLink to="/settings/system" class="col-span-2 block lg:col-span-1">
+            <RouterLink
+              :to="healthCardTarget"
+              class="col-span-2 block lg:col-span-1"
+              :title="healthWarnings.map((w) => `${w.source}: ${w.message}`).join('\n') || 'All services healthy'"
+            >
               <Card class="h-full p-3.5 transition-colors hover:border-primary/50">
                 <div class="flex items-center justify-between text-xs text-muted-foreground">
                   <span>Health</span>
@@ -561,8 +592,15 @@ onBeforeUnmount(() => {
                 <div class="mt-1.5 text-xl font-bold">
                   {{ totalWarnings > 0 ? 'Attention' : 'Healthy' }}
                 </div>
-                <p class="mt-1 truncate text-xs text-muted-foreground">
-                  {{ indexers.filter((i) => i.enabled).length }} active indexers
+                <p
+                  class="mt-1 truncate text-xs"
+                  :class="totalWarnings > 0 ? 'text-amber-400' : 'text-muted-foreground'"
+                >
+                  {{
+                    healthWarnings[0]
+                      ? `${healthWarnings[0].source}: ${healthWarnings[0].message}`
+                      : `${indexers.filter((i) => i.enabled).length} active indexers`
+                  }}
                 </p>
               </Card>
             </RouterLink>
@@ -775,27 +813,50 @@ onBeforeUnmount(() => {
               <div
                 v-for="c in queue?.clients ?? []"
                 :key="c.client_id"
-                class="flex items-center justify-between py-1"
+                class="space-y-0.5 py-1"
               >
-                <span class="flex items-center gap-2">
-                  <span class="size-2 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
-                  <span>{{ c.client_name }}</span>
-                </span>
-                <span class="font-mono text-muted-foreground">
-                  {{ c.ok ? `${c.items_count} queued` : 'Offline' }}
-                </span>
+                <div class="flex items-center justify-between">
+                  <span class="flex items-center gap-2">
+                    <span class="size-2 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
+                    <span>{{ c.client_name }}</span>
+                  </span>
+                  <span class="font-mono" :class="c.ok ? 'text-muted-foreground' : 'text-destructive'">
+                    {{ c.ok ? `${c.items_count} queued` : 'Offline' }}
+                  </span>
+                </div>
+                <p v-if="!c.ok && c.error" class="truncate pl-4 text-[11px] text-destructive" :title="c.error">
+                  {{ c.error }}
+                </p>
               </div>
-              <div class="flex items-center justify-between py-1">
-                <span class="flex items-center gap-2">
-                  <span
-                    class="size-2 rounded-full"
-                    :class="unhealthyIndexersCount > 0 ? 'bg-amber-400' : 'bg-emerald-400'"
-                  />
-                  <span>Indexers</span>
-                </span>
-                <span class="font-mono text-muted-foreground">
-                  {{ indexers.filter((i) => i.enabled).length }} enabled
-                </span>
+              <div class="space-y-1 py-1">
+                <div class="flex items-center justify-between">
+                  <span class="flex items-center gap-2">
+                    <span
+                      class="size-2 rounded-full"
+                      :class="unhealthyIndexersCount > 0 ? 'bg-amber-400' : 'bg-emerald-400'"
+                    />
+                    <span>Indexers</span>
+                  </span>
+                  <RouterLink
+                    to="/settings/indexers"
+                    class="font-mono hover:underline"
+                    :class="unhealthyIndexersCount > 0 ? 'text-amber-400' : 'text-muted-foreground'"
+                  >
+                    {{
+                      unhealthyIndexersCount > 0
+                        ? `${unhealthyIndexersCount} warning${unhealthyIndexersCount === 1 ? '' : 's'}`
+                        : `${indexers.filter((i) => i.enabled).length} enabled`
+                    }}
+                  </RouterLink>
+                </div>
+                <p
+                  v-for="idx in indexers.filter((i) => i.enabled && i.last_error)"
+                  :key="idx.id"
+                  class="truncate pl-4 text-[11px] text-amber-400"
+                  :title="`${idx.name}: ${idx.last_error}`"
+                >
+                  {{ idx.name }}: {{ idx.last_error }}
+                </p>
               </div>
               <p v-if="(queue?.clients ?? []).length === 0 && indexers.length === 0" class="py-3 text-center text-muted-foreground">
                 No download clients or indexers configured yet.
