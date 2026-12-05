@@ -1,0 +1,962 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::db::entities::{
+    custom_formats, episodes, libraries, media_files, media_items, root_folders, version_targets,
+};
+use crate::library::{
+    MediaType,
+    media_management::MediaManagementConfig,
+    mediainfo::{self, ProbedMediaInfo},
+    naming::{
+        EpisodeFormatKind, NamingContext, render_episode_filename, render_movie_filename,
+        render_movie_folder, render_season_folder, render_series_folder,
+    },
+    parser::{is_video_file, parse_release_name},
+};
+use crate::quality::CustomFormat;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportMode {
+    /// Hardlink when possible (same filesystem), falling back to atomic copy. Ideal for torrents.
+    #[default]
+    HardlinkOrCopy,
+    /// Atomic rename when possible, falling back to copy + delete. Ideal for Usenet.
+    Move,
+    /// Always atomic copy, leaving source untouched.
+    Copy,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportFileRequest {
+    pub source_path: String,
+    pub version_target_id: String,
+    #[serde(default)]
+    pub episode_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<ImportMode>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportFileResult {
+    pub media_file_id: String,
+    pub source_path: String,
+    pub destination_path: String,
+    pub relative_path: String,
+    pub transfer_method: String,
+    pub sidecars_imported: Vec<String>,
+    pub probed: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OrganizeScope {
+    pub library_id: Option<String>,
+    pub media_item_id: Option<String>,
+    pub version_target_id: Option<String>,
+    #[serde(default)]
+    pub file_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrganizeSidecarPlan {
+    pub current_path: String,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrganizeFilePlan {
+    pub media_file_id: String,
+    pub media_item_id: String,
+    pub media_title: String,
+    pub version_target_id: String,
+    pub current_relative_path: String,
+    pub target_relative_path: String,
+    pub current_full_path: String,
+    pub target_full_path: String,
+    pub target_folder_path: String,
+    /// `"ready"` | `"unchanged"` | `"missing_source"` | `"conflict"`
+    pub status: String,
+    pub reason: Option<String>,
+    pub sidecars: Vec<OrganizeSidecarPlan>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrganizePreviewResponse {
+    pub total_files: usize,
+    pub changes_count: usize,
+    pub conflicts_count: usize,
+    pub missing_count: usize,
+    pub items: Vec<OrganizeFilePlan>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrganizeApplyResult {
+    pub renamed: usize,
+    pub sidecars_moved: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
+/// Post-download import: hardlink/move/copy a downloaded media file into the library using
+/// configured naming templates, optional ffprobe inspection, sidecar import, and recycling bin.
+pub async fn import_downloaded_file(
+    db: &DatabaseConnection,
+    config: &MediaManagementConfig,
+    req: &ImportFileRequest,
+) -> Result<ImportFileResult> {
+    let source = PathBuf::from(req.source_path.trim());
+    if !source.is_file() {
+        return Err(anyhow!("Source file does not exist: {}", source.display()));
+    }
+    if !is_video_file(&source) {
+        return Err(anyhow!(
+            "Source file is not a supported video file or is a sample/trailer: {}",
+            source.display()
+        ));
+    }
+
+    let target = version_targets::Entity::find_by_id(&req.version_target_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("Version target not found"))?;
+    let item = media_items::Entity::find_by_id(&target.media_item_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("Media item not found"))?;
+    let root = root_folders::Entity::find_by_id(&target.root_folder_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("Root folder not found"))?;
+    let ep = match req.episode_id.as_deref() {
+        Some(ep_id) => episodes::Entity::find_by_id(ep_id).one(db).await?,
+        None => None,
+    };
+
+    let filename = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("video.mkv");
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mkv");
+
+    let parsed = parse_release_name(filename);
+    let probed = if config.use_ffprobe {
+        mediainfo::probe_file(&source).await
+    } else {
+        None
+    };
+
+    let resolution = probed
+        .as_ref()
+        .and_then(|p| p.resolution.clone())
+        .or(parsed.resolution.clone());
+    let video_codec = probed
+        .as_ref()
+        .and_then(|p| p.video_codec.clone())
+        .or(parsed.video_codec.clone());
+    let hdr_format = probed
+        .as_ref()
+        .and_then(|p| p.hdr_format.clone())
+        .or(parsed.hdr_format.clone());
+    let audio_codec = probed
+        .as_ref()
+        .and_then(|p| p.audio_codec.clone())
+        .or(parsed.audio_codec.clone());
+    let audio_channels = probed
+        .as_ref()
+        .and_then(|p| p.audio_channels.clone())
+        .or(parsed.audio_channels.clone());
+
+    let rename_cfs = load_renaming_custom_formats(db, filename).await;
+
+    let ctx = NamingContext {
+        title: item.title.clone(),
+        year: item.year,
+        tmdb_id: item.tmdb_id,
+        tvdb_id: item.tvdb_id,
+        imdb_id: item.imdb_id.clone(),
+        edition: target.edition.clone().or(parsed.edition.clone()),
+        season: ep.as_ref().map(|e| e.season_number).or(parsed.season),
+        episode: ep.as_ref().map(|e| e.episode_number).or(parsed.episode),
+        episodes: ep
+            .as_ref()
+            .map(|e| vec![e.episode_number])
+            .or_else(|| parsed.episode.map(|e| vec![e]))
+            .unwrap_or_default(),
+        absolute_episode: ep
+            .as_ref()
+            .and_then(|e| e.absolute_number)
+            .or(parsed.absolute_episode),
+        episode_title: ep.as_ref().and_then(|e| e.title.clone()),
+        air_date: ep.as_ref().and_then(|e| e.air_date.clone()),
+        quality_source: parsed.quality_source.clone(),
+        resolution: resolution.clone(),
+        video_codec: video_codec.clone(),
+        hdr_format: hdr_format.clone(),
+        audio_codec: audio_codec.clone(),
+        audio_channels: audio_channels.clone(),
+        release_group: parsed.release_group.clone(),
+        custom_formats: rename_cfs,
+        original_filename: Some(filename.to_string()),
+    };
+
+    let root_path = PathBuf::from(&root.path);
+    let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
+    let (target_folder_path, dest_path) =
+        compute_destination_paths(&root_path, media_type, config, &ctx, ext);
+
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        apply_permissions(parent, config, true);
+    }
+
+    // If destination already exists and is a different file, recycle or remove it before importing.
+    if dest_path.exists() && !same_path(&source, &dest_path) {
+        recycle_or_remove(&dest_path, config)?;
+    }
+
+    let mode = req.mode.unwrap_or(if config.use_hardlinks {
+        ImportMode::HardlinkOrCopy
+    } else {
+        ImportMode::Copy
+    });
+
+    let transfer_method = transfer_file(&source, &dest_path, mode)?;
+    apply_permissions(&dest_path, config, false);
+
+    // Import matching sidecar files (.srt, .ass, .nfo, etc.)
+    let mut sidecars_imported = Vec::new();
+    if config.import_extra_files {
+        for (src_sidecar, suffix) in find_matching_sidecars(&source, &config.extra_file_extensions) {
+            let dest_stem = dest_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video");
+            let dest_sidecar = dest_path
+                .parent()
+                .unwrap_or(&root_path)
+                .join(format!("{dest_stem}{suffix}"));
+            if dest_sidecar.exists() && !same_path(&src_sidecar, &dest_sidecar) {
+                let _ = recycle_or_remove(&dest_sidecar, config);
+            }
+            if transfer_file(&src_sidecar, &dest_sidecar, mode).is_ok() {
+                apply_permissions(&dest_sidecar, config, false);
+                sidecars_imported.push(dest_sidecar.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    let size_bytes = std::fs::metadata(&dest_path)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+    let rel = dest_path
+        .strip_prefix(&root_path)
+        .unwrap_or(&dest_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    // Update target folder path if it changed
+    let target_folder_str = target_folder_path.to_string_lossy().to_string();
+    if target.folder_path != target_folder_str {
+        let mut active_target: version_targets::ActiveModel = target.into();
+        active_target.folder_path = Set(target_folder_str);
+        active_target.updated_at = Set(Utc::now().fixed_offset());
+        active_target.update(db).await?;
+    }
+
+    // Upsert media_files row
+    let existing = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&req.version_target_id))
+        .filter(media_files::Column::RelativePath.eq(&rel))
+        .one(db)
+        .await?;
+
+    let media_file_id = if let Some(row) = existing {
+        let id = row.id.clone();
+        let mut active: media_files::ActiveModel = row.into();
+        active.episode_id = Set(req.episode_id.clone());
+        active.size_bytes = Set(size_bytes);
+        active.resolution = Set(resolution);
+        active.video_codec = Set(video_codec);
+        active.hdr_format = Set(hdr_format);
+        active.audio_codec = Set(audio_codec);
+        active.audio_channels = Set(audio_channels);
+        active.release_group = Set(parsed.release_group);
+        active.quality_source = Set(parsed.quality_source);
+        active.update(db).await?;
+        id
+    } else {
+        let id = Uuid::new_v4().to_string();
+        media_files::ActiveModel {
+            id: Set(id.clone()),
+            version_target_id: Set(req.version_target_id.clone()),
+            episode_id: Set(req.episode_id.clone()),
+            relative_path: Set(rel.clone()),
+            size_bytes: Set(size_bytes),
+            resolution: Set(resolution),
+            video_codec: Set(video_codec),
+            hdr_format: Set(hdr_format),
+            audio_codec: Set(audio_codec),
+            audio_channels: Set(audio_channels),
+            release_group: Set(parsed.release_group),
+            quality_source: Set(parsed.quality_source),
+            discovered_at: Set(Utc::now().fixed_offset()),
+        }
+        .insert(db)
+        .await?;
+        id
+    };
+
+    Ok(ImportFileResult {
+        media_file_id,
+        source_path: source.to_string_lossy().to_string(),
+        destination_path: dest_path.to_string_lossy().to_string(),
+        relative_path: rel,
+        transfer_method: transfer_method.to_string(),
+        sidecars_imported,
+        probed: probed.is_some(),
+    })
+}
+
+/// Dry-run preview of renaming/organizing existing files in a library, media item, or version target.
+pub async fn preview_organize(
+    db: &DatabaseConnection,
+    config: &MediaManagementConfig,
+    scope: &OrganizeScope,
+) -> Result<OrganizePreviewResponse> {
+    let targets = load_scoped_targets(db, scope).await?;
+    if targets.is_empty() {
+        return Ok(OrganizePreviewResponse {
+            total_files: 0,
+            changes_count: 0,
+            conflicts_count: 0,
+            missing_count: 0,
+            items: Vec::new(),
+        });
+    }
+
+    let item_ids: Vec<String> = targets.iter().map(|t| t.media_item_id.clone()).collect();
+    let root_ids: Vec<String> = targets.iter().map(|t| t.root_folder_id.clone()).collect();
+    let target_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+
+    let items_map: HashMap<String, media_items::Model> = media_items::Entity::find()
+        .filter(media_items::Column::Id.is_in(item_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|m| (m.id.clone(), m))
+        .collect();
+
+    let roots_map: HashMap<String, root_folders::Model> = root_folders::Entity::find()
+        .filter(root_folders::Column::Id.is_in(root_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
+
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+        .all(db)
+        .await?;
+
+    let ep_ids: Vec<String> = files.iter().filter_map(|f| f.episode_id.clone()).collect();
+    let eps_map: HashMap<String, episodes::Model> = if ep_ids.is_empty() {
+        HashMap::new()
+    } else {
+        episodes::Entity::find()
+            .filter(episodes::Column::Id.is_in(ep_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|e| (e.id.clone(), e))
+            .collect()
+    };
+
+    let targets_map: HashMap<String, &version_targets::Model> =
+        targets.iter().map(|t| (t.id.clone(), t)).collect();
+
+    let file_filter: HashSet<&str> = scope.file_ids.iter().map(String::as_str).collect();
+    let mut planned_targets: HashSet<String> = HashSet::new();
+    let mut plans = Vec::new();
+
+    for file in files {
+        if !file_filter.is_empty() && !file_filter.contains(file.id.as_str()) {
+            continue;
+        }
+        let Some(target) = targets_map.get(&file.version_target_id) else {
+            continue;
+        };
+        let Some(item) = items_map.get(&target.media_item_id) else {
+            continue;
+        };
+        let Some(root) = roots_map.get(&target.root_folder_id) else {
+            continue;
+        };
+
+        let root_path = PathBuf::from(&root.path);
+        let current_full = root_path.join(&file.relative_path);
+        let orig_filename = current_full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&file.relative_path);
+        let ext = current_full
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mkv");
+
+        let ep = file.episode_id.as_deref().and_then(|id| eps_map.get(id));
+        let parsed = parse_release_name(orig_filename);
+        let rename_cfs = load_renaming_custom_formats(db, orig_filename).await;
+
+        let ctx = NamingContext {
+            title: item.title.clone(),
+            year: item.year,
+            tmdb_id: item.tmdb_id,
+            tvdb_id: item.tvdb_id,
+            imdb_id: item.imdb_id.clone(),
+            edition: target.edition.clone().or(parsed.edition),
+            season: ep.map(|e| e.season_number).or(parsed.season),
+            episode: ep.map(|e| e.episode_number).or(parsed.episode),
+            episodes: ep
+                .map(|e| vec![e.episode_number])
+                .or_else(|| parsed.episode.map(|e| vec![e]))
+                .unwrap_or_default(),
+            absolute_episode: ep
+                .and_then(|e| e.absolute_number)
+                .or(parsed.absolute_episode),
+            episode_title: ep.and_then(|e| e.title.clone()),
+            air_date: ep.and_then(|e| e.air_date.clone()),
+            quality_source: file.quality_source.clone().or(parsed.quality_source),
+            resolution: file.resolution.clone().or(parsed.resolution),
+            video_codec: file.video_codec.clone().or(parsed.video_codec),
+            hdr_format: file.hdr_format.clone().or(parsed.hdr_format),
+            audio_codec: file.audio_codec.clone().or(parsed.audio_codec),
+            audio_channels: file.audio_channels.clone().or(parsed.audio_channels),
+            release_group: file.release_group.clone().or(parsed.release_group),
+            custom_formats: rename_cfs,
+            original_filename: Some(orig_filename.to_string()),
+        };
+
+        let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
+        let (target_folder, target_full) =
+            compute_destination_paths(&root_path, media_type, config, &ctx, ext);
+        let target_rel = target_full
+            .strip_prefix(&root_path)
+            .unwrap_or(&target_full)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let current_rel = file.relative_path.replace('\\', "/");
+
+        let mut sidecars = Vec::new();
+        if config.import_extra_files && current_full.is_file() {
+            let dest_stem = target_full
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video");
+            let dest_parent = target_full.parent().unwrap_or(&root_path);
+            for (src_sidecar, suffix) in
+                find_matching_sidecars(&current_full, &config.extra_file_extensions)
+            {
+                let dst_sidecar = dest_parent.join(format!("{dest_stem}{suffix}"));
+                if src_sidecar != dst_sidecar {
+                    sidecars.push(OrganizeSidecarPlan {
+                        current_path: src_sidecar.to_string_lossy().to_string(),
+                        target_path: dst_sidecar.to_string_lossy().to_string(),
+                    });
+                }
+            }
+        }
+
+        let target_key = target_full.to_string_lossy().to_ascii_lowercase();
+        let (status, reason) = if !current_full.exists() {
+            (
+                "missing_source".to_string(),
+                Some("Source file not found on disk".to_string()),
+            )
+        } else if current_rel == target_rel && sidecars.is_empty() {
+            ("unchanged".to_string(), None)
+        } else if !planned_targets.insert(target_key) {
+            (
+                "conflict".to_string(),
+                Some("Multiple files map to the same destination path".to_string()),
+            )
+        } else if target_full.exists() && !is_case_only_rename(&current_full, &target_full) {
+            (
+                "conflict".to_string(),
+                Some("Destination file already exists on disk".to_string()),
+            )
+        } else {
+            ("ready".to_string(), None)
+        };
+
+        plans.push(OrganizeFilePlan {
+            media_file_id: file.id,
+            media_item_id: item.id.clone(),
+            media_title: item.title.clone(),
+            version_target_id: target.id.clone(),
+            current_relative_path: current_rel,
+            target_relative_path: target_rel,
+            current_full_path: current_full.to_string_lossy().to_string(),
+            target_full_path: target_full.to_string_lossy().to_string(),
+            target_folder_path: target_folder.to_string_lossy().to_string(),
+            status,
+            reason,
+            sidecars,
+        });
+    }
+
+    plans.sort_by(|a, b| a.current_relative_path.cmp(&b.current_relative_path));
+
+    let total_files = plans.len();
+    let changes_count = plans.iter().filter(|p| p.status == "ready").count();
+    let conflicts_count = plans.iter().filter(|p| p.status == "conflict").count();
+    let missing_count = plans.iter().filter(|p| p.status == "missing_source").count();
+
+    Ok(OrganizePreviewResponse {
+        total_files,
+        changes_count,
+        conflicts_count,
+        missing_count,
+        items: plans,
+    })
+}
+
+/// Apply an organize/rename plan on disk and update DB paths.
+pub async fn execute_organize(
+    db: &DatabaseConnection,
+    config: &MediaManagementConfig,
+    scope: &OrganizeScope,
+) -> Result<OrganizeApplyResult> {
+    let preview = preview_organize(db, config, scope).await?;
+    let mut result = OrganizeApplyResult {
+        renamed: 0,
+        sidecars_moved: 0,
+        skipped: 0,
+        failed: 0,
+        errors: Vec::new(),
+    };
+
+    // Track root folder paths so empty folder cleanup never deletes a root folder itself.
+    let roots: HashMap<String, PathBuf> = root_folders::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, PathBuf::from(r.path)))
+        .collect();
+    let targets: HashMap<String, version_targets::Model> = version_targets::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|t| (t.id.clone(), t))
+        .collect();
+
+    for plan in preview.items {
+        if plan.status != "ready" {
+            result.skipped += 1;
+            continue;
+        }
+
+        let src = PathBuf::from(&plan.current_full_path);
+        let dst = PathBuf::from(&plan.target_full_path);
+
+        if let Some(parent) = dst.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                result.failed += 1;
+                result.errors.push(format!(
+                    "Failed creating directory for {}: {err}",
+                    plan.media_title
+                ));
+                continue;
+            }
+            apply_permissions(parent, config, true);
+        }
+
+        if let Err(err) = safe_move_file(&src, &dst) {
+            result.failed += 1;
+            result.errors.push(format!(
+                "Failed moving {} -> {}: {err}",
+                plan.current_relative_path, plan.target_relative_path
+            ));
+            continue;
+        }
+        apply_permissions(&dst, config, false);
+
+        // Move sidecars
+        for sc in &plan.sidecars {
+            let sc_src = PathBuf::from(&sc.current_path);
+            let sc_dst = PathBuf::from(&sc.target_path);
+            if sc_src.exists() && safe_move_file(&sc_src, &sc_dst).is_ok() {
+                apply_permissions(&sc_dst, config, false);
+                result.sidecars_moved += 1;
+            }
+        }
+
+        // Update DB `media_files.relative_path`
+        if let Ok(Some(row)) = media_files::Entity::find_by_id(&plan.media_file_id)
+            .one(db)
+            .await
+        {
+            let mut active: media_files::ActiveModel = row.into();
+            active.relative_path = Set(plan.target_relative_path.clone());
+            if let Err(err) = active.update(db).await {
+                result.errors.push(format!("DB update failed for file {}: {err}", plan.media_file_id));
+            }
+        }
+
+        // Update `version_targets.folder_path`
+        if let Some(target) = targets.get(&plan.version_target_id) {
+            if target.folder_path != plan.target_folder_path
+                && let Ok(Some(fresh)) =
+                    version_targets::Entity::find_by_id(&plan.version_target_id)
+                        .one(db)
+                        .await
+            {
+                let mut active: version_targets::ActiveModel = fresh.into();
+                active.folder_path = Set(plan.target_folder_path.clone());
+                active.updated_at = Set(Utc::now().fixed_offset());
+                let _ = active.update(db).await;
+            }
+
+            // Clean up empty old parent directories up to root folder
+            if config.delete_empty_folders
+                && let Some(root_path) = roots.get(&target.root_folder_id)
+                && let Some(old_parent) = src.parent()
+            {
+                cleanup_empty_parents(old_parent, root_path);
+            }
+        }
+
+        result.renamed += 1;
+    }
+
+    Ok(result)
+}
+
+/// Probe an existing `media_file` with `ffprobe` and update its technical columns in DB.
+pub async fn probe_media_file_record(
+    db: &DatabaseConnection,
+    media_file_id: &str,
+) -> Result<Option<ProbedMediaInfo>> {
+    let file = media_files::Entity::find_by_id(media_file_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("Media file not found"))?;
+    let target = version_targets::Entity::find_by_id(&file.version_target_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("Version target not found"))?;
+    let root = root_folders::Entity::find_by_id(&target.root_folder_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("Root folder not found"))?;
+
+    let full_path = PathBuf::from(&root.path).join(&file.relative_path);
+    let Some(probed) = mediainfo::probe_file(&full_path).await else {
+        return Ok(None);
+    };
+
+    let mut active: media_files::ActiveModel = file.into();
+    if probed.resolution.is_some() {
+        active.resolution = Set(probed.resolution.clone());
+    }
+    if probed.video_codec.is_some() {
+        active.video_codec = Set(probed.video_codec.clone());
+    }
+    if probed.hdr_format.is_some() {
+        active.hdr_format = Set(probed.hdr_format.clone());
+    }
+    if probed.audio_codec.is_some() {
+        active.audio_codec = Set(probed.audio_codec.clone());
+    }
+    if probed.audio_channels.is_some() {
+        active.audio_channels = Set(probed.audio_channels.clone());
+    }
+    active.update(db).await?;
+
+    Ok(Some(probed))
+}
+
+async fn load_scoped_targets(
+    db: &DatabaseConnection,
+    scope: &OrganizeScope,
+) -> Result<Vec<version_targets::Model>> {
+    let mut query = version_targets::Entity::find();
+    if let Some(vt_id) = scope.version_target_id.as_deref() {
+        query = query.filter(version_targets::Column::Id.eq(vt_id));
+    }
+    if let Some(lib_id) = scope.library_id.as_deref() {
+        query = query.filter(version_targets::Column::LibraryId.eq(lib_id));
+    }
+    if let Some(item_id) = scope.media_item_id.as_deref() {
+        query = query.filter(version_targets::Column::MediaItemId.eq(item_id));
+    }
+
+    // Ensure library exists if library_id specified
+    if let Some(lib_id) = scope.library_id.as_deref()
+        && libraries::Entity::find_by_id(lib_id).one(db).await?.is_none()
+    {
+        return Err(anyhow!("Library not found"));
+    }
+
+    Ok(query.all(db).await?)
+}
+
+fn compute_destination_paths(
+    root_path: &Path,
+    media_type: MediaType,
+    config: &MediaManagementConfig,
+    ctx: &NamingContext,
+    ext: &str,
+) -> (PathBuf, PathBuf) {
+    match media_type {
+        MediaType::Tv | MediaType::Anime => {
+            let series_folder = render_series_folder(config, ctx);
+            let target_folder = root_path.join(&series_folder);
+            let season_num = ctx.season.unwrap_or(1);
+            let season_folder = render_season_folder(config, season_num);
+            let kind = if media_type == MediaType::Anime {
+                EpisodeFormatKind::Anime
+            } else {
+                EpisodeFormatKind::Standard
+            };
+            let filename = render_episode_filename(config, ctx, kind, ext);
+            let full = target_folder.join(season_folder).join(filename);
+            (target_folder, full)
+        }
+        _ => {
+            let movie_folder = render_movie_folder(config, ctx);
+            let target_folder = root_path.join(&movie_folder);
+            let filename = render_movie_filename(config, ctx, ext);
+            let full = target_folder.join(filename);
+            (target_folder, full)
+        }
+    }
+}
+
+async fn load_renaming_custom_formats(db: &DatabaseConnection, filename: &str) -> Vec<String> {
+    let Ok(rows) = custom_formats::Entity::find()
+        .filter(custom_formats::Column::IncludeWhenRenaming.eq(true))
+        .all(db)
+        .await
+    else {
+        return Vec::new();
+    };
+
+    let parsed = parse_release_name(filename);
+    let mut matched = Vec::new();
+    for row in rows {
+        let Ok(conditions) = serde_json::from_str(&row.conditions_json) else {
+            continue;
+        };
+        let cf = CustomFormat {
+            id: row.id,
+            name: row.name,
+            description: row.description,
+            include_when_renaming: row.include_when_renaming,
+            conditions,
+        };
+        if crate::quality::scorer::matches_custom_format(filename, &parsed, &cf) {
+            matched.push(cf.name);
+        }
+    }
+    matched
+}
+
+/// Transfer a file via hardlink, move, or atomic copy.
+fn transfer_file(src: &Path, dst: &Path, mode: ImportMode) -> Result<&'static str> {
+    if same_path(src, dst) {
+        return Ok("noop");
+    }
+
+    match mode {
+        ImportMode::HardlinkOrCopy => {
+            if std::fs::hard_link(src, dst).is_ok() {
+                return Ok("hardlink");
+            }
+            atomic_copy(src, dst)?;
+            Ok("copy")
+        }
+        ImportMode::Move => {
+            if std::fs::rename(src, dst).is_ok() {
+                return Ok("move");
+            }
+            atomic_copy(src, dst)?;
+            std::fs::remove_file(src)
+                .with_context(|| format!("failed to remove source after cross-device copy {}", src.display()))?;
+            Ok("move")
+        }
+        ImportMode::Copy => {
+            atomic_copy(src, dst)?;
+            Ok("copy")
+        }
+    }
+}
+
+/// Safe move supporting case-only renames on case-insensitive filesystems and cross-device moves.
+fn safe_move_file(src: &Path, dst: &Path) -> Result<()> {
+    if src == dst {
+        return Ok(());
+    }
+    if is_case_only_rename(src, dst) {
+        let tmp = dst.with_file_name(format!(".marquee-rename-{}", Uuid::new_v4()));
+        std::fs::rename(src, &tmp)?;
+        if let Err(err) = std::fs::rename(&tmp, dst) {
+            let _ = std::fs::rename(&tmp, src);
+            return Err(err.into());
+        }
+        return Ok(());
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    atomic_copy(src, dst)?;
+    std::fs::remove_file(src)?;
+    Ok(())
+}
+
+fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
+    let tmp = dst.with_file_name(format!(".marquee-tmp-{}", Uuid::new_v4()));
+    if let Err(err) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!("failed to copy {} to {}", src.display(), tmp.display())
+        });
+    }
+    if let Err(err) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!("failed to rename temp file to {}", dst.display())
+        });
+    }
+    Ok(())
+}
+
+fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<()> {
+    if let Some(bin) = config.recycle_bin_path.as_deref() {
+        let bin_dir = PathBuf::from(bin);
+        std::fs::create_dir_all(&bin_dir)?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let stamp = Utc::now().format("%Y%m%d%H%M%S");
+        let target = bin_dir.join(format!("{stamp}_{fname}"));
+        safe_move_file(path, &target)?;
+        return Ok(());
+    }
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Find sidecar files in the same directory matching the video stem (e.g. `Movie.eng.srt`, `Movie.nfo`).
+/// Returns pairs of `(sidecar_path, suffix_after_stem)` such as `".eng.srt"` or `".nfo"`.
+pub fn find_matching_sidecars(video_path: &Path, allowed_exts: &[String]) -> Vec<(PathBuf, String)> {
+    let Some(parent) = video_path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+
+    let stem_lower = stem.to_ascii_lowercase();
+    let mut found = Vec::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || p == video_path {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !allowed_exts.iter().any(|a| a.eq_ignore_ascii_case(ext)) {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let name_lower = name.to_ascii_lowercase();
+        if let Some(rest) = name_lower.strip_prefix(&stem_lower)
+            && rest.starts_with('.')
+        {
+            // Preserve original casing of suffix (e.g. `.en.forced.srt`)
+            let suffix = name[stem.len()..].to_string();
+            found.push((p, suffix));
+        }
+    }
+
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn cleanup_empty_parents(start: &Path, stop_at: &Path) {
+    let mut current = start.to_path_buf();
+    while current != stop_at && current.starts_with(stop_at) {
+        let is_empty = std::fs::read_dir(&current)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if !is_empty {
+            break;
+        }
+        if std::fs::remove_dir(&current).is_err() {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_case_only_rename(src: &Path, dst: &Path) -> bool {
+    src != dst
+        && src
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dst.to_string_lossy())
+}
+
+#[cfg(unix)]
+fn apply_permissions(path: &Path, config: &MediaManagementConfig, is_dir: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if !config.set_permissions {
+        return;
+    }
+    let octal = if is_dir {
+        &config.chmod_folder
+    } else {
+        &config.chmod_file
+    };
+    if let Ok(mode) = u32::from_str_radix(octal, 8) {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_permissions(_path: &Path, _config: &MediaManagementConfig, _is_dir: bool) {}

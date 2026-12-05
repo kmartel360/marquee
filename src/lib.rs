@@ -9,6 +9,7 @@ pub mod http_client;
 pub mod library;
 pub mod logging;
 pub mod middleware;
+pub mod quality;
 pub mod routes;
 pub mod runtime_config;
 pub mod tasks;

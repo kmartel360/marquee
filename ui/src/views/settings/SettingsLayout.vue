@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { Activity, FolderKanban, KeyRound, Lock, Server, Users } from 'lucide-vue-next'
+import {
+  Activity,
+  FolderKanban,
+  KeyRound,
+  Lock,
+  Server,
+  SlidersHorizontal,
+  Users,
+} from 'lucide-vue-next'
 import { useRoute } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
 
@@ -8,6 +16,7 @@ const route = useRoute()
 const tabs = [
   { to: '/settings/general', label: 'General & Proxy', icon: Server },
   { to: '/settings/libraries', label: 'Libraries', icon: FolderKanban },
+  { to: '/settings/quality', label: 'Quality & Formats', icon: SlidersHorizontal },
   { to: '/settings/auth', label: 'Authentication', icon: KeyRound },
   { to: '/settings/iam', label: 'Users & Roles', icon: Users },
   { to: '/settings/security', label: 'Security & Audit', icon: Lock },

@@ -69,6 +69,10 @@ pub async fn connect_and_migrate(config: &Config) -> Result<DatabaseConnection> 
         .await
         .context("Failed to seed built-in roles")?;
 
+    crate::quality::seed_defaults(&db)
+        .await
+        .context("Failed to seed built-in quality profiles")?;
+
     tracing::info!(
         engine = ?DbEngine::from_backend(db.get_database_backend()),
         "database connected, migrations applied, and built-in roles seeded"

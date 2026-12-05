@@ -9,6 +9,7 @@ import AuthSettings from '@/views/settings/AuthSettings.vue'
 import GeneralSettings from '@/views/settings/GeneralSettings.vue'
 import IamSettings from '@/views/settings/IamSettings.vue'
 import LibrariesSettings from '@/views/settings/LibrariesSettings.vue'
+import QualitySettings from '@/views/settings/QualitySettings.vue'
 import SecuritySettings from '@/views/settings/SecuritySettings.vue'
 import SettingsLayout from '@/views/settings/SettingsLayout.vue'
 import SystemSettings from '@/views/settings/SystemSettings.vue'
@@ -42,6 +43,7 @@ const router = createRouter({
       children: [
         { path: 'general', name: 'settings-general', component: GeneralSettings },
         { path: 'libraries', name: 'settings-libraries', component: LibrariesSettings },
+        { path: 'quality', name: 'settings-quality', component: QualitySettings },
         { path: 'auth', name: 'settings-auth', component: AuthSettings },
         { path: 'iam', name: 'settings-iam', component: IamSettings },
         { path: 'security', name: 'settings-security', component: SecuritySettings },

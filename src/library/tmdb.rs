@@ -22,6 +22,21 @@ pub struct TmdbSearchResult {
     pub overview: Option<String>,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(default)]
+    pub vote_average: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbMultiSearchResult {
+    pub tmdb_id: i32,
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    #[serde(default)]
+    pub vote_average: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +103,7 @@ struct TmdbMovieRaw {
     overview: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
+    vote_average: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +119,26 @@ struct TmdbTvRaw {
     overview: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
+    vote_average: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct TmdbPagedMulti {
+    results: Vec<TmdbMultiRaw>,
+}
+
+#[derive(Deserialize)]
+struct TmdbMultiRaw {
+    id: i32,
+    media_type: Option<String>,
+    title: Option<String>,
+    name: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    vote_average: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +321,7 @@ pub async fn search_movie(
             overview: m.overview.filter(|s| !s.is_empty()),
             poster_url: m.poster_path.map(|p| format!("{TMDB_IMAGE_BASE}{p}")),
             backdrop_url: m.backdrop_path.map(|p| format!("{TMDB_BACKDROP_BASE}{p}")),
+            vote_average: m.vote_average.filter(|&v| v > 0.0),
         })
         .collect())
 }
@@ -317,6 +354,55 @@ pub async fn search_tv(
             overview: t.overview.filter(|s| !s.is_empty()),
             poster_url: t.poster_path.map(|p| format!("{TMDB_IMAGE_BASE}{p}")),
             backdrop_url: t.backdrop_path.map(|p| format!("{TMDB_BACKDROP_BASE}{p}")),
+            vote_average: t.vote_average.filter(|&v| v > 0.0),
+        })
+        .collect())
+}
+
+pub async fn search_multi(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    query: &str,
+) -> Result<Vec<TmdbMultiSearchResult>> {
+    let client = http.default_client()?;
+    let url = format!("{}/search/multi", base_url.trim_end_matches('/'));
+    let res = build_tmdb_get(&client, &url, api_key)
+        .query(&[("query", query), ("include_adult", "false")])
+        .send()
+        .await
+        .context("TMDB multi search failed")?;
+    if !res.status().is_success() {
+        bail!("TMDB search/multi returned HTTP {}", res.status());
+    }
+    let data: TmdbPagedMulti = res.json().await.context("Invalid TMDB multi JSON")?;
+    Ok(data
+        .results
+        .into_iter()
+        .filter_map(|item| {
+            let media_type = match item.media_type.as_deref() {
+                Some("movie") => "movies",
+                Some("tv") => "tv",
+                _ => return None,
+            };
+            let title = match media_type {
+                "movies" => item.title.or(item.name)?,
+                _ => item.name.or(item.title)?,
+            };
+            let date = match media_type {
+                "movies" => item.release_date.as_deref(),
+                _ => item.first_air_date.as_deref(),
+            };
+            Some(TmdbMultiSearchResult {
+                tmdb_id: item.id,
+                media_type: media_type.to_string(),
+                title,
+                year: parse_year(date),
+                overview: item.overview.filter(|s| !s.is_empty()),
+                poster_url: item.poster_path.map(|p| format!("{TMDB_IMAGE_BASE}{p}")),
+                backdrop_url: item.backdrop_path.map(|p| format!("{TMDB_BACKDROP_BASE}{p}")),
+                vote_average: item.vote_average.filter(|&v| v > 0.0),
+            })
         })
         .collect())
 }

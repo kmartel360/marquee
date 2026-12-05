@@ -1,4 +1,8 @@
 pub mod fs;
+pub mod importer;
+pub mod media_management;
+pub mod mediainfo;
+pub mod naming;
 pub mod parser;
 pub mod scanner;
 pub mod tmdb;

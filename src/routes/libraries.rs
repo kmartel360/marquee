@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
@@ -97,6 +97,35 @@ struct TmdbSearchQuery {
     media_type: String,
     q: String,
     year: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct UnifiedSearchQuery {
+    q: String,
+    media_type: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct DiscoverSearchItem {
+    tmdb_id: i32,
+    media_type: String,
+    title: String,
+    year: Option<i32>,
+    overview: Option<String>,
+    poster_url: Option<String>,
+    backdrop_url: Option<String>,
+    vote_average: Option<f64>,
+    library_item_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UnifiedSearchResponse {
+    query: String,
+    tmdb_configured: bool,
+    tmdb_error: Option<String>,
+    library: Vec<MediaItemView>,
+    discover: Vec<DiscoverSearchItem>,
 }
 
 #[derive(Deserialize)]
@@ -202,6 +231,7 @@ pub fn libraries_router() -> Router<Arc<AppState>> {
 
 pub fn library_items_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/search", get(unified_search))
         .route("/tmdb/search", get(search_tmdb))
         .route("/items", get(list_media_items).post(add_media_item))
         .route("/items/{id}", get(get_media_item))
@@ -706,6 +736,162 @@ async fn search_tmdb(
     };
 
     Ok(Json(results))
+}
+
+async fn unified_search(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<UnifiedSearchQuery>,
+) -> Result<Json<UnifiedSearchResponse>, AppError> {
+    auth.require_permission("library.view")?;
+
+    let q = query.q.trim().to_string();
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let media_filter = query
+        .media_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_lowercase);
+
+    let api_key = tmdb::load_api_key(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let tmdb_configured = api_key.is_some();
+
+    if q.is_empty() {
+        return Ok(Json(UnifiedSearchResponse {
+            query: q,
+            tmdb_configured,
+            tmdb_error: None,
+            library: Vec::new(),
+            discover: Vec::new(),
+        }));
+    }
+
+    let all_items = media_items::Entity::find()
+        .order_by_asc(media_items::Column::SortTitle)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    // Build lookup for matching TMDB results to existing local library items.
+    // Anime items use TMDB TV IDs, so map both "tv" and "anime" under "tv".
+    let mut tmdb_to_local: HashMap<(&'static str, i32), String> = HashMap::new();
+    for item in &all_items {
+        if let Some(tid) = item.tmdb_id {
+            let key_type = if item.media_type == "movies" {
+                "movies"
+            } else {
+                "tv"
+            };
+            tmdb_to_local
+                .entry((key_type, tid))
+                .or_insert_with(|| item.id.clone());
+        }
+    }
+
+    let q_lower = q.to_lowercase();
+    let mut library_views = Vec::new();
+    for item in all_items {
+        if let Some(ref mt) = media_filter
+            && item.media_type != *mt
+        {
+            continue;
+        }
+        if !item.title.to_lowercase().contains(&q_lower) {
+            continue;
+        }
+        library_views.push(build_media_item_view(&state, item, false).await?);
+        if library_views.len() >= limit {
+            break;
+        }
+    }
+
+    let mut discover = Vec::new();
+    let mut tmdb_error = None;
+
+    if let Some(key) = api_key {
+        let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+        let tmdb_res: anyhow::Result<Vec<tmdb::TmdbMultiSearchResult>> =
+            match media_filter.as_deref() {
+                Some("movies") => tmdb::search_movie(&state.http_client, &base, &key, &q, None)
+                    .await
+                    .map(|list| {
+                        list.into_iter()
+                            .map(|r| tmdb::TmdbMultiSearchResult {
+                                tmdb_id: r.tmdb_id,
+                                media_type: "movies".to_string(),
+                                title: r.title,
+                                year: r.year,
+                                overview: r.overview,
+                                poster_url: r.poster_url,
+                                backdrop_url: r.backdrop_url,
+                                vote_average: r.vote_average,
+                            })
+                            .collect()
+                    }),
+                Some("tv") | Some("anime") => {
+                    tmdb::search_tv(&state.http_client, &base, &key, &q, None)
+                        .await
+                        .map(|list| {
+                            list.into_iter()
+                                .map(|r| tmdb::TmdbMultiSearchResult {
+                                    tmdb_id: r.tmdb_id,
+                                    media_type: "tv".to_string(),
+                                    title: r.title,
+                                    year: r.year,
+                                    overview: r.overview,
+                                    poster_url: r.poster_url,
+                                    backdrop_url: r.backdrop_url,
+                                    vote_average: r.vote_average,
+                                })
+                                .collect()
+                        })
+                }
+                _ => tmdb::search_multi(&state.http_client, &base, &key, &q).await,
+            };
+
+        match tmdb_res {
+            Ok(results) => {
+                discover = results
+                    .into_iter()
+                    .take(limit)
+                    .map(|r| {
+                        let key_type = if r.media_type == "movies" {
+                            "movies"
+                        } else {
+                            "tv"
+                        };
+                        let library_item_id = tmdb_to_local.get(&(key_type, r.tmdb_id)).cloned();
+                        DiscoverSearchItem {
+                            tmdb_id: r.tmdb_id,
+                            media_type: r.media_type,
+                            title: r.title,
+                            year: r.year,
+                            overview: r.overview,
+                            poster_url: r.poster_url,
+                            backdrop_url: r.backdrop_url,
+                            vote_average: r.vote_average,
+                            library_item_id,
+                        }
+                    })
+                    .collect();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "TMDB unified search failed");
+                tmdb_error = Some(err.to_string());
+            }
+        }
+    }
+
+    Ok(Json(UnifiedSearchResponse {
+        query: q,
+        tmdb_configured,
+        tmdb_error,
+        library: library_views,
+        discover,
+    }))
 }
 
 async fn add_media_item(

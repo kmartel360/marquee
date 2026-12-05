@@ -1,0 +1,468 @@
+mod common;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use common::{TestApp, body_json, extract_cookie_pair};
+use serde_json::json;
+use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
+
+async fn setup_admin(app: &TestApp) -> String {
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "supersecurepassword"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    extract_cookie_pair(&res)
+}
+
+#[tokio::test]
+async fn seeded_profiles_scoring_size_limits_and_upgrade_decisions() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Seeded profiles and custom formats exist immediately on startup
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/quality/profiles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let profiles = body_json(res).await;
+    let profiles_arr = profiles.as_array().unwrap();
+    assert!(profiles_arr.len() >= 4);
+
+    let remux_profile_id = profiles_arr
+        .iter()
+        .find(|p| p["name"] == "Remux 2160p")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. High-quality 4K Remux with DV+HDR10 + TrueHD Atmos -> Accepted with +2000 score, upgrades WEBDL-2160p
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/evaluate")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "profile_id": remux_profile_id,
+                        "release_title": "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.mkv",
+                        "current_release_title": "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H.265-NTb.mkv"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let eval = body_json(res).await;
+    assert_eq!(eval["evaluation"]["accepted"], true);
+    assert_eq!(eval["evaluation"]["quality"], "Remux-2160p");
+    assert_eq!(eval["evaluation"]["custom_format_score"], 2000);
+    assert_eq!(eval["upgrade_decision"]["should_upgrade"], true);
+
+    // 3. CAM release -> Rejected by LQ / Cam / Telesync (-10000)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/evaluate")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "profile_id": remux_profile_id,
+                        "release_title": "Dune.Part.Two.2024.2160p.WEB-DL.HDCAM-BADGRP.mkv"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cam_eval = body_json(res).await;
+    assert_eq!(cam_eval["evaluation"]["accepted"], false);
+    assert_eq!(cam_eval["evaluation"]["custom_format_score"], -10000);
+
+    // 4. Create custom profile with strict size cap (max 50 MB/min) -> reject oversized 68 GB / 100 min release
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/profiles")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Compact 4K",
+                        "media_type": "movies",
+                        "upgrade_allowed": true,
+                        "cutoff_quality": "WEBDL-2160p",
+                        "qualities": [
+                            { "name": "WEBDL-2160p", "allowed": true, "min_mb_per_min": 5.0, "max_mb_per_min": 50.0 }
+                        ],
+                        "format_scores": {}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let compact_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/evaluate")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "profile_id": compact_id,
+                        "release_title": "Movie.2024.2160p.WEB-DL.H.265-GRP.mkv",
+                        "size_bytes": 20_u64 * 1024 * 1024 * 1024,
+                        "runtime_mins": 100
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let size_eval = body_json(res).await;
+    assert_eq!(size_eval["evaluation"]["accepted"], false);
+    assert!(
+        size_eval["evaluation"]["rejection_reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("exceeds maximum")
+    );
+}
+
+#[tokio::test]
+async fn native_profilarr_yaml_and_trash_json_sync_and_idempotent_resync() {
+    let mock_repo = MockServer::start().await;
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Mock Profilarr YAML mirror
+    Mock::given(method("GET"))
+        .and(path("/profilarr/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "custom_formats": ["cf/imax.yml"],
+            "profiles": ["profiles/dictionarry-4k.yml"]
+        })))
+        .mount(&mock_repo)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/profilarr/cf/imax.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"
+name: IMAX Enhanced
+description: Matches IMAX Enhanced releases
+conditions:
+  - name: IMAX Tag
+    type: release_title
+    pattern: '\bIMAX\b'
+    required: true
+    negate: false
+"#,
+        ))
+        .mount(&mock_repo)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/profilarr/profiles/dictionarry-4k.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"
+name: Dictionarry 4K Balanced
+upgradesAllowed: true
+cutoff: Bluray-2160p
+minCustomFormatScore: 0
+upgradeUntilScore: 5000
+qualities:
+  - name: Bluray-2160p
+    allowed: true
+  - name: WEBDL-2160p
+    allowed: true
+custom_formats:
+  - name: IMAX Enhanced
+    score: 800
+"#,
+        ))
+        .mount(&mock_repo)
+        .await;
+
+    // 2. Mock TRaSH Guides JSON mirror
+    Mock::given(method("GET"))
+        .and(path("/trash/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "custom_formats": ["cf/remux-tier-01.json"],
+            "profiles": ["profiles/trash-uhd.json"]
+        })))
+        .mount(&mock_repo)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/trash/cf/remux-tier-01.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "trash_id": "4d74ac4c4db0b64bff6ce0cffef99bf0",
+            "name": "TRaSH Remux Tier 01",
+            "includeCustomFormatWhenRenaming": false,
+            "specifications": [
+                {
+                    "name": "FraMeSToR",
+                    "implementation": "ReleaseGroupSpecification",
+                    "negate": false,
+                    "required": false,
+                    "fields": { "value": "^FraMeSToR$" }
+                }
+            ]
+        })))
+        .mount(&mock_repo)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/trash/profiles/trash-uhd.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "trash_id": "64fb5f9858489bdac2af690e27c8f42f",
+            "name": "TRaSH UHD Bluray + WEB",
+            "upgradeAllowed": true,
+            "cutoff": "Remux-2160p",
+            "minFormatScore": 0,
+            "cutoffFormatScore": 10000,
+            "items": [
+                { "name": "Remux-2160p", "allowed": true },
+                { "name": "WEBDL-2160p", "allowed": true }
+            ],
+            "formatItems": {
+                "TRaSH Remux Tier 01": "4d74ac4c4db0b64bff6ce0cffef99bf0"
+            },
+            "formatScores": {
+                "TRaSH Remux Tier 01": 1950
+            }
+        })))
+        .mount(&mock_repo)
+        .await;
+
+    // Create & run Profilarr sync source
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/sync/sources")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Test Profilarr",
+                        "kind": "profilarr",
+                        "repo_url": format!("{}/profilarr", mock_repo.uri()),
+                        "branch": "main",
+                        "media_type": "movies"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let prof_src_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/quality/sync/sources/{prof_src_id}/run"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary = body_json(res).await;
+    assert_eq!(summary["formats_synced"], 1);
+    assert_eq!(summary["profiles_synced"], 1);
+
+    // Create & run TRaSH sync source TWICE to verify idempotent upsert
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/sync/sources")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Test TRaSH",
+                        "kind": "trash",
+                        "repo_url": format!("{}/trash", mock_repo.uri()),
+                        "branch": "master",
+                        "media_type": "movies"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let trash_src_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    for _ in 0..2 {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/quality/sync/sources/{trash_src_id}/run"))
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // Verify synced profiles exist and evaluate a FraMeSToR IMAX release against TRaSH profile
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/quality/profiles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let profiles = body_json(res).await;
+    let trash_profiles: Vec<_> = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["name"] == "TRaSH UHD Bluray + WEB")
+        .collect();
+    assert_eq!(trash_profiles.len(), 1, "idempotent re-sync must not duplicate profiles");
+    let trash_profile_id = trash_profiles[0]["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/evaluate")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "profile_id": trash_profile_id,
+                        "release_title": "Interstellar.2014.IMAX.2160p.UHD.BluRay.REMUX.HEVC-FraMeSToR.mkv"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let eval = body_json(res).await;
+    assert_eq!(eval["evaluation"]["accepted"], true);
+    assert_eq!(eval["evaluation"]["custom_format_score"], 1950);
+
+    // Direct paste import of a Profilarr YAML Custom Format
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/import")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "kind": "profilarr",
+                        "media_type": "movies",
+                        "payload": "name: Repack Proper\nconditions:\n  - name: Repack\n    type: release_title\n    pattern: '\\b(REPACK|PROPER)\\b'\n    required: true\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let imported = body_json(res).await;
+    assert_eq!(imported["formats_synced"], 1);
+}

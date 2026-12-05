@@ -1,0 +1,298 @@
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbedMediaInfo {
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub hdr_format: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<String>,
+    pub runtime_secs: Option<u64>,
+    pub subtitle_languages: Vec<String>,
+}
+
+/// Check if `ffprobe` is available on the system PATH.
+pub async fn ffprobe_available() -> bool {
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("ffprobe").arg("-version").output(),
+    )
+    .await;
+    matches!(res, Ok(Ok(out)) if out.status.success())
+}
+
+/// Run `ffprobe` on a media file and extract real technical metadata.
+/// Returns `Ok(None)` if `ffprobe` is not installed or fails cleanly.
+pub async fn probe_file(path: &Path) -> Option<ProbedMediaInfo> {
+    if !path.is_file() {
+        return None;
+    }
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new("ffprobe")
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(path)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    parse_ffprobe_json(&output.stdout)
+}
+
+#[derive(Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    profile: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    channels: Option<u32>,
+    channel_layout: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    #[serde(default)]
+    side_data_list: Vec<serde_json::Value>,
+    #[serde(default)]
+    tags: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
+    let parsed: FfprobeOutput = serde_json::from_slice(bytes).ok()?;
+    let mut info = ProbedMediaInfo::default();
+
+    if let Some(dur) = parsed
+        .format
+        .and_then(|f| f.duration)
+        .and_then(|d| d.parse::<f64>().ok())
+        && dur > 0.0
+    {
+        info.runtime_secs = Some(dur.round() as u64);
+    }
+
+    for stream in &parsed.streams {
+        match stream.codec_type.as_deref() {
+            Some("video") if info.video_codec.is_none() => {
+                // Skip attached cover art streams (mjpeg/png)
+                if matches!(stream.codec_name.as_deref(), Some("mjpeg" | "png")) {
+                    continue;
+                }
+                info.resolution = classify_resolution(stream.width, stream.height);
+                info.video_codec = classify_video_codec(stream.codec_name.as_deref());
+                info.hdr_format = classify_hdr(stream);
+            }
+            Some("audio") if info.audio_codec.is_none() => {
+                info.audio_codec =
+                    classify_audio_codec(stream.codec_name.as_deref(), stream.profile.as_deref());
+                info.audio_channels =
+                    classify_audio_channels(stream.channels, stream.channel_layout.as_deref());
+            }
+            Some("subtitle") => {
+                if let Some(lang) = stream
+                    .tags
+                    .as_ref()
+                    .and_then(|t| t.get("language"))
+                    .and_then(|v| v.as_str())
+                {
+                    let lang = lang.trim().to_ascii_lowercase();
+                    if !lang.is_empty() && !info.subtitle_languages.contains(&lang) {
+                        info.subtitle_languages.push(lang);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(info)
+}
+
+fn classify_resolution(width: Option<u32>, height: Option<u32>) -> Option<String> {
+    let w = width.unwrap_or(0);
+    let h = height.unwrap_or(0);
+    if w >= 3200 || h >= 1800 {
+        Some("2160p".to_string())
+    } else if w >= 1600 || h >= 900 {
+        Some("1080p".to_string())
+    } else if w >= 1100 || h >= 640 {
+        Some("720p".to_string())
+    } else if w > 0 || h > 0 {
+        Some("480p".to_string())
+    } else {
+        None
+    }
+}
+
+fn classify_video_codec(codec: Option<&str>) -> Option<String> {
+    match codec?.to_ascii_lowercase().as_str() {
+        "hevc" | "h265" => Some("HEVC".to_string()),
+        "h264" | "avc" => Some("H.264".to_string()),
+        "av1" => Some("AV1".to_string()),
+        "vp9" => Some("VP9".to_string()),
+        "mpeg2video" => Some("MPEG2".to_string()),
+        "vc1" => Some("VC-1".to_string()),
+        other => Some(other.to_ascii_uppercase()),
+    }
+}
+
+fn classify_hdr(stream: &FfprobeStream) -> Option<String> {
+    let side_data_str = serde_json::to_string(&stream.side_data_list)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let has_dv = side_data_str.contains("dovi") || side_data_str.contains("dolby vision");
+    let has_hdr10_plus =
+        side_data_str.contains("hdr10+") || side_data_str.contains("hdr dynamic metadata");
+    let is_pq = matches!(stream.color_transfer.as_deref(), Some("smpte2084"));
+    let is_hlg = matches!(stream.color_transfer.as_deref(), Some("arib-std-b67"));
+    let is_bt2020 = matches!(stream.color_primaries.as_deref(), Some("bt2020"));
+
+    if has_dv && has_hdr10_plus {
+        Some("DV HDR10+".to_string())
+    } else if has_dv && is_pq {
+        Some("DV HDR10".to_string())
+    } else if has_dv {
+        Some("DV".to_string())
+    } else if has_hdr10_plus {
+        Some("HDR10+".to_string())
+    } else if is_pq && is_bt2020 {
+        Some("HDR10".to_string())
+    } else if is_hlg {
+        Some("HLG".to_string())
+    } else {
+        None
+    }
+}
+
+fn classify_audio_codec(codec: Option<&str>, profile: Option<&str>) -> Option<String> {
+    let c = codec?.to_ascii_lowercase();
+    let p = profile.unwrap_or("").to_ascii_lowercase();
+    match c.as_str() {
+        "truehd" => {
+            if p.contains("atmos") {
+                Some("TrueHD Atmos".to_string())
+            } else {
+                Some("TrueHD".to_string())
+            }
+        }
+        "eac3" => {
+            if p.contains("atmos") || p.contains("joc") {
+                Some("DDP Atmos".to_string())
+            } else {
+                Some("DDP".to_string())
+            }
+        }
+        "ac3" => Some("AC3".to_string()),
+        "dts" => {
+            if p.contains("ma") {
+                Some("DTS-HD MA".to_string())
+            } else if p.contains("hra") {
+                Some("DTS-HD HRA".to_string())
+            } else if p.contains("dts:x") || p.contains("dtsx") {
+                Some("DTS-X".to_string())
+            } else {
+                Some("DTS".to_string())
+            }
+        }
+        "flac" => Some("FLAC".to_string()),
+        "aac" => Some("AAC".to_string()),
+        "opus" => Some("Opus".to_string()),
+        "pcm_s16le" | "pcm_s24le" | "pcm_bluray" => Some("PCM".to_string()),
+        other => Some(other.to_ascii_uppercase()),
+    }
+}
+
+fn classify_audio_channels(channels: Option<u32>, layout: Option<&str>) -> Option<String> {
+    if let Some(l) = layout {
+        let lower = l.to_ascii_lowercase();
+        if lower.contains("7.1") {
+            return Some("7.1".to_string());
+        } else if lower.contains("5.1") {
+            return Some("5.1".to_string());
+        } else if lower.contains("stereo") || lower.contains("2.0") {
+            return Some("2.0".to_string());
+        } else if lower.contains("mono") || lower.contains("1.0") {
+            return Some("1.0".to_string());
+        }
+    }
+    match channels? {
+        8 => Some("7.1".to_string()),
+        6 => Some("5.1".to_string()),
+        2 => Some("2.0".to_string()),
+        1 => Some("1.0".to_string()),
+        n => Some(format!("{n}.0")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ffprobe_4k_dv_atmos_payload() {
+        let json = r#"{
+            "format": { "duration": "9960.4" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 1600,
+                    "color_transfer": "smpte2084",
+                    "color_primaries": "bt2020",
+                    "side_data_list": [{ "side_data_type": "DOVI configuration record" }]
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "truehd",
+                    "profile": "Dolby TrueHD + Dolby Atmos",
+                    "channels": 8,
+                    "channel_layout": "7.1"
+                },
+                {
+                    "codec_type": "subtitle",
+                    "tags": { "language": "eng" }
+                }
+            ]
+        }"#;
+
+        let info = parse_ffprobe_json(json.as_bytes()).expect("should parse");
+        assert_eq!(info.resolution.as_deref(), Some("2160p"));
+        assert_eq!(info.video_codec.as_deref(), Some("HEVC"));
+        assert_eq!(info.hdr_format.as_deref(), Some("DV HDR10"));
+        assert_eq!(info.audio_codec.as_deref(), Some("TrueHD Atmos"));
+        assert_eq!(info.audio_channels.as_deref(), Some("7.1"));
+        assert_eq!(info.runtime_secs, Some(9960));
+        assert_eq!(info.subtitle_languages, vec!["eng"]);
+    }
+}

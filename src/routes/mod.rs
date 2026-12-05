@@ -2,7 +2,9 @@ pub mod auth;
 pub mod iam;
 pub mod libraries;
 pub mod logs;
+pub mod media_management;
 pub mod providers;
+pub mod quality;
 pub mod security;
 pub mod settings;
 pub mod system;
@@ -93,6 +95,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/settings/metadata", libraries::metadata_router())
         .nest("/libraries", libraries::libraries_router())
         .nest("/library", libraries::library_items_router())
+        .nest("/media-management", media_management::router())
+        .nest("/quality", quality::router())
         .nest("/iam", iam::router())
         .nest("/security", security::router())
         .nest("/system", system::router())
