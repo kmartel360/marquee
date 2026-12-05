@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { CircleCheck, KeyRound, ShieldAlert, Tv } from 'lucide-vue-next'
+import {
+  ChevronDown,
+  CircleCheck,
+  Info,
+  KeyRound,
+  Lock,
+  Play,
+  ShieldAlert,
+  Tv,
+} from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -58,7 +67,16 @@ interface AuthSettingsPayload {
 }
 
 const settings = ref<AuthSettingsPayload | null>(null)
+const savedEnabled = ref({
+  oidc: false,
+  plex: false,
+  jellyfin: false,
+  forward_auth: false,
+})
+
 const oidcSecretInput = ref('')
+const showOidcAdvanced = ref(false)
+const showJellyfinAdvanced = ref(false)
 const statusMessage = ref<string | null>(null)
 const error = ref<string | null>(null)
 const discoveryResult = ref<string | null>(null)
@@ -67,7 +85,14 @@ const jellyfinResult = ref<string | null>(null)
 async function load() {
   error.value = null
   try {
-    settings.value = await apiFetch<AuthSettingsPayload>('/api/v1/settings/auth')
+    const data = await apiFetch<AuthSettingsPayload>('/api/v1/settings/auth')
+    settings.value = data
+    savedEnabled.value = {
+      oidc: data.oidc.enabled,
+      plex: data.plex.enabled,
+      jellyfin: data.jellyfin.enabled,
+      forward_auth: data.forward_auth.enabled,
+    }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load auth settings'
   }
@@ -83,14 +108,15 @@ function flash(msg: string) {
   }, 4000)
 }
 
-async function saveLocal() {
+async function toggleLocal(next: boolean) {
   if (!settings.value) return
+  settings.value.local_login_enabled = next
   try {
     await apiFetch('/api/v1/settings/auth/local', {
       method: 'PUT',
-      body: JSON.stringify({ enabled: settings.value.local_login_enabled }),
+      body: JSON.stringify({ enabled: next }),
     })
-    flash('Local auth settings saved')
+    flash(next ? 'Local password login enabled' : 'Local password login disabled')
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update local auth'
     await load()
@@ -144,6 +170,7 @@ async function savePlex() {
       body: JSON.stringify(settings.value.plex),
     })
     flash('Plex settings saved')
+    await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Plex settings'
   }
@@ -157,6 +184,7 @@ async function saveJellyfin() {
       body: JSON.stringify(settings.value.jellyfin),
     })
     flash('Jellyfin/Emby settings saved')
+    await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Jellyfin settings'
   }
@@ -191,6 +219,7 @@ async function saveForwardAuth() {
       body: JSON.stringify(settings.value.forward_auth),
     })
     flash('Forward-Auth settings saved')
+    await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Forward-Auth'
   }
@@ -198,12 +227,12 @@ async function saveForwardAuth() {
 </script>
 
 <template>
-  <div v-if="settings" class="space-y-6">
+  <div v-if="settings" class="space-y-4">
     <div
       v-if="statusMessage"
       class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
     >
-      <CircleCheck class="size-4" />
+      <CircleCheck class="size-4 shrink-0" />
       {{ statusMessage }}
     </div>
     <div
@@ -213,40 +242,79 @@ async function saveForwardAuth() {
       {{ error }}
     </div>
 
+    <!-- Account Linking Info Banner -->
+    <div class="flex items-start gap-2.5 rounded-lg border bg-card/60 p-3 text-xs text-muted-foreground">
+      <Info class="mt-0.5 size-4 shrink-0 text-foreground/70" />
+      <p>
+        <strong class="font-medium text-foreground">Automatic account linking:</strong>
+        Signing in with Plex, OIDC (when the IdP asserts <code class="rounded bg-muted px-1 py-0.5">email_verified</code>),
+        or Forward-Auth using an email that matches an existing Marquee account automatically links to that account instead of creating a duplicate.
+      </p>
+    </div>
+
     <!-- Local Auth -->
     <Card>
-      <CardHeader>
-        <CardTitle>Local Password Login</CardTitle>
-        <CardDescription>
-          Built-in Argon2id username/password login. Cannot be disabled until an external provider is enabled.
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="flex items-center justify-between">
-        <label class="flex items-center gap-2 text-sm">
-          <input v-model="settings.local_login_enabled" type="checkbox" class="size-4 rounded" />
-          Enable local username &amp; password login
+      <CardHeader class="flex-row items-center justify-between gap-4 space-y-0">
+        <div class="space-y-1">
+          <CardTitle class="flex items-center gap-2 text-base">
+            <Lock class="size-4 text-muted-foreground" />
+            Local Password Login
+            <Badge
+              :variant="settings.local_login_enabled ? 'secondary' : 'outline'"
+              class="text-[10px]"
+              :class="settings.local_login_enabled ? 'bg-emerald-500/15 text-emerald-400' : 'text-muted-foreground'"
+            >
+              {{ settings.local_login_enabled ? 'Enabled' : 'Disabled' }}
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            Built-in username or email + password login. Cannot be disabled until at least one external provider is enabled.
+          </CardDescription>
+        </div>
+
+        <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+          <input
+            :checked="settings.local_login_enabled"
+            type="checkbox"
+            aria-label="Enable local password login"
+            class="size-4 rounded accent-primary cursor-pointer"
+            @change="toggleLocal(($event.target as HTMLInputElement).checked)"
+          />
         </label>
-        <Button size="sm" @click="saveLocal">Save</Button>
-      </CardContent>
+      </CardHeader>
     </Card>
 
     <!-- OIDC -->
     <Card>
-      <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <KeyRound class="size-4" />
-          OpenID Connect (OIDC / PKCE)
-        </CardTitle>
-        <CardDescription>
-          Works with Authentik, Authelia, Pocket ID, Keycloak, Zitadel, Google, and Entra ID.
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <label class="flex items-center gap-2 text-sm">
-          <input v-model="settings.oidc.enabled" type="checkbox" class="size-4 rounded" />
-          Enable OIDC login
-        </label>
+      <CardHeader class="flex-row items-center justify-between gap-4 space-y-0">
+        <div class="space-y-1">
+          <CardTitle class="flex items-center gap-2 text-base">
+            <KeyRound class="size-4 text-muted-foreground" />
+            OpenID Connect (OIDC / PKCE)
+            <Badge
+              :variant="savedEnabled.oidc ? 'secondary' : 'outline'"
+              class="text-[10px]"
+              :class="savedEnabled.oidc ? 'bg-emerald-500/15 text-emerald-400' : 'text-muted-foreground'"
+            >
+              {{ savedEnabled.oidc ? 'Enabled' : 'Disabled' }}
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            Authentik, Authelia, Pocket ID, Keycloak, Zitadel, Google, or Entra ID.
+          </CardDescription>
+        </div>
 
+        <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+          <input
+            v-model="settings.oidc.enabled"
+            type="checkbox"
+            aria-label="Enable OIDC login"
+            class="size-4 rounded accent-primary cursor-pointer"
+          />
+        </label>
+      </CardHeader>
+
+      <CardContent v-if="settings.oidc.enabled" class="space-y-4 border-t pt-4">
         <div class="grid gap-4 sm:grid-cols-2">
           <div class="space-y-1.5">
             <Label>Issuer URL</Label>
@@ -274,12 +342,43 @@ async function saveForwardAuth() {
             />
           </div>
           <div class="space-y-1.5">
-            <Label>Scopes</Label>
-            <Input v-model="settings.oidc.scopes" />
+            <Label>Default Role</Label>
+            <Input v-model="settings.oidc.default_role" placeholder="User" />
           </div>
-          <div class="space-y-1.5">
-            <Label>Group Claim</Label>
-            <Input v-model="settings.oidc.group_claim" placeholder="groups" />
+          <div class="flex items-end pb-1">
+            <label class="flex cursor-pointer items-center gap-2 text-sm">
+              <input v-model="settings.oidc.auto_provision" type="checkbox" class="size-4 rounded" />
+              Auto-provision new users on first login
+            </label>
+          </div>
+        </div>
+
+        <!-- Collapsible Advanced -->
+        <div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+            @click="showOidcAdvanced = !showOidcAdvanced"
+          >
+            <ChevronDown
+              class="size-3.5 transition-transform"
+              :class="{ 'rotate-180': showOidcAdvanced }"
+            />
+            Advanced OIDC options
+          </button>
+          <div v-if="showOidcAdvanced" class="mt-3 grid gap-4 rounded-md border bg-background/50 p-3 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label>Scopes</Label>
+              <Input v-model="settings.oidc.scopes" />
+            </div>
+            <div class="space-y-1.5">
+              <Label>Group Claim</Label>
+              <Input v-model="settings.oidc.group_claim" placeholder="groups" />
+            </div>
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:col-span-2">
+              <input v-model="settings.oidc.allow_insecure_tls" type="checkbox" class="size-4 rounded" />
+              Allow self-signed / insecure TLS certificates for this provider
+            </label>
           </div>
         </div>
 
@@ -295,21 +394,50 @@ async function saveForwardAuth() {
           <Button size="sm" variant="outline" @click="testOidcDiscovery">Test Discovery</Button>
         </div>
       </CardContent>
+
+      <CardContent
+        v-else-if="savedEnabled.oidc"
+        class="flex items-center justify-between gap-3 border-t pt-4 text-xs text-muted-foreground"
+      >
+        <span>OIDC login will be disabled once saved.</span>
+        <div class="flex gap-2">
+          <Button size="sm" variant="ghost" @click="settings.oidc.enabled = true">Cancel</Button>
+          <Button size="sm" variant="destructive" @click="saveOidc">Disable OIDC</Button>
+        </div>
+      </CardContent>
     </Card>
 
     <!-- Plex -->
     <Card>
-      <CardHeader>
-        <CardTitle>Plex Login (PIN OAuth)</CardTitle>
-        <CardDescription>
-          Authenticate users with plex.tv and optionally restrict access to your Plex Media Server.
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <label class="flex items-center gap-2 text-sm">
-          <input v-model="settings.plex.enabled" type="checkbox" class="size-4 rounded" />
-          Enable Plex login
+      <CardHeader class="flex-row items-center justify-between gap-4 space-y-0">
+        <div class="space-y-1">
+          <CardTitle class="flex items-center gap-2 text-base">
+            <Play class="size-4 text-muted-foreground" />
+            Plex Login (PIN OAuth)
+            <Badge
+              :variant="savedEnabled.plex ? 'secondary' : 'outline'"
+              class="text-[10px]"
+              :class="savedEnabled.plex ? 'bg-emerald-500/15 text-emerald-400' : 'text-muted-foreground'"
+            >
+              {{ savedEnabled.plex ? 'Enabled' : 'Disabled' }}
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            Authenticate with plex.tv and optionally restrict access to your Plex Media Server.
+          </CardDescription>
+        </div>
+
+        <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+          <input
+            v-model="settings.plex.enabled"
+            type="checkbox"
+            aria-label="Enable Plex login"
+            class="size-4 rounded accent-primary cursor-pointer"
+          />
         </label>
+      </CardHeader>
+
+      <CardContent v-if="settings.plex.enabled" class="space-y-4 border-t pt-4">
         <div class="grid gap-4 sm:grid-cols-2">
           <div class="space-y-1.5">
             <Label>PMS Machine Identifier <span class="text-muted-foreground">(optional)</span></Label>
@@ -320,23 +448,64 @@ async function saveForwardAuth() {
             <Input v-model="settings.plex.default_role" placeholder="User" />
           </div>
         </div>
+
+        <div class="flex flex-wrap gap-x-6 gap-y-2">
+          <label class="flex cursor-pointer items-center gap-2 text-sm">
+            <input v-model="settings.plex.allow_shared_users" type="checkbox" class="size-4 rounded" />
+            Allow shared Plex server users
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-sm">
+            <input v-model="settings.plex.auto_provision" type="checkbox" class="size-4 rounded" />
+            Auto-provision new users on first login
+          </label>
+        </div>
+
         <Button size="sm" @click="savePlex">Save Plex</Button>
+      </CardContent>
+
+      <CardContent
+        v-else-if="savedEnabled.plex"
+        class="flex items-center justify-between gap-3 border-t pt-4 text-xs text-muted-foreground"
+      >
+        <span>Plex login will be disabled once saved.</span>
+        <div class="flex gap-2">
+          <Button size="sm" variant="ghost" @click="settings.plex.enabled = true">Cancel</Button>
+          <Button size="sm" variant="destructive" @click="savePlex">Disable Plex</Button>
+        </div>
       </CardContent>
     </Card>
 
     <!-- Jellyfin / Emby -->
     <Card>
-      <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <Tv class="size-4" />
-          Jellyfin / Emby Login
-        </CardTitle>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <label class="flex items-center gap-2 text-sm">
-          <input v-model="settings.jellyfin.enabled" type="checkbox" class="size-4 rounded" />
-          Enable Jellyfin / Emby login
+      <CardHeader class="flex-row items-center justify-between gap-4 space-y-0">
+        <div class="space-y-1">
+          <CardTitle class="flex items-center gap-2 text-base">
+            <Tv class="size-4 text-muted-foreground" />
+            Jellyfin / Emby Login
+            <Badge
+              :variant="savedEnabled.jellyfin ? 'secondary' : 'outline'"
+              class="text-[10px]"
+              :class="savedEnabled.jellyfin ? 'bg-emerald-500/15 text-emerald-400' : 'text-muted-foreground'"
+            >
+              {{ savedEnabled.jellyfin ? 'Enabled' : 'Disabled' }}
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            Authenticate directly against your Jellyfin or Emby server.
+          </CardDescription>
+        </div>
+
+        <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+          <input
+            v-model="settings.jellyfin.enabled"
+            type="checkbox"
+            aria-label="Enable Jellyfin or Emby login"
+            class="size-4 rounded accent-primary cursor-pointer"
+          />
         </label>
+      </CardHeader>
+
+      <CardContent v-if="settings.jellyfin.enabled" class="space-y-4 border-t pt-4">
         <div class="grid gap-4 sm:grid-cols-2">
           <div class="space-y-1.5">
             <Label>Server Type</Label>
@@ -352,50 +521,106 @@ async function saveForwardAuth() {
             <Label>Server URL</Label>
             <Input v-model="settings.jellyfin.server_url" placeholder="http://jellyfin:8096" />
           </div>
+          <div class="space-y-1.5">
+            <Label>Default Role</Label>
+            <Input v-model="settings.jellyfin.default_role" placeholder="User" />
+          </div>
+          <div class="flex items-end pb-1">
+            <label class="flex cursor-pointer items-center gap-2 text-sm">
+              <input v-model="settings.jellyfin.auto_provision" type="checkbox" class="size-4 rounded" />
+              Auto-provision new users on first login
+            </label>
+          </div>
         </div>
+
+        <div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+            @click="showJellyfinAdvanced = !showJellyfinAdvanced"
+          >
+            <ChevronDown
+              class="size-3.5 transition-transform"
+              :class="{ 'rotate-180': showJellyfinAdvanced }"
+            />
+            Advanced options
+          </button>
+          <div v-if="showJellyfinAdvanced" class="mt-3 rounded-md border bg-background/50 p-3">
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <input v-model="settings.jellyfin.allow_insecure_tls" type="checkbox" class="size-4 rounded" />
+              Allow self-signed / insecure TLS certificates
+            </label>
+          </div>
+        </div>
+
         <div
           v-if="jellyfinResult"
           class="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-300"
         >
           {{ jellyfinResult }}
         </div>
+
         <div class="flex gap-2">
           <Button size="sm" @click="saveJellyfin">Save Jellyfin/Emby</Button>
           <Button size="sm" variant="outline" @click="testJellyfin">Test Connection</Button>
+        </div>
+      </CardContent>
+
+      <CardContent
+        v-else-if="savedEnabled.jellyfin"
+        class="flex items-center justify-between gap-3 border-t pt-4 text-xs text-muted-foreground"
+      >
+        <span>Jellyfin/Emby login will be disabled once saved.</span>
+        <div class="flex gap-2">
+          <Button size="sm" variant="ghost" @click="settings.jellyfin.enabled = true">Cancel</Button>
+          <Button size="sm" variant="destructive" @click="saveJellyfin">Disable Jellyfin/Emby</Button>
         </div>
       </CardContent>
     </Card>
 
     <!-- Forward-Auth -->
     <Card>
-      <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <ShieldAlert class="size-4" />
-          Trusted Header / Forward-Auth
-        </CardTitle>
-        <CardDescription>
-          Authelia, Authentik, Pangolin, Tailscale Serve, or Cloudflare Access (with JWKS verification).
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <div
-          v-if="!settings.trusted_proxies_configured"
-          class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
-        >
-          <strong>Guardrail active:</strong> <code>TRUSTED_PROXIES</code> is empty. Configure
-          <code>TRUSTED_PROXIES</code> in your environment before enabling Forward-Auth.
+      <CardHeader class="flex-row items-center justify-between gap-4 space-y-0">
+        <div class="space-y-1">
+          <CardTitle class="flex items-center gap-2 text-base">
+            <ShieldAlert class="size-4 text-muted-foreground" />
+            Trusted Header / Forward-Auth
+            <Badge
+              :variant="savedEnabled.forward_auth ? 'secondary' : 'outline'"
+              class="text-[10px]"
+              :class="savedEnabled.forward_auth ? 'bg-emerald-500/15 text-emerald-400' : 'text-muted-foreground'"
+            >
+              {{ savedEnabled.forward_auth ? 'Enabled' : 'Disabled' }}
+            </Badge>
+            <Badge
+              v-if="!settings.trusted_proxies_configured"
+              variant="outline"
+              class="border-amber-500/40 text-[10px] text-amber-300"
+            >
+              Requires TRUSTED_PROXIES
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            Authelia, Authentik, Pangolin, Tailscale Serve, or Cloudflare Access (with JWKS verification).
+          </CardDescription>
         </div>
 
-        <label class="flex items-center gap-2 text-sm">
+        <label
+          class="inline-flex shrink-0 items-center gap-2 text-sm"
+          :class="settings.trusted_proxies_configured ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'"
+          :title="settings.trusted_proxies_configured ? '' : 'Configure TRUSTED_PROXIES in Settings → General first'"
+        >
           <input
             v-model="settings.forward_auth.enabled"
             type="checkbox"
-            class="size-4 rounded"
+            aria-label="Enable Trusted Header / Forward-Auth"
+            class="size-4 rounded accent-primary"
             :disabled="!settings.trusted_proxies_configured"
           />
-          Enable Trusted Header / Forward-Auth
         </label>
+      </CardHeader>
 
+      <CardContent v-if="settings.forward_auth.enabled" class="space-y-4 border-t pt-4">
         <div class="grid gap-4 sm:grid-cols-2">
           <div class="space-y-1.5">
             <Label>Proxy / Identity Preset</Label>
@@ -428,7 +653,42 @@ async function saveForwardAuth() {
           </div>
         </div>
 
+        <div v-if="settings.forward_auth.preset === 'custom'" class="grid gap-4 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <Label>User Header</Label>
+            <Input v-model="settings.forward_auth.user_header" placeholder="Remote-User" />
+          </div>
+          <div class="space-y-1.5">
+            <Label>Email Header</Label>
+            <Input v-model="settings.forward_auth.email_header" placeholder="Remote-Email" />
+          </div>
+          <div class="space-y-1.5">
+            <Label>Groups Header</Label>
+            <Input v-model="settings.forward_auth.groups_header" placeholder="Remote-Groups" />
+          </div>
+          <div class="space-y-1.5">
+            <Label>Group Delimiter</Label>
+            <Input v-model="settings.forward_auth.group_delimiter" placeholder="," />
+          </div>
+        </div>
+
+        <label class="flex cursor-pointer items-center gap-2 text-sm">
+          <input v-model="settings.forward_auth.auto_provision" type="checkbox" class="size-4 rounded" />
+          Auto-provision new users on first login
+        </label>
+
         <Button size="sm" @click="saveForwardAuth">Save Forward-Auth</Button>
+      </CardContent>
+
+      <CardContent
+        v-else-if="savedEnabled.forward_auth"
+        class="flex items-center justify-between gap-3 border-t pt-4 text-xs text-muted-foreground"
+      >
+        <span>Forward-Auth will be disabled once saved.</span>
+        <div class="flex gap-2">
+          <Button size="sm" variant="ghost" @click="settings.forward_auth.enabled = true">Cancel</Button>
+          <Button size="sm" variant="destructive" @click="saveForwardAuth">Disable Forward-Auth</Button>
+        </div>
       </CardContent>
     </Card>
   </div>
