@@ -1,0 +1,335 @@
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post, put},
+};
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::{
+    auth::extractor::AuthUser,
+    db::entities::notification_channels,
+    error::AppError,
+    http_client::reject_cloud_metadata_url,
+    notifications::{
+        ChannelPublicConfig, ChannelSecretConfig, ChannelType, NotificationChannelView,
+        NotificationEvent, NotificationPayload, client,
+    },
+    routes::AppState,
+};
+
+#[derive(Deserialize)]
+struct UpsertNotificationRequest {
+    name: String,
+    /// `discord` | `ntfy` | `gotify` | `pushover` | `telegram` | `webhook`
+    channel_type: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    allow_insecure_tls: bool,
+    #[serde(default = "default_true")]
+    on_grab: bool,
+    #[serde(default = "default_true")]
+    on_import: bool,
+    #[serde(default = "default_true")]
+    on_upgrade: bool,
+    #[serde(default = "default_true")]
+    on_health_issue: bool,
+    #[serde(default)]
+    config: ChannelPublicConfig,
+    #[serde(default)]
+    secrets: ChannelSecretConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct TestNotificationRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    channel_type: Option<String>,
+    #[serde(default)]
+    allow_insecure_tls: Option<bool>,
+    #[serde(default)]
+    config: Option<ChannelPublicConfig>,
+    #[serde(default)]
+    secrets: Option<ChannelSecretConfig>,
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(list_channels).post(create_channel))
+        .route("/{id}", put(update_channel).delete(delete_channel))
+        .route("/test", post(test_channel))
+}
+
+async fn list_channels(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<NotificationChannelView>>, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = notification_channels::Entity::find()
+        .order_by_asc(notification_channels::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(NotificationChannelView::from_model)
+            .collect(),
+    ))
+}
+
+async fn create_channel(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpsertNotificationRequest>,
+) -> Result<(StatusCode, Json<NotificationChannelView>), AppError> {
+    auth.require_permission("system.settings")?;
+    let ct = validate_channel_input(&body.name, &body.channel_type, &body.config, &body.secrets)?;
+
+    let secret_config_enc = if body.secrets.is_empty() {
+        None
+    } else {
+        let raw = serde_json::to_string(&body.secrets).map_err(|e| AppError::Internal(e.into()))?;
+        Some(state.secret_key.encrypt(&raw).map_err(AppError::Internal)?)
+    };
+
+    let now = Utc::now().fixed_offset();
+    let inserted = notification_channels::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(body.name.trim().to_string()),
+        channel_type: Set(ct.as_str().to_string()),
+        enabled: Set(body.enabled),
+        allow_insecure_tls: Set(body.allow_insecure_tls),
+        on_grab: Set(body.on_grab),
+        on_import: Set(body.on_import),
+        on_upgrade: Set(body.on_upgrade),
+        on_health_issue: Set(body.on_health_issue),
+        config_json: Set(
+            serde_json::to_string(&body.config).map_err(|e| AppError::Internal(e.into()))?,
+        ),
+        secret_config_enc: Set(secret_config_enc),
+        last_status: Set(None),
+        last_error: Set(None),
+        last_sent_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = ?e, "failed to create notification channel");
+        AppError::BadRequest(
+            "Failed to create notification channel (name may already exist)".to_string(),
+        )
+    })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(NotificationChannelView::from_model(inserted)),
+    ))
+}
+
+async fn update_channel(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertNotificationRequest>,
+) -> Result<Json<NotificationChannelView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let ct = validate_channel_input(&body.name, &body.channel_type, &body.config, &body.secrets)?;
+
+    let Some(existing) = notification_channels::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let mut merged_secrets: ChannelSecretConfig = existing
+        .secret_config_enc
+        .as_deref()
+        .and_then(|enc| state.secret_key.decrypt(enc).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    merged_secrets.merge_from(&body.secrets);
+
+    let secret_config_enc = if merged_secrets.is_empty() {
+        None
+    } else {
+        let raw =
+            serde_json::to_string(&merged_secrets).map_err(|e| AppError::Internal(e.into()))?;
+        Some(state.secret_key.encrypt(&raw).map_err(AppError::Internal)?)
+    };
+
+    let mut active: notification_channels::ActiveModel = existing.into();
+    active.name = Set(body.name.trim().to_string());
+    active.channel_type = Set(ct.as_str().to_string());
+    active.enabled = Set(body.enabled);
+    active.allow_insecure_tls = Set(body.allow_insecure_tls);
+    active.on_grab = Set(body.on_grab);
+    active.on_import = Set(body.on_import);
+    active.on_upgrade = Set(body.on_upgrade);
+    active.on_health_issue = Set(body.on_health_issue);
+    active.config_json =
+        Set(serde_json::to_string(&body.config).map_err(|e| AppError::Internal(e.into()))?);
+    active.secret_config_enc = Set(secret_config_enc);
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active.update(&state.db).await.map_err(|e| {
+        tracing::warn!(error = ?e, channel_id = %id, "failed to update notification channel");
+        AppError::BadRequest("Failed to update notification channel".to_string())
+    })?;
+
+    Ok(Json(NotificationChannelView::from_model(updated)))
+}
+
+async fn delete_channel(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = notification_channels::Entity::delete_by_id(&id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if res.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_channel(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<TestNotificationRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    let (existing_opt, ct, pub_cfg, sec_cfg, allow_insecure_tls) =
+        if let Some(id) = body.id.as_deref().filter(|s| !s.is_empty()) {
+            let Some(existing) = notification_channels::Entity::find_by_id(id)
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+            else {
+                return Err(AppError::NotFound);
+            };
+            let ct = body
+                .channel_type
+                .as_deref()
+                .unwrap_or(&existing.channel_type);
+            let ct = ChannelType::parse(ct).ok_or_else(|| {
+                AppError::BadRequest("Unsupported notification channel type".to_string())
+            })?;
+            let pub_cfg = body.config.unwrap_or_else(|| {
+                serde_json::from_str(&existing.config_json).unwrap_or_default()
+            });
+            let mut sec_cfg: ChannelSecretConfig = existing
+                .secret_config_enc
+                .as_deref()
+                .and_then(|enc| state.secret_key.decrypt(enc).ok())
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            if let Some(incoming) = body.secrets {
+                sec_cfg.merge_from(&incoming);
+            }
+            let insecure = body
+                .allow_insecure_tls
+                .unwrap_or(existing.allow_insecure_tls);
+            (Some(existing), ct, pub_cfg, sec_cfg, insecure)
+        } else {
+            let ct = body
+                .channel_type
+                .as_deref()
+                .and_then(ChannelType::parse)
+                .ok_or_else(|| {
+                    AppError::BadRequest("Notification channel type is required".to_string())
+                })?;
+            (
+                None,
+                ct,
+                body.config.unwrap_or_default(),
+                body.secrets.unwrap_or_default(),
+                body.allow_insecure_tls.unwrap_or(false),
+            )
+        };
+
+    let payload = NotificationPayload::new(
+        NotificationEvent::Test,
+        "Marquee Test Notification",
+        "Your Marquee notification channel is configured and working.",
+        Some(serde_json::json!({ "source": "settings_test" })),
+    );
+
+    let res = client::send_notification(
+        &state.http_client,
+        ct,
+        &pub_cfg,
+        &sec_cfg,
+        allow_insecure_tls,
+        &payload,
+    )
+    .await;
+
+    if let Some(existing) = existing_opt {
+        let now = Utc::now().fixed_offset();
+        let mut active: notification_channels::ActiveModel = existing.into();
+        active.last_sent_at = Set(Some(now));
+        active.updated_at = Set(now);
+        match &res {
+            Ok(()) => {
+                active.last_status = Set(Some("ok".to_string()));
+                active.last_error = Set(None);
+            }
+            Err(err) => {
+                active.last_status = Set(Some("error".to_string()));
+                active.last_error = Set(Some(err.to_string().chars().take(500).collect()));
+            }
+        }
+        let _ = active.update(&state.db).await;
+    }
+
+    res.map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(serde_json::json!({ "sent": true })))
+}
+
+fn validate_channel_input(
+    name: &str,
+    channel_type: &str,
+    pub_cfg: &ChannelPublicConfig,
+    sec_cfg: &ChannelSecretConfig,
+) -> Result<ChannelType, AppError> {
+    if name.trim().is_empty() {
+        return Err(AppError::BadRequest("Channel name is required".to_string()));
+    }
+    let ct = ChannelType::parse(channel_type).ok_or_else(|| {
+        AppError::BadRequest(
+            "Channel type must be discord, ntfy, gotify, pushover, telegram, or webhook"
+                .to_string(),
+        )
+    })?;
+    if let Some(url) = pub_cfg.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        reject_cloud_metadata_url(url).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+    if let Some(url) = sec_cfg
+        .webhook_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        reject_cloud_metadata_url(url).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+    Ok(ct)
+}

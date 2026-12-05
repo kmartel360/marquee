@@ -5,6 +5,8 @@ pub mod indexers;
 pub mod libraries;
 pub mod logs;
 pub mod media_management;
+pub mod media_servers;
+pub mod notifications;
 pub mod providers;
 pub mod quality;
 pub mod security;
@@ -100,6 +102,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/libraries", libraries::libraries_router())
         .nest("/library", libraries::library_items_router())
         .nest("/media-management", media_management::router())
+        .nest("/media-servers", media_servers::router())
+        .nest("/notifications", notifications::router())
         .nest("/quality", quality::router())
         .nest("/indexers", indexers::router())
         .nest("/downloads", downloads::router())

@@ -1,0 +1,30 @@
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "notification_channels")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub id: String,
+    #[sea_orm(unique)]
+    pub name: String,
+    /// `discord` | `ntfy` | `gotify` | `pushover` | `telegram` | `webhook`
+    pub channel_type: String,
+    pub enabled: bool,
+    pub allow_insecure_tls: bool,
+    pub on_grab: bool,
+    pub on_import: bool,
+    pub on_upgrade: bool,
+    pub on_health_issue: bool,
+    pub config_json: String,
+    pub secret_config_enc: Option<String>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub last_sent_at: Option<DateTimeWithTimeZone>,
+    pub created_at: DateTimeWithTimeZone,
+    pub updated_at: DateTimeWithTimeZone,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {}
+
+impl ActiveModelBehavior for ActiveModel {}

@@ -16,6 +16,8 @@ import IamSettings from '@/views/settings/IamSettings.vue'
 import IndexersSettings from '@/views/settings/IndexersSettings.vue'
 import LibrariesSettings from '@/views/settings/LibrariesSettings.vue'
 import MediaManagementSettings from '@/views/settings/MediaManagementSettings.vue'
+import MediaServersSettings from '@/views/settings/MediaServersSettings.vue'
+import NotificationsSettings from '@/views/settings/NotificationsSettings.vue'
 import QualitySettings from '@/views/settings/QualitySettings.vue'
 import SecuritySettings from '@/views/settings/SecuritySettings.vue'
 import SettingsLayout from '@/views/settings/SettingsLayout.vue'
@@ -64,6 +66,8 @@ const router = createRouter({
         { path: 'general', name: 'settings-general', component: GeneralSettings },
         { path: 'libraries', name: 'settings-libraries', component: LibrariesSettings },
         { path: 'media-management', name: 'settings-media-management', component: MediaManagementSettings },
+        { path: 'media-servers', name: 'settings-media-servers', component: MediaServersSettings },
+        { path: 'notifications', name: 'settings-notifications', component: NotificationsSettings },
         { path: 'quality', name: 'settings-quality', component: QualitySettings },
         { path: 'indexers', name: 'settings-indexers', component: IndexersSettings },
         { path: 'downloads', name: 'settings-downloads', component: DownloadClientsSettings },

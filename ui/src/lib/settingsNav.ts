@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bell,
   Download,
   FileCode2,
   FolderKanban,
@@ -9,6 +10,7 @@ import {
   Radio,
   Server,
   SlidersHorizontal,
+  Tv,
   Users,
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
@@ -52,6 +54,13 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Quality profiles, custom formats, and TRaSH scoring.',
         icon: SlidersHorizontal,
         keywords: ['trash', 'profiles', 'custom formats', '4k', '1080p', 'hdr', 'remux'],
+      },
+      {
+        to: '/settings/media-servers',
+        label: 'Media Servers',
+        description: 'Connect Plex, Jellyfin, and Emby for automatic library refreshes on import and upgrade.',
+        icon: Tv,
+        keywords: ['plex', 'jellyfin', 'emby', 'refresh', 'sync', 'connections', 'library'],
       },
     ],
   },
@@ -112,6 +121,13 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Color themes, dark and light mode, and corner radius preferences.',
         icon: Palette,
         keywords: ['theme', 'dark', 'light', 'color', 'radius', 'appearance', 'oled', 'amber'],
+      },
+      {
+        to: '/settings/notifications',
+        label: 'Notifications & Webhooks',
+        description: 'Discord, ntfy, Gotify, Pushover, Telegram, and signed outbound webhooks.',
+        icon: Bell,
+        keywords: ['discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts', 'hmac'],
       },
       {
         to: '/settings/general',

@@ -1,0 +1,341 @@
+pub mod client;
+
+use chrono::{DateTime, Utc};
+use futures::future::join_all;
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    crypto::SecretKey,
+    db::entities::notification_channels,
+    http_client::HttpClientFactory,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelType {
+    Discord,
+    Ntfy,
+    Gotify,
+    Pushover,
+    Telegram,
+    Webhook,
+}
+
+impl ChannelType {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "discord" => Some(Self::Discord),
+            "ntfy" => Some(Self::Ntfy),
+            "gotify" => Some(Self::Gotify),
+            "pushover" => Some(Self::Pushover),
+            "telegram" => Some(Self::Telegram),
+            "webhook" => Some(Self::Webhook),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Ntfy => "ntfy",
+            Self::Gotify => "gotify",
+            Self::Pushover => "pushover",
+            Self::Telegram => "telegram",
+            Self::Webhook => "webhook",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationEvent {
+    Grab,
+    Import,
+    Upgrade,
+    HealthIssue,
+    Test,
+}
+
+impl NotificationEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Grab => "grab",
+            Self::Import => "import",
+            Self::Upgrade => "upgrade",
+            Self::HealthIssue => "health_issue",
+            Self::Test => "test",
+        }
+    }
+
+    pub fn discord_color(&self) -> u32 {
+        match self {
+            Self::Grab => 0x3B82F6,        // Blue
+            Self::Import => 0x10B981,      // Emerald
+            Self::Upgrade => 0x8B5CF6,     // Violet
+            Self::HealthIssue => 0xEF4444, // Red
+            Self::Test => 0xF59E0B,        // Amber
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationPayload {
+    pub event: NotificationEvent,
+    pub title: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    pub timestamp: DateTime<Utc>,
+}
+
+impl NotificationPayload {
+    pub fn new(
+        event: NotificationEvent,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        details: Option<Value>,
+    ) -> Self {
+        Self {
+            event,
+            title: title.into(),
+            message: message.into(),
+            details,
+            timestamp: Utc::now(),
+        }
+    }
+}
+
+/// Non-sensitive per-channel configuration stored in `config_json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChannelPublicConfig {
+    /// Target URL for `ntfy`, `gotify`, `webhook`, or optional API base override for `pushover`/`telegram`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional Discord display username override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Telegram chat ID (e.g. `-1001234567890`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    /// Optional ntfy/Gotify priority (1..5 or 1..10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+}
+
+/// Sensitive per-channel credentials stored AEAD-encrypted in `secret_config_enc`.
+/// Never returned in API responses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChannelSecretConfig {
+    /// Discord webhook URL (contains bearer token in path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    /// Bearer/API/Bot/App token (ntfy, Gotify, Pushover, Telegram).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Pushover user/group key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_key: Option<String>,
+    /// Optional HMAC-SHA256 signing secret for generic webhooks (`X-Marquee-Signature-256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret: Option<String>,
+}
+
+impl ChannelSecretConfig {
+    pub fn is_empty(&self) -> bool {
+        self.webhook_url.as_deref().map(str::trim).is_none_or(str::is_empty)
+            && self.token.as_deref().map(str::trim).is_none_or(str::is_empty)
+            && self.user_key.as_deref().map(str::trim).is_none_or(str::is_empty)
+            && self
+                .signing_secret
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    }
+
+    /// Merge non-empty incoming secret fields on top of an existing secret config.
+    pub fn merge_from(&mut self, incoming: &ChannelSecretConfig) {
+        if let Some(v) = incoming.webhook_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.webhook_url = Some(v.to_string());
+        }
+        if let Some(v) = incoming.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.token = Some(v.to_string());
+        }
+        if let Some(v) = incoming.user_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.user_key = Some(v.to_string());
+        }
+        if let Some(v) = incoming.signing_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.signing_secret = Some(v.to_string());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationChannelView {
+    pub id: String,
+    pub name: String,
+    pub channel_type: String,
+    pub enabled: bool,
+    pub allow_insecure_tls: bool,
+    pub on_grab: bool,
+    pub on_import: bool,
+    pub on_upgrade: bool,
+    pub on_health_issue: bool,
+    pub config: ChannelPublicConfig,
+    pub has_secret: bool,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub last_sent_at: Option<DateTime<Utc>>,
+}
+
+impl NotificationChannelView {
+    pub fn from_model(m: notification_channels::Model) -> Self {
+        let config: ChannelPublicConfig =
+            serde_json::from_str(&m.config_json).unwrap_or_default();
+        Self {
+            id: m.id,
+            name: m.name,
+            channel_type: m.channel_type,
+            enabled: m.enabled,
+            allow_insecure_tls: m.allow_insecure_tls,
+            on_grab: m.on_grab,
+            on_import: m.on_import,
+            on_upgrade: m.on_upgrade,
+            on_health_issue: m.on_health_issue,
+            config,
+            has_secret: m.secret_config_enc.is_some(),
+            last_status: m.last_status,
+            last_error: m.last_error,
+            last_sent_at: m.last_sent_at.map(|dt| dt.with_timezone(&Utc)),
+        }
+    }
+}
+
+/// RFC 2104 HMAC-SHA256 hex digest for signing outbound webhook payloads.
+pub fn hmac_sha256_hex(secret: &[u8], data: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(secret);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
+
+/// Dispatch a notification payload concurrently to all enabled channels subscribed to `payload.event`.
+pub async fn dispatch_notification(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http: &HttpClientFactory,
+    payload: NotificationPayload,
+) {
+    let mut query = notification_channels::Entity::find()
+        .filter(notification_channels::Column::Enabled.eq(true));
+
+    query = match payload.event {
+        NotificationEvent::Grab => query.filter(notification_channels::Column::OnGrab.eq(true)),
+        NotificationEvent::Import => query.filter(notification_channels::Column::OnImport.eq(true)),
+        NotificationEvent::Upgrade => {
+            query.filter(notification_channels::Column::OnUpgrade.eq(true))
+        }
+        NotificationEvent::HealthIssue => {
+            query.filter(notification_channels::Column::OnHealthIssue.eq(true))
+        }
+        NotificationEvent::Test => query,
+    };
+
+    let Ok(channels) = query.all(db).await else {
+        return;
+    };
+    if channels.is_empty() {
+        return;
+    }
+
+    let futures = channels.into_iter().map(|ch| {
+        let payload_ref = payload.clone();
+        async move {
+            let Some(ct) = ChannelType::parse(&ch.channel_type) else {
+                return;
+            };
+            let pub_cfg: ChannelPublicConfig =
+                serde_json::from_str(&ch.config_json).unwrap_or_default();
+            let sec_cfg: ChannelSecretConfig = ch
+                .secret_config_enc
+                .as_deref()
+                .and_then(|enc| secret_key.decrypt(enc).ok())
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+
+            let res = client::send_notification(
+                http,
+                ct,
+                &pub_cfg,
+                &sec_cfg,
+                ch.allow_insecure_tls,
+                &payload_ref,
+            )
+            .await;
+
+            let now = Utc::now().fixed_offset();
+            let mut active: notification_channels::ActiveModel = ch.clone().into();
+            active.last_sent_at = Set(Some(now));
+            active.updated_at = Set(now);
+
+            match res {
+                Ok(()) => {
+                    active.last_status = Set(Some("ok".to_string()));
+                    active.last_error = Set(None);
+                }
+                Err(err) => {
+                    let msg: String = err.to_string().chars().take(500).collect();
+                    tracing::warn!(
+                        channel_id = %ch.id,
+                        channel_name = %ch.name,
+                        error = %msg,
+                        "notification delivery failed"
+                    );
+                    active.last_status = Set(Some("error".to_string()));
+                    active.last_error = Set(Some(msg));
+                }
+            }
+            let _ = active.update(db).await;
+        }
+    });
+
+    join_all(futures).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vector_2() {
+        let key = b"Jefe";
+        let data = b"what do ya want for nothing?";
+        assert_eq!(
+            hmac_sha256_hex(key, data),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+}

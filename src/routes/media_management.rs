@@ -163,6 +163,30 @@ async fn organize_apply(
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
+    if result.renamed > 0 {
+        let db = state.db.clone();
+        let secret_key = state.secret_key.clone();
+        let http = state.http_client.clone();
+        let renamed_count = result.renamed;
+        tokio::spawn(async move {
+            crate::media_servers::notify_media_servers_on_import(
+                &db,
+                &secret_key,
+                &http,
+                None,
+                true,
+            )
+            .await;
+            let payload = crate::notifications::NotificationPayload::new(
+                crate::notifications::NotificationEvent::Upgrade,
+                "Library Organized",
+                format!("Renamed {renamed_count} media file(s) using configured naming templates."),
+                Some(serde_json::json!({ "renamed": renamed_count })),
+            );
+            crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
+        });
+    }
+
     Ok(Json(result))
 }
 
@@ -180,6 +204,30 @@ async fn import_file(
     let result = import_downloaded_file(&state.db, &config, &req)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    // Notify connected Plex/Jellyfin/Emby servers and notification channels asynchronously.
+    let db = state.db.clone();
+    let secret_key = state.secret_key.clone();
+    let http = state.http_client.clone();
+    let dest = result.destination_path.clone();
+    let rel_path = result.relative_path.clone();
+    tokio::spawn(async move {
+        crate::media_servers::notify_media_servers_on_import(
+            &db,
+            &secret_key,
+            &http,
+            Some(&dest),
+            false,
+        )
+        .await;
+        let payload = crate::notifications::NotificationPayload::new(
+            crate::notifications::NotificationEvent::Import,
+            "Media Imported",
+            format!("Imported {rel_path}"),
+            Some(serde_json::json!({ "relative_path": rel_path })),
+        );
+        crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
+    });
 
     Ok(Json(result))
 }

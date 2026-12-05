@@ -1,0 +1,256 @@
+mod common;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use common::{TestApp, body_json, extract_cookie_pair};
+use marquee::notifications::{
+    NotificationEvent, NotificationPayload, dispatch_notification, hmac_sha256_hex,
+};
+use serde_json::json;
+use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header as match_header, header_exists, method, path},
+};
+
+async fn setup_admin(app: &TestApp) -> String {
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "notifadmin",
+                        "email": "notifadmin@example.com",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    extract_cookie_pair(&res)
+}
+
+#[tokio::test]
+async fn discord_and_signed_webhook_channels_test_dispatch_and_ssrf_guardrail() {
+    let mock = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/discord-hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/custom-webhook"))
+        .and(match_header("x-marquee-event", "test"))
+        .and(header_exists("x-marquee-signature-256"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/custom-webhook"))
+        .and(match_header("x-marquee-event", "import"))
+        .and(header_exists("x-marquee-signature-256"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. SSRF guardrail blocks cloud metadata URLs
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Bad SSRF",
+                        "channel_type": "webhook",
+                        "config": { "url": "http://169.254.169.254/latest/meta-data/" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Create Discord channel (on_import = false so dispatch skips it)
+    let discord_url = format!("{}/discord-hook", mock.uri());
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Homelab Discord",
+                        "channel_type": "discord",
+                        "on_import": false,
+                        "secrets": { "webhook_url": discord_url }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let discord_view = body_json(res).await;
+    assert_eq!(discord_view["has_secret"], true);
+    assert!(!discord_view.to_string().contains("discord-hook"));
+    let discord_id = discord_view["id"].as_str().unwrap().to_string();
+
+    // 3. Send test notification to saved Discord channel
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "id": discord_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 4. Create HMAC-signed generic webhook channel (on_import = true)
+    let signing_secret = "super-secret-hmac-key";
+    let webhook_url = format!("{}/custom-webhook", mock.uri());
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "n8n Webhook",
+                        "channel_type": "webhook",
+                        "on_import": true,
+                        "config": { "url": webhook_url },
+                        "secrets": { "signing_secret": signing_secret }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let wh_view = body_json(res).await;
+    assert_eq!(wh_view["has_secret"], true);
+    assert!(!wh_view.to_string().contains(signing_secret));
+    let wh_id = wh_view["id"].as_str().unwrap().to_string();
+
+    // 5. Send test notification to signed webhook
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "id": wh_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 6. Dispatch Import event: only n8n Webhook receives it (Discord has on_import=false)
+    let payload = NotificationPayload::new(
+        NotificationEvent::Import,
+        "Media Imported",
+        "Imported Dune (2024)/Dune.mkv",
+        Some(json!({ "relative_path": "Dune (2024)/Dune.mkv" })),
+    );
+    dispatch_notification(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        payload,
+    )
+    .await;
+
+    // Verify HMAC signature on received webhook requests
+    let received = mock.received_requests().await.unwrap();
+    let import_req = received
+        .iter()
+        .find(|r| {
+            r.url.path() == "/custom-webhook"
+                && r.headers
+                    .get("x-marquee-event")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("import")
+        })
+        .expect("should have received import webhook");
+    let expected_sig = format!(
+        "sha256={}",
+        hmac_sha256_hex(signing_secret.as_bytes(), &import_req.body)
+    );
+    assert_eq!(
+        import_req
+            .headers
+            .get("x-marquee-signature-256")
+            .and_then(|v| v.to_str().ok()),
+        Some(expected_sig.as_str())
+    );
+
+    // 7. Delete channel
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/notifications/{discord_id}"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+}

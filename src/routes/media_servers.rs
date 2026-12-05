@@ -1,0 +1,354 @@
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post, put},
+};
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::{
+    auth::extractor::AuthUser,
+    db::entities::media_servers,
+    error::AppError,
+    http_client::reject_cloud_metadata_url,
+    media_servers::{
+        MediaServerRefreshResult, MediaServerTestResult, MediaServerType, MediaServerView,
+        PathMapping, client, refresh_single_server,
+    },
+    routes::AppState,
+};
+
+#[derive(Deserialize)]
+struct UpsertMediaServerRequest {
+    name: String,
+    /// `plex` | `jellyfin` | `emby`
+    server_type: String,
+    base_url: String,
+    #[serde(default)]
+    api_token: Option<String>,
+    #[serde(default)]
+    allow_insecure_tls: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    notify_on_import: bool,
+    #[serde(default = "default_true")]
+    notify_on_upgrade: bool,
+    #[serde(default)]
+    path_mappings: Vec<PathMapping>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct TestMediaServerRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    server_type: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_token: Option<String>,
+    #[serde(default)]
+    allow_insecure_tls: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct RefreshMediaServerRequest {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    is_upgrade: bool,
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(list_media_servers).post(create_media_server))
+        .route("/{id}", put(update_media_server).delete(delete_media_server))
+        .route("/{id}/refresh", post(trigger_refresh))
+        .route("/test", post(test_media_server))
+}
+
+async fn list_media_servers(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<MediaServerView>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = media_servers::Entity::find()
+        .order_by_asc(media_servers::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(
+        rows.into_iter().map(MediaServerView::from_model).collect(),
+    ))
+}
+
+async fn create_media_server(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpsertMediaServerRequest>,
+) -> Result<(StatusCode, Json<MediaServerView>), AppError> {
+    auth.require_permission("system.settings")?;
+    let server_type = validate_input(&body)?;
+
+    let api_token_enc = match body
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(state.secret_key.encrypt(raw).map_err(AppError::Internal)?),
+        None => None,
+    };
+
+    let clean_mappings: Vec<PathMapping> = body
+        .path_mappings
+        .into_iter()
+        .filter(|m| !m.local_prefix.trim().is_empty() && !m.remote_prefix.trim().is_empty())
+        .collect();
+
+    let now = Utc::now().fixed_offset();
+    let inserted = media_servers::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(body.name.trim().to_string()),
+        server_type: Set(server_type.as_str().to_string()),
+        base_url: Set(body.base_url.trim().trim_end_matches('/').to_string()),
+        api_token_enc: Set(api_token_enc),
+        allow_insecure_tls: Set(body.allow_insecure_tls),
+        enabled: Set(body.enabled),
+        notify_on_import: Set(body.notify_on_import),
+        notify_on_upgrade: Set(body.notify_on_upgrade),
+        path_mappings_json: Set(
+            serde_json::to_string(&clean_mappings).map_err(|e| AppError::Internal(e.into()))?,
+        ),
+        server_name: Set(None),
+        server_version: Set(None),
+        last_status: Set(None),
+        last_error: Set(None),
+        last_synced_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = ?e, "failed to create media server");
+        AppError::BadRequest(
+            "Failed to create media server (name may already exist)".to_string(),
+        )
+    })?;
+
+    Ok((StatusCode::CREATED, Json(MediaServerView::from_model(inserted))))
+}
+
+async fn update_media_server(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertMediaServerRequest>,
+) -> Result<Json<MediaServerView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let server_type = validate_input(&body)?;
+
+    let Some(existing) = media_servers::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let clean_mappings: Vec<PathMapping> = body
+        .path_mappings
+        .into_iter()
+        .filter(|m| !m.local_prefix.trim().is_empty() && !m.remote_prefix.trim().is_empty())
+        .collect();
+
+    let mut active: media_servers::ActiveModel = existing.into();
+    active.name = Set(body.name.trim().to_string());
+    active.server_type = Set(server_type.as_str().to_string());
+    active.base_url = Set(body.base_url.trim().trim_end_matches('/').to_string());
+    if let Some(raw) = body
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        active.api_token_enc = Set(Some(
+            state.secret_key.encrypt(raw).map_err(AppError::Internal)?,
+        ));
+    }
+    active.allow_insecure_tls = Set(body.allow_insecure_tls);
+    active.enabled = Set(body.enabled);
+    active.notify_on_import = Set(body.notify_on_import);
+    active.notify_on_upgrade = Set(body.notify_on_upgrade);
+    active.path_mappings_json = Set(
+        serde_json::to_string(&clean_mappings).map_err(|e| AppError::Internal(e.into()))?,
+    );
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active.update(&state.db).await.map_err(|e| {
+        tracing::warn!(error = ?e, media_server_id = %id, "failed to update media server");
+        AppError::BadRequest("Failed to update media server".to_string())
+    })?;
+
+    Ok(Json(MediaServerView::from_model(updated)))
+}
+
+async fn delete_media_server(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = media_servers::Entity::delete_by_id(&id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if res.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_media_server(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<TestMediaServerRequest>,
+) -> Result<Json<MediaServerTestResult>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    let (existing_opt, server_type, base_url, api_token, allow_insecure_tls) =
+        if let Some(id) = body.id.as_deref().filter(|s| !s.is_empty()) {
+            let Some(existing) = media_servers::Entity::find_by_id(id)
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+            else {
+                return Err(AppError::NotFound);
+            };
+            let st_raw = body
+                .server_type
+                .as_deref()
+                .unwrap_or(&existing.server_type);
+            let st = MediaServerType::parse(st_raw).ok_or_else(|| {
+                AppError::BadRequest("Server type must be plex, jellyfin, or emby".to_string())
+            })?;
+            let url = body
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&existing.base_url)
+                .to_string();
+            let token = match body
+                .api_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => raw.to_string(),
+                None => existing
+                    .api_token_enc
+                    .as_deref()
+                    .and_then(|enc| state.secret_key.decrypt(enc).ok())
+                    .unwrap_or_default(),
+            };
+            let insecure = body.allow_insecure_tls.unwrap_or(existing.allow_insecure_tls);
+            (Some(existing), st, url, token, insecure)
+        } else {
+            let st = body
+                .server_type
+                .as_deref()
+                .and_then(MediaServerType::parse)
+                .ok_or_else(|| {
+                    AppError::BadRequest("Server type must be plex, jellyfin, or emby".to_string())
+                })?;
+            let url = body
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::BadRequest("Server URL is required".to_string()))?
+                .to_string();
+            let token = body.api_token.unwrap_or_default();
+            let insecure = body.allow_insecure_tls.unwrap_or(false);
+            (None, st, url, token, insecure)
+        };
+
+    reject_cloud_metadata_url(&base_url).map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    let result = client::test_connection(
+        &state.http_client,
+        server_type,
+        &base_url,
+        &api_token,
+        allow_insecure_tls,
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    if let Some(existing) = existing_opt {
+        let mut active: media_servers::ActiveModel = existing.into();
+        active.server_name = Set(Some(result.server_name.clone()));
+        active.server_version = Set(Some(result.server_version.clone()));
+        active.last_status = Set(Some("ok".to_string()));
+        active.last_error = Set(None);
+        active.updated_at = Set(Utc::now().fixed_offset());
+        let _ = active.update(&state.db).await;
+    }
+
+    Ok(Json(result))
+}
+
+async fn trigger_refresh(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: Option<Json<RefreshMediaServerRequest>>,
+) -> Result<Json<MediaServerRefreshResult>, AppError> {
+    auth.require_permission("library.manage")?;
+
+    let Some(server) = media_servers::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let outcome = refresh_single_server(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        &server,
+        req.path.as_deref(),
+        req.is_upgrade,
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    Ok(Json(outcome))
+}
+
+fn validate_input(body: &UpsertMediaServerRequest) -> Result<MediaServerType, AppError> {
+    if body.name.trim().is_empty() {
+        return Err(AppError::BadRequest("Media server name is required".to_string()));
+    }
+    let st = MediaServerType::parse(&body.server_type).ok_or_else(|| {
+        AppError::BadRequest("Server type must be 'plex', 'jellyfin', or 'emby'".to_string())
+    })?;
+    reject_cloud_metadata_url(body.base_url.trim())
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(st)
+}

@@ -9,6 +9,8 @@ pub mod indexers;
 pub mod libraries;
 pub mod media_files;
 pub mod media_items;
+pub mod media_servers;
+pub mod notification_channels;
 pub mod profile_sync_sources;
 pub mod quality_profiles;
 pub mod remote_path_mappings;

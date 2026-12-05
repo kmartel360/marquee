@@ -396,9 +396,28 @@ async fn grab(
     Json(body): Json<GrabReleaseRequest>,
 ) -> Result<(StatusCode, Json<GrabReleaseResponse>), AppError> {
     auth.require_permission("queue.manage")?;
+    let release_title = body.title.clone();
     let res = grab_release(&state.db, &state.secret_key, &state.http_client, body)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    let db = state.db.clone();
+    let secret_key = state.secret_key.clone();
+    let http = state.http_client.clone();
+    let client_name = res.client_name.clone();
+    tokio::spawn(async move {
+        let payload = crate::notifications::NotificationPayload::new(
+            crate::notifications::NotificationEvent::Grab,
+            format!("Grabbed: {release_title}"),
+            format!("Sent release to {client_name}."),
+            Some(serde_json::json!({
+                "title": release_title,
+                "client_name": client_name,
+            })),
+        );
+        crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
+    });
+
     Ok((StatusCode::CREATED, Json(res)))
 }
 
