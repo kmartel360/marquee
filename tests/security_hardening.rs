@@ -420,6 +420,29 @@ async fn csp_header_omits_unsafe_inline_in_script_src() {
         csp.contains("script-src 'self';"),
         "expected strict script-src 'self' without 'unsafe-inline', got: {csp}"
     );
+    assert!(
+        csp.contains("object-src 'none';"),
+        "expected object-src 'none' in CSP, got: {csp}"
+    );
+    assert!(res.headers().contains_key("permissions-policy"));
+    assert_eq!(
+        res.headers()
+            .get("cross-origin-opener-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        res.headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        res.headers()
+            .get("cross-origin-embedder-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("credentialless")
+    );
 }
 
 #[tokio::test]

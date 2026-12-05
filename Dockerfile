@@ -37,6 +37,7 @@ LABEL org.opencontainers.image.title="Marquee" \
       org.opencontainers.image.licenses="MIT"
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates tzdata gosu curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 marquee \

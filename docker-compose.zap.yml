@@ -1,0 +1,34 @@
+services:
+  marquee-dast:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=0.0.0.0:9898
+      - RUST_LOG=marquee=info
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9898/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  zap:
+    image: ghcr.io/zaproxy/zaproxy:stable
+    depends_on:
+      marquee-dast:
+        condition: service_healthy
+    volumes:
+      - ./zap-reports:/zap/wrk:rw
+    command:
+      - zap-baseline.py
+      - -t
+      - http://marquee-dast:9898
+      - -a
+      - -r
+      - zap-report.html
+      - -w
+      - zap-report.md
+      - -J
+      - zap-report.json
