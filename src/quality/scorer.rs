@@ -246,11 +246,7 @@ pub fn matches_custom_format(raw_title: &str, parsed: &ParsedRelease, cf: &Custo
         }
     }
 
-    if has_optional && !any_optional_passed {
-        return false;
-    }
-
-    true
+    !has_optional || any_optional_passed
 }
 
 fn evaluate_condition(raw_title: &str, parsed: &ParsedRelease, cond: &FormatCondition) -> bool {
