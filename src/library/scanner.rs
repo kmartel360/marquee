@@ -10,12 +10,14 @@ use uuid::Uuid;
 use crate::{
     crypto::SecretKey,
     db::entities::{
-        episodes, libraries, media_files, media_items, root_folders, seasons, version_targets,
+        episodes, libraries, media_files, media_items, quality_profiles, root_folders, seasons,
+        version_targets,
     },
     events::{AppEvent, EventBus, ScanJobStore},
     http_client::HttpClientFactory,
     library::{
         MediaType,
+        lifecycle::{derive_quality_tier, derive_version_label, match_profile_for_quality_tier},
         parser::{is_video_file, make_sort_title, parse_release_name},
         tmdb,
     },
@@ -66,6 +68,7 @@ pub async fn scan_library(
     http: &HttpClientFactory,
     library: &libraries::Model,
     progress: Option<&ScanProgressCtx>,
+    monitor_new_items: bool,
 ) -> Result<ScanSummary> {
     let mut summary = ScanSummary {
         libraries_scanned: 1,
@@ -85,6 +88,7 @@ pub async fn scan_library(
         .all(db)
         .await?;
 
+    let all_profiles = quality_profiles::Entity::find().all(db).await?;
     let tmdb_key = tmdb::load_api_key(db, secret_key).await.ok().flatten();
     let tmdb_base = tmdb::load_base_url(db, secret_key).await;
 
@@ -103,6 +107,8 @@ pub async fn scan_library(
                     library,
                     &rf,
                     root_path,
+                    &all_profiles,
+                    monitor_new_items,
                     tmdb_key.as_deref(),
                     &tmdb_base,
                     progress,
@@ -118,6 +124,8 @@ pub async fn scan_library(
                     &rf,
                     root_path,
                     media_type,
+                    &all_profiles,
+                    monitor_new_items,
                     tmdb_key.as_deref(),
                     &tmdb_base,
                     progress,
@@ -147,6 +155,8 @@ async fn scan_movies_root(
     library: &libraries::Model,
     rf: &root_folders::Model,
     root_path: &Path,
+    all_profiles: &[quality_profiles::Model],
+    monitor_new_items: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
     progress: Option<&ScanProgressCtx>,
@@ -209,19 +219,71 @@ async fn scan_movies_root(
             summary.tmdb_enriched += 1;
         }
 
-        let target_id = upsert_version_target(
-            db,
-            &item_id,
-            library,
-            rf,
-            &folder.to_string_lossy(),
-            parsed.edition.as_deref(),
-        )
-        .await?;
+        // Group files inside the same movie folder by (edition, matched_profile_id / resolution)
+        // so same-folder multi-version setups (e.g. 1080p + 4K + 4K Extended) become distinct Version Targets.
+        let mut version_buckets: BTreeMap<
+            (String, Option<String>, String),
+            (Option<String>, Option<String>, Option<String>, Vec<PathBuf>),
+        > = BTreeMap::new();
 
         for file_path in movie_files {
-            upsert_media_file(db, &target_id, None, root_path, &file_path).await?;
-            summary.files_indexed += 1;
+            let fname = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let fp = parse_release_name(fname);
+            let edition = fp.edition.clone().or_else(|| parsed.edition.clone());
+            let tier = derive_quality_tier(fp.resolution.as_deref(), fp.quality_source.as_deref());
+
+            // Use explicit library default profile if set; otherwise match from the existing file's quality tier.
+            let matched_profile = match library
+                .default_quality_profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                Some(pid) => all_profiles.iter().find(|p| p.id == pid),
+                None => match_profile_for_quality_tier(all_profiles, "movies", tier.as_deref()),
+            };
+
+            let profile_id = matched_profile.map(|p| p.id.clone());
+            let profile_name = matched_profile.map(|p| p.name.clone());
+            let edition_key = edition
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let res_key = fp
+                .resolution
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            let bucket_key = (edition_key, profile_id.clone(), res_key);
+            let entry = version_buckets.entry(bucket_key).or_insert_with(|| {
+                (edition, profile_id, profile_name.or(fp.resolution), Vec::new())
+            });
+            entry.3.push(file_path);
+        }
+
+        for (_key, (edition, profile_id, label_hint, bucket_files)) in version_buckets {
+            let label = derive_version_label(label_hint.as_deref(), None, &library.name);
+            let target_id = upsert_version_target(
+                db,
+                &item_id,
+                library,
+                rf,
+                &folder.to_string_lossy(),
+                edition.as_deref(),
+                profile_id.as_deref(),
+                &label,
+                monitor_new_items,
+            )
+            .await?;
+
+            for file_path in bucket_files {
+                upsert_media_file(db, &target_id, None, root_path, &file_path).await?;
+                summary.files_indexed += 1;
+            }
         }
     }
 
@@ -236,6 +298,8 @@ async fn scan_series_root(
     rf: &root_folders::Model,
     root_path: &Path,
     media_type: MediaType,
+    all_profiles: &[quality_profiles::Model],
+    monitor_new_items: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
     progress: Option<&ScanProgressCtx>,
@@ -302,6 +366,32 @@ async fn scan_series_root(
             summary.tmdb_enriched += 1;
         }
 
+        let sample_parsed = episode_files
+            .first()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(parse_release_name);
+        let sample_tier = sample_parsed.as_ref().and_then(|p| {
+            derive_quality_tier(p.resolution.as_deref(), p.quality_source.as_deref())
+        });
+        let matched_profile = match library
+            .default_quality_profile_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            Some(pid) => all_profiles.iter().find(|p| p.id == pid),
+            None => match_profile_for_quality_tier(
+                all_profiles,
+                media_type.as_str(),
+                sample_tier.as_deref(),
+            ),
+        };
+        let label = derive_version_label(
+            matched_profile.map(|p| p.name.as_str()),
+            sample_parsed.as_ref().and_then(|p| p.resolution.as_deref()),
+            &library.name,
+        );
+
         let target_id = upsert_version_target(
             db,
             &item_id,
@@ -309,6 +399,9 @@ async fn scan_series_root(
             rf,
             &show_dir.to_string_lossy(),
             None,
+            matched_profile.map(|p| p.id.as_str()),
+            &label,
+            monitor_new_items,
         )
         .await?;
 
@@ -718,6 +811,7 @@ async fn upsert_media_item(
     Ok((id, enriched))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upsert_version_target(
     db: &DatabaseConnection,
     media_item_id: &str,
@@ -725,21 +819,25 @@ async fn upsert_version_target(
     rf: &root_folders::Model,
     folder_path: &str,
     edition: Option<&str>,
+    quality_profile_id: Option<&str>,
+    label: &str,
+    monitored: bool,
 ) -> Result<String> {
-    if let Some(existing) = version_targets::Entity::find()
+    let existing_list = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(media_item_id))
         .filter(version_targets::Column::LibraryId.eq(&library.id))
         .filter(version_targets::Column::FolderPath.eq(folder_path))
-        .one(db)
-        .await?
-    {
+        .all(db)
+        .await?;
+
+    let ed_key = edition.unwrap_or("").trim().to_ascii_lowercase();
+    if let Some(existing) = existing_list.into_iter().find(|t| {
+        t.edition.as_deref().unwrap_or("").trim().to_ascii_lowercase() == ed_key
+            && t.quality_profile_id.as_deref() == quality_profile_id
+    }) {
         return Ok(existing.id);
     }
 
-    let profile_id = crate::library::lifecycle::resolve_quality_profile_id(db, None, library)
-        .await
-        .ok()
-        .flatten();
     let now = Utc::now().fixed_offset();
     let id = Uuid::new_v4().to_string();
     version_targets::ActiveModel {
@@ -747,10 +845,10 @@ async fn upsert_version_target(
         media_item_id: Set(media_item_id.to_string()),
         library_id: Set(library.id.clone()),
         root_folder_id: Set(rf.id.clone()),
-        label: Set(library.default_tier.clone()),
+        label: Set(label.to_string()),
         folder_path: Set(folder_path.to_string()),
-        quality_profile_id: Set(profile_id),
-        monitored: Set(true),
+        quality_profile_id: Set(quality_profile_id.map(str::to_string)),
+        monitored: Set(monitored),
         monitor_preset: Set(library.default_monitor_preset.clone()),
         edition: Set(edition.map(str::to_string)),
         minimum_availability: Set(None),

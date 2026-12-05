@@ -6,6 +6,7 @@ import LoginView from '@/views/LoginView.vue'
 import MediaDetailView from '@/views/MediaDetailView.vue'
 import SearchView from '@/views/SearchView.vue'
 import SetupView from '@/views/SetupView.vue'
+import AppearanceSettings from '@/views/settings/AppearanceSettings.vue'
 import AuthSettings from '@/views/settings/AuthSettings.vue'
 import DownloadClientsSettings from '@/views/settings/DownloadClientsSettings.vue'
 import GeneralSettings from '@/views/settings/GeneralSettings.vue'
@@ -51,6 +52,7 @@ const router = createRouter({
       meta: { requiresAuth: true },
       redirect: '/settings/general',
       children: [
+        { path: 'appearance', name: 'settings-appearance', component: AppearanceSettings },
         { path: 'general', name: 'settings-general', component: GeneralSettings },
         { path: 'libraries', name: 'settings-libraries', component: LibrariesSettings },
         { path: 'media-management', name: 'settings-media-management', component: MediaManagementSettings },

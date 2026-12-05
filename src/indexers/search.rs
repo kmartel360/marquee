@@ -38,6 +38,8 @@ pub struct InteractiveSearchRequest {
     #[serde(default)]
     pub quality_profile_id: Option<String>,
     #[serde(default)]
+    pub edition: Option<String>,
+    #[serde(default)]
     pub categories: Vec<i32>,
     #[serde(default)]
     pub limit: Option<usize>,
@@ -61,6 +63,7 @@ pub struct ScoredRelease {
     pub release: RawRelease,
     pub indexer_priority: i32,
     pub evaluation: Option<ReleaseEvaluation>,
+    pub edition_match: Option<bool>,
     pub accepted: bool,
     pub rejection_reasons: Vec<String>,
 }
@@ -271,6 +274,19 @@ pub async fn run_interactive_search(
             eval
         });
 
+        let expected_edition = req
+            .edition
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let edition_match = expected_edition.map(|ed| {
+            let matched = crate::library::lifecycle::release_matches_edition(&rel.title, ed);
+            if !matched {
+                rejection_reasons.push(format!("Edition mismatch: expected '{ed}'"));
+            }
+            matched
+        });
+
         let accepted = rejection_reasons.is_empty();
         let release_token = release_tokens
             .insert(CachedReleaseTarget {
@@ -294,15 +310,18 @@ pub async fn run_interactive_search(
             release: sanitized,
             indexer_priority,
             evaluation,
+            edition_match,
             accepted,
             rejection_reasons,
         });
     }
 
-    // Sort: Accepted -> Quality Tier Rank (lower is better) -> CF Score (higher) -> Indexer Priority (lower) -> Seeders (higher) -> Size (higher)
+    // Sort: Edition match -> Accepted -> Quality Tier Rank (lower is better) -> CF Score (higher) -> Indexer Priority (lower) -> Seeders (higher) -> Size (higher)
     scored.sort_by(|a, b| {
-        b.accepted
-            .cmp(&a.accepted)
+        b.edition_match
+            .unwrap_or(false)
+            .cmp(&a.edition_match.unwrap_or(false))
+            .then_with(|| b.accepted.cmp(&a.accepted))
             .then_with(|| {
                 let rank_a = a
                     .evaluation

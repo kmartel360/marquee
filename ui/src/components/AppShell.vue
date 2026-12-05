@@ -6,10 +6,12 @@ import {
   Headphones,
   House,
   LogOut,
+  Moon,
   Music,
   Settings,
   ShieldCheck,
   Sparkles,
+  Sun,
   Tv,
 } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
@@ -18,6 +20,7 @@ import GlobalSearch from '@/components/GlobalSearch.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { apiFetch } from '@/lib/api'
+import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
 
 interface SidebarLibrary {
@@ -30,6 +33,7 @@ defineProps<{
   title: string
 }>()
 
+const appearance = useAppearanceStore()
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
@@ -162,11 +166,22 @@ async function handleLogout() {
         <div class="flex min-w-0 flex-1 justify-center">
           <GlobalSearch />
         </div>
-        <div class="flex shrink-0 items-center gap-3">
+        <div class="flex shrink-0 items-center gap-2">
           <div class="hidden items-center gap-1.5 text-xs text-muted-foreground lg:flex">
             <ShieldCheck class="size-3.5 text-emerald-400" />
             <span>{{ auth.user?.username }}</span>
           </div>
+          <Button
+            variant="ghost"
+            size="icon"
+            class="size-8"
+            :title="appearance.resolvedDark ? 'Switch to light mode' : 'Switch to dark mode'"
+            :aria-label="appearance.resolvedDark ? 'Switch to light mode' : 'Switch to dark mode'"
+            @click="appearance.toggleColorMode()"
+          >
+            <Sun v-if="appearance.resolvedDark" class="size-4" />
+            <Moon v-else class="size-4" />
+          </Button>
           <Button variant="outline" size="sm" @click="handleLogout">
             <LogOut class="size-3.5" />
             <span class="hidden sm:inline">Sign Out</span>

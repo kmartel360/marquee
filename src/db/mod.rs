@@ -89,6 +89,12 @@ pub async fn connect_and_migrate(config: &Config) -> Result<DatabaseConnection> 
         .await
         .context("Failed to seed built-in quality profiles")?;
 
+    if let Ok(pruned) = crate::library::lifecycle::prune_orphaned_media_items(&db).await
+        && pruned > 0
+    {
+        tracing::info!(pruned, "pruned orphaned media items with no version targets");
+    }
+
     tracing::info!(
         engine = ?DbEngine::from_backend(db.get_database_backend()),
         "database connected, migrations applied, and built-in roles seeded"

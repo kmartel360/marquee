@@ -173,6 +173,7 @@ interface ScoredRelease {
     quality_tier: string | null
     total_format_score: number
   } | null
+  edition_match?: boolean | null
   accepted: boolean
   rejection_reasons: string[]
 }
@@ -208,11 +209,11 @@ const editTags = ref('')
 const savingEdit = ref(false)
 
 // Add Version drawer
+const EDITION_PRESETS = ['Extended', "Director's Cut", 'IMAX', 'Unrated', 'Theatrical'] as const
 const showAddVersion = ref(false)
 const newVerLibraryId = ref('')
 const newVerRootFolderId = ref('')
 const newVerProfileId = ref('')
-const newVerLabel = ref('')
 const newVerEdition = ref('')
 const newVerPreset = ref('all')
 const addingVersion = ref(false)
@@ -549,8 +550,13 @@ function onNewVerLibraryChange() {
   if (!lib) return
   const rfs = lib.root_folders ?? []
   newVerRootFolderId.value = (rfs.find((r) => r.is_default) ?? rfs[0])?.id ?? ''
-  newVerProfileId.value = lib.default_quality_profile_id ?? compatibleProfiles.value[0]?.id ?? ''
-  newVerLabel.value = lib.default_tier || '1080p'
+  if (lib.default_quality_profile_id) {
+    newVerProfileId.value = lib.default_quality_profile_id
+  } else {
+    const usedProfiles = new Set(item.value?.versions.map((v) => v.quality_profile_id) ?? [])
+    const alt = compatibleProfiles.value.find((p) => !usedProfiles.has(p.id))
+    newVerProfileId.value = alt?.id ?? compatibleProfiles.value[0]?.id ?? ''
+  }
   newVerPreset.value = lib.default_monitor_preset || 'all'
   newVerEdition.value = ''
 }
@@ -567,7 +573,6 @@ async function submitAddVersion() {
         library_id: newVerLibraryId.value,
         root_folder_id: newVerRootFolderId.value || undefined,
         quality_profile_id: newVerProfileId.value || undefined,
-        label: newVerLabel.value.trim() || undefined,
         edition: isMovie.value && newVerEdition.value.trim() ? newVerEdition.value.trim() : undefined,
         monitor_preset: !isMovie.value ? newVerPreset.value : 'all',
         monitored: true,
@@ -667,7 +672,8 @@ async function openInteractiveSearch(
       : opts?.season !== undefined
         ? ` Season ${opts.season}`
         : ''
-  searchContextLabel.value = `${item.value.title}${epSuffix} (${vt.label})`
+  const edSuffix = vt.edition ? ` · ${vt.edition}` : ''
+  searchContextLabel.value = `${item.value.title}${epSuffix} (${vt.label}${edSuffix})`
 
   try {
     searchResp.value = await apiFetch<InteractiveSearchResponse>('/api/v1/indexers/search', {
@@ -678,6 +684,7 @@ async function openInteractiveSearch(
         season: opts?.season,
         episode: opts?.episode,
         quality_profile_id: vt.quality_profile_id || undefined,
+        edition: vt.edition || undefined,
       }),
     })
   } catch (err) {
@@ -1233,7 +1240,7 @@ watch(() => route.params.id, load)
                         </option>
                       </select>
                     </div>
-                    <div class="space-y-1">
+                    <div v-if="newVerRootFolders.length !== 1" class="space-y-1 sm:col-span-2">
                       <Label class="text-xs">Root Folder</Label>
                       <select
                         v-model="newVerRootFolderId"
@@ -1244,13 +1251,27 @@ watch(() => route.params.id, load)
                         </option>
                       </select>
                     </div>
-                    <div class="space-y-1">
-                      <Label class="text-xs">Version Label</Label>
-                      <Input v-model="newVerLabel" class="h-8 text-xs" placeholder="4K HDR / Director's Cut" />
-                    </div>
-                    <div v-if="isMovie" class="space-y-1 sm:col-span-2">
-                      <Label class="text-xs">Edition (optional)</Label>
-                      <Input v-model="newVerEdition" class="h-8 text-xs" placeholder="Director's Cut, Extended, IMAX" />
+                    <div v-if="isMovie" class="space-y-1.5 sm:col-span-2">
+                      <div class="flex items-center justify-between">
+                        <Label class="text-xs">Edition (optional)</Label>
+                        <div class="flex flex-wrap gap-1">
+                          <button
+                            v-for="preset in EDITION_PRESETS"
+                            :key="preset"
+                            type="button"
+                            class="rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer"
+                            :class="
+                              newVerEdition === preset
+                                ? 'border-primary bg-primary text-primary-foreground'
+                                : 'bg-background text-muted-foreground hover:text-foreground'
+                            "
+                            @click="newVerEdition = newVerEdition === preset ? '' : preset"
+                          >
+                            {{ preset }}
+                          </button>
+                        </div>
+                      </div>
+                      <Input v-model="newVerEdition" class="h-8 text-xs" placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)" />
                     </div>
                     <div v-else class="space-y-1 sm:col-span-2">
                       <Label class="text-xs">Monitor Preset</Label>
@@ -1667,6 +1688,9 @@ watch(() => route.params.id, load)
                   <span v-if="rel.evaluation">Score: {{ rel.evaluation.total_format_score }}</span>
                   <span v-if="rel.release.size_bytes">{{ formatSize(rel.release.size_bytes) }}</span>
                   <span v-if="rel.release.seeders !== null">{{ rel.release.seeders }} seeds</span>
+                  <Badge v-if="rel.edition_match === true" variant="success" class="text-[10px]">
+                    Edition Match
+                  </Badge>
                   <Badge v-if="!rel.accepted" variant="destructive" class="text-[10px]">
                     {{ rel.rejection_reasons[0] || 'Rejected' }}
                   </Badge>

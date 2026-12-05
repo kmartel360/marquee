@@ -201,7 +201,8 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
     assert_eq!(res.status(), StatusCode::CREATED);
     let movie_lib = body_json(res).await;
     let movie_lib_id = movie_lib["id"].as_str().unwrap().to_string();
-    assert_eq!(movie_lib["default_quality_profile_id"], profile_1080);
+    // Creating a library without an explicit default profile must NOT auto-force one
+    assert!(movie_lib["default_quality_profile_id"].is_null());
 
     // Create a library with NO root folder to verify validation prevents orphan items
     let res = app
@@ -552,4 +553,179 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
         s2_ep.as_array().unwrap().iter().find(|s| s["version_target_id"] == tv_v4k).unwrap()["monitored"],
         true
     );
+
+    // 7. Disk scan of existing folder with 1080p + 4K {edition-Extended Super Cut LaLa}
+    //    must create 2 distinct Version Targets, match each file to its tightest profile,
+    //    and respect monitor_new=false!
+    let lotr_dir = movies_dir.join("The Lord of the Rings (2001)");
+    std::fs::create_dir_all(&lotr_dir).unwrap();
+    std::fs::write(
+        lotr_dir.join("The.Lord.of.the.Rings.2001.1080p.BluRay.x264-GRP.mkv"),
+        b"fake-1080p",
+    )
+    .unwrap();
+    std::fs::write(
+        lotr_dir.join("The Lord of the Rings (2001) {edition-Extended Super Cut LaLa} [Bluray-2160p].mkv"),
+        b"fake-4k-extended",
+    )
+    .unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{movie_lib_id}/scan?monitor_new=false"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items?library_id={movie_lib_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let scanned_items = body_json(res).await;
+    let lotr = scanned_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["title"].as_str().unwrap_or("").contains("Lord of the Rings"))
+        .expect("LOTR should be scanned");
+    let lotr_versions = lotr["versions"].as_array().unwrap();
+    assert_eq!(lotr_versions.len(), 2, "same-folder 1080p + 4K Extended should split into 2 versions");
+    assert!(
+        lotr_versions.iter().all(|v| v["monitored"] == false),
+        "monitor_new=false should leave scanned versions unmonitored"
+    );
+    assert!(
+        lotr_versions.iter().any(|v| v["quality_profile_id"] == profile_1080 && v["edition"].is_null()),
+        "1080p file should auto-match HD-1080p profile"
+    );
+    assert!(
+        lotr_versions
+            .iter()
+            .any(|v| v["quality_profile_id"] == profile_4k && v["edition"] == "Extended Super Cut LaLa"),
+        "4K Extended file should auto-match Ultra-HD (4K HDR) and parse custom Plex edition"
+    );
+
+    // 8. Edition matcher helper
+    assert!(marquee::library::lifecycle::release_matches_edition(
+        "The.Lord.of.the.Rings.2001.Extended.Super.Cut.LaLa.2160p.UHD.BluRay-GRP",
+        "Extended Super Cut LaLa"
+    ));
+    assert!(!marquee::library::lifecycle::release_matches_edition(
+        "The.Lord.of.the.Rings.2001.Theatrical.2160p.UHD.BluRay-GRP",
+        "Extended Super Cut LaLa"
+    ));
+
+    // 9. Deleting a library must prune media_items that ONLY belonged to that library,
+    //    while keeping multi-library items that still have versions in another library.
+    let movies_4k_dir = tmp.path().join("movies-4k");
+    std::fs::create_dir_all(&movies_4k_dir).unwrap();
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "4K Movies",
+                        "media_type": "movies",
+                        "root_paths": [movies_4k_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let movies_4k_lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Add Mission Impossible to BOTH movie_lib_id and movies_4k_lib_id
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": 575264,
+                        "targets": [
+                            { "library_id": movie_lib_id, "quality_profile_id": profile_1080 },
+                            { "library_id": movies_4k_lib_id, "quality_profile_id": profile_4k }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let shared_movie_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Delete movie_lib_id: LOTR (only in movie_lib_id) must be pruned, while Mission Impossible stays with its 4K version
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/libraries/{movie_lib_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/library/items?media_type=movies")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let remaining_movies = body_json(res).await;
+    let remaining_arr = remaining_movies.as_array().unwrap();
+    assert_eq!(remaining_arr.len(), 1, "LOTR orphan should be removed on library delete");
+    assert_eq!(remaining_arr[0]["id"], shared_movie_id);
+    assert_eq!(remaining_arr[0]["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining_arr[0]["versions"][0]["library_id"], movies_4k_lib_id);
 }

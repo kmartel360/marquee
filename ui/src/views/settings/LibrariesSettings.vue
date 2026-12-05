@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CircleCheck, FolderPlus, KeyRound, Play, Plus, Trash2 } from 'lucide-vue-next'
+import { CircleCheck, FolderPlus, KeyRound, Play, Plus, Trash2, X } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
 import FolderBrowser from '@/components/FolderBrowser.vue'
 import { Badge } from '@/components/ui/badge'
@@ -17,6 +17,7 @@ import {
 interface RootFolderItem {
   id: string
   path: string
+  is_default: boolean
   health: { exists: boolean; readable: boolean; writable: boolean; device_id: number | null }
 }
 
@@ -37,15 +38,24 @@ const libraries = ref<LibraryItem[]>([])
 const profiles = ref<QualityProfileOption[]>([])
 const tmdbConfigured = ref(false)
 const tmdbKey = ref('')
+
+// Create library state
 const libName = ref('Movies')
 const libType = ref('movies')
-const libTier = ref('1080p')
 const libProfileId = ref('')
 const libMonitorPreset = ref('all')
 const libMinAvailability = ref('released')
 const libUseSeasonFolders = ref(true)
 const libPath = ref('')
 const showBrowser = ref(false)
+
+// Add root folder to existing library state
+const addingFolderLibId = ref<string | null>(null)
+const extraFolderPath = ref('')
+const showExtraBrowser = ref(false)
+
+// Scan options
+const monitorOnScan = ref(false)
 const scanningId = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
@@ -63,21 +73,6 @@ async function load() {
     profiles.value = profs
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load libraries'
-  }
-}
-
-async function updateLibraryDefaultProfile(lib: LibraryItem, profileId: string) {
-  error.value = null
-  notice.value = null
-  try {
-    await apiFetch(`/api/v1/libraries/${lib.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ default_quality_profile_id: profileId }),
-    })
-    notice.value = `Updated default quality profile for '${lib.name}'`
-    await load()
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update library'
   }
 }
 
@@ -122,7 +117,6 @@ async function createLibrary() {
       body: JSON.stringify({
         name: libName.value.trim(),
         media_type: libType.value,
-        default_tier: libTier.value.trim() || '1080p',
         default_quality_profile_id: libProfileId.value || undefined,
         default_monitor_preset: libMonitorPreset.value,
         default_minimum_availability: libMinAvailability.value,
@@ -131,11 +125,75 @@ async function createLibrary() {
       }),
     })
     libPath.value = ''
+    libProfileId.value = ''
     showBrowser.value = false
     notice.value = `Library '${libName.value}' created`
     await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to create library'
+  }
+}
+
+async function updateLibraryDefaultProfile(lib: LibraryItem, profileId: string) {
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/libraries/${lib.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ default_quality_profile_id: profileId }),
+    })
+    notice.value = profileId
+      ? `Updated default quality profile for '${lib.name}'`
+      : `Cleared default quality profile for '${lib.name}' (will match existing files on scan)`
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update library'
+  }
+}
+
+function openAddFolder(libId: string) {
+  if (addingFolderLibId.value === libId) {
+    addingFolderLibId.value = null
+    extraFolderPath.value = ''
+    showExtraBrowser.value = false
+  } else {
+    addingFolderLibId.value = libId
+    extraFolderPath.value = ''
+    showExtraBrowser.value = false
+  }
+}
+
+async function addRootFolder(lib: LibraryItem) {
+  const path = extraFolderPath.value.trim()
+  if (!path) return
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/libraries/${lib.id}/root-folders`, {
+      method: 'POST',
+      body: JSON.stringify({ path, is_default: lib.root_folders.length === 0 }),
+    })
+    addingFolderLibId.value = null
+    extraFolderPath.value = ''
+    showExtraBrowser.value = false
+    notice.value = `Added folder '${path}' to '${lib.name}'`
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add root folder'
+  }
+}
+
+async function removeRootFolder(lib: LibraryItem, rf: RootFolderItem) {
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/libraries/${lib.id}/root-folders/${rf.id}`, {
+      method: 'DELETE',
+    })
+    notice.value = `Removed folder '${rf.path}' from '${lib.name}'`
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove root folder'
   }
 }
 
@@ -150,7 +208,7 @@ async function scanLibrary(id: string) {
   scanningId.value = id
   try {
     const res = await apiFetch<{ items_discovered: number; files_indexed: number }>(
-      `/api/v1/libraries/${id}/scan`,
+      `/api/v1/libraries/${id}/scan?monitor_new=${monitorOnScan.value}`,
       { method: 'POST' },
     )
     notice.value = `Scan complete: ${res.items_discovered} title(s), ${res.files_indexed} file(s)`
@@ -207,71 +265,124 @@ async function scanLibrary(id: string) {
     <!-- Libraries & Root Folders -->
     <Card>
       <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <FolderPlus class="size-4" />
-          Libraries &amp; Root Folders
-        </CardTitle>
-        <CardDescription>
-          Define Movies, TV Shows, Anime, Music, Audiobooks, or Books libraries and attach mounted folders.
-        </CardDescription>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <CardTitle class="flex items-center gap-2">
+              <FolderPlus class="size-4" />
+              Libraries &amp; Root Folders
+            </CardTitle>
+            <CardDescription>
+              Connect one or more folders per library. Default Quality Profile is optional — when left unset, disk scans match each file's detected quality automatically.
+            </CardDescription>
+          </div>
+          <label class="flex items-center gap-2 rounded-md border bg-background/60 px-2.5 py-1.5 text-xs cursor-pointer">
+            <input v-model="monitorOnScan" type="checkbox" class="accent-primary" />
+            Monitor newly scanned items
+          </label>
+        </div>
       </CardHeader>
       <CardContent class="space-y-4">
         <div class="divide-y rounded-md border">
           <div
             v-for="lib in libraries"
             :key="lib.id"
-            class="flex flex-wrap items-center justify-between gap-3 p-3"
+            class="space-y-2.5 p-3"
           >
-            <div class="space-y-1">
-              <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
-                {{ lib.name }}
-                <Badge variant="secondary" class="text-[10px] uppercase">{{ lib.media_type }}</Badge>
-                <Badge variant="outline" class="text-[10px]">{{ lib.default_tier }}</Badge>
-                <select
-                  :value="lib.default_quality_profile_id ?? ''"
-                  class="h-6 rounded border border-input bg-background px-1.5 text-[11px] font-normal text-muted-foreground"
-                  title="Default Quality Profile"
-                  @change="updateLibraryDefaultProfile(lib, ($event.target as HTMLSelectElement).value)"
-                >
-                  <option value="">Auto Profile</option>
-                  <option v-for="p in profiles" :key="p.id" :value="p.id">
-                    {{ p.name }}
-                  </option>
-                </select>
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
+                  {{ lib.name }}
+                  <Badge variant="secondary" class="text-[10px] uppercase">{{ lib.media_type }}</Badge>
+                  <select
+                    :value="lib.default_quality_profile_id ?? ''"
+                    class="h-6 rounded border border-input bg-background px-1.5 text-[11px] font-normal text-muted-foreground"
+                    title="Optional Default Quality Profile"
+                    @change="updateLibraryDefaultProfile(lib, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">No Default Profile (Match on scan)</option>
+                    <option v-for="p in profiles" :key="p.id" :value="p.id">
+                      Default: {{ p.name }}
+                    </option>
+                  </select>
+                </div>
+
+                <div class="space-y-1">
+                  <div
+                    v-for="rf in lib.root_folders"
+                    :key="rf.id"
+                    class="flex items-center gap-2 font-mono text-xs text-muted-foreground"
+                  >
+                    <span>{{ rf.path }}</span>
+                    <Badge :variant="rf.health.exists && rf.health.readable ? 'success' : 'destructive'" class="text-[10px]">
+                      {{ rf.health.exists && rf.health.readable ? 'OK' : 'Missing' }}
+                    </Badge>
+                    <button
+                      type="button"
+                      class="text-muted-foreground hover:text-destructive cursor-pointer"
+                      title="Remove root folder"
+                      @click="removeRootFolder(lib, rf)"
+                    >
+                      <X class="size-3.5" />
+                    </button>
+                  </div>
+                  <p v-if="lib.root_folders.length === 0" class="text-xs text-amber-400">
+                    No folders attached yet. Click + Folder to add one.
+                  </p>
+                </div>
               </div>
-              <div
-                v-for="rf in lib.root_folders"
-                :key="rf.id"
-                class="flex items-center gap-2 font-mono text-xs text-muted-foreground"
-              >
-                <span>{{ rf.path }}</span>
-                <Badge :variant="rf.health.exists && rf.health.readable ? 'success' : 'destructive'" class="text-[10px]">
-                  {{ rf.health.exists && rf.health.readable ? 'OK' : 'Missing' }}
-                </Badge>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" @click="openAddFolder(lib.id)">
+                  <Plus class="size-3.5" />
+                  Folder
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  :disabled="scanningId === lib.id || lib.root_folders.length === 0"
+                  @click="scanLibrary(lib.id)"
+                >
+                  <Play class="size-3.5" />
+                  {{ scanningId === lib.id ? 'Scanning…' : 'Scan' }}
+                </Button>
+                <Button size="icon" variant="ghost" @click="deleteLibrary(lib.id)">
+                  <Trash2 class="size-4 text-destructive" />
+                </Button>
               </div>
             </div>
-            <div class="flex gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                :disabled="scanningId === lib.id"
-                @click="scanLibrary(lib.id)"
-              >
-                <Play class="size-3.5" />
-                {{ scanningId === lib.id ? 'Scanning…' : 'Scan' }}
-              </Button>
-              <Button size="icon" variant="ghost" @click="deleteLibrary(lib.id)">
-                <Trash2 class="size-4 text-destructive" />
-              </Button>
+
+            <!-- Inline Add Root Folder Form -->
+            <div v-if="addingFolderLibId === lib.id" class="space-y-2 rounded-md border bg-background/50 p-2.5">
+              <div class="flex gap-2">
+                <Input
+                  v-model="extraFolderPath"
+                  placeholder="/data/media/movies-2"
+                  class="h-8 font-mono text-xs"
+                  @keyup.enter="addRootFolder(lib)"
+                />
+                <Button size="sm" variant="outline" class="h-8 text-xs" @click="showExtraBrowser = !showExtraBrowser">
+                  Browse
+                </Button>
+                <Button size="sm" class="h-8 text-xs" :disabled="!extraFolderPath.trim()" @click="addRootFolder(lib)">
+                  Add Folder
+                </Button>
+              </div>
+              <FolderBrowser
+                v-if="showExtraBrowser"
+                :initial-path="extraFolderPath || '/'"
+                @select="(p) => { extraFolderPath = p; showExtraBrowser = false }"
+                @cancel="showExtraBrowser = false"
+              />
             </div>
           </div>
+
           <p v-if="libraries.length === 0" class="p-4 text-center text-xs text-muted-foreground">
             No libraries configured yet. Add one below.
           </p>
         </div>
 
         <div class="space-y-3 border-t pt-4">
-          <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div class="grid gap-3 sm:grid-cols-3">
             <div class="space-y-1">
               <Label>Media Type</Label>
               <select
@@ -288,28 +399,25 @@ async function scanLibrary(id: string) {
             </div>
             <div class="space-y-1">
               <Label>Library Name</Label>
-              <Input v-model="libName" placeholder="e.g. 4K Movies" />
+              <Input v-model="libName" placeholder="e.g. Movies or 4K Movies" />
             </div>
             <div class="space-y-1">
-              <Label>Default Tier</Label>
-              <Input v-model="libTier" placeholder="1080p / 4K / Lossless" />
-            </div>
-            <div class="space-y-1">
-              <Label>Default Quality Profile</Label>
+              <Label>Default Quality Profile (Optional)</Label>
               <select
                 v-model="libProfileId"
                 class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
               >
-                <option value="">Auto (match tier)</option>
+                <option value="">None (Match existing files)</option>
                 <option v-for="p in profiles" :key="p.id" :value="p.id">
                   {{ p.name }}
                 </option>
               </select>
             </div>
           </div>
+
           <div v-if="libType === 'movies' || libType === 'tv' || libType === 'anime'" class="grid gap-3 sm:grid-cols-3">
             <div v-if="libType === 'movies'" class="space-y-1">
-              <Label class="text-xs">Default Min. Availability</Label>
+              <Label class="text-xs text-muted-foreground">Default Min. Availability</Label>
               <select
                 v-model="libMinAvailability"
                 class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
@@ -321,7 +429,7 @@ async function scanLibrary(id: string) {
             </div>
             <template v-else>
               <div class="space-y-1">
-                <Label class="text-xs">Default Monitor Preset</Label>
+                <Label class="text-xs text-muted-foreground">Default Monitor Preset</Label>
                 <select
                   v-model="libMonitorPreset"
                   class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
@@ -339,6 +447,7 @@ async function scanLibrary(id: string) {
               </div>
             </template>
           </div>
+
           <div class="flex gap-2">
             <Input v-model="libPath" placeholder="/data/media/movies" class="font-mono text-xs" />
             <Button size="sm" variant="outline" @click="showBrowser = !showBrowser">Browse</Button>

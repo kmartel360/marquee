@@ -30,11 +30,13 @@ interface DraftTarget {
   library_id: string
   root_folder_id: string
   quality_profile_id: string
-  label: string
   monitored: boolean
   monitor_preset: string
   edition: string
 }
+
+const EDITION_PRESETS = ['Extended', "Director's Cut", 'IMAX', 'Unrated', 'Theatrical'] as const
+const LAST_PROFILE_KEY = 'marquee.last_quality_profile_id'
 
 const props = defineProps<{
   target: AddMediaCandidate | null
@@ -74,13 +76,37 @@ const compatibleProfiles = computed(() =>
 
 const isMovie = computed(() => addAsMediaType.value === 'movies')
 
+function getSavedLastProfileId(): string {
+  try {
+    return typeof localStorage !== 'undefined' ? (localStorage.getItem(LAST_PROFILE_KEY) ?? '') : ''
+  } catch {
+    return ''
+  }
+}
+
+function saveLastProfileId(id: string) {
+  try {
+    if (typeof localStorage !== 'undefined' && id) {
+      localStorage.setItem(LAST_PROFILE_KEY, id)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function rootFoldersFor(libId: string) {
   return matchingLibraries.value.find((l) => l.id === libId)?.root_folders ?? []
+}
+
+function profileNameFor(pid: string): string {
+  return profiles.value.find((p) => p.id === pid)?.name ?? 'Select Profile'
 }
 
 function defaultProfileFor(lib: SearchLibraryOption | undefined): string {
   if (lib?.default_quality_profile_id) return lib.default_quality_profile_id
   const pool = compatibleProfiles.value
+  const last = getSavedLastProfileId()
+  if (last && pool.some((p) => p.id === last)) return last
   const hd = pool.find((p) => p.name.toLowerCase().includes('hd-1080p'))
   return hd?.id ?? pool[0]?.id ?? ''
 }
@@ -93,7 +119,6 @@ function makeDraftForLibrary(lib: SearchLibraryOption): DraftTarget {
     library_id: lib.id,
     root_folder_id: defaultRf?.id ?? '',
     quality_profile_id: defaultProfileFor(lib),
-    label: lib.default_tier || '1080p',
     monitored: true,
     monitor_preset: lib.default_monitor_preset || 'all',
     edition: '',
@@ -139,8 +164,9 @@ function onLibraryChange(draft: DraftTarget) {
   const rfs = lib.root_folders ?? []
   const defaultRf = rfs.find((r) => r.is_default) ?? rfs[0]
   draft.root_folder_id = defaultRf?.id ?? ''
-  draft.quality_profile_id = defaultProfileFor(lib)
-  draft.label = lib.default_tier || '1080p'
+  if (lib.default_quality_profile_id) {
+    draft.quality_profile_id = lib.default_quality_profile_id
+  }
   draft.monitor_preset = lib.default_monitor_preset || 'all'
 }
 
@@ -150,15 +176,11 @@ function addAnotherTarget() {
   const lib = unusedLib ?? matchingLibraries.value[0]
   if (!lib) return
   const draft = makeDraftForLibrary(lib)
-  if (!unusedLib) {
-    // Same-library second version: pick a distinct profile if available
-    const usedProfiles = new Set(
-      targets.value.filter((t) => t.library_id === lib.id).map((t) => t.quality_profile_id),
-    )
+  if (!unusedLib || !lib.default_quality_profile_id) {
+    const usedProfiles = new Set(targets.value.map((t) => t.quality_profile_id))
     const altProfile = compatibleProfiles.value.find((p) => !usedProfiles.has(p.id))
     if (altProfile) {
       draft.quality_profile_id = altProfile.id
-      draft.label = altProfile.name
     }
   }
   targets.value.push(draft)
@@ -192,7 +214,6 @@ async function loadOptions() {
     if (props.target && targets.value.length === 0) {
       initFromTarget()
     } else {
-      // Backfill profile if profiles loaded after modal opened
       for (const t of targets.value) {
         if (!t.quality_profile_id) {
           const lib = matchingLibraries.value.find((l) => l.id === t.library_id)
@@ -220,6 +241,13 @@ async function confirmAdd() {
     return
   }
 
+  const missingProfile = targets.value.find((t) => !t.quality_profile_id)
+  if (missingProfile) {
+    addError.value = 'Choose a Quality Profile for each version target.'
+    return
+  }
+
+  saveLastProfileId(targets.value[0].quality_profile_id)
   adding.value = true
   addError.value = null
   try {
@@ -241,8 +269,7 @@ async function confirmAdd() {
         targets: targets.value.map((t) => ({
           library_id: t.library_id,
           root_folder_id: t.root_folder_id || undefined,
-          quality_profile_id: t.quality_profile_id || undefined,
-          label: t.label.trim() || undefined,
+          quality_profile_id: t.quality_profile_id,
           monitored: t.monitored,
           monitor_preset: !isMovie.value ? t.monitor_preset : 'all',
           edition: isMovie.value && t.edition.trim() ? t.edition.trim() : undefined,
@@ -291,7 +318,7 @@ watch(
               </span>
             </CardTitle>
             <CardDescription class="mt-0.5">
-              Configure quality profile, monitoring, and one or more version targets.
+              Choose a library, quality profile, and monitoring options. Add multiple versions (e.g. 1080p + 4K) if desired.
             </CardDescription>
           </div>
         </div>
@@ -337,7 +364,7 @@ watch(
           <div class="flex items-center justify-between">
             <Label class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               <Layers class="size-3.5" />
-              Version Targets ({{ targets.length }})
+              Versions ({{ targets.length }})
             </Label>
             <Button
               v-if="matchingLibraries.length > 0"
@@ -373,7 +400,9 @@ watch(
               class="space-y-3 rounded-lg border bg-background/50 p-3"
             >
               <div class="flex items-center justify-between gap-2">
-                <Badge variant="secondary" class="text-[10px]">Version #{{ idx + 1 }}</Badge>
+                <Badge variant="secondary" class="text-[10px]">
+                  {{ profileNameFor(draft.quality_profile_id) }}{{ draft.edition.trim() ? ` · ${draft.edition.trim()}` : '' }}
+                </Badge>
                 <div class="flex items-center gap-3">
                   <label class="flex items-center gap-1.5 text-xs cursor-pointer">
                     <input v-model="draft.monitored" type="checkbox" class="accent-primary" />
@@ -400,7 +429,7 @@ watch(
                     @change="onLibraryChange(draft)"
                   >
                     <option v-for="lib in matchingLibraries" :key="lib.id" :value="lib.id">
-                      {{ lib.name }} ({{ lib.default_tier }})
+                      {{ lib.name }}
                     </option>
                   </select>
                 </div>
@@ -417,7 +446,7 @@ watch(
                   </select>
                 </div>
 
-                <div class="space-y-1">
+                <div v-if="rootFoldersFor(draft.library_id).length !== 1" class="space-y-1 sm:col-span-2">
                   <Label class="text-[11px] text-muted-foreground">Root Folder</Label>
                   <select
                     v-model="draft.root_folder_id"
@@ -436,17 +465,30 @@ watch(
                   </select>
                 </div>
 
-                <div class="space-y-1">
-                  <Label class="text-[11px] text-muted-foreground">Version Label</Label>
-                  <Input v-model="draft.label" class="h-8 text-xs" placeholder="1080p / 4K HDR" />
-                </div>
-
-                <div v-if="isMovie" class="space-y-1 sm:col-span-2">
-                  <Label class="text-[11px] text-muted-foreground">Edition (optional)</Label>
+                <div v-if="isMovie" class="space-y-1.5 sm:col-span-2">
+                  <div class="flex items-center justify-between">
+                    <Label class="text-[11px] text-muted-foreground">Edition (optional)</Label>
+                    <div class="flex flex-wrap gap-1">
+                      <button
+                        v-for="preset in EDITION_PRESETS"
+                        :key="preset"
+                        type="button"
+                        class="rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer"
+                        :class="
+                          draft.edition === preset
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'bg-background text-muted-foreground hover:text-foreground'
+                        "
+                        @click="draft.edition = draft.edition === preset ? '' : preset"
+                      >
+                        {{ preset }}
+                      </button>
+                    </div>
+                  </div>
                   <Input
                     v-model="draft.edition"
                     class="h-8 text-xs"
-                    placeholder="e.g. Director's Cut, Extended, IMAX"
+                    placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)"
                   />
                 </div>
 
@@ -475,7 +517,7 @@ watch(
           >
             <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
             <span>
-              Multiple targets share the same library root folder. Make sure your naming template in
+              Multiple versions share the same folder. Make sure your naming template in
               Media Management includes <code>{Quality Full}</code> or <code>{Edition}</code> to
               avoid filename collisions.
             </span>

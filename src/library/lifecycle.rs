@@ -8,6 +8,7 @@ use crate::{
     crypto::SecretKey,
     db::entities::{
         episodes, libraries, media_files, media_items, quality_profiles, version_target_episodes,
+        version_targets,
     },
     library::{
         MediaType,
@@ -359,6 +360,124 @@ pub fn compute_target_cutoff_met(
         let rank = quality_rank(&t);
         rank <= cutoff_rank
     })
+}
+
+/// Match a detected on-disk file's canonical quality tier (e.g. `Bluray-2160p`, `WEBDL-1080p`)
+/// to the tightest compatible Quality Profile (fewest allowed tiers) in the database.
+/// Returns `None` if no configured profile covers the tier cleanly.
+pub fn match_profile_for_quality_tier<'a>(
+    profiles: &'a [quality_profiles::Model],
+    media_type: &str,
+    quality_tier: Option<&str>,
+) -> Option<&'a quality_profiles::Model> {
+    let tier = quality_tier?.trim();
+    if tier.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(&quality_profiles::Model, bool, usize, bool)> = None;
+    for p in profiles {
+        if p.media_type != "any" && !p.media_type.eq_ignore_ascii_case(media_type) {
+            continue;
+        }
+        let Ok(tiers) =
+            serde_json::from_str::<Vec<crate::quality::QualityTierConfig>>(&p.qualities_json)
+        else {
+            continue;
+        };
+        let allowed_count = tiers.iter().filter(|t| t.allowed).count();
+        let covers_tier = tiers
+            .iter()
+            .any(|t| t.allowed && t.name.eq_ignore_ascii_case(tier));
+        if !covers_tier {
+            continue;
+        }
+        let exact_cutoff = p.cutoff_quality.eq_ignore_ascii_case(tier);
+        let is_exact_media = p.media_type.eq_ignore_ascii_case(media_type);
+        let replace = match best {
+            None => true,
+            Some((_, best_cutoff, best_count, best_exact)) => {
+                (allowed_count < best_count)
+                    || (allowed_count == best_count && exact_cutoff && !best_cutoff)
+                    || (allowed_count == best_count
+                        && exact_cutoff == best_cutoff
+                        && is_exact_media
+                        && !best_exact)
+            }
+        };
+        if replace {
+            best = Some((p, exact_cutoff, allowed_count, is_exact_media));
+        }
+    }
+
+    best.map(|(p, _, _, _)| p)
+}
+
+/// Auto-derive a concise human-readable Version Target label when the user does not supply one.
+pub fn derive_version_label(
+    profile_name: Option<&str>,
+    fallback_resolution: Option<&str>,
+    fallback_library_name: &str,
+) -> String {
+    if let Some(name) = profile_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    if let Some(res) = fallback_resolution.map(str::trim).filter(|s| !s.is_empty()) {
+        return res.to_string();
+    }
+    fallback_library_name.trim().to_string()
+}
+
+/// Check whether a release title matches a target's expected edition string.
+/// Compares normalized alphanumeric tokens case-insensitively.
+pub fn release_matches_edition(release_title: &str, expected_edition: &str) -> bool {
+    let expected_tokens: Vec<String> = expected_edition
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if expected_tokens.is_empty() {
+        return true;
+    }
+
+    let title_tokens: HashSet<String> = release_title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // Every token in expected_edition must appear in the release title
+    expected_tokens.iter().all(|t| title_tokens.contains(t))
+}
+
+/// Delete any `media_items` rows that no longer have any associated `version_targets`
+/// (e.g., after deleting a library, root folder, or last version target).
+/// Never touches files on disk — database cleanup only.
+pub async fn prune_orphaned_media_items(db: &DatabaseConnection) -> Result<u64> {
+    let referenced_ids: HashSet<String> = version_targets::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|vt| vt.media_item_id)
+        .collect();
+
+    let all_items = media_items::Entity::find().all(db).await?;
+    let orphan_ids: Vec<String> = all_items
+        .into_iter()
+        .filter(|item| !referenced_ids.contains(&item.id))
+        .map(|item| item.id)
+        .collect();
+
+    if orphan_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let res = media_items::Entity::delete_many()
+        .filter(media_items::Column::Id.is_in(orphan_ids))
+        .exec(db)
+        .await?;
+
+    Ok(res.rows_affected)
 }
 
 fn quality_rank(name: &str) -> usize {

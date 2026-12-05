@@ -28,9 +28,10 @@ use crate::{
         MediaType,
         fs::{PathHealth, inspect_path},
         lifecycle::{
-            apply_monitor_preset_to_target, compute_target_cutoff_met, normalize_min_availability,
-            normalize_monitor_preset, normalize_series_type, normalize_tags, parse_tags_json,
-            pick_profile_for_tier, render_target_folder_path, resolve_quality_profile_id,
+            apply_monitor_preset_to_target, compute_target_cutoff_met, derive_version_label,
+            normalize_min_availability, normalize_monitor_preset, normalize_series_type,
+            normalize_tags, parse_tags_json, prune_orphaned_media_items, render_target_folder_path,
+            resolve_quality_profile_id,
         },
         parser::make_sort_title,
         scanner::{self, ScanProgressCtx, ScanSummary},
@@ -117,6 +118,8 @@ struct AddRootFolderRequest {
 struct ScanQuery {
     #[serde(default)]
     background: bool,
+    #[serde(default = "default_true")]
+    monitor_new: bool,
 }
 
 #[derive(Serialize)]
@@ -468,8 +471,7 @@ async fn list_libraries(
         let resolved_pid = lib
             .default_quality_profile_id
             .clone()
-            .filter(|id| profile_names.contains_key(id))
-            .or_else(|| pick_profile_for_tier(&profiles, &lib.media_type, &lib.default_tier));
+            .filter(|id| profile_names.contains_key(id));
         let resolved_pname = resolved_pid
             .as_ref()
             .and_then(|id| profile_names.get(id).cloned());
@@ -549,7 +551,7 @@ async fn create_library(
             }
             Some(pid.to_string())
         }
-        None => pick_profile_for_tier(&profiles, media_type.as_str(), &tier),
+        None => None,
     };
     let default_profile_name = default_profile_id
         .as_ref()
@@ -710,7 +712,7 @@ async fn update_library(
     let resolved_pid = updated
         .default_quality_profile_id
         .clone()
-        .or_else(|| pick_profile_for_tier(&profiles, &updated.media_type, &updated.default_tier));
+        .filter(|pid| profiles.iter().any(|p| p.id == *pid));
     let resolved_pname = resolved_pid
         .as_ref()
         .and_then(|pid| profiles.iter().find(|p| p.id == *pid).map(|p| p.name.clone()));
@@ -754,6 +756,7 @@ async fn delete_library(
     if res.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    let _ = prune_orphaned_media_items(&state.db).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -819,6 +822,7 @@ async fn delete_root_folder(
     if res.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    let _ = prune_orphaned_media_items(&state.db).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -857,6 +861,7 @@ async fn scan_single_library(
     if query.background {
         let state_bg = state.clone();
         let job_bg = job_id.clone();
+        let monitor_new = query.monitor_new;
         tokio::spawn(async move {
             match scanner::scan_library(
                 &state_bg.db,
@@ -864,6 +869,7 @@ async fn scan_single_library(
                 &state_bg.http_client,
                 &lib,
                 Some(&progress),
+                monitor_new,
             )
             .await
             {
@@ -902,6 +908,7 @@ async fn scan_single_library(
         &state.http_client,
         &lib,
         Some(&progress),
+        query.monitor_new,
     )
     .await
     .map_err(AppError::Internal)?;
@@ -949,6 +956,7 @@ async fn scan_all_libraries(
     if query.background {
         let state_bg = state.clone();
         let job_bg = job_id.clone();
+        let monitor_new = query.monitor_new;
         tokio::spawn(async move {
             let mut total = ScanSummary::default();
             for lib in libs {
@@ -958,6 +966,7 @@ async fn scan_all_libraries(
                     &state_bg.http_client,
                     &lib,
                     Some(&progress),
+                    monitor_new,
                 )
                 .await
                 {
@@ -1004,6 +1013,7 @@ async fn scan_all_libraries(
             &state.http_client,
             &lib,
             Some(&progress),
+            query.monitor_new,
         )
         .await
         .map_err(AppError::Internal)?;
@@ -1351,19 +1361,23 @@ async fn create_version_target_for_item(
         return Ok(dup);
     }
 
+    let profile_name = match quality_profile_id.as_deref() {
+        Some(pid) => quality_profiles::Entity::find_by_id(pid)
+            .one(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.name),
+        None => None,
+    };
+
     let label = input
         .label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            if let Some(ref ed) = edition {
-                format!("{} · {ed}", lib.default_tier)
-            } else {
-                lib.default_tier.clone()
-            }
-        });
+        .unwrap_or_else(|| derive_version_label(profile_name.as_deref(), None, &lib.name));
 
     let folder_path = render_target_folder_path(
         &state.db,
@@ -2049,7 +2063,7 @@ async fn delete_version_target(
     auth: AuthUser,
     Path((item_id, vt_id)): Path<(String, String)>,
     Query(query): Query<DeleteMediaQuery>,
-) -> Result<Json<MediaItemView>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     if query.delete_files {
         auth.require_permission("library.delete")?;
     } else {
@@ -2082,7 +2096,20 @@ async fn delete_version_target(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    Ok(Json(build_media_item_view(&state, item, true).await?))
+    let remaining = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    if remaining.is_empty() {
+        let _ = media_items::Entity::delete_by_id(&item.id)
+            .exec(&state.db)
+            .await;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    Ok((StatusCode::OK, Json(build_media_item_view(&state, item, true).await?)).into_response())
 }
 
 async fn update_target_monitoring(

@@ -5,6 +5,7 @@ import {
   FolderKanban,
   KeyRound,
   Lock,
+  Palette,
   Radio,
   Server,
   SlidersHorizontal,
@@ -105,6 +106,13 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
     id: 'system',
     label: 'System',
     items: [
+      {
+        to: '/settings/appearance',
+        label: 'Appearance',
+        description: 'Color themes, dark and light mode, and corner radius preferences.',
+        icon: Palette,
+        keywords: ['theme', 'dark', 'light', 'color', 'radius', 'appearance', 'oled', 'amber'],
+      },
       {
         to: '/settings/general',
         label: 'General & Proxy',
