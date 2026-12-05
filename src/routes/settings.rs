@@ -34,6 +34,8 @@ struct GeneralSettingsResponse {
     secret_key_source: &'static str,
     postgres_key_warning: bool,
     loaded_ca_certs: Vec<String>,
+    observed_peer_ip: String,
+    matched_trusted_proxy: bool,
 }
 
 #[derive(Serialize)]
@@ -87,6 +89,7 @@ pub fn router() -> Router<Arc<AppState>> {
 async fn get_general(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
 ) -> Result<Json<GeneralSettingsResponse>, AppError> {
     auth.require_permission("system.settings")?;
     let is_pg = state.config.is_postgres();
@@ -106,6 +109,8 @@ async fn get_general(
         },
         postgres_key_warning: is_pg && key_from_file,
         loaded_ca_certs: state.http_client.loaded_cert_files().to_vec(),
+        observed_peer_ip: ctx.peer_ip.to_string(),
+        matched_trusted_proxy: ctx.is_trusted_proxy,
     }))
 }
 
@@ -149,6 +154,7 @@ async fn update_general(
     let is_pg = state.config.is_postgres();
     let key_from_file = state.secret_key.source == SecretKeySource::File;
 
+    let matched_after = updated.is_trusted_proxy(ctx.peer_ip);
     Ok(Json(GeneralSettingsResponse {
         public_url: updated.public_url.as_ref().map(|u| u.to_string()),
         base_path: updated.base_path,
@@ -166,6 +172,8 @@ async fn update_general(
         },
         postgres_key_warning: is_pg && key_from_file,
         loaded_ca_certs: state.http_client.loaded_cert_files().to_vec(),
+        observed_peer_ip: ctx.peer_ip.to_string(),
+        matched_trusted_proxy: matched_after,
     }))
 }
 

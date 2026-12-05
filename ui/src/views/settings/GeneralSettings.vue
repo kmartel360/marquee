@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { CircleCheck, Database, Globe, Save, Shield, TriangleAlert } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { CircleCheck, Database, Globe, Info, Plus, Save, Shield, TriangleAlert } from 'lucide-vue-next'
+import { computed, onMounted, ref } from 'vue'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -17,9 +18,73 @@ interface GeneralSettings {
   secret_key_source: string
   postgres_key_warning: boolean
   loaded_ca_certs: string[]
+  observed_peer_ip: string
+  matched_trusted_proxy: boolean
 }
 
+interface ProxyPreset {
+  id: string
+  label: string
+  cidrs: string
+  tip: string
+  snippet?: string
+}
+
+const PROXY_PRESETS: ProxyPreset[] = [
+  {
+    id: 'direct',
+    label: 'Direct LAN Only (No Reverse Proxy)',
+    cidrs: '',
+    tip: 'Leave Public URL and Trusted Proxies blank when accessing Marquee directly via http://<server-ip>:9898.',
+  },
+  {
+    id: 'pangolin',
+    label: 'Pangolin (Newt Tunnel)',
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
+    tip: 'Enter your Pangolin domain as Public URL (e.g. https://marquee.yourdomain.com). If you enable Pangolin SSO on this resource, select the Pangolin preset in Settings → Authentication.',
+  },
+  {
+    id: 'npm',
+    label: 'Nginx / Nginx Proxy Manager (NPM) / SWAG',
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
+    tip: 'In NPM, enable WebSockets Support. Marquee automatically sends X-Accel-Buffering: no so SSE live events work without extra Nginx config.',
+    snippet: 'proxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header X-Forwarded-Host $host;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+  },
+  {
+    id: 'caddy',
+    label: 'Caddy',
+    cidrs: '127.0.0.1/32,172.16.0.0/12',
+    tip: 'Caddy forwards all X-Forwarded-* headers and streams SSE automatically with zero extra directives.',
+    snippet: 'marquee.yourdomain.com {\n    reverse_proxy marquee:9898\n}',
+  },
+  {
+    id: 'traefik',
+    label: 'Traefik',
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8',
+    tip: 'Traefik forwards X-Forwarded-* headers automatically. If using Authelia or Authentik Forward-Auth middleware, select that preset in Settings → Authentication.',
+  },
+  {
+    id: 'cloudflare',
+    label: 'Cloudflare Tunnel (cloudflared) / Access',
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
+    tip: 'Marquee automatically honors CF-Connecting-IP when cloudflared is trusted. For Cloudflare Zero Trust Access, select Cloudflare Access (JWKS) in Settings → Authentication.',
+  },
+  {
+    id: 'tailscale',
+    label: 'Tailscale Serve',
+    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12',
+    tip: 'Point tailscale serve to http://127.0.0.1:9898 and enter your https://<host>.<tailnet>.ts.net URL above. Select Tailscale Serve in Settings → Authentication for passwordless tailnet login.',
+  },
+  {
+    id: 'custom',
+    label: 'Custom',
+    cidrs: '',
+    tip: 'Enter the exact IP address or CIDR subnet(s) of your reverse proxy separated by commas.',
+  },
+]
+
 const data = ref<GeneralSettings | null>(null)
+const selectedPreset = ref<string>('custom')
 const publicUrlInput = ref('')
 const trustedProxiesInput = ref('')
 const frameAncestorsInput = ref("'none'")
@@ -27,7 +92,9 @@ const saving = ref(false)
 const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
 
-const PRIVATE_CIDR_PRESET = '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16'
+const activePreset = computed(
+  () => PROXY_PRESETS.find((p) => p.id === selectedPreset.value) ?? PROXY_PRESETS[PROXY_PRESETS.length - 1],
+)
 
 async function load() {
   error.value = null
@@ -37,6 +104,15 @@ async function load() {
     publicUrlInput.value = res.public_url ?? ''
     trustedProxiesInput.value = res.trusted_proxies.join(',')
     frameAncestorsInput.value = res.frame_ancestors
+
+    if (!res.public_url && res.trusted_proxies.length === 0) {
+      selectedPreset.value = 'direct'
+    } else {
+      const matched = PROXY_PRESETS.find(
+        (p) => p.cidrs && p.cidrs === trustedProxiesInput.value,
+      )
+      selectedPreset.value = matched ? matched.id : 'custom'
+    }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load general settings'
   }
@@ -44,8 +120,29 @@ async function load() {
 
 onMounted(load)
 
-function fillPrivateCidrs() {
-  trustedProxiesInput.value = PRIVATE_CIDR_PRESET
+function onPresetChange() {
+  const preset = activePreset.value
+  if (preset.id === 'direct') {
+    publicUrlInput.value = ''
+    trustedProxiesInput.value = ''
+  } else if (preset.id !== 'custom') {
+    trustedProxiesInput.value = preset.cidrs
+  }
+}
+
+function addCurrentPeerIp() {
+  if (!data.value?.observed_peer_ip) return
+  const ip = data.value.observed_peer_ip
+  const cidr = ip.includes(':') ? `${ip}/128` : `${ip}/32`
+  const existing = trustedProxiesInput.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!existing.includes(cidr) && !existing.includes(ip)) {
+    existing.push(cidr)
+    trustedProxiesInput.value = existing.join(',')
+    selectedPreset.value = 'custom'
+  }
 }
 
 async function saveGeneral() {
@@ -108,16 +205,63 @@ async function saveGeneral() {
 
     <Card v-if="data">
       <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <Globe class="size-4" />
-          Reverse Proxy &amp; URL Configuration
-        </CardTitle>
-        <CardDescription>
-          Changes save to your database and apply immediately—no container restart required (except when changing a URL subpath like <code class="font-mono">/marquee</code>).
-        </CardDescription>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle class="flex items-center gap-2">
+              <Globe class="size-4" />
+              Reverse Proxy &amp; URL Configuration
+            </CardTitle>
+            <CardDescription>
+              Pick how you access Marquee to auto-fill recommended proxy settings. Changes apply immediately with no container restart.
+            </CardDescription>
+          </div>
+          <div class="flex items-center gap-2 rounded-md border bg-background/60 px-2.5 py-1.5 text-xs">
+            <span class="text-muted-foreground">Current Peer IP:</span>
+            <code class="font-mono">{{ data.observed_peer_ip }}</code>
+            <Badge :variant="data.matched_trusted_proxy ? 'success' : 'secondary'" class="text-[10px]">
+              {{ data.matched_trusted_proxy ? 'Trusted' : 'Direct / Untrusted' }}
+            </Badge>
+            <Button
+              v-if="!data.matched_trusted_proxy"
+              type="button"
+              size="sm"
+              variant="outline"
+              class="h-6 px-2 text-[11px]"
+              @click="addCurrentPeerIp"
+            >
+              <Plus class="size-3" />
+              Trust IP
+            </Button>
+          </div>
+        </div>
       </CardHeader>
       <CardContent>
         <form class="space-y-4" @submit.prevent="saveGeneral">
+          <div class="space-y-1.5">
+            <Label for="proxy-preset">How are you accessing Marquee?</Label>
+            <select
+              id="proxy-preset"
+              v-model="selectedPreset"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+              @change="onPresetChange"
+            >
+              <option v-for="p in PROXY_PRESETS" :key="p.id" :value="p.id">
+                {{ p.label }}
+              </option>
+            </select>
+          </div>
+
+          <div class="flex items-start gap-2.5 rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
+            <Info class="mt-0.5 size-4 shrink-0 text-foreground" />
+            <div class="space-y-2">
+              <p>{{ activePreset.tip }}</p>
+              <pre
+                v-if="activePreset.snippet"
+                class="overflow-x-auto rounded border bg-background p-2 font-mono text-[11px] text-foreground"
+              >{{ activePreset.snippet }}</pre>
+            </div>
+          </div>
+
           <div class="space-y-1.5">
             <Label for="public-url">Public URL</Label>
             <Input
@@ -127,17 +271,12 @@ async function saveGeneral() {
               class="font-mono text-xs"
             />
             <p class="text-xs text-muted-foreground">
-              Canonical external URL used for CSRF origin validation, OIDC/Plex callbacks, and HTTPS detection.
+              The exact URL you open in your browser. Used for CSRF origin validation, OIDC/Plex callbacks, and HTTPS cookies.
             </p>
           </div>
 
           <div class="space-y-1.5">
-            <div class="flex items-center justify-between">
-              <Label for="trusted-proxies">Trusted Proxies (CIDRs or IPs, comma-separated)</Label>
-              <Button type="button" size="sm" variant="ghost" class="h-7 text-xs" @click="fillPrivateCidrs">
-                Fill Docker / LAN Private CIDRs
-              </Button>
-            </div>
+            <Label for="trusted-proxies">Trusted Proxies (CIDRs or IPs, comma-separated)</Label>
             <Input
               id="trusted-proxies"
               v-model="trustedProxiesInput"
@@ -145,7 +284,7 @@ async function saveGeneral() {
               class="font-mono text-xs"
             />
             <p class="text-xs text-muted-foreground">
-              Required for reverse proxies (Pangolin, Nginx, Caddy, Traefik, Cloudflare Tunnel, Tailscale) so Marquee trusts <code class="font-mono">X-Forwarded-*</code> headers and enables Forward-Auth.
+              Only connections from these IPs/subnets are allowed to set <code class="font-mono">X-Forwarded-*</code> and Forward-Auth headers.
             </p>
           </div>
 
