@@ -1,0 +1,220 @@
+pub mod auth;
+pub mod iam;
+pub mod libraries;
+pub mod logs;
+pub mod providers;
+pub mod security;
+pub mod settings;
+pub mod system;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderValue, StatusCode, Uri, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use rust_embed::Embed;
+use sea_orm::DatabaseConnection;
+use serde::Serialize;
+use tower::ServiceBuilder;
+use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer, trace::TraceLayer};
+
+use crate::{
+    auth::{
+        forward_auth::JwksCache,
+        oidc::OidcFlowStore,
+        plex::PlexPinStore,
+        session::SessionStore,
+    },
+    config::Config,
+    crypto::SecretKey,
+    db::{self, DbEngine},
+    error::AppError,
+    http_client::HttpClientFactory,
+    logging::LogReloadHandle,
+    middleware::{
+        proxy::proxy_context_middleware,
+        rate_limit::IpRateLimiter,
+        request_id::request_id_middleware,
+        security::{csrf_guard_middleware, security_headers_middleware},
+    },
+    tasks::TaskRegistry,
+};
+
+#[derive(Embed)]
+#[folder = "ui/dist"]
+struct UiAssets;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub db: DatabaseConnection,
+    pub secret_key: Arc<SecretKey>,
+    pub sessions: SessionStore,
+    pub auth_rate_limiter: Arc<IpRateLimiter>,
+    pub client_log_rate_limiter: Arc<IpRateLimiter>,
+    pub http_client: HttpClientFactory,
+    pub oidc_flows: OidcFlowStore,
+    pub plex_pins: PlexPinStore,
+    pub jwks_cache: JwksCache,
+    pub tasks: TaskRegistry,
+    pub log_reload: LogReloadHandle,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    version: &'static str,
+    database: DatabaseHealth,
+}
+
+#[derive(Serialize)]
+struct DatabaseHealth {
+    engine: DbEngine,
+    status: &'static str,
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api_v1_timed = Router::new()
+        .route("/health", get(healthz))
+        .nest("/auth", auth::router(state.clone()))
+        .nest("/logs", logs::router(state.clone()))
+        .nest("/settings", settings::router())
+        .nest("/settings/metadata", libraries::metadata_router())
+        .nest("/libraries", libraries::libraries_router())
+        .nest("/library", libraries::library_items_router())
+        .nest("/iam", iam::router())
+        .nest("/security", security::router())
+        .nest("/system", system::router())
+        .fallback(api_not_found)
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.config.clone(),
+            csrf_guard_middleware,
+        ));
+
+    // Long-lived SSE stream is mounted without the 30s request timeout.
+    let api_v1 = Router::new()
+        .route("/events", get(system::sse_events))
+        .merge(api_v1_timed);
+
+    let core_app = Router::new()
+        .route("/healthz", get(healthz))
+        .nest("/api/v1", api_v1)
+        .fallback(static_or_spa_fallback);
+
+    let root = if state.config.base_path.is_empty() {
+        core_app
+    } else {
+        Router::new()
+            .route("/healthz", get(healthz))
+            .nest(&state.config.base_path, core_app)
+    };
+
+    let outer_layers = ServiceBuilder::new()
+        .layer(TraceLayer::new_for_http())
+        .layer(CompressionLayer::new())
+        .layer(middleware::from_fn_with_state(
+            state.config.clone(),
+            proxy_context_middleware,
+        ))
+        .layer(middleware::from_fn(request_id_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.config.clone(),
+            security_headers_middleware,
+        ));
+
+    root.with_state(state).layer(outer_layers)
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match db::health_check(&state.db).await {
+        Ok(engine) => (
+            StatusCode::OK,
+            Json(HealthResponse {
+                status: "ok",
+                version: env!("CARGO_PKG_VERSION"),
+                database: DatabaseHealth {
+                    engine,
+                    status: "ok",
+                },
+            }),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = ?err, "healthz database check failed");
+            AppError::ServiceUnavailable("Database unavailable".to_string()).into_response()
+        }
+    }
+}
+
+async fn api_not_found() -> AppError {
+    AppError::NotFound
+}
+
+async fn static_or_spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+
+    if path == "api" || path.starts_with("api/") {
+        return AppError::NotFound.into_response();
+    }
+
+    if !path.is_empty()
+        && let Some(content) = UiAssets::get(path)
+    {
+        return asset_response(path, content.data.into_owned());
+    }
+
+    match UiAssets::get("index.html") {
+        Some(index) => {
+            let html = String::from_utf8_lossy(&index.data);
+            let base_json = serde_json::to_string(&state.config.base_path)
+                .unwrap_or_else(|_| "\"\"".to_string());
+            let inject = format!("<script>window.__MARQUEE_BASE__={base_json};</script></head>");
+            let rendered = html.replacen("</head>", &inject, 1);
+
+            let mut res = (StatusCode::OK, rendered).into_response();
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            );
+            res
+        }
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Frontend assets are not built. Run `npm --prefix ui run build`.",
+        )
+            .into_response(),
+    }
+}
+
+fn asset_response(path: &str, body: Vec<u8>) -> Response {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache_control = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
+    let mut res = (StatusCode::OK, body).into_response();
+    if let Ok(ct) = HeaderValue::from_str(mime.as_ref()) {
+        res.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    res
+}

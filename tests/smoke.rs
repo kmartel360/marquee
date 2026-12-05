@@ -1,0 +1,113 @@
+mod common;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use common::{TestApp, body_json};
+use http_body_util::BodyExt;
+use serde_json::json;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn healthz_returns_ok_with_request_id() {
+    let app = TestApp::new().await;
+
+    let res = app
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers().get("x-request-id").is_some());
+    let json = body_json(res).await;
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["database"]["status"], "ok");
+}
+
+#[tokio::test]
+async fn unknown_api_route_returns_json_error_envelope() {
+    let app = TestApp::new().await;
+
+    let res = app
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(res.headers().get("x-request-id").is_some());
+    let json = body_json(res).await;
+    assert_eq!(json["code"], "not_found");
+    assert!(json["error"].is_string());
+}
+
+#[tokio::test]
+async fn root_serves_embedded_spa_html_with_security_headers() {
+    let app = TestApp::new().await;
+
+    let res = app
+        .router
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert!(res.headers().get("content-security-policy").is_some());
+    assert!(res.headers().get("strict-transport-security").is_none());
+
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("<div id=\"app\"></div>"));
+    assert!(html.contains("window.__MARQUEE_BASE__"));
+}
+
+#[tokio::test]
+async fn client_log_endpoint_accepts_ui_errors_and_rejects_empty() {
+    let app = TestApp::new().await;
+
+    let valid = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/logs/client")
+        .header("content-type", "application/json")
+        .header("x-requested-with", "Marquee")
+        .body(Body::from(
+            json!({
+                "level": "error",
+                "source": "vue.errorHandler",
+                "message": "TypeError: Cannot read properties of undefined",
+                "route": "/login",
+                "request_id": "abc123456789",
+                "status": 500
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = app.router.clone().oneshot(valid).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let empty = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/logs/client")
+        .header("content-type", "application/json")
+        .header("x-requested-with", "Marquee")
+        .body(Body::from(json!({ "message": "   " }).to_string()))
+        .unwrap();
+    let res = app.router.oneshot(empty).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}

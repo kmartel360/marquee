@@ -1,0 +1,21 @@
+# Rust
+/target
+
+# Local runtime config / DB
+/config
+*.db
+*.db-shm
+*.db-wal
+secret.key
+
+# Frontend
+ui/node_modules
+ui/dist
+ui/.vite
+*.tsbuildinfo
+
+# Environment & IDE
+.env
+.env.local
+.DS_Store
+Thumbs.db

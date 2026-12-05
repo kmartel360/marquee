@@ -1,0 +1,293 @@
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post, put},
+};
+use futures::stream::Stream;
+use serde::{Deserialize, Serialize};
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::IntervalStream;
+
+use crate::{
+    auth::extractor::AuthUser,
+    diagnostics::{ProxyDiagnostics, build_diagnostics},
+    error::AppError,
+    middleware::proxy::RequestContext,
+    routes::AppState,
+    tasks::{self, BackupFileInfo, TaskInfo},
+};
+
+#[derive(Deserialize)]
+struct LogsTailQuery {
+    lines: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct LogsTailResponse {
+    filename: Option<String>,
+    lines: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SetLogLevelRequest {
+    level: String,
+}
+
+#[derive(Deserialize)]
+struct FsBrowseQuery {
+    path: Option<String>,
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/tasks", get(list_tasks))
+        .route("/tasks/{id}/run", post(run_task_now))
+        .route("/backups", get(list_backups).post(create_backup))
+        .route("/backups/{filename}/download", get(download_backup))
+        .route("/backups/{filename}/restore", post(restore_backup))
+        .route("/logs", get(tail_logs))
+        .route("/logs/download", get(download_logs))
+        .route("/logs/level", put(set_log_level))
+        .route("/diagnostics", get(get_diagnostics))
+        .route("/fs/browse", get(browse_fs))
+}
+
+/// Authenticated SSE endpoint with 15s heartbeat comments and `X-Accel-Buffering: no`.
+pub async fn sse_events(_auth: AuthUser) -> impl IntoResponse {
+    let initial = futures::stream::once(async {
+        Ok::<Event, Infallible>(
+            Event::default()
+                .event("connected")
+                .data(serde_json::json!({ "status": "connected", "version": env!("CARGO_PKG_VERSION") }).to_string()),
+        )
+    });
+
+    let ticks = IntervalStream::new(tokio::time::interval(Duration::from_secs(15))).map(|_| {
+        Ok::<Event, Infallible>(Event::default().comment("heartbeat"))
+    });
+
+    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(initial.chain(ticks));
+
+    let sse = Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("heartbeat"),
+    );
+
+    let mut res = sse.into_response();
+    res.headers_mut().insert(
+        "x-accel-buffering",
+        HeaderValue::from_static("no"),
+    );
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    res
+}
+
+async fn list_tasks(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<TaskInfo>>, AppError> {
+    auth.require_permission("system.settings")?;
+    Ok(Json(state.tasks.list().await))
+}
+
+async fn run_task_now(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(task_id): Path<String>,
+) -> Result<Json<TaskInfo>, AppError> {
+    auth.require_permission("system.settings")?;
+    let info = state
+        .tasks
+        .run_now(&task_id)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(info))
+}
+
+async fn list_backups(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<BackupFileInfo>>, AppError> {
+    auth.require_permission("system.settings")?;
+    Ok(Json(tasks::list_backups(&state.config)))
+}
+
+async fn create_backup(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<(StatusCode, Json<BackupFileInfo>), AppError> {
+    auth.require_permission("system.settings")?;
+    let info = tasks::create_backup(&state.db, &state.config)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn download_backup(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(filename): Path<String>,
+) -> Result<Response, AppError> {
+    auth.require_permission("system.settings")?;
+    let path = tasks::safe_backup_path(&state.config, &filename)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|e| AppError::Internal(e.into()))?;
+
+    let mut res = (StatusCode::OK, bytes).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(res)
+}
+
+async fn restore_backup(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(filename): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    let path = tasks::safe_backup_path(&state.config, &filename)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let count = tasks::restore_backup(&state.db, &path)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(serde_json::json!({ "restored_settings": count })))
+}
+
+async fn tail_logs(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<LogsTailQuery>,
+) -> Result<Json<LogsTailResponse>, AppError> {
+    auth.require_permission("system.audit")?;
+    let max_lines = query.lines.unwrap_or(200).min(1000);
+
+    let Some(latest) = latest_log_file(state.log_reload.logs_dir()) else {
+        return Ok(Json(LogsTailResponse {
+            filename: None,
+            lines: Vec::new(),
+        }));
+    };
+
+    let content = std::fs::read_to_string(&latest).unwrap_or_default();
+    let all: Vec<String> = content.lines().map(str::to_string).collect();
+    let start = all.len().saturating_sub(max_lines);
+    let filename = latest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+
+    Ok(Json(LogsTailResponse {
+        filename,
+        lines: all[start..].to_vec(),
+    }))
+}
+
+async fn download_logs(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Response, AppError> {
+    auth.require_permission("system.audit")?;
+    let Some(latest) = latest_log_file(state.log_reload.logs_dir()) else {
+        return Err(AppError::NotFound);
+    };
+    let bytes = std::fs::read(&latest).map_err(|e| AppError::Internal(e.into()))?;
+    let filename = latest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("marquee.log");
+
+    let mut res = (StatusCode::OK, bytes).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(res)
+}
+
+async fn set_log_level(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<SetLogLevelRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    let directive = match body.level.to_ascii_lowercase().as_str() {
+        "trace" => "marquee=trace,tower_http=debug",
+        "debug" => "marquee=debug,tower_http=debug",
+        "info" => "marquee=info,tower_http=info",
+        "warn" => "marquee=warn,tower_http=warn",
+        "error" => "marquee=error,tower_http=error",
+        _ => {
+            return Err(AppError::BadRequest(
+                "Log level must be one of: trace, debug, info, warn, error".to_string(),
+            ));
+        }
+    };
+
+    state
+        .log_reload
+        .set_level(directive)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    Ok(Json(serde_json::json!({ "level": body.level, "directive": directive })))
+}
+
+async fn get_diagnostics(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    headers: HeaderMap,
+) -> Result<Json<ProxyDiagnostics>, AppError> {
+    auth.require_permission("system.settings")?;
+    Ok(Json(build_diagnostics(&state.config, &ctx, &headers)))
+}
+
+async fn browse_fs(
+    auth: AuthUser,
+    Query(query): Query<FsBrowseQuery>,
+) -> Result<Json<crate::library::fs::BrowseResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    Ok(Json(crate::library::fs::browse_directory(
+        query.path.as_deref(),
+    )))
+}
+
+fn latest_log_file(logs_dir: &std::path::Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(logs_dir).ok()?;
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.is_file() {
+                let mtime = e.metadata().ok()?.modified().ok()?;
+                Some((mtime, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by_key(|b| std::cmp::Reverse(b.0));
+    files.into_iter().next().map(|(_, p)| p)
+}

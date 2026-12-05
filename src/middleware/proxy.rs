@@ -1,0 +1,173 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use axum::{
+    extract::{ConnectInfo, FromRequestParts, Request, State},
+    http::{HeaderMap, request::Parts},
+    middleware::Next,
+    response::Response,
+};
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObservedProxyHeaders {
+    pub host: Option<String>,
+    pub x_forwarded_for: Option<String>,
+    pub x_forwarded_proto: Option<String>,
+    pub x_forwarded_host: Option<String>,
+    pub cf_connecting_ip: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub peer_ip: IpAddr,
+    pub client_ip: IpAddr,
+    pub is_trusted_proxy: bool,
+    pub effective_scheme: String,
+    pub effective_host: Option<String>,
+    pub is_https: bool,
+    pub user_agent: Option<String>,
+    pub observed_headers: ObservedProxyHeaders,
+}
+
+impl RequestContext {
+    pub fn effective_origin(&self) -> Option<String> {
+        self.effective_host
+            .as_ref()
+            .map(|host| format!("{}://{host}", self.effective_scheme))
+    }
+
+    pub fn from_headers(config: &Config, peer_ip: IpAddr, headers: &HeaderMap) -> Self {
+        let is_trusted_proxy = config.is_trusted_proxy(peer_ip);
+
+        let raw_host = header_str(headers, "host");
+        let xff = header_str(headers, "x-forwarded-for");
+        let xfp = header_str(headers, "x-forwarded-proto");
+        let xfh = header_str(headers, "x-forwarded-host");
+        let cf_ip = header_str(headers, "cf-connecting-ip");
+        let user_agent = header_str(headers, "user-agent");
+
+        let client_ip = if is_trusted_proxy {
+            resolve_trusted_client_ip(config, peer_ip, cf_ip.as_deref(), xff.as_deref())
+        } else {
+            peer_ip
+        };
+
+        let effective_scheme = if is_trusted_proxy {
+            xfp.as_deref()
+                .and_then(|v| v.split(',').next())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s == "http" || s == "https")
+                .unwrap_or_else(|| "http".to_string())
+        } else {
+            "http".to_string()
+        };
+
+        let effective_host = if is_trusted_proxy {
+            xfh.as_deref()
+                .and_then(|v| v.split(',').next())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| raw_host.clone())
+        } else {
+            raw_host.clone()
+        };
+
+        let is_https = effective_scheme == "https";
+
+        Self {
+            peer_ip,
+            client_ip,
+            is_trusted_proxy,
+            effective_scheme,
+            effective_host,
+            is_https,
+            user_agent,
+            observed_headers: ObservedProxyHeaders {
+                host: raw_host,
+                x_forwarded_for: xff,
+                x_forwarded_proto: xfp,
+                x_forwarded_host: xfh,
+                cf_connecting_ip: cf_ip,
+            },
+        }
+    }
+}
+
+/// Resolves the true client IP from a trusted proxy.
+/// Prefers `CF-Connecting-IP` if valid, otherwise walks `X-Forwarded-For` right-to-left,
+/// stripping trusted proxy hops and stopping at the first untrusted IP to prevent spoofing.
+fn resolve_trusted_client_ip(
+    config: &Config,
+    peer_ip: IpAddr,
+    cf_ip: Option<&str>,
+    xff: Option<&str>,
+) -> IpAddr {
+    if let Some(raw) = cf_ip
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return ip;
+    }
+
+    if let Some(raw) = xff {
+        let parsed: Vec<IpAddr> = raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .collect();
+
+        for ip in parsed.iter().rev() {
+            if !config.is_trusted_proxy(*ip) {
+                return *ip;
+            }
+        }
+
+        if let Some(first) = parsed.first() {
+            return *first;
+        }
+    }
+
+    peer_ip
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub async fn proxy_context_middleware(
+    State(config): State<Arc<Config>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    let ctx = RequestContext::from_headers(&config, peer_ip, req.headers());
+    req.extensions_mut().insert(ctx);
+
+    next.run(req).await
+}
+
+impl<S> FromRequestParts<S> for RequestContext
+where
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts.extensions.get::<RequestContext>().cloned().ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!(
+                "RequestContext missing — proxy_context_middleware not installed"
+            ))
+        })
+    }
+}

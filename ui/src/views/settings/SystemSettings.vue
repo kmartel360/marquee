@@ -1,0 +1,344 @@
+<script setup lang="ts">
+import {
+  Activity,
+  Archive,
+  Copy,
+  Download,
+  FileText,
+  Play,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+} from 'lucide-vue-next'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+
+interface TaskItem {
+  id: string
+  name: string
+  description: string
+  status: string
+  last_run_at: string | null
+  next_run_at: string
+  last_message: string | null
+}
+
+interface BackupItem {
+  filename: string
+  size_bytes: number
+  created_at: string
+}
+
+interface DiagnosticsPayload {
+  configured_public_url: string | null
+  configured_trusted_proxies: string[]
+  observed_peer_ip: string
+  resolved_client_ip: string
+  matched_trusted_proxy: boolean
+  observed_host: string | null
+  observed_x_forwarded_host: string | null
+  observed_x_forwarded_proto: string | null
+  observed_x_forwarded_for: string | null
+  effective_scheme: string
+  effective_origin: string | null
+  detected_forward_auth_headers: Record<string, string>
+  oidc_callback_url: string
+  plex_callback_url: string
+  suggestions: string[]
+}
+
+const tasks = ref<TaskItem[]>([])
+const backups = ref<BackupItem[]>([])
+const logLines = ref<string[]>([])
+const logLevel = ref('info')
+const diag = ref<DiagnosticsPayload | null>(null)
+const sseStatus = ref<'idle' | 'connected' | 'error'>('idle')
+const error = ref<string | null>(null)
+const notice = ref<string | null>(null)
+
+let eventSource: EventSource | null = null
+
+async function loadAll() {
+  error.value = null
+  try {
+    const [t, b, l, d] = await Promise.all([
+      apiFetch<TaskItem[]>('/api/v1/system/tasks'),
+      apiFetch<BackupItem[]>('/api/v1/system/backups'),
+      apiFetch<{ lines: string[] }>('/api/v1/system/logs?lines=100'),
+      apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
+    ])
+    tasks.value = t
+    backups.value = b
+    logLines.value = l.lines
+    diag.value = d
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load system data'
+  }
+}
+
+onMounted(loadAll)
+
+onBeforeUnmount(() => {
+  eventSource?.close()
+})
+
+async function runTask(id: string) {
+  notice.value = null
+  try {
+    const updated = await apiFetch<TaskItem>(`/api/v1/system/tasks/${id}/run`, { method: 'POST' })
+    notice.value = `${updated.name}: ${updated.last_message ?? updated.status}`
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Task execution failed'
+  }
+}
+
+async function createBackup() {
+  notice.value = null
+  try {
+    const created = await apiFetch<BackupItem>('/api/v1/system/backups', { method: 'POST' })
+    notice.value = `Backup created: ${created.filename}`
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Backup creation failed'
+  }
+}
+
+async function restoreBackup(filename: string) {
+  notice.value = null
+  try {
+    const res = await apiFetch<{ restored_settings: number }>(
+      `/api/v1/system/backups/${encodeURIComponent(filename)}/restore`,
+      { method: 'POST' },
+    )
+    notice.value = `Restored ${res.restored_settings} setting(s) from ${filename}`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Backup restore failed'
+  }
+}
+
+async function updateLogLevel() {
+  try {
+    await apiFetch('/api/v1/system/logs/level', {
+      method: 'PUT',
+      body: JSON.stringify({ level: logLevel.value }),
+    })
+    notice.value = `Runtime log level set to ${logLevel.value.toUpperCase()}`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update log level'
+  }
+}
+
+function testSse() {
+  eventSource?.close()
+  sseStatus.value = 'idle'
+  eventSource = new EventSource(`${getBasePath()}/api/v1/events`)
+  eventSource.addEventListener('connected', () => {
+    sseStatus.value = 'connected'
+  })
+  eventSource.onerror = () => {
+    sseStatus.value = 'error'
+  }
+}
+
+function copyText(text: string) {
+  navigator.clipboard?.writeText(text)
+}
+</script>
+
+<template>
+  <div class="space-y-6">
+    <div
+      v-if="notice"
+      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
+    >
+      {{ notice }}
+    </div>
+    <div
+      v-if="error"
+      class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+    >
+      {{ error }}
+    </div>
+
+    <!-- Proxy & Auth Diagnostics -->
+    <Card v-if="diag">
+      <CardHeader class="flex-row items-center justify-between">
+        <div>
+          <CardTitle class="flex items-center gap-2">
+            <Activity class="size-4" />
+            Proxy &amp; Auth Diagnostics
+          </CardTitle>
+          <CardDescription>Live inspection of how Marquee sees your current request.</CardDescription>
+        </div>
+        <div class="flex gap-2">
+          <Button size="sm" variant="outline" @click="testSse">
+            <Radio class="size-3.5" />
+            Test SSE
+            <Badge v-if="sseStatus === 'connected'" variant="success" class="ml-1 text-[10px]">OK</Badge>
+            <Badge v-else-if="sseStatus === 'error'" variant="destructive" class="ml-1 text-[10px]">Err</Badge>
+          </Button>
+          <Button size="sm" variant="outline" @click="loadAll">
+            <RefreshCw class="size-3.5" />
+            Refresh
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent class="space-y-4">
+        <div
+          v-for="(s, idx) in diag.suggestions"
+          :key="idx"
+          class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
+        >
+          {{ s }}
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-3 text-xs">
+          <div class="rounded-lg border bg-background/50 p-3">
+            <div class="text-muted-foreground">TCP Peer IP</div>
+            <div class="mt-1 flex items-center gap-2 font-mono">
+              {{ diag.observed_peer_ip }}
+              <Badge :variant="diag.matched_trusted_proxy ? 'success' : 'secondary'" class="text-[10px]">
+                {{ diag.matched_trusted_proxy ? 'Trusted Proxy' : 'Direct / Untrusted' }}
+              </Badge>
+            </div>
+          </div>
+          <div class="rounded-lg border bg-background/50 p-3">
+            <div class="text-muted-foreground">Resolved Client IP</div>
+            <div class="mt-1 font-mono">{{ diag.resolved_client_ip }}</div>
+          </div>
+          <div class="rounded-lg border bg-background/50 p-3">
+            <div class="text-muted-foreground">Effective Origin</div>
+            <div class="mt-1 font-mono">{{ diag.effective_origin || '(unknown)' }}</div>
+          </div>
+        </div>
+
+        <div class="space-y-2 text-xs">
+          <div class="flex items-center justify-between rounded-md border bg-background/50 px-3 py-2">
+            <div>
+              <span class="text-muted-foreground">OIDC Callback URL: </span>
+              <code class="font-mono">{{ diag.oidc_callback_url }}</code>
+            </div>
+            <Button size="sm" variant="ghost" @click="copyText(diag.oidc_callback_url)">
+              <Copy class="size-3.5" />
+            </Button>
+          </div>
+          <div class="flex items-center justify-between rounded-md border bg-background/50 px-3 py-2">
+            <div>
+              <span class="text-muted-foreground">Plex Forward URL: </span>
+              <code class="font-mono">{{ diag.plex_callback_url }}</code>
+            </div>
+            <Button size="sm" variant="ghost" @click="copyText(diag.plex_callback_url)">
+              <Copy class="size-3.5" />
+            </Button>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+
+    <!-- Scheduled Tasks -->
+    <Card>
+      <CardHeader>
+        <CardTitle>Scheduled Tasks</CardTitle>
+      </CardHeader>
+      <CardContent class="divide-y text-sm">
+        <div v-for="t in tasks" :key="t.id" class="flex items-center justify-between gap-4 py-3">
+          <div>
+            <div class="flex items-center gap-2 font-medium">
+              {{ t.name }}
+              <Badge variant="outline" class="text-[10px] uppercase">{{ t.status }}</Badge>
+            </div>
+            <p class="text-xs text-muted-foreground">{{ t.description }}</p>
+            <p v-if="t.last_message" class="mt-0.5 font-mono text-xs text-muted-foreground">
+              {{ t.last_message }}
+            </p>
+          </div>
+          <Button size="sm" variant="outline" @click="runTask(t.id)">
+            <Play class="size-3.5" />
+            Run Now
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+
+    <!-- Backups -->
+    <Card>
+      <CardHeader class="flex-row items-center justify-between">
+        <div>
+          <CardTitle class="flex items-center gap-2">
+            <Archive class="size-4" />
+            Config Backups
+          </CardTitle>
+          <CardDescription>Encrypted settings snapshots stored in $CONFIG_DIR/backups/.</CardDescription>
+        </div>
+        <Button size="sm" @click="createBackup">Create Backup</Button>
+      </CardHeader>
+      <CardContent class="divide-y text-sm">
+        <div v-for="b in backups" :key="b.filename" class="flex items-center justify-between py-2.5">
+          <div>
+            <div class="font-mono text-xs">{{ b.filename }}</div>
+            <div class="text-xs text-muted-foreground">
+              {{ b.size_bytes }} bytes · {{ new Date(b.created_at).toLocaleString() }}
+            </div>
+          </div>
+          <div class="flex gap-2">
+            <Button
+              as="a"
+              :href="`${getBasePath()}/api/v1/system/backups/${encodeURIComponent(b.filename)}/download`"
+              size="sm"
+              variant="outline"
+            >
+              <Download class="size-3.5" />
+              Download
+            </Button>
+            <Button size="sm" variant="outline" @click="restoreBackup(b.filename)">
+              <RotateCcw class="size-3.5" />
+              Restore
+            </Button>
+          </div>
+        </div>
+        <p v-if="backups.length === 0" class="py-4 text-center text-xs text-muted-foreground">
+          No backups yet. Click "Create Backup" to generate one.
+        </p>
+      </CardContent>
+    </Card>
+
+    <!-- Live Logs -->
+    <Card>
+      <CardHeader class="flex-row items-center justify-between">
+        <div>
+          <CardTitle class="flex items-center gap-2">
+            <FileText class="size-4" />
+            Application &amp; UI Logs
+          </CardTitle>
+          <CardDescription>Unified backend + browser error stream from marquee.log.</CardDescription>
+        </div>
+        <div class="flex items-center gap-2">
+          <select
+            v-model="logLevel"
+            class="h-8 rounded-md border border-input bg-background px-2 text-xs"
+            @change="updateLogLevel"
+          >
+            <option value="error">ERROR</option>
+            <option value="warn">WARN</option>
+            <option value="info">INFO</option>
+            <option value="debug">DEBUG</option>
+            <option value="trace">TRACE</option>
+          </select>
+          <Button as="a" :href="`${getBasePath()}/api/v1/system/logs/download`" size="sm" variant="outline">
+            <Download class="size-3.5" />
+            Download
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent>
+        <pre
+          class="max-h-72 overflow-auto rounded-md border bg-background p-3 font-mono text-[11px] leading-relaxed text-muted-foreground"
+        >{{ logLines.length > 0 ? logLines.join('\n') : 'No log lines recorded yet.' }}</pre>
+      </CardContent>
+    </Card>
+  </div>
+</template>

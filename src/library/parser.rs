@@ -1,0 +1,368 @@
+use std::path::Path;
+
+use serde::Serialize;
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "flv", "mpg", "mpeg",
+];
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ParsedRelease {
+    pub title: String,
+    pub year: Option<i32>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub absolute_episode: Option<i32>,
+    pub resolution: Option<String>,
+    pub quality_source: Option<String>,
+    pub video_codec: Option<String>,
+    pub hdr_format: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<String>,
+    pub edition: Option<String>,
+    pub release_group: Option<String>,
+}
+
+pub fn is_video_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !VIDEO_EXTENSIONS
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(ext))
+    {
+        return false;
+    }
+
+    // Ignore sample / trailer files.
+    let lower = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if lower.contains("sample") || lower.ends_with("-trailer") || lower.contains(".trailer") {
+        return false;
+    }
+    true
+}
+
+/// Fast, zero-dependency release & media filename parser.
+pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
+    let stem = Path::new(raw_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_name)
+        .trim();
+
+    let upper = stem.to_ascii_uppercase();
+
+    let resolution = if upper.contains("2160P") || upper.contains("4K") || upper.contains("UHD") {
+        Some("2160p".to_string())
+    } else if upper.contains("1080P") {
+        Some("1080p".to_string())
+    } else if upper.contains("720P") {
+        Some("720p".to_string())
+    } else if upper.contains("480P") || upper.contains("576P") {
+        Some("480p".to_string())
+    } else {
+        None
+    };
+
+    let quality_source = if upper.contains("REMUX") {
+        Some("REMUX".to_string())
+    } else if upper.contains("BLURAY") || upper.contains("BLU-RAY") || upper.contains("BDRIP") {
+        Some("BluRay".to_string())
+    } else if upper.contains("WEB-DL") || upper.contains("WEBDL") {
+        Some("WEB-DL".to_string())
+    } else if upper.contains("WEBRIP") || upper.contains("WEB-RIP") {
+        Some("WEBRip".to_string())
+    } else if upper.contains("HDTV") {
+        Some("HDTV".to_string())
+    } else {
+        None
+    };
+
+    let video_codec = if upper.contains("AV1") {
+        Some("AV1".to_string())
+    } else if upper.contains("HEVC")
+        || upper.contains("X265")
+        || upper.contains("H.265")
+        || upper.contains("H265")
+    {
+        Some("HEVC".to_string())
+    } else if upper.contains("X264")
+        || upper.contains("H.264")
+        || upper.contains("H264")
+        || upper.contains("AVC")
+    {
+        Some("H.264".to_string())
+    } else {
+        None
+    };
+
+    let hdr_format = if upper.contains("HDR10+") || upper.contains("HDR10PLUS") {
+        Some("HDR10+".to_string())
+    } else if (upper.contains("DOVI") || upper.contains("DOLBY VISION") || has_token(&upper, "DV"))
+        && upper.contains("HDR")
+    {
+        Some("DV HDR10".to_string())
+    } else if upper.contains("DOVI") || upper.contains("DOLBY VISION") || has_token(&upper, "DV") {
+        Some("DV".to_string())
+    } else if upper.contains("HDR10") || has_token(&upper, "HDR") {
+        Some("HDR10".to_string())
+    } else {
+        None
+    };
+
+    let audio_codec = if upper.contains("TRUEHD") && upper.contains("ATMOS") {
+        Some("TrueHD Atmos".to_string())
+    } else if upper.contains("TRUEHD") {
+        Some("TrueHD".to_string())
+    } else if upper.contains("DTS-HD") || upper.contains("DTSHD") {
+        Some("DTS-HD MA".to_string())
+    } else if upper.contains("DDP") || upper.contains("DD+") || upper.contains("EAC3") {
+        if upper.contains("ATMOS") {
+            Some("DDP Atmos".to_string())
+        } else {
+            Some("DDP".to_string())
+        }
+    } else if upper.contains("AC3") || has_token(&upper, "DD") {
+        Some("AC3".to_string())
+    } else if upper.contains("FLAC") {
+        Some("FLAC".to_string())
+    } else if has_token(&upper, "AAC") {
+        Some("AAC".to_string())
+    } else if has_token(&upper, "DTS") {
+        Some("DTS".to_string())
+    } else {
+        None
+    };
+
+    let audio_channels = if upper.contains("7.1") {
+        Some("7.1".to_string())
+    } else if upper.contains("5.1") {
+        Some("5.1".to_string())
+    } else if upper.contains("2.0") {
+        Some("2.0".to_string())
+    } else {
+        None
+    };
+
+    let edition = extract_edition(stem);
+    let (season, episode) = extract_season_episode(&upper);
+    let year = extract_year(stem);
+    let release_group = extract_release_group(stem);
+    let absolute_episode = if season.is_none() {
+        extract_anime_episode(stem)
+    } else {
+        None
+    };
+    let title = extract_clean_title(stem, year, season.is_some());
+
+    ParsedRelease {
+        title,
+        year,
+        season,
+        episode,
+        absolute_episode,
+        resolution,
+        quality_source,
+        video_codec,
+        hdr_format,
+        audio_codec,
+        audio_channels,
+        edition,
+        release_group,
+    }
+}
+
+pub fn make_sort_title(title: &str) -> String {
+    let lower = title.trim().to_ascii_lowercase();
+    for prefix in ["the ", "an ", "a "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    lower
+}
+
+fn has_token(upper: &str, token: &str) -> bool {
+    upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+fn extract_edition(stem: &str) -> Option<String> {
+    let lower = stem.to_ascii_lowercase();
+    if let Some(idx) = lower.find("{edition-") {
+        let rest = &stem[idx + 9..];
+        if let Some(end) = rest.find('}') {
+            let val = rest[..end].trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    for ed in ["Director's Cut", "Extended", "IMAX", "Unrated", "Theatrical"] {
+        if lower.contains(&ed.to_ascii_lowercase()) {
+            return Some(ed.to_string());
+        }
+    }
+    None
+}
+
+fn extract_season_episode(upper: &str) -> (Option<i32>, Option<i32>) {
+    let bytes = upper.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'S' && i + 4 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'E' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                let s: Option<i32> = upper[i + 1..j].parse().ok();
+                let e: Option<i32> = upper[j + 1..k].parse().ok();
+                if s.is_some() && e.is_some() {
+                    return (s, e);
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+fn extract_anime_episode(stem: &str) -> Option<i32> {
+    // Matches patterns like `[SubsPlease] Frieren - 01 (1080p)`
+    let parts: Vec<&str> = stem.split(" - ").collect();
+    if parts.len() >= 2 {
+        let after = parts[1].trim();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty()
+            && let Ok(num) = digits.parse::<i32>()
+            && (1..=2000).contains(&num)
+        {
+            return Some(num);
+        }
+    }
+    None
+}
+
+fn extract_year(stem: &str) -> Option<i32> {
+    // Prefer parenthesized year `(2024)` first.
+    let mut found = None;
+    for token in stem.split(|c: char| !c.is_ascii_digit()) {
+        if token.len() == 4
+            && let Ok(y) = token.parse::<i32>()
+            && (1920..=2035).contains(&y)
+        {
+            found = Some(y);
+        }
+    }
+    found
+}
+
+fn extract_release_group(stem: &str) -> Option<String> {
+    // Leading bracketed anime group `[SubsPlease]`
+    if let Some(rest) = stem.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let grp = rest[..end].trim();
+        if !grp.is_empty() && grp.len() <= 32 {
+            return Some(grp.to_string());
+        }
+    }
+
+    // Trailing `-GROUP`
+    let cleaned = stem.trim_end_matches([']', ')']);
+    if let Some((_, tail)) = cleaned.rsplit_once('-') {
+        let grp = tail.trim();
+        if !grp.is_empty()
+            && grp.len() <= 24
+            && grp.chars().all(|c| c.is_ascii_alphanumeric())
+            && !matches!(
+                grp.to_ascii_uppercase().as_str(),
+                "DL" | "RIP" | "HD" | "MA" | "RAY" | "1080P" | "2160P" | "720P"
+            )
+        {
+            return Some(grp.to_string());
+        }
+    }
+    None
+}
+
+fn extract_clean_title(stem: &str, year: Option<i32>, is_tv: bool) -> String {
+    let mut working = stem.to_string();
+
+    // Strip leading `[Group]` tag if present
+    if working.starts_with('[')
+        && let Some(end) = working.find(']')
+    {
+        working = working[end + 1..].trim().to_string();
+    }
+
+    // Truncate at SxxExx if TV
+    if is_tv {
+        let upper = working.to_ascii_uppercase();
+        if let Some(idx) = find_season_marker(&upper) {
+            working = working[..idx].to_string();
+        }
+    }
+
+    // Truncate at `(YYYY)` or `YYYY`
+    if let Some(y) = year {
+        let y_str = y.to_string();
+        if let Some(idx) = working.find(&format!("({y_str})")) {
+            working = working[..idx].to_string();
+        } else if let Some(idx) = working.find(&y_str)
+            && idx > 1
+        {
+            working = working[..idx].to_string();
+        }
+    }
+
+    // Truncate at ` - <num>` for anime
+    if let Some(idx) = working.find(" - ") {
+        let after = working[idx + 3..].trim();
+        if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            working = working[..idx].to_string();
+        }
+    }
+
+    // Truncate at first `[` or `{`
+    for ch in ['[', '{'] {
+        if let Some(idx) = working.find(ch)
+            && idx > 1
+        {
+            working = working[..idx].to_string();
+        }
+    }
+
+    working
+        .replace(['.', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['-', '(', ' '])
+        .trim()
+        .to_string()
+}
+
+fn find_season_marker(upper: &str) -> Option<usize> {
+    let bytes = upper.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'S' && i + 4 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'E' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                return Some(i);
+            }
+        }
+    }
+    None
+}

@@ -1,0 +1,86 @@
+[workspace]
+members = [".", "migration"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[package]
+name = "marquee"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Self-contained media management foundation with community-grade auth and reverse-proxy reliability"
+
+[dependencies]
+migration = { path = "migration" }
+
+# Web & Embedded UI
+axum = "0.8"
+axum-extra = { version = "0.10", features = ["cookie"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+futures = "0.3"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "timeout", "compression-gzip"] }
+rust-embed = { version = "8", features = ["compression"] }
+mime_guess = "2"
+
+# Database (100% rustls, dual SQLite + Postgres)
+sea-orm = { version = "1.1", features = [
+    "sqlx-sqlite",
+    "sqlx-postgres",
+    "runtime-tokio-rustls",
+    "macros",
+    "with-chrono",
+    "with-json",
+] }
+
+# Auth & Crypto
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+time = "0.3"
+
+# Cache, Rate Limiting & Proxy
+moka = { version = "0.12", features = ["future"] }
+governor = "0.8"
+ipnet = "2.10"
+url = "2.5"
+
+# Outbound HTTP & External Auth Providers (100% rustls)
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "socks",
+] }
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+
+# CLI, Config, Serialization & Observability
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

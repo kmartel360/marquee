@@ -1,0 +1,64 @@
+# syntax=docker/dockerfile:1.7
+
+# -----------------------------------------------------------------------------
+# Stage 1: Build Vue 3 + Vite + Tailwind + shadcn-vue frontend -> ui/dist
+# -----------------------------------------------------------------------------
+FROM node:22-alpine AS ui-builder
+WORKDIR /src/ui
+
+COPY ui/package.json ui/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+COPY ui/ ./
+RUN npm run build
+
+# -----------------------------------------------------------------------------
+# Stage 2: Build Rust single binary with embedded ui/dist (100% rustls)
+# -----------------------------------------------------------------------------
+FROM rust:1-bookworm AS rust-builder
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock* ./
+COPY migration/Cargo.toml ./migration/Cargo.toml
+COPY src ./src
+COPY migration/src ./migration/src
+COPY --from=ui-builder /src/ui/dist ./ui/dist
+
+RUN cargo build --release --bin marquee
+
+# -----------------------------------------------------------------------------
+# Stage 3: Minimal cross-platform runtime (non-root PUID/PGID, /config, TZ)
+# -----------------------------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+LABEL org.opencontainers.image.title="Marquee" \
+      org.opencontainers.image.description="Self-contained media management app with community-grade auth and reverse-proxy reliability" \
+      org.opencontainers.image.source="https://github.com/kmartel360/marquee" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata gosu curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 marquee \
+    && useradd -u 1000 -g 1000 -d /config -s /usr/sbin/nologin marquee \
+    && mkdir -p /config \
+    && chown 1000:1000 /config
+
+COPY --from=rust-builder /src/target/release/marquee /usr/local/bin/marquee
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+ENV CONFIG_DIR=/config \
+    MARQUEE_BIND=0.0.0.0:9898 \
+    PUID=1000 \
+    PGID=1000 \
+    TZ=UTC
+
+VOLUME ["/config"]
+EXPOSE 9898
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:9898/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["serve"]

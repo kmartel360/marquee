@@ -1,0 +1,129 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::{Request, State},
+    http::{HeaderValue, Method, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use url::Url;
+
+use crate::{config::Config, error::AppError, middleware::proxy::RequestContext};
+
+pub const CSRF_HEADER_NAME: &str = "x-requested-with";
+pub const CSRF_HEADER_VALUE: &str = "Marquee";
+pub const API_KEY_HEADER_NAME: &str = "x-api-key";
+
+pub async fn security_headers_middleware(
+    State(config): State<Arc<Config>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_https = req
+        .extensions()
+        .get::<RequestContext>()
+        .is_some_and(|ctx| ctx.is_https);
+
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors {}; base-uri 'self'; form-action 'self'",
+        config.frame_ancestors
+    );
+    if let Ok(val) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, val);
+    }
+
+    if is_https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+
+    res
+}
+
+pub async fn csrf_guard_middleware(
+    State(config): State<Arc<Config>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+
+    if !is_mutating {
+        return next.run(req).await;
+    }
+
+    // API key requests are decoupled from browser session cookies & CSRF.
+    if req.headers().contains_key(API_KEY_HEADER_NAME) {
+        return next.run(req).await;
+    }
+
+    // 1. Require custom header X-Requested-With: Marquee
+    let xrw = req
+        .headers()
+        .get(CSRF_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+
+    if xrw != Some(CSRF_HEADER_VALUE) {
+        return AppError::Forbidden("Missing or invalid X-Requested-With header".to_string())
+            .into_response();
+    }
+
+    // 2. Validate Origin (or Referer fallback) against PUBLIC_URL origin or effective request origin.
+    let origin_header = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            req.headers()
+                .get(header::REFERER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|r| Url::parse(r).ok())
+                .map(|u| u.origin().ascii_serialization())
+                .filter(|o| o != "null")
+        });
+
+    if let Some(origin) = origin_header {
+        let effective_origin = req
+            .extensions()
+            .get::<RequestContext>()
+            .and_then(RequestContext::effective_origin);
+
+        let matches_public = config
+            .public_origin
+            .as_deref()
+            .is_some_and(|pub_orig| pub_orig.eq_ignore_ascii_case(&origin));
+
+        let matches_effective = effective_origin
+            .as_deref()
+            .is_some_and(|eff| eff.eq_ignore_ascii_case(&origin));
+
+        if !matches_public && !matches_effective {
+            return AppError::Forbidden(format!(
+                "Cross-origin request rejected (origin: {origin})"
+            ))
+            .into_response();
+        }
+    }
+
+    next.run(req).await
+}

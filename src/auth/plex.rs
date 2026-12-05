@@ -1,0 +1,374 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use moka::future::Cache;
+use sea_orm::DatabaseConnection;
+use serde::{Deserialize, Serialize};
+use url::form_urlencoded;
+use uuid::Uuid;
+
+use crate::{
+    auth::{
+        permissions::{ROLE_ADMIN, ROLE_USER},
+        provisioning::{ExternalIdentity, ProvisionOptions, resolve_or_provision_user},
+    },
+    crypto::SecretKey,
+    db::{
+        entities::users,
+        settings_store::{get_setting, set_setting},
+    },
+    error::AppError,
+    http_client::HttpClientFactory,
+};
+
+pub const SETTING_PLEX_CONFIG: &str = "auth.plex.config";
+const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_client_id")]
+    pub client_identifier: String,
+    #[serde(default)]
+    pub server_machine_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_shared_users: bool,
+    #[serde(default = "default_role")]
+    pub default_role: String,
+    #[serde(default = "default_true")]
+    pub auto_provision: bool,
+    /// Overridable API base URL (defaults to `https://plex.tv`, useful for tests).
+    #[serde(default = "default_api_base")]
+    pub api_base_url: String,
+}
+
+fn default_client_id() -> String {
+    format!("marquee-{}", Uuid::new_v4())
+}
+
+fn default_role() -> String {
+    ROLE_USER.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_api_base() -> String {
+    DEFAULT_PLEX_API_BASE.to_string()
+}
+
+impl Default for PlexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            client_identifier: default_client_id(),
+            server_machine_id: None,
+            allow_shared_users: true,
+            default_role: default_role(),
+            auto_provision: true,
+            api_base_url: default_api_base(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlexPinResponse {
+    pub pin_id: i64,
+    pub code: String,
+    pub auth_url: String,
+}
+
+#[derive(Clone)]
+pub struct PlexPinStore {
+    cache: Cache<i64, String>,
+}
+
+impl PlexPinStore {
+    pub fn new() -> Self {
+        let cache = Cache::builder()
+            .max_capacity(2_000)
+            .time_to_live(Duration::from_secs(600))
+            .build();
+        Self { cache }
+    }
+
+    pub async fn insert(&self, pin_id: i64, code: String) {
+        self.cache.insert(pin_id, code).await;
+    }
+
+    pub async fn get(&self, pin_id: i64) -> Option<String> {
+        self.cache.get(&pin_id).await
+    }
+
+    pub async fn remove(&self, pin_id: i64) {
+        self.cache.invalidate(&pin_id).await;
+    }
+}
+
+impl Default for PlexPinStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub async fn load_config(db: &DatabaseConnection, secret_key: &SecretKey) -> Result<PlexConfig> {
+    match get_setting(db, secret_key, SETTING_PLEX_CONFIG).await? {
+        Some(raw) => serde_json::from_str(&raw).context("Invalid auth.plex.config JSON"),
+        None => Ok(PlexConfig::default()),
+    }
+}
+
+pub async fn save_config(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    cfg: &PlexConfig,
+) -> Result<()> {
+    set_setting(
+        db,
+        secret_key,
+        SETTING_PLEX_CONFIG,
+        &serde_json::to_string(cfg)?,
+        false,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlexPinApiResponse {
+    id: i64,
+    code: String,
+    auth_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PlexUserApiResponse {
+    id: i64,
+    username: Option<String>,
+    title: Option<String>,
+    email: Option<String>,
+    thumb: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlexResource {
+    client_identifier: String,
+    #[serde(default)]
+    owned: bool,
+}
+
+pub async fn create_pin(
+    http: &HttpClientFactory,
+    pins: &PlexPinStore,
+    cfg: &PlexConfig,
+    forward_url: Option<&str>,
+) -> Result<PlexPinResponse, AppError> {
+    let client = http.default_client().map_err(AppError::Internal)?;
+    let base = cfg.api_base_url.trim_end_matches('/');
+    let url = format!("{base}/api/v2/pins?strong=true");
+
+    let res = client
+        .post(&url)
+        .header("Accept", "application/json")
+        .header("X-Plex-Product", "Marquee")
+        .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+        .header("X-Plex-Client-Identifier", &cfg.client_identifier)
+        .send()
+        .await
+        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to reach Plex API: {e}")))?;
+
+    if !res.status().is_success() {
+        return Err(AppError::ServiceUnavailable(format!(
+            "Plex PIN creation failed (HTTP {})",
+            res.status()
+        )));
+    }
+
+    let pin: PlexPinApiResponse = res
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    pins.insert(pin.id, pin.code.clone()).await;
+
+    let mut qs = form_urlencoded::Serializer::new(String::new());
+    qs.append_pair("clientID", &cfg.client_identifier)
+        .append_pair("code", &pin.code)
+        .append_pair("context[device][product]", "Marquee");
+    if let Some(fwd) = forward_url {
+        qs.append_pair("forwardUrl", fwd);
+    }
+
+    let auth_url = format!("https://app.plex.tv/auth#?{}", qs.finish());
+
+    Ok(PlexPinResponse {
+        pin_id: pin.id,
+        code: pin.code,
+        auth_url,
+    })
+}
+
+pub enum PlexPollResult {
+    Pending,
+    Authenticated(users::Model),
+}
+
+pub async fn poll_and_authenticate(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    pins: &PlexPinStore,
+    cfg: &PlexConfig,
+    pin_id: i64,
+) -> Result<PlexPollResult, AppError> {
+    let Some(expected_code) = pins.get(pin_id).await else {
+        return Err(AppError::BadRequest(
+            "Plex login PIN is unknown or expired. Please start again.".to_string(),
+        ));
+    };
+
+    let client = http.default_client().map_err(AppError::Internal)?;
+    let base = cfg.api_base_url.trim_end_matches('/');
+    let pin_url = format!("{base}/api/v2/pins/{pin_id}");
+
+    let pin_res = client
+        .get(&pin_url)
+        .header("Accept", "application/json")
+        .header("X-Plex-Client-Identifier", &cfg.client_identifier)
+        .query(&[("code", expected_code.as_str())])
+        .send()
+        .await
+        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to poll Plex PIN: {e}")))?;
+
+    if !pin_res.status().is_success() {
+        return Err(AppError::ServiceUnavailable(format!(
+            "Plex PIN check failed (HTTP {})",
+            pin_res.status()
+        )));
+    }
+
+    let pin_data: PlexPinApiResponse = pin_res
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let Some(auth_token) = pin_data.auth_token.filter(|t| !t.is_empty()) else {
+        return Ok(PlexPollResult::Pending);
+    };
+
+    // One-time consumption once authorized.
+    pins.remove(pin_id).await;
+
+    // Fetch Plex user profile.
+    let user_url = format!("{base}/api/v2/user");
+    let user_res = client
+        .get(&user_url)
+        .header("Accept", "application/json")
+        .header("X-Plex-Client-Identifier", &cfg.client_identifier)
+        .header("X-Plex-Token", &auth_token)
+        .send()
+        .await
+        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to fetch Plex user: {e}")))?;
+
+    if !user_res.status().is_success() {
+        return Err(AppError::Unauthorized(format!(
+            "Plex user verification failed (HTTP {})",
+            user_res.status()
+        )));
+    }
+
+    let plex_user: PlexUserApiResponse = user_res
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    // Optional Plex Media Server access verification.
+    let mut assigned_roles: Vec<String> = Vec::new();
+    if let Some(target_machine_id) = cfg
+        .server_machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resources_url = format!("{base}/api/v2/resources?includeHttps=1");
+        let res = client
+            .get(&resources_url)
+            .header("Accept", "application/json")
+            .header("X-Plex-Client-Identifier", &cfg.client_identifier)
+            .header("X-Plex-Token", &auth_token)
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::ServiceUnavailable(format!("Failed to verify Plex server access: {e}"))
+            })?;
+
+        if !res.status().is_success() {
+            return Err(AppError::Forbidden(
+                "Could not verify Plex Media Server access for this account".to_string(),
+            ));
+        }
+
+        let resources: Vec<PlexResource> = res
+            .json()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        let matched = resources
+            .iter()
+            .find(|r| r.client_identifier == target_machine_id);
+
+        match matched {
+            Some(r) if r.owned => {
+                assigned_roles.push(ROLE_ADMIN.to_string());
+            }
+            Some(_) if cfg.allow_shared_users => {
+                assigned_roles.push(cfg.default_role.clone());
+            }
+            Some(_) => {
+                return Err(AppError::Forbidden(
+                    "Shared Plex users are not permitted on this Marquee instance".to_string(),
+                ));
+            }
+            None => {
+                return Err(AppError::Forbidden(
+                    "Your Plex account does not have access to the configured Plex Media Server"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    let username = plex_user
+        .username
+        .or(plex_user.title)
+        .or_else(|| {
+            plex_user
+                .email
+                .as_deref()
+                .and_then(|e| e.split('@').next().map(str::to_string))
+        })
+        .unwrap_or_else(|| format!("plex_{}", plex_user.id));
+
+    let user = resolve_or_provision_user(
+        db,
+        ExternalIdentity {
+            provider: "plex".to_string(),
+            subject: plex_user.id.to_string(),
+            username,
+            email: plex_user.email,
+            email_verified: true,
+            metadata: Some(serde_json::json!({ "thumb": plex_user.thumb })),
+        },
+        ProvisionOptions {
+            auto_provision: cfg.auto_provision,
+            role_source: "plex_default",
+            desired_role_names: assigned_roles,
+            default_role_name: &cfg.default_role,
+        },
+    )
+    .await?;
+
+    Ok(PlexPollResult::Authenticated(user))
+}

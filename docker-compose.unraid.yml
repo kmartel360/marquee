@@ -1,0 +1,21 @@
+services:
+  marquee:
+    image: ghcr.io/kmartel360/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    ports:
+      - "9898:9898"
+    environment:
+      - PUID=99
+      - PGID=100
+      - TZ=America/New_York
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=0.0.0.0:9898
+      # Uncomment when placing behind a reverse proxy or tunnel:
+      # - PUBLIC_URL=https://marquee.example.com
+      # - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+      # Uncomment to use PostgreSQL instead of the default SQLite DB:
+      # - DATABASE_URL=postgres://marquee:password@postgres:5432/marquee
+      # - MARQUEE_SECRET_KEY=<32-byte-base64-or-64-char-hex>
+    volumes:
+      - /mnt/user/appdata/marquee:/config

@@ -1,0 +1,327 @@
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    routing::{get, put},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    auth::{
+        audit::{AuditEvent, record_audit},
+        extractor::AuthUser,
+        forward_auth::{self, ForwardAuthConfig},
+        jellyfin::{self, JellyfinConfig},
+        oidc::{self, OidcConfig},
+        plex::{self, PlexConfig},
+    },
+    crypto::SecretKeySource,
+    db::settings_store::{SETTING_LOCAL_AUTH_ENABLED, get_bool_setting, set_setting},
+    error::AppError,
+    middleware::proxy::RequestContext,
+    routes::AppState,
+};
+
+#[derive(Serialize)]
+struct GeneralSettingsResponse {
+    public_url: Option<String>,
+    base_path: String,
+    trusted_proxies: Vec<String>,
+    frame_ancestors: String,
+    config_dir: String,
+    database_engine: &'static str,
+    secret_key_source: &'static str,
+    postgres_key_warning: bool,
+    loaded_ca_certs: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct AuthSettingsResponse {
+    local_login_enabled: bool,
+    trusted_proxies_configured: bool,
+    oidc: OidcSettingsView,
+    plex: PlexConfig,
+    jellyfin: JellyfinConfig,
+    forward_auth: ForwardAuthConfig,
+}
+
+#[derive(Serialize)]
+struct OidcSettingsView {
+    #[serde(flatten)]
+    config: OidcConfig,
+    has_client_secret: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateLocalAuthRequest {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateOidcRequest {
+    #[serde(flatten)]
+    config: OidcConfig,
+    /// Optional: only updates stored AEAD-encrypted secret when non-empty.
+    client_secret: Option<String>,
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/general", get(get_general))
+        .route("/auth", get(get_auth))
+        .route("/auth/local", put(update_local_auth))
+        .route("/auth/oidc", put(update_oidc))
+        .route("/auth/plex", put(update_plex))
+        .route("/auth/jellyfin", put(update_jellyfin))
+        .route("/auth/forward-auth", put(update_forward_auth))
+}
+
+async fn get_general(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<GeneralSettingsResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    let is_pg = state.config.is_postgres();
+    let key_from_file = state.secret_key.source == SecretKeySource::File;
+
+    Ok(Json(GeneralSettingsResponse {
+        public_url: state.config.public_url.as_ref().map(|u| u.to_string()),
+        base_path: state.config.base_path.clone(),
+        trusted_proxies: state
+            .config
+            .trusted_proxies
+            .iter()
+            .map(|n| n.to_string())
+            .collect(),
+        frame_ancestors: state.config.frame_ancestors.clone(),
+        config_dir: state.config.config_dir.display().to_string(),
+        database_engine: if is_pg { "postgres" } else { "sqlite" },
+        secret_key_source: match state.secret_key.source {
+            SecretKeySource::EnvVar => "env",
+            SecretKeySource::File => "file",
+        },
+        postgres_key_warning: is_pg && key_from_file,
+        loaded_ca_certs: state.http_client.loaded_cert_files().to_vec(),
+    }))
+}
+
+async fn get_auth(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<AuthSettingsResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    let local_login_enabled = get_bool_setting(
+        &state.db,
+        &state.secret_key,
+        SETTING_LOCAL_AUTH_ENABLED,
+        true,
+    )
+    .await
+    .map_err(AppError::Internal)?;
+
+    let (oidc_cfg, oidc_secret) = oidc::load_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let plex_cfg = plex::load_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let jf_cfg = jellyfin::load_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let fa_cfg = forward_auth::load_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+
+    Ok(Json(AuthSettingsResponse {
+        local_login_enabled,
+        trusted_proxies_configured: !state.config.trusted_proxies.is_empty(),
+        oidc: OidcSettingsView {
+            config: oidc_cfg,
+            has_client_secret: oidc_secret.is_some(),
+        },
+        plex: plex_cfg,
+        jellyfin: jf_cfg,
+        forward_auth: fa_cfg,
+    }))
+}
+
+async fn update_local_auth(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<UpdateLocalAuthRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    // Lockout guardrail: refuse to disable local login unless at least one external provider is enabled.
+    if !body.enabled {
+        let (oidc_cfg, _) = oidc::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?;
+        let plex_cfg = plex::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?;
+        let jf_cfg = jellyfin::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?;
+        let fa_cfg = forward_auth::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?;
+
+        let has_external = oidc_cfg.enabled
+            || plex_cfg.enabled
+            || jf_cfg.enabled
+            || (fa_cfg.enabled && !state.config.trusted_proxies.is_empty());
+
+        if !has_external {
+            return Err(AppError::BadRequest(
+                "Cannot disable local password login until at least one external provider is enabled."
+                    .to_string(),
+            ));
+        }
+    }
+
+    set_setting(
+        &state.db,
+        &state.secret_key,
+        SETTING_LOCAL_AUTH_ENABLED,
+        if body.enabled { "true" } else { "false" },
+        false,
+    )
+    .await
+    .map_err(AppError::Internal)?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.auth.local_updated",
+            provider: Some("local"),
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "enabled": body.enabled })),
+        },
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "local_login_enabled": body.enabled })))
+}
+
+async fn update_oidc(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<UpdateOidcRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    let secret = body
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    oidc::save_config(&state.db, &state.secret_key, &body.config, secret)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.auth.oidc_updated",
+            provider: Some("oidc"),
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "enabled": body.config.enabled })),
+        },
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "saved": true })))
+}
+
+async fn update_plex(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<PlexConfig>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    plex::save_config(&state.db, &state.secret_key, &body)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.auth.plex_updated",
+            provider: Some("plex"),
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "enabled": body.enabled })),
+        },
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "saved": true })))
+}
+
+async fn update_jellyfin(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<JellyfinConfig>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    jellyfin::save_config(&state.db, &state.secret_key, &body)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.auth.jellyfin_updated",
+            provider: Some(body.server_type.as_provider_str()),
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "enabled": body.enabled })),
+        },
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "saved": true })))
+}
+
+async fn update_forward_auth(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<ForwardAuthConfig>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    forward_auth::save_config(&state.db, &state.secret_key, &state.config, &body).await?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.auth.forward_auth_updated",
+            provider: Some("forward_auth"),
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "enabled": body.enabled, "preset": body.preset })),
+        },
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "saved": true })))
+}

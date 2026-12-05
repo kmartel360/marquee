@@ -1,0 +1,137 @@
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import { ApiError, apiFetch } from '@/lib/api'
+
+export interface AuthProvidersStatus {
+  oidc: { enabled: boolean; button_label: string }
+  plex: { enabled: boolean }
+  jellyfin: { enabled: boolean; server_type: 'jellyfin' | 'emby' }
+  forward_auth: { enabled: boolean }
+}
+
+export interface AuthStatus {
+  setup_required: boolean
+  local_login_enabled: boolean
+  base_path: string
+  providers?: AuthProvidersStatus
+}
+
+export interface AuthUser {
+  id: string
+  username: string
+  email: string | null
+  roles: string[]
+  permissions: string[]
+  auth_method: 'session' | 'api_key' | 'forward_auth'
+}
+
+export interface PlexPin {
+  pin_id: number
+  code: string
+  auth_url: string
+}
+
+export const useAuthStore = defineStore('auth', () => {
+  const initialized = ref(false)
+  const setupRequired = ref(false)
+  const localLoginEnabled = ref(true)
+  const providers = ref<AuthProvidersStatus>({
+    oidc: { enabled: false, button_label: 'Sign in with SSO' },
+    plex: { enabled: false },
+    jellyfin: { enabled: false, server_type: 'jellyfin' },
+    forward_auth: { enabled: false },
+  })
+  const user = ref<AuthUser | null>(null)
+
+  async function bootstrap() {
+    const status = await apiFetch<AuthStatus>('/api/v1/auth/status')
+    setupRequired.value = status.setup_required
+    localLoginEnabled.value = status.local_login_enabled
+    if (status.providers) {
+      providers.value = status.providers
+    }
+
+    if (!status.setup_required) {
+      try {
+        user.value = await apiFetch<AuthUser>('/api/v1/auth/me')
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          user.value = null
+        } else {
+          throw err
+        }
+      }
+    } else {
+      user.value = null
+    }
+    initialized.value = true
+  }
+
+  async function setup(username: string, email: string, password: string) {
+    const created = await apiFetch<AuthUser>('/api/v1/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
+        email: email.trim() || null,
+        password,
+      }),
+    })
+    setupRequired.value = false
+    user.value = created
+    return created
+  }
+
+  async function login(username: string, password: string) {
+    const loggedIn = await apiFetch<AuthUser>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    })
+    user.value = loggedIn
+    return loggedIn
+  }
+
+  async function loginJellyfin(username: string, password: string) {
+    const loggedIn = await apiFetch<AuthUser>('/api/v1/auth/jellyfin/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    })
+    user.value = loggedIn
+    return loggedIn
+  }
+
+  async function createPlexPin(): Promise<PlexPin> {
+    return apiFetch<PlexPin>('/api/v1/auth/plex/pin', { method: 'POST' })
+  }
+
+  async function pollPlexPin(pinId: number): Promise<boolean> {
+    const res = await apiFetch<{ pending: boolean; user?: AuthUser }>('/api/v1/auth/plex/callback', {
+      method: 'POST',
+      body: JSON.stringify({ pin_id: pinId }),
+    })
+    if (!res.pending && res.user) {
+      user.value = res.user
+      return true
+    }
+    return false
+  }
+
+  async function logout() {
+    await apiFetch<void>('/api/v1/auth/logout', { method: 'POST' })
+    user.value = null
+  }
+
+  return {
+    initialized,
+    setupRequired,
+    localLoginEnabled,
+    providers,
+    user,
+    bootstrap,
+    setup,
+    login,
+    loginJellyfin,
+    createPlexPin,
+    pollPlexPin,
+    logout,
+  }
+})
