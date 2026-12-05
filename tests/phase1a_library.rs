@@ -367,6 +367,33 @@ async fn unified_search_combines_local_library_and_tmdb_multi_search() {
         .mount(&mock_tmdb)
         .await;
 
+    let tmp_lib = TempDir::new().unwrap();
+    let lib_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [tmp_lib.path().to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lib_res.status(), StatusCode::CREATED);
+    let lib_id = body_json(lib_res).await["id"].as_str().unwrap().to_string();
+
     let res = app
         .router
         .clone()
@@ -381,7 +408,7 @@ async fn unified_search_combines_local_library_and_tmdb_multi_search() {
                     json!({
                         "media_type": "movies",
                         "tmdb_id": 693134,
-                        "library_ids": []
+                        "library_ids": [lib_id]
                     })
                     .to_string(),
                 ))

@@ -52,6 +52,11 @@ pub struct TmdbMovieDetails {
     pub runtime_mins: Option<i32>,
     pub genres: Vec<String>,
     pub content_rating: Option<String>,
+    pub in_cinemas_date: Option<String>,
+    pub digital_release_date: Option<String>,
+    pub physical_release_date: Option<String>,
+    pub collection_tmdb_id: Option<i32>,
+    pub collection_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +173,15 @@ struct TmdbReleaseCountry {
 #[derive(Deserialize)]
 struct TmdbReleaseEntry {
     certification: Option<String>,
+    release_date: Option<String>,
+    #[serde(rename = "type")]
+    release_type: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct TmdbCollectionRaw {
+    id: i32,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -187,6 +201,7 @@ struct TmdbMovieDetailRaw {
     external_ids: TmdbExternalIds,
     #[serde(default)]
     release_dates: TmdbReleaseDatesWrapper,
+    belongs_to_collection: Option<TmdbCollectionRaw>,
 }
 
 #[derive(Default, Deserialize)]
@@ -473,6 +488,54 @@ pub async fn movie_details(
         .or(raw.imdb_id)
         .filter(|s| !s.trim().is_empty());
 
+    let mut in_cinemas_date: Option<String> = None;
+    let mut digital_release_date: Option<String> = None;
+    let mut physical_release_date: Option<String> = None;
+
+    for country in &raw.release_dates.results {
+        for entry in &country.release_dates {
+            let Some(date_str) = entry
+                .release_date
+                .as_deref()
+                .and_then(|d| d.get(0..10))
+                .filter(|d| d.len() == 10)
+            else {
+                continue;
+            };
+            match entry.release_type {
+                Some(2 | 3) => {
+                    if in_cinemas_date.as_deref().is_none_or(|cur| date_str < cur) {
+                        in_cinemas_date = Some(date_str.to_string());
+                    }
+                }
+                Some(4) => {
+                    if digital_release_date
+                        .as_deref()
+                        .is_none_or(|cur| date_str < cur)
+                    {
+                        digital_release_date = Some(date_str.to_string());
+                    }
+                }
+                Some(5) => {
+                    if physical_release_date
+                        .as_deref()
+                        .is_none_or(|cur| date_str < cur)
+                    {
+                        physical_release_date = Some(date_str.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_cinemas_date.is_none() {
+        in_cinemas_date = raw
+            .release_date
+            .as_deref()
+            .and_then(|d| d.get(0..10))
+            .map(str::to_string);
+    }
+
     Ok(TmdbMovieDetails {
         tmdb_id: raw.id,
         imdb_id,
@@ -485,6 +548,11 @@ pub async fn movie_details(
         runtime_mins: raw.runtime.filter(|&r| r > 0),
         genres: raw.genres.into_iter().map(|g| g.name).collect(),
         content_rating,
+        in_cinemas_date,
+        digital_release_date,
+        physical_release_date,
+        collection_tmdb_id: raw.belongs_to_collection.as_ref().map(|c| c.id),
+        collection_name: raw.belongs_to_collection.map(|c| c.name),
     })
 }
 

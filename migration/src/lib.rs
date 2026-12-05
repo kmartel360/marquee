@@ -5,6 +5,7 @@ mod m20260102_000001_libraries_and_media;
 mod m20260103_000001_quality_and_formats;
 mod m20260104_000001_indexers;
 mod m20260105_000001_download_clients;
+mod m20260106_000001_media_lifecycle;
 
 pub struct Migrator;
 
@@ -17,6 +18,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260103_000001_quality_and_formats::Migration),
             Box::new(m20260104_000001_indexers::Migration),
             Box::new(m20260105_000001_download_clients::Migration),
+            Box::new(m20260106_000001_media_lifecycle::Migration),
         ]
     }
 }

@@ -1,42 +1,52 @@
 <script setup lang="ts">
-import { Film, FolderPlus, Plus, RefreshCw, Search, X } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  SquareCheck,
+  Film,
+  FolderPlus,
+  LayoutGrid,
+  LayoutList,
+  List,
+  Plus,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Table2,
+  X,
+} from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import AppShell from '@/components/AppShell.vue'
+import LibraryScrubber from '@/components/LibraryScrubber.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
-
-interface MediaFile {
-  id: string
-  resolution: string | null
-  hdr_format: string | null
-}
-
-interface VersionTarget {
-  id: string
-  library_id: string
-  label: string
-  files: MediaFile[]
-}
-
-interface MediaItem {
-  id: string
-  media_type: string
-  title: string
-  year: number | null
-  poster_url: string | null
-  versions: VersionTarget[]
-}
-
-interface LibraryOption {
-  id: string
-  name: string
-  media_type: string
-  default_tier: string
-}
+import {
+  buildScrubberModel,
+  filterLibraryItems,
+  formatBytes,
+  formatRelativeDate,
+  getEpisodeProgressPct,
+  getItemHdr,
+  getItemResolution,
+  getItemSizeBytes,
+  groupLibraryItems,
+  isItemMissing,
+  isItemMonitored,
+  sortLibraryItems,
+  type LibraryDisplayOptions,
+  type LibraryFilterState,
+  type LibraryMediaItem,
+  type LibrarySortKey,
+  type LibraryViewMode,
+  type ScrubberTick,
+  type SortDirection,
+} from '@/lib/libraryView'
+import type { SearchLibraryOption } from '@/lib/search'
 
 interface TmdbResult {
   tmdb_id: number
@@ -46,33 +56,279 @@ interface TmdbResult {
   poster_url: string | null
 }
 
+const PREFS_STORAGE_KEY = 'marquee.library.viewPrefs.v1'
+
 const route = useRoute()
-const items = ref<MediaItem[]>([])
-const libraries = ref<LibraryOption[]>([])
+const router = useRouter()
+
+const items = ref<LibraryMediaItem[]>([])
+const libraries = ref<SearchLibraryOption[]>([])
 const search = ref('')
 const loading = ref(false)
 const scanning = ref(false)
 const scanProgress = ref<{ library_name: string; processed: number; total: number; current_title: string } | null>(null)
 const error = ref<string | null>(null)
+const statusNotice = ref<string | null>(null)
 
-// Add Title drawer state
+// View / Sort / Filter / Display preferences
+const viewMode = ref<LibraryViewMode>('poster')
+const sortKey = ref<LibrarySortKey>('title')
+const sortDir = ref<SortDirection>('asc')
+const showFilters = ref(false)
+const showDisplayMenu = ref(false)
+const activeSectionKey = ref<string | null>(null)
+
+const filters = reactive<LibraryFilterState>({
+  genre: '',
+  status: '',
+  quality: '',
+  contentRating: '',
+  multiVersion: false,
+  seriesStatus: '',
+})
+
+const displayOpts = reactive<LibraryDisplayOptions>({
+  groupHeaders: true,
+  showBadges: true,
+  showMonitored: true,
+  showScrubber: true,
+  density: 2,
+})
+
+// Bulk selection
+const selectMode = ref(false)
+const selectedIds = ref<Set<string>>(new Set())
+const bulkBusy = ref(false)
+
+// Add Title drawer + modal state
 const showAddPanel = ref(false)
 const addType = ref<'movies' | 'tv' | 'anime'>('movies')
 const addQuery = ref('')
 const addResults = ref<TmdbResult[]>([])
-const selectedLibIds = ref<string[]>([])
 const searchingTmdb = ref(false)
-const addingId = ref<number | null>(null)
+const addCandidate = ref<AddMediaCandidate | null>(null)
 
 let eventSource: EventSource | null = null
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
 
 const activeLibraryId = computed(() =>
   typeof route.params.libraryId === 'string' ? route.params.libraryId : '',
 )
 
-const matchingLibraries = computed(() =>
-  libraries.value.filter((l) => l.media_type === addType.value),
+const activeLibrary = computed(() =>
+  libraries.value.find((l) => l.id === activeLibraryId.value) ?? null,
 )
+
+const pageTitle = computed(() => activeLibrary.value?.name || 'All Media')
+
+const hasTvItems = computed(() =>
+  activeLibrary.value?.media_type === 'tv' ||
+  activeLibrary.value?.media_type === 'anime' ||
+  items.value.some((i) => i.media_type !== 'movies'),
+)
+
+const availableGenres = computed(() => {
+  const set = new Set<string>()
+  for (const item of items.value) {
+    for (const g of item.genres) set.add(g)
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b))
+})
+
+const availableContentRatings = computed(() => {
+  const set = new Set<string>()
+  for (const item of items.value) {
+    if (item.content_rating) set.add(item.content_rating.trim().toUpperCase())
+  }
+  return Array.from(set).sort()
+})
+
+const filteredItems = computed(() => filterLibraryItems(items.value, search.value, filters))
+const sortedItems = computed(() => sortLibraryItems(filteredItems.value, sortKey.value, sortDir.value))
+const groupedItems = computed(() => groupLibraryItems(sortedItems.value, sortKey.value))
+const scrubberModel = computed(() => buildScrubberModel(sortKey.value, sortDir.value, groupedItems.value))
+
+const activeFilterCount = computed(() => {
+  let count = 0
+  if (filters.genre) count++
+  if (filters.status) count++
+  if (filters.quality) count++
+  if (filters.contentRating) count++
+  if (filters.multiVersion) count++
+  if (filters.seriesStatus) count++
+  return count
+})
+
+const totalFootprintBytes = computed(() =>
+  items.value.reduce((sum, item) => sum + getItemSizeBytes(item), 0),
+)
+
+const missingCount = computed(() => items.value.filter((i) => isItemMissing(i)).length)
+
+const posterGridClass = computed(() => {
+  switch (displayOpts.density) {
+    case 1:
+      return 'grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7'
+    case 3:
+      return 'grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+    default:
+      return 'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+  }
+})
+
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (['poster', 'overview', 'table', 'compact'].includes(parsed.viewMode)) {
+      viewMode.value = parsed.viewMode
+    }
+    if (['title', 'year', 'rating', 'added', 'size', 'runtime', 'progress'].includes(parsed.sortKey)) {
+      sortKey.value = parsed.sortKey
+    }
+    if (parsed.sortDir === 'asc' || parsed.sortDir === 'desc') {
+      sortDir.value = parsed.sortDir
+    }
+    if (parsed.displayOpts) {
+      if (typeof parsed.displayOpts.groupHeaders === 'boolean') displayOpts.groupHeaders = parsed.displayOpts.groupHeaders
+      if (typeof parsed.displayOpts.showBadges === 'boolean') displayOpts.showBadges = parsed.displayOpts.showBadges
+      if (typeof parsed.displayOpts.showMonitored === 'boolean') displayOpts.showMonitored = parsed.displayOpts.showMonitored
+      if (typeof parsed.displayOpts.showScrubber === 'boolean') displayOpts.showScrubber = parsed.displayOpts.showScrubber
+      if ([1, 2, 3].includes(parsed.displayOpts.density)) displayOpts.density = parsed.displayOpts.density
+    }
+  } catch {
+    // ignore malformed storage
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({
+        viewMode: viewMode.value,
+        sortKey: sortKey.value,
+        sortDir: sortDir.value,
+        displayOpts: { ...displayOpts },
+      }),
+    )
+  } catch {
+    // ignore quota errors
+  }
+}
+
+watch([viewMode, sortKey, sortDir, () => ({ ...displayOpts })], savePrefs, { deep: true })
+
+function showNotice(msg: string) {
+  statusNotice.value = msg
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => {
+    statusNotice.value = null
+  }, 3000)
+}
+
+function onSortKeyChange(next: LibrarySortKey) {
+  sortKey.value = next
+  sortDir.value = next === 'title' ? 'asc' : 'desc'
+}
+
+function toggleSortDir() {
+  sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+}
+
+function clearAllFilters() {
+  search.value = ''
+  filters.genre = ''
+  filters.status = ''
+  filters.quality = ''
+  filters.contentRating = ''
+  filters.multiVersion = false
+  filters.seriesStatus = ''
+}
+
+function onScrubberJump(tick: ScrubberTick) {
+  activeSectionKey.value = tick.key
+  const el = document.getElementById(tick.anchorId)
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+}
+
+function toggleSelectMode() {
+  selectMode.value = !selectMode.value
+  if (!selectMode.value) selectedIds.value = new Set()
+}
+
+function toggleSelected(id: string) {
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = next
+}
+
+function selectAllVisible() {
+  selectedIds.value = new Set(sortedItems.value.map((i) => i.id))
+}
+
+function clearSelection() {
+  selectedIds.value = new Set()
+}
+
+function handleCardClick(item: LibraryMediaItem, e: MouseEvent) {
+  if (selectMode.value) {
+    e.preventDefault()
+    toggleSelected(item.id)
+    return
+  }
+  router.push(`/media/${item.id}`)
+}
+
+async function bulkSetMonitored(monitored: boolean) {
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return
+  bulkBusy.value = true
+  error.value = null
+  try {
+    const selectedItems = items.value.filter((i) => selectedIds.value.has(i.id))
+    let updatedTargets = 0
+    for (const item of selectedItems) {
+      for (const v of item.versions) {
+        if (v.monitored !== monitored) {
+          await apiFetch(`/api/v1/library/versions/${v.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ monitored }),
+          })
+          updatedTargets++
+        }
+      }
+    }
+    await loadItems()
+    showNotice(`${monitored ? 'Monitored' : 'Unmonitored'} ${updatedTargets} version target(s).`)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Bulk monitor update failed'
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+async function bulkRefreshMetadata() {
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return
+  bulkBusy.value = true
+  error.value = null
+  try {
+    for (const id of ids) {
+      await apiFetch(`/api/v1/library/items/${id}/refresh`, { method: 'POST' })
+    }
+    await loadItems()
+    showNotice(`Refreshed metadata for ${ids.length} title(s).`)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Bulk metadata refresh failed'
+  } finally {
+    bulkBusy.value = false
+  }
+}
 
 async function loadItems() {
   loading.value = true
@@ -80,9 +336,8 @@ async function loadItems() {
   try {
     const params = new URLSearchParams()
     if (activeLibraryId.value) params.set('library_id', activeLibraryId.value)
-    if (search.value.trim()) params.set('q', search.value.trim())
     const qs = params.toString()
-    items.value = await apiFetch<MediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
+    items.value = await apiFetch<LibraryMediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load library'
   } finally {
@@ -92,7 +347,7 @@ async function loadItems() {
 
 async function loadLibraries() {
   try {
-    libraries.value = await apiFetch<LibraryOption[]>('/api/v1/libraries')
+    libraries.value = await apiFetch<SearchLibraryOption[]>('/api/v1/libraries')
   } catch {
     // ignore
   }
@@ -154,9 +409,6 @@ async function searchTmdb() {
     addResults.value = await apiFetch<TmdbResult[]>(
       `/api/v1/library/tmdb/search?media_type=${addType.value}&q=${encodeURIComponent(addQuery.value.trim())}`,
     )
-    if (selectedLibIds.value.length === 0 && matchingLibraries.value.length > 0) {
-      selectedLibIds.value = [matchingLibraries.value[0].id]
-    }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'TMDB search failed'
   } finally {
@@ -164,86 +416,367 @@ async function searchTmdb() {
   }
 }
 
-function toggleLib(id: string) {
-  if (selectedLibIds.value.includes(id)) {
-    selectedLibIds.value = selectedLibIds.value.filter((x) => x !== id)
-  } else {
-    selectedLibIds.value = [...selectedLibIds.value, id]
+function openAddCandidate(r: TmdbResult) {
+  addCandidate.value = {
+    tmdb_id: r.tmdb_id,
+    media_type: addType.value,
+    title: r.title,
+    year: r.year,
+    poster_url: r.poster_url,
+    overview: r.overview,
   }
 }
 
-async function addTitle(tmdbId: number) {
-  addingId.value = tmdbId
-  error.value = null
-  try {
-    await apiFetch('/api/v1/library/items', {
-      method: 'POST',
-      body: JSON.stringify({
-        media_type: addType.value,
-        tmdb_id: tmdbId,
-        library_ids: selectedLibIds.value,
-      }),
-    })
-    showAddPanel.value = false
-    addResults.value = []
-    addQuery.value = ''
-    await loadItems()
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add title'
-  } finally {
-    addingId.value = null
+async function onMediaAdded() {
+  addCandidate.value = null
+  showAddPanel.value = false
+  addResults.value = []
+  addQuery.value = ''
+  await loadItems()
+}
+
+function onDocumentClick(e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  if (showDisplayMenu.value && !target?.closest('[data-display-menu]')) {
+    showDisplayMenu.value = false
   }
 }
 
 onMounted(() => {
+  loadPrefs()
   loadItems()
   loadLibraries()
   connectEvents()
+  document.addEventListener('click', onDocumentClick)
 })
 
 onBeforeUnmount(() => {
   eventSource?.close()
+  document.removeEventListener('click', onDocumentClick)
+  if (noticeTimer) clearTimeout(noticeTimer)
 })
 
-watch(activeLibraryId, loadItems)
+watch(activeLibraryId, () => {
+  selectedIds.value = new Set()
+  if (activeLibrary.value?.media_type === 'movies' && sortKey.value === 'progress') {
+    sortKey.value = 'title'
+    sortDir.value = 'asc'
+  }
+  if (activeLibrary.value?.media_type === 'movies' || activeLibrary.value?.media_type === 'tv' || activeLibrary.value?.media_type === 'anime') {
+    addType.value = activeLibrary.value.media_type
+  }
+  loadItems()
+})
 </script>
 
 <template>
-  <AppShell :title="activeLibraryId ? 'Library' : 'All Media'">
-    <div class="mx-auto max-w-6xl space-y-6">
+  <AppShell :title="pageTitle">
+    <div class="mx-auto max-w-[1440px] space-y-4">
+      <!-- Top Summary & Actions Row -->
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="relative w-full max-w-sm">
-          <Search class="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" />
-          <Input
-            v-model="search"
-            placeholder="Filter titles…"
-            class="pl-9"
-            @keyup.enter="loadItems"
-          />
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h1 class="truncate text-lg font-semibold tracking-tight">{{ pageTitle }}</h1>
+            <Badge variant="secondary" class="font-mono text-xs">
+              {{ sortedItems.length }}<span v-if="sortedItems.length !== items.length" class="text-muted-foreground"> / {{ items.length }}</span>
+            </Badge>
+          </div>
+          <p class="text-xs text-muted-foreground">
+            {{ formatBytes(totalFootprintBytes) }} on disk · {{ missingCount }} missing
+          </p>
         </div>
-        <div class="flex flex-wrap gap-2">
-          <Button size="sm" @click="showAddPanel = !showAddPanel">
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="relative w-48 sm:w-60">
+            <Search class="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+            <Input
+              v-model="search"
+              placeholder="Filter titles, genre, year…"
+              class="h-8 pl-8 text-xs"
+            />
+          </div>
+          <Button
+            size="sm"
+            :variant="selectMode ? 'default' : 'outline'"
+            class="h-8 text-xs"
+            @click="toggleSelectMode"
+          >
+            <SquareCheck class="size-3.5" />
+            Select
+          </Button>
+          <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="scanning" @click="scanNow">
+            <RefreshCw class="size-3.5" :class="{ 'animate-spin': scanning }" />
+            {{ scanning ? 'Scanning…' : 'Scan' }}
+          </Button>
+          <Button size="sm" class="h-8 text-xs" @click="showAddPanel = !showAddPanel">
             <Plus class="size-3.5" />
             Add Title
           </Button>
-          <Button size="sm" variant="outline" :disabled="scanning" @click="scanNow">
-            <RefreshCw class="size-3.5" :class="{ 'animate-spin': scanning }" />
-            {{ scanning ? 'Scanning…' : 'Scan Library' }}
-          </Button>
           <RouterLink to="/settings/libraries">
-            <Button size="sm" variant="secondary">
+            <Button size="sm" variant="secondary" class="h-8 text-xs">
               <FolderPlus class="size-3.5" />
-              Manage Libraries
+              <span class="hidden sm:inline">Manage</span>
             </Button>
           </RouterLink>
         </div>
       </div>
 
-      <!-- Live SSE Scan Progress Banner -->
+      <!-- Library Control Bar: Sort, Quick Filters, Poster Size, Display Options, View Switcher -->
+      <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border bg-card/70 px-3 py-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- Sort selector + direction -->
+          <div class="flex items-center overflow-hidden rounded-md border bg-background">
+            <span class="select-none pl-2.5 pr-1 text-xs text-muted-foreground">Sort:</span>
+            <select
+              :value="sortKey"
+              class="h-8 cursor-pointer bg-transparent pr-2 text-xs font-medium focus:outline-none"
+              @change="onSortKeyChange(($event.target as HTMLSelectElement).value as LibrarySortKey)"
+            >
+              <option value="title">Title (A–Z)</option>
+              <option value="year">Release Year</option>
+              <option value="rating">Content Rating</option>
+              <option value="added">Date Added</option>
+              <option value="size">File Size</option>
+              <option value="runtime">Runtime</option>
+              <option v-if="hasTvItems" value="progress">Episode Progress</option>
+            </select>
+            <button
+              type="button"
+              :title="sortDir === 'asc' ? 'Ascending (click to reverse)' : 'Descending (click to reverse)'"
+              class="flex h-8 cursor-pointer items-center justify-center border-l px-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              @click="toggleSortDir"
+            >
+              <ArrowUpNarrowWide v-if="sortDir === 'asc'" class="size-3.5" />
+              <ArrowDownWideNarrow v-else class="size-3.5" />
+            </button>
+          </div>
+
+          <!-- Filter Drawer Button -->
+          <Button
+            size="sm"
+            :variant="showFilters || activeFilterCount > 0 ? 'secondary' : 'outline'"
+            class="h-8 text-xs"
+            @click="showFilters = !showFilters"
+          >
+            <SlidersHorizontal class="size-3.5" />
+            Filters
+            <Badge v-if="activeFilterCount > 0" variant="default" class="ml-1 h-4 px-1.5 font-mono text-[10px]">
+              {{ activeFilterCount }}
+            </Badge>
+          </Button>
+
+          <!-- Quick Filter Pills -->
+          <div class="hidden items-center gap-1.5 xl:flex">
+            <button
+              type="button"
+              class="cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors"
+              :class="filters.status === 'missing' ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
+              @click="filters.status = filters.status === 'missing' ? '' : 'missing'"
+            >
+              Missing
+            </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors"
+              :class="filters.quality === '4K' ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
+              @click="filters.quality = filters.quality === '4K' ? '' : '4K'"
+            >
+              4K
+            </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors"
+              :class="filters.quality === 'HDR' ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
+              @click="filters.quality = filters.quality === 'HDR' ? '' : 'HDR'"
+            >
+              HDR / DV
+            </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors"
+              :class="filters.multiVersion ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
+              @click="filters.multiVersion = !filters.multiVersion"
+            >
+              Multi-Version
+            </button>
+            <button
+              v-if="hasTvItems"
+              type="button"
+              class="cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors"
+              :class="filters.seriesStatus === 'continuing' ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
+              @click="filters.seriesStatus = filters.seriesStatus === 'continuing' ? '' : 'continuing'"
+            >
+              Continuing
+            </button>
+          </div>
+
+          <button
+            v-if="activeFilterCount > 0 || search"
+            type="button"
+            class="cursor-pointer px-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            @click="clearAllFilters"
+          >
+            Reset
+          </button>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <!-- Poster Size Slider -->
+          <div
+            v-if="viewMode === 'poster'"
+            class="hidden h-8 items-center gap-2 rounded-md border bg-background px-2.5 text-xs sm:flex"
+          >
+            <span class="text-muted-foreground">Size</span>
+            <input
+              v-model.number="displayOpts.density"
+              type="range"
+              min="1"
+              max="3"
+              step="1"
+              class="w-16 cursor-pointer accent-primary"
+              aria-label="Poster size"
+            />
+          </div>
+
+          <!-- Display Options Dropdown -->
+          <div class="relative" data-display-menu>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-8 text-xs"
+              @click="showDisplayMenu = !showDisplayMenu"
+            >
+              Options
+            </Button>
+            <div
+              v-if="showDisplayMenu"
+              class="absolute right-0 z-40 mt-1.5 w-56 space-y-2.5 rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-lg"
+            >
+              <p class="border-b pb-1.5 font-semibold">Display Options</p>
+              <label class="flex cursor-pointer items-center justify-between">
+                <span>Section Divider Lines</span>
+                <input v-model="displayOpts.groupHeaders" type="checkbox" class="accent-primary" />
+              </label>
+              <label class="flex cursor-pointer items-center justify-between">
+                <span>Quality & Version Badges</span>
+                <input v-model="displayOpts.showBadges" type="checkbox" class="accent-primary" />
+              </label>
+              <label class="flex cursor-pointer items-center justify-between">
+                <span>Monitored Indicator</span>
+                <input v-model="displayOpts.showMonitored" type="checkbox" class="accent-primary" />
+              </label>
+              <label class="flex cursor-pointer items-center justify-between">
+                <span>Side Scrubber Rail</span>
+                <input v-model="displayOpts.showScrubber" type="checkbox" class="accent-primary" />
+              </label>
+            </div>
+          </div>
+
+          <!-- 4-Way View Mode Switcher -->
+          <div class="flex items-center rounded-md border bg-background p-0.5 text-xs">
+            <button
+              type="button"
+              title="Poster Grid"
+              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :class="viewMode === 'poster' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+              @click="viewMode = 'poster'"
+            >
+              <LayoutGrid class="size-3.5" />
+              <span class="hidden md:inline">Posters</span>
+            </button>
+            <button
+              type="button"
+              title="Overview Cards"
+              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :class="viewMode === 'overview' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+              @click="viewMode = 'overview'"
+            >
+              <LayoutList class="size-3.5" />
+              <span class="hidden md:inline">Overview</span>
+            </button>
+            <button
+              type="button"
+              title="Detail List"
+              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :class="viewMode === 'table' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+              @click="viewMode = 'table'"
+            >
+              <Table2 class="size-3.5" />
+              <span class="hidden md:inline">Detail List</span>
+            </button>
+            <button
+              type="button"
+              title="Compact List"
+              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :class="viewMode === 'compact' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+              @click="viewMode = 'compact'"
+            >
+              <List class="size-3.5" />
+              <span class="hidden md:inline">Compact</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Expandable Filter Drawer -->
       <div
-        v-if="scanning"
-        class="rounded-lg border bg-card p-3 text-xs space-y-2"
+        v-if="showFilters"
+        class="flex flex-wrap items-center gap-3 rounded-xl border bg-card/50 px-3.5 py-2.5 text-xs"
       >
+        <label class="flex items-center gap-1.5">
+          <span class="text-muted-foreground">Genre:</span>
+          <select v-model="filters.genre" class="h-7 rounded-md border bg-background px-2 text-xs">
+            <option value="">All Genres</option>
+            <option v-for="g in availableGenres" :key="g" :value="g">{{ g }}</option>
+          </select>
+        </label>
+
+        <label class="flex items-center gap-1.5">
+          <span class="text-muted-foreground">Status:</span>
+          <select v-model="filters.status" class="h-7 rounded-md border bg-background px-2 text-xs">
+            <option value="">Any Status</option>
+            <option value="available">Available / Complete</option>
+            <option value="missing">Missing / Incomplete</option>
+            <option value="cutoff_unmet">Upgrades Needed</option>
+            <option value="unmonitored">Unmonitored</option>
+          </select>
+        </label>
+
+        <label class="flex items-center gap-1.5">
+          <span class="text-muted-foreground">Quality:</span>
+          <select v-model="filters.quality" class="h-7 rounded-md border bg-background px-2 text-xs">
+            <option value="">Any Quality</option>
+            <option value="4K">4K / 2160p</option>
+            <option value="1080p">1080p</option>
+            <option value="HDR">HDR / Dolby Vision</option>
+          </select>
+        </label>
+
+        <label v-if="availableContentRatings.length > 0" class="flex items-center gap-1.5">
+          <span class="text-muted-foreground">Rating:</span>
+          <select v-model="filters.contentRating" class="h-7 rounded-md border bg-background px-2 text-xs">
+            <option value="">Any Rating</option>
+            <option v-for="cr in availableContentRatings" :key="cr" :value="cr">{{ cr }}</option>
+          </select>
+        </label>
+
+        <label v-if="hasTvItems" class="flex items-center gap-1.5">
+          <span class="text-muted-foreground">Series:</span>
+          <select v-model="filters.seriesStatus" class="h-7 rounded-md border bg-background px-2 text-xs">
+            <option value="">All Series</option>
+            <option value="continuing">Continuing</option>
+            <option value="ended">Ended</option>
+          </select>
+        </label>
+
+        <label class="flex cursor-pointer items-center gap-1.5">
+          <input v-model="filters.multiVersion" type="checkbox" class="accent-primary" />
+          <span>Multi-Version only</span>
+        </label>
+      </div>
+
+      <!-- Live SSE Scan Progress Banner -->
+      <div v-if="scanning" class="space-y-2 rounded-lg border bg-card p-3 text-xs">
         <div class="flex items-center justify-between">
           <span class="font-medium">
             Scanning {{ scanProgress?.library_name ?? 'Libraries' }}…
@@ -286,7 +819,6 @@ watch(activeLibraryId, loadItems)
             <select
               v-model="addType"
               class="h-9 rounded-md border border-input bg-background px-3 text-sm"
-              @change="selectedLibIds = []"
             >
               <option value="movies">Movies</option>
               <option value="tv">TV Shows</option>
@@ -301,24 +833,6 @@ watch(activeLibraryId, loadItems)
             <Button size="sm" :disabled="searchingTmdb" @click="searchTmdb">
               {{ searchingTmdb ? 'Searching…' : 'Search' }}
             </Button>
-          </div>
-
-          <div v-if="matchingLibraries.length > 0" class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="text-muted-foreground">Target Libraries:</span>
-            <button
-              v-for="lib in matchingLibraries"
-              :key="lib.id"
-              type="button"
-              class="rounded-md border px-2.5 py-1 transition-colors cursor-pointer"
-              :class="
-                selectedLibIds.includes(lib.id)
-                  ? 'border-primary bg-primary text-primary-foreground'
-                  : 'bg-background text-muted-foreground hover:text-foreground'
-              "
-              @click="toggleLib(lib.id)"
-            >
-              {{ lib.name }} ({{ lib.default_tier }})
-            </button>
           </div>
 
           <div v-if="addResults.length > 0" class="grid gap-3 sm:grid-cols-2">
@@ -338,13 +852,9 @@ watch(activeLibraryId, loadItems)
                   <p class="truncate text-sm font-medium">
                     {{ r.title }} <span v-if="r.year" class="text-muted-foreground">({{ r.year }})</span>
                   </p>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    :disabled="addingId === r.tmdb_id"
-                    @click="addTitle(r.tmdb_id)"
-                  >
-                    {{ addingId === r.tmdb_id ? 'Adding…' : 'Add' }}
+                  <Button size="sm" variant="outline" @click="openAddCandidate(r)">
+                    <Plus class="size-3.5" />
+                    Add
                   </Button>
                 </div>
                 <p class="line-clamp-2 text-xs text-muted-foreground">{{ r.overview }}</p>
@@ -362,6 +872,14 @@ watch(activeLibraryId, loadItems)
       </div>
 
       <div
+        v-if="statusNotice"
+        class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+      >
+        {{ statusNotice }}
+      </div>
+
+      <!-- Empty Library State -->
+      <div
         v-if="!loading && items.length === 0"
         class="flex min-h-[50vh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
       >
@@ -375,44 +893,415 @@ watch(activeLibraryId, loadItems)
         </RouterLink>
       </div>
 
-      <div v-else class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-        <RouterLink
-          v-for="item in items"
-          :key="item.id"
-          :to="`/media/${item.id}`"
-          class="group overflow-hidden rounded-xl border bg-card transition-colors hover:border-primary/50"
-        >
-          <div class="relative aspect-[2/3] w-full bg-muted">
-            <img
-              v-if="item.poster_url"
-              :src="item.poster_url"
-              :alt="item.title"
-              class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-              loading="lazy"
-            />
-            <div v-else class="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground">
-              {{ item.title }}
+      <!-- Empty Filter State -->
+      <div
+        v-else-if="!loading && sortedItems.length === 0"
+        class="flex min-h-[36vh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
+      >
+        <h2 class="text-sm font-medium">No matching titles</h2>
+        <p class="mt-1 text-xs text-muted-foreground">
+          Try clearing one of your active filters or search terms.
+        </p>
+        <Button size="sm" variant="outline" class="mt-3" @click="clearAllFilters">
+          Reset Filters
+        </Button>
+      </div>
+
+      <!-- Main Grouped Library Content + Side Scrubber Rail -->
+      <div v-else class="flex items-start gap-4">
+        <div class="min-w-0 flex-1 space-y-7 pb-16">
+          <section
+            v-for="(group, groupIdx) in groupedItems"
+            :id="group.anchorId"
+            :key="group.key"
+            class="scroll-mt-20 space-y-3"
+          >
+            <!-- Section Divider Header with Horizontal Line -->
+            <div
+              v-if="displayOpts.groupHeaders"
+              class="sticky top-14 z-10 flex items-center gap-3 bg-background/95 py-2 backdrop-blur-xs"
+            >
+              <span class="text-sm font-bold tracking-wide text-foreground">
+                {{ group.key }}
+              </span>
+              <div class="h-px flex-1 bg-border" />
+              <span class="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                {{ group.items.length }}
+              </span>
             </div>
-            <div class="absolute right-2 top-2 flex flex-col items-end gap-1">
-              <Badge
-                v-for="v in item.versions"
-                :key="v.id"
-                variant="secondary"
-                class="bg-background/85 text-[10px] backdrop-blur-xs"
+
+            <!-- VIEW 1: POSTER GRID -->
+            <div v-if="viewMode === 'poster'" :class="posterGridClass">
+              <div
+                v-for="item in group.items"
+                :key="item.id"
+                class="group relative cursor-pointer overflow-hidden rounded-xl border bg-card transition-colors"
+                :class="
+                  selectedIds.has(item.id)
+                    ? 'border-primary ring-2 ring-primary/50'
+                    : 'hover:border-primary/50'
+                "
+                @click="handleCardClick(item, $event)"
               >
-                {{ v.label }}
-              </Badge>
+                <div class="relative aspect-[2/3] w-full bg-muted">
+                  <img
+                    v-if="item.poster_url"
+                    :src="item.poster_url"
+                    :alt="item.title"
+                    class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                    loading="lazy"
+                  />
+                  <div v-else class="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground">
+                    {{ item.title }}
+                  </div>
+
+                  <!-- Top-left: Checkbox & Monitored dot -->
+                  <div class="absolute left-2 top-2 flex items-center gap-1.5">
+                    <input
+                      v-if="selectMode"
+                      type="checkbox"
+                      :checked="selectedIds.has(item.id)"
+                      class="size-4 cursor-pointer accent-primary"
+                      @click.stop="toggleSelected(item.id)"
+                    />
+                    <span
+                      v-if="displayOpts.showMonitored"
+                      :title="isItemMonitored(item) ? 'Monitored' : 'Unmonitored'"
+                      class="size-2.5 rounded-full border border-black/50 shadow-xs"
+                      :class="isItemMonitored(item) ? 'bg-emerald-400' : 'bg-zinc-500/80'"
+                    />
+                  </div>
+
+                  <!-- Top-right: Quality / HDR / Multi-Version Badges -->
+                  <div v-if="displayOpts.showBadges" class="absolute right-2 top-2 flex flex-col items-end gap-1">
+                    <Badge
+                      v-if="isItemMissing(item)"
+                      variant="destructive"
+                      class="text-[10px] shadow-xs"
+                    >
+                      Missing
+                    </Badge>
+                    <Badge
+                      v-else-if="getItemResolution(item)"
+                      variant="secondary"
+                      class="bg-background/85 text-[10px] backdrop-blur-xs"
+                    >
+                      {{ getItemResolution(item) }}
+                    </Badge>
+                    <Badge
+                      v-if="getItemHdr(item)"
+                      variant="secondary"
+                      class="bg-background/85 text-[10px] text-amber-400 backdrop-blur-xs"
+                    >
+                      {{ getItemHdr(item) }}
+                    </Badge>
+                    <Badge
+                      v-if="item.versions.length > 1"
+                      variant="secondary"
+                      class="bg-background/85 text-[10px] text-sky-400 backdrop-blur-xs"
+                    >
+                      {{ item.versions.length }} ver
+                    </Badge>
+                  </div>
+
+                  <!-- Bottom TV Episode Progress Bar -->
+                  <div
+                    v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0"
+                    class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-2 pt-5"
+                  >
+                    <div class="mb-1 flex items-center justify-between font-mono text-[10px] text-white/90">
+                      <span>{{ item.available_episode_count ?? 0 }}/{{ item.episode_count }} eps</span>
+                      <span>{{ getEpisodeProgressPct(item) }}%</span>
+                    </div>
+                    <div class="h-1 w-full overflow-hidden rounded-full bg-white/25">
+                      <div
+                        class="h-full rounded-full"
+                        :class="getEpisodeProgressPct(item) === 100 ? 'bg-emerald-400' : 'bg-amber-400'"
+                        :style="{ width: `${getEpisodeProgressPct(item)}%` }"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="p-2.5">
+                  <p class="truncate text-sm font-medium">{{ item.title }}</p>
+                  <div class="mt-1 flex items-center justify-between text-xs text-muted-foreground">
+                    <span>{{ item.year || '—' }}</span>
+                    <span v-if="item.media_type === 'movies' && getItemSizeBytes(item) > 0" class="font-mono text-[11px]">
+                      {{ formatBytes(getItemSizeBytes(item)) }}
+                    </span>
+                    <span v-else class="capitalize">{{ item.status || item.media_type }}</span>
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
-          <div class="p-3">
-            <p class="truncate text-sm font-medium">{{ item.title }}</p>
-            <div class="mt-1 flex items-center justify-between text-xs text-muted-foreground">
-              <span>{{ item.year || '—' }}</span>
-              <span class="uppercase">{{ item.media_type }}</span>
+
+            <!-- VIEW 2: OVERVIEW CARDS -->
+            <div v-else-if="viewMode === 'overview'" class="grid grid-cols-1 gap-3 xl:grid-cols-2">
+              <div
+                v-for="item in group.items"
+                :key="item.id"
+                class="flex cursor-pointer gap-4 rounded-xl border bg-card p-3.5 transition-colors"
+                :class="
+                  selectedIds.has(item.id)
+                    ? 'border-primary ring-1 ring-primary/50'
+                    : 'hover:border-primary/50'
+                "
+                @click="handleCardClick(item, $event)"
+              >
+                <div class="relative aspect-[2/3] w-20 shrink-0 overflow-hidden rounded-lg bg-muted sm:w-24">
+                  <img
+                    v-if="item.poster_url"
+                    :src="item.poster_url"
+                    :alt="item.title"
+                    class="h-full w-full object-cover"
+                    loading="lazy"
+                  />
+                  <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
+                    {{ item.title }}
+                  </div>
+                </div>
+
+                <div class="flex min-w-0 flex-1 flex-col justify-between gap-2">
+                  <div>
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex min-w-0 items-center gap-2">
+                        <input
+                          v-if="selectMode"
+                          type="checkbox"
+                          :checked="selectedIds.has(item.id)"
+                          class="size-4 cursor-pointer accent-primary"
+                          @click.stop="toggleSelected(item.id)"
+                        />
+                        <h3 class="truncate text-sm font-semibold">{{ item.title }}</h3>
+                        <span v-if="item.year" class="text-xs text-muted-foreground">({{ item.year }})</span>
+                        <Badge v-if="item.content_rating" variant="outline" class="text-[10px]">
+                          {{ item.content_rating }}
+                        </Badge>
+                      </div>
+                      <Badge
+                        :variant="isItemMonitored(item) ? 'secondary' : 'outline'"
+                        class="text-[10px]"
+                        :class="isItemMonitored(item) ? 'text-emerald-400' : 'text-muted-foreground'"
+                      >
+                        {{ isItemMonitored(item) ? 'Monitored' : 'Unmonitored' }}
+                      </Badge>
+                    </div>
+                    <p class="mt-1.5 line-clamp-2 text-xs text-muted-foreground">
+                      {{ item.overview || 'No overview available.' }}
+                    </p>
+                  </div>
+
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-xs">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        v-for="v in item.versions"
+                        :key="v.id"
+                        variant="secondary"
+                        class="font-mono text-[10px]"
+                      >
+                        {{ v.label }}{{ v.edition ? ` · ${v.edition}` : '' }}
+                      </Badge>
+                      <span
+                        v-for="g in item.genres.slice(0, 3)"
+                        :key="g"
+                        class="text-[11px] text-muted-foreground"
+                      >
+                        #{{ g }}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-3 font-mono text-[11px] text-muted-foreground">
+                      <span v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0">
+                        {{ item.season_count }}S · {{ item.available_episode_count }}/{{ item.episode_count }} eps
+                      </span>
+                      <span v-else-if="item.runtime_mins">{{ item.runtime_mins }}m</span>
+                      <span>{{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : 'Missing' }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
-        </RouterLink>
+
+            <!-- VIEW 3: DETAIL LIST (TABLE) -->
+            <div v-else-if="viewMode === 'table'" class="overflow-x-auto">
+              <table class="w-full border-collapse text-left text-xs">
+                <thead v-if="groupIdx === 0">
+                  <tr class="text-muted-foreground">
+                    <th v-if="selectMode" class="w-9 py-2 pl-3 pr-1" />
+                    <th class="px-3 py-2 font-medium">Title</th>
+                    <th class="px-3 py-2 font-medium">Year</th>
+                    <th class="px-3 py-2 font-medium">Rating</th>
+                    <th class="px-3 py-2 font-medium">{{ hasTvItems ? 'Versions / Progress' : 'Versions / Quality' }}</th>
+                    <th class="px-3 py-2 font-medium">Size</th>
+                    <th class="px-3 py-2 font-medium">Added</th>
+                    <th class="px-3 py-2 text-right font-medium">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="item in group.items"
+                    :key="item.id"
+                    class="cursor-pointer transition-colors hover:bg-accent/50"
+                    :class="selectedIds.has(item.id) ? 'bg-accent/70' : ''"
+                    @click="handleCardClick(item, $event)"
+                  >
+                    <td v-if="selectMode" class="rounded-l-lg py-2 pl-3 pr-1">
+                      <input
+                        type="checkbox"
+                        :checked="selectedIds.has(item.id)"
+                        class="cursor-pointer accent-primary"
+                        @click.stop="toggleSelected(item.id)"
+                      />
+                    </td>
+                    <td class="px-3 py-2" :class="selectMode ? '' : 'rounded-l-lg'">
+                      <div class="flex items-center gap-2.5">
+                        <img
+                          v-if="item.poster_url"
+                          :src="item.poster_url"
+                          :alt="item.title"
+                          class="h-9 w-6 shrink-0 rounded object-cover"
+                          loading="lazy"
+                        />
+                        <div v-else class="h-9 w-6 shrink-0 rounded bg-muted" />
+                        <div class="min-w-0">
+                          <p class="max-w-[240px] truncate font-medium text-foreground">{{ item.title }}</p>
+                          <p class="max-w-[240px] truncate text-[11px] text-muted-foreground">
+                            {{ item.genres.slice(0, 3).join(', ') || item.media_type }}
+                          </p>
+                        </div>
+                      </div>
+                    </td>
+                    <td class="px-3 py-2 font-mono text-muted-foreground">{{ item.year || '—' }}</td>
+                    <td class="px-3 py-2 font-mono text-muted-foreground">{{ item.content_rating || 'NR' }}</td>
+                    <td class="px-3 py-2">
+                      <div v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0" class="w-32 space-y-1">
+                        <div class="flex justify-between font-mono text-[11px]">
+                          <span>{{ item.available_episode_count }}/{{ item.episode_count }}</span>
+                          <span>{{ getEpisodeProgressPct(item) }}%</span>
+                        </div>
+                        <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            class="h-full"
+                            :class="getEpisodeProgressPct(item) === 100 ? 'bg-emerald-400' : 'bg-amber-400'"
+                            :style="{ width: `${getEpisodeProgressPct(item)}%` }"
+                          />
+                        </div>
+                      </div>
+                      <div v-else class="flex flex-wrap gap-1">
+                        <Badge
+                          v-for="v in item.versions"
+                          :key="v.id"
+                          variant="secondary"
+                          class="font-mono text-[10px]"
+                        >
+                          {{ v.label }}
+                        </Badge>
+                      </div>
+                    </td>
+                    <td class="px-3 py-2 font-mono text-muted-foreground">
+                      {{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : '—' }}
+                    </td>
+                    <td class="px-3 py-2 text-muted-foreground">
+                      {{ formatRelativeDate(item.created_at) }}
+                    </td>
+                    <td class="rounded-r-lg px-3 py-2 text-right">
+                      <Badge
+                        :variant="isItemMissing(item) ? 'destructive' : 'secondary'"
+                        class="text-[10px]"
+                        :class="!isItemMissing(item) ? 'text-emerald-400' : ''"
+                      >
+                        {{ isItemMissing(item) ? 'Missing' : 'Available' }}
+                      </Badge>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- VIEW 4: COMPACT LIST -->
+            <div v-else class="space-y-0.5">
+              <div
+                v-for="item in group.items"
+                :key="item.id"
+                class="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-xs transition-colors hover:bg-accent/50"
+                :class="selectedIds.has(item.id) ? 'bg-accent/70' : ''"
+                @click="handleCardClick(item, $event)"
+              >
+                <div class="flex min-w-0 items-center gap-2.5">
+                  <input
+                    v-if="selectMode"
+                    type="checkbox"
+                    :checked="selectedIds.has(item.id)"
+                    class="cursor-pointer accent-primary"
+                    @click.stop="toggleSelected(item.id)"
+                  />
+                  <span
+                    class="size-2 shrink-0 rounded-full"
+                    :class="isItemMonitored(item) ? 'bg-emerald-400' : 'bg-muted-foreground/40'"
+                  />
+                  <span class="truncate font-medium">{{ item.title }}</span>
+                  <span v-if="item.year" class="shrink-0 font-mono text-muted-foreground">{{ item.year }}</span>
+                </div>
+                <div class="flex shrink-0 items-center gap-3 font-mono text-[11px] text-muted-foreground">
+                  <span class="hidden sm:inline">{{ getItemResolution(item) || 'Missing' }}</span>
+                  <span v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0">
+                    {{ item.available_episode_count }}/{{ item.episode_count }}
+                  </span>
+                  <span v-else>{{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : '—' }}</span>
+                  <span class="w-10 text-right">{{ item.content_rating || 'NR' }}</span>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Dynamic Context-Aware Side Scrubber Rail -->
+        <LibraryScrubber
+          v-if="displayOpts.showScrubber && groupedItems.length > 1"
+          :model="scrubberModel"
+          :active-key="activeSectionKey"
+          @jump="onScrubberJump"
+        />
       </div>
     </div>
+
+    <!-- Floating Bulk Action Bar -->
+    <div
+      v-if="selectMode"
+      class="fixed inset-x-0 bottom-0 z-40 border-t bg-card/95 px-4 py-2.5 backdrop-blur-xs md:left-60"
+    >
+      <div class="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex items-center gap-3">
+          <span class="font-semibold">{{ selectedIds.size }} selected</span>
+          <button type="button" class="cursor-pointer text-primary hover:underline" @click="selectAllVisible">
+            Select all ({{ sortedItems.length }})
+          </button>
+          <button type="button" class="cursor-pointer text-muted-foreground hover:underline" @click="clearSelection">
+            Clear
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" class="h-7 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(true)">
+            Monitor
+          </Button>
+          <Button size="sm" variant="outline" class="h-7 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(false)">
+            Unmonitor
+          </Button>
+          <Button size="sm" variant="outline" class="h-7 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkRefreshMetadata">
+            Refresh Metadata
+          </Button>
+          <Button size="sm" variant="ghost" class="h-7 text-xs" @click="toggleSelectMode">
+            Done
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <AddMediaModal
+      :target="addCandidate"
+      :libraries="libraries"
+      @close="addCandidate = null"
+      @added="onMediaAdded"
+    />
   </AppShell>
 </template>

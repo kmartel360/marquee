@@ -37,12 +37,55 @@ export interface UnifiedSearchResponse {
   discover: DiscoverSearchItem[]
 }
 
+export interface LibraryRootFolderOption {
+  id: string
+  path: string
+  is_default: boolean
+}
+
 export interface SearchLibraryOption {
   id: string
   name: string
   media_type: string
   default_tier: string
+  default_quality_profile_id?: string | null
+  default_quality_profile_name?: string | null
+  default_monitor_preset?: string
+  default_minimum_availability?: string
+  default_use_season_folders?: boolean
+  root_folders?: LibraryRootFolderOption[]
 }
+
+export interface QualityProfileOption {
+  id: string
+  name: string
+  media_type: string
+  cutoff_quality: string
+  upgrade_allowed: boolean
+}
+
+export const MINIMUM_AVAILABILITY_OPTIONS = [
+  { value: 'announced', label: 'Announced' },
+  { value: 'in_cinemas', label: 'In Cinemas' },
+  { value: 'released', label: 'Released' },
+] as const
+
+export const MONITOR_PRESET_OPTIONS = [
+  { value: 'all', label: 'All Episodes' },
+  { value: 'future', label: 'Future Episodes' },
+  { value: 'missing', label: 'Missing Episodes' },
+  { value: 'existing', label: 'Existing Episodes' },
+  { value: 'first_season', label: 'First Season' },
+  { value: 'latest_season', label: 'Latest Season' },
+  { value: 'pilot', label: 'Pilot Only' },
+  { value: 'none', label: 'None (Unmonitored)' },
+] as const
+
+export const SERIES_TYPE_OPTIONS = [
+  { value: 'standard', label: 'Standard' },
+  { value: 'daily', label: 'Daily' },
+  { value: 'anime', label: 'Anime' },
+] as const
 
 export async function unifiedSearch(
   query: string,

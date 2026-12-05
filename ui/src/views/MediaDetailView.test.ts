@@ -81,6 +81,123 @@ const MOCK_MOVIE = {
   seasons: [],
 }
 
+const MOCK_SERIES = {
+  id: 'tv-1',
+  media_type: 'tv',
+  tmdb_id: 95396,
+  tvdb_id: 371980,
+  imdb_id: 'tt11280740',
+  title: 'Severance',
+  year: 2022,
+  overview: 'Mark leads a team of office workers.',
+  poster_url: null,
+  backdrop_url: null,
+  runtime_mins: 50,
+  genres: ['Drama', 'Mystery'],
+  content_rating: 'TV-MA',
+  status: 'continuing',
+  versions: [
+    {
+      id: 'v-tv-4k',
+      library_id: 'lib-tv-4k',
+      label: '4K UHD',
+      folder_path: '/media/tv-4k/Severance (2022)',
+      monitored: true,
+      edition: null,
+      files: [
+        {
+          id: 'ef-1',
+          episode_id: 'ep-s2e1',
+          relative_path: 'Season 02/Severance - S02E01.mkv',
+          size_bytes: 4 * 1024 * 1024 * 1024,
+          resolution: '2160p',
+          video_codec: 'HEVC',
+          hdr_format: 'DV',
+          audio_codec: 'DDP',
+          audio_channels: '5.1',
+          release_group: 'NTb',
+          quality_source: 'WEB-DL',
+        },
+        {
+          id: 'ef-2',
+          episode_id: 'ep-s1e1',
+          relative_path: 'Season 01/Severance - S01E01.mkv',
+          size_bytes: 4 * 1024 * 1024 * 1024,
+          resolution: '2160p',
+          video_codec: 'HEVC',
+          hdr_format: 'DV',
+          audio_codec: 'DDP',
+          audio_channels: '5.1',
+          release_group: 'NTb',
+          quality_source: 'WEB-DL',
+        },
+      ],
+    },
+  ],
+  seasons: [
+    {
+      id: 's-0',
+      season_number: 0,
+      name: 'Specials',
+      air_date: '2022-03-16',
+      episodes: [
+        {
+          id: 'ep-s0e1',
+          season_number: 0,
+          episode_number: 1,
+          absolute_number: null,
+          title: 'The Lexington Letter',
+          air_date: '2022-03-16',
+          has_file: false,
+        },
+      ],
+    },
+    {
+      id: 's-1',
+      season_number: 1,
+      name: 'Season 1',
+      air_date: '2022-02-18',
+      episodes: [
+        {
+          id: 'ep-s1e1',
+          season_number: 1,
+          episode_number: 1,
+          absolute_number: null,
+          title: 'Good News About Hell',
+          air_date: '2022-02-18',
+          has_file: true,
+        },
+      ],
+    },
+    {
+      id: 's-2',
+      season_number: 2,
+      name: 'Season 2',
+      air_date: '2025-01-17',
+      episodes: [
+        {
+          id: 'ep-s2e1',
+          season_number: 2,
+          episode_number: 1,
+          absolute_number: null,
+          title: 'Hello, Ms. Cobel',
+          air_date: '2025-01-17',
+          has_file: true,
+        },
+        {
+          id: 'ep-s2e2',
+          season_number: 2,
+          episode_number: 2,
+          absolute_number: null,
+          title: 'Goodbye, Mrs. Selvig',
+          air_date: '2025-01-24',
+          has_file: false,
+        },
+      ],
+    },
+  ],
+}
+
 describe('MediaDetailView', () => {
   const fetchMock = vi.fn()
 
@@ -92,6 +209,14 @@ describe('MediaDetailView', () => {
       if (url.includes('/api/v1/library/items/movie-1')) {
         return Promise.resolve(
           new Response(JSON.stringify(MOCK_MOVIE), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+      }
+      if (url.includes('/api/v1/library/items/tv-1')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(MOCK_SERIES), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           }),
@@ -139,5 +264,40 @@ describe('MediaDetailView', () => {
 
     expect(wrapper.text()).toContain('Dune.Part.Two.2024.1080p.WEBDL.mkv')
     expect(wrapper.text()).not.toContain('Dune.Part.Two.2024.2160p.REMUX.mkv')
+  })
+
+  it('renders collapsible season accordions, episode filter, and series info for TV shows', async () => {
+    const router = makeRouter()
+    await router.push('/media/tv-1')
+    await router.isReady()
+
+    const wrapper = mount(MediaDetailView, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Severance')
+    expect(wrapper.text()).toContain('2 / 3 Episodes On Disk')
+    expect(wrapper.text()).toContain('Series Info')
+    expect(wrapper.text()).toContain('2 + Specials')
+
+    // Incomplete Season 2 starts expanded, completed Season 1 starts collapsed
+    expect(wrapper.text()).toContain('Hello, Ms. Cobel')
+    expect(wrapper.text()).toContain('2160p WEB-DL DV')
+    expect(wrapper.text()).not.toContain('Good News About Hell')
+
+    // Filtering to "Missing" hides S02E01 and keeps S02E02
+    const missingBtn = wrapper.findAll('button').find((b) => b.text() === 'Missing')
+    expect(missingBtn).toBeTruthy()
+    await missingBtn!.trigger('click')
+    expect(wrapper.text()).not.toContain('Hello, Ms. Cobel')
+    expect(wrapper.text()).toContain('Goodbye, Mrs. Selvig')
+
+    // Expanding Season 1 reveals its episodes (when filter back to All)
+    const allBtn = wrapper.findAll('button').find((b) => b.text() === 'All')
+    await allBtn!.trigger('click')
+    const s1Header = wrapper.findAll('button').find((b) => b.text().includes('Season 1'))
+    await s1Header!.trigger('click')
+    expect(wrapper.text()).toContain('Good News About Hell')
   })
 })

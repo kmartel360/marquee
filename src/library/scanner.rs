@@ -353,6 +353,7 @@ pub async fn enrich_movie_details(
         return Ok(());
     };
 
+    let now = Utc::now().fixed_offset();
     let mut active: media_items::ActiveModel = existing.into();
     active.tmdb_id = Set(Some(details.tmdb_id));
     active.imdb_id = Set(details.imdb_id);
@@ -366,28 +367,36 @@ pub async fn enrich_movie_details(
     active.runtime_mins = Set(details.runtime_mins);
     active.genres = Set(serde_json::to_string(&details.genres).ok());
     active.content_rating = Set(details.content_rating);
-    active.updated_at = Set(Utc::now().fixed_offset());
+    active.in_cinemas_date = Set(details.in_cinemas_date);
+    active.digital_release_date = Set(details.digital_release_date);
+    active.physical_release_date = Set(details.physical_release_date);
+    active.collection_tmdb_id = Set(details.collection_tmdb_id);
+    active.collection_name = Set(details.collection_name);
+    active.last_metadata_sync_at = Set(Some(now));
+    active.updated_at = Set(now);
     active.update(db).await?;
     Ok(())
 }
 
-/// Fetches deep TMDB TV details + all seasons & episodes and upserts them into DB.
-pub async fn enrich_tv_details_and_seasons(
+/// Fast TV metadata enrichment: fetches `/tv/{id}` and upserts top-level season records.
+/// Returns the season numbers to fetch episodes for asynchronously.
+pub async fn enrich_tv_details_summary(
     db: &DatabaseConnection,
     http: &HttpClientFactory,
     tmdb_base: &str,
     tmdb_key: &str,
     media_item_id: &str,
     tmdb_id: i32,
-) -> Result<()> {
+) -> Result<Vec<(String, i32)>> {
     let details = tmdb::tv_details(http, tmdb_base, tmdb_key, tmdb_id).await?;
     let Some(existing) = media_items::Entity::find_by_id(media_item_id)
         .one(db)
         .await?
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
 
+    let now = Utc::now().fixed_offset();
     let mut active: media_items::ActiveModel = existing.into();
     active.tmdb_id = Set(Some(details.tmdb_id));
     active.tvdb_id = Set(details.tvdb_id);
@@ -402,27 +411,74 @@ pub async fn enrich_tv_details_and_seasons(
     active.runtime_mins = Set(details.runtime_mins);
     active.genres = Set(serde_json::to_string(&details.genres).ok());
     active.content_rating = Set(details.content_rating);
-    active.updated_at = Set(Utc::now().fixed_offset());
+    active.last_metadata_sync_at = Set(Some(now));
+    active.updated_at = Set(now);
     active.update(db).await?;
 
+    let mut out = Vec::with_capacity(details.seasons.len());
     for s in details.seasons {
         let season_id = upsert_season(db, media_item_id, &s).await?;
+        out.push((season_id, s.season_number));
+    }
+    Ok(out)
+}
+
+/// Fetches episodes for each `(season_id, season_number)` and upserts them into DB.
+pub async fn enrich_tv_episodes_for_seasons(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+    seasons_list: &[(String, i32)],
+) -> Result<()> {
+    for (season_id, season_number) in seasons_list {
         if let Ok(eps) = tmdb::tv_season_episodes(
             http,
             tmdb_base,
             tmdb_key,
             tmdb_id,
-            s.season_number,
+            *season_number,
         )
         .await
         {
             for ep in eps {
-                upsert_episode(db, media_item_id, &season_id, &ep).await?;
+                upsert_episode(db, media_item_id, season_id, &ep).await?;
             }
         }
     }
-
     Ok(())
+}
+
+/// Fetches deep TMDB TV details + all seasons & episodes and upserts them into DB.
+pub async fn enrich_tv_details_and_seasons(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+) -> Result<()> {
+    let seasons_list = enrich_tv_details_summary(
+        db,
+        http,
+        tmdb_base,
+        tmdb_key,
+        media_item_id,
+        tmdb_id,
+    )
+    .await?;
+    enrich_tv_episodes_for_seasons(
+        db,
+        http,
+        tmdb_base,
+        tmdb_key,
+        media_item_id,
+        tmdb_id,
+        &seasons_list,
+    )
+    .await
 }
 
 async fn upsert_season(
@@ -622,6 +678,11 @@ async fn upsert_media_item(
 
     let enriched = tmdb_hit.is_some();
     let id = Uuid::new_v4().to_string();
+    let series_type = if media_type == MediaType::Anime {
+        "anime".to_string()
+    } else {
+        "standard".to_string()
+    };
     media_items::ActiveModel {
         id: Set(id.clone()),
         media_type: Set(type_str.to_string()),
@@ -638,6 +699,16 @@ async fn upsert_media_item(
         runtime_mins: Set(None),
         genres: Set(None),
         content_rating: Set(None),
+        in_cinemas_date: Set(None),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".to_string()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set(series_type),
+        use_season_folders: Set(true),
+        tags_json: Set("[]".to_string()),
+        last_metadata_sync_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -665,6 +736,10 @@ async fn upsert_version_target(
         return Ok(existing.id);
     }
 
+    let profile_id = crate::library::lifecycle::resolve_quality_profile_id(db, None, library)
+        .await
+        .ok()
+        .flatten();
     let now = Utc::now().fixed_offset();
     let id = Uuid::new_v4().to_string();
     version_targets::ActiveModel {
@@ -674,10 +749,12 @@ async fn upsert_version_target(
         root_folder_id: Set(rf.id.clone()),
         label: Set(library.default_tier.clone()),
         folder_path: Set(folder_path.to_string()),
-        quality_profile_id: Set(None),
+        quality_profile_id: Set(profile_id),
         monitored: Set(true),
-        monitor_preset: Set("all".to_string()),
+        monitor_preset: Set(library.default_monitor_preset.clone()),
         edition: Set(edition.map(str::to_string)),
+        minimum_availability: Set(None),
+        tags_json: Set("[]".to_string()),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -717,11 +794,17 @@ async fn upsert_media_file(
     let filename = file_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(&rel);
-    let parsed = parse_release_name(filename);
+        .unwrap_or(&rel)
+        .to_string();
+    let parsed = parse_release_name(&filename);
     let size_bytes = std::fs::metadata(file_path)
         .map(|m| m.len() as i64)
         .unwrap_or(0);
+
+    let quality_tier = crate::library::lifecycle::derive_quality_tier(
+        parsed.resolution.as_deref(),
+        parsed.quality_source.as_deref(),
+    );
 
     media_files::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
@@ -736,6 +819,11 @@ async fn upsert_media_file(
         audio_channels: Set(parsed.audio_channels),
         release_group: Set(parsed.release_group),
         quality_source: Set(parsed.quality_source),
+        quality_tier: Set(quality_tier),
+        custom_format_score: Set(None),
+        edition: Set(parsed.edition),
+        original_filename: Set(Some(filename)),
+        media_info_json: Set(None),
         discovered_at: Set(Utc::now().fixed_offset()),
     }
     .insert(db)

@@ -8,6 +8,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
+import {
+  MINIMUM_AVAILABILITY_OPTIONS,
+  MONITOR_PRESET_OPTIONS,
+  type QualityProfileOption,
+} from '@/lib/search'
 
 interface RootFolderItem {
   id: string
@@ -20,15 +25,25 @@ interface LibraryItem {
   name: string
   media_type: string
   default_tier: string
+  default_quality_profile_id: string | null
+  default_quality_profile_name: string | null
+  default_monitor_preset: string
+  default_minimum_availability: string
+  default_use_season_folders: boolean
   root_folders: RootFolderItem[]
 }
 
 const libraries = ref<LibraryItem[]>([])
+const profiles = ref<QualityProfileOption[]>([])
 const tmdbConfigured = ref(false)
 const tmdbKey = ref('')
 const libName = ref('Movies')
 const libType = ref('movies')
 const libTier = ref('1080p')
+const libProfileId = ref('')
+const libMonitorPreset = ref('all')
+const libMinAvailability = ref('released')
+const libUseSeasonFolders = ref(true)
 const libPath = ref('')
 const showBrowser = ref(false)
 const scanningId = ref<string | null>(null)
@@ -38,14 +53,31 @@ const error = ref<string | null>(null)
 async function load() {
   error.value = null
   try {
-    const [libs, meta] = await Promise.all([
+    const [libs, meta, profs] = await Promise.all([
       apiFetch<LibraryItem[]>('/api/v1/libraries'),
       apiFetch<{ tmdb_configured: boolean }>('/api/v1/settings/metadata'),
+      apiFetch<QualityProfileOption[]>('/api/v1/quality/profiles'),
     ])
     libraries.value = libs
     tmdbConfigured.value = meta.tmdb_configured
+    profiles.value = profs
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load libraries'
+  }
+}
+
+async function updateLibraryDefaultProfile(lib: LibraryItem, profileId: string) {
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/libraries/${lib.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ default_quality_profile_id: profileId }),
+    })
+    notice.value = `Updated default quality profile for '${lib.name}'`
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update library'
   }
 }
 
@@ -91,6 +123,10 @@ async function createLibrary() {
         name: libName.value.trim(),
         media_type: libType.value,
         default_tier: libTier.value.trim() || '1080p',
+        default_quality_profile_id: libProfileId.value || undefined,
+        default_monitor_preset: libMonitorPreset.value,
+        default_minimum_availability: libMinAvailability.value,
+        default_use_season_folders: libUseSeasonFolders.value,
         root_paths: libPath.value.trim() ? [libPath.value.trim()] : [],
       }),
     })
@@ -187,10 +223,21 @@ async function scanLibrary(id: string) {
             class="flex flex-wrap items-center justify-between gap-3 p-3"
           >
             <div class="space-y-1">
-              <div class="flex items-center gap-2 text-sm font-medium">
+              <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
                 {{ lib.name }}
                 <Badge variant="secondary" class="text-[10px] uppercase">{{ lib.media_type }}</Badge>
                 <Badge variant="outline" class="text-[10px]">{{ lib.default_tier }}</Badge>
+                <select
+                  :value="lib.default_quality_profile_id ?? ''"
+                  class="h-6 rounded border border-input bg-background px-1.5 text-[11px] font-normal text-muted-foreground"
+                  title="Default Quality Profile"
+                  @change="updateLibraryDefaultProfile(lib, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">Auto Profile</option>
+                  <option v-for="p in profiles" :key="p.id" :value="p.id">
+                    {{ p.name }}
+                  </option>
+                </select>
               </div>
               <div
                 v-for="rf in lib.root_folders"
@@ -224,7 +271,7 @@ async function scanLibrary(id: string) {
         </div>
 
         <div class="space-y-3 border-t pt-4">
-          <div class="grid gap-3 sm:grid-cols-3">
+          <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div class="space-y-1">
               <Label>Media Type</Label>
               <select
@@ -247,6 +294,50 @@ async function scanLibrary(id: string) {
               <Label>Default Tier</Label>
               <Input v-model="libTier" placeholder="1080p / 4K / Lossless" />
             </div>
+            <div class="space-y-1">
+              <Label>Default Quality Profile</Label>
+              <select
+                v-model="libProfileId"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+              >
+                <option value="">Auto (match tier)</option>
+                <option v-for="p in profiles" :key="p.id" :value="p.id">
+                  {{ p.name }}
+                </option>
+              </select>
+            </div>
+          </div>
+          <div v-if="libType === 'movies' || libType === 'tv' || libType === 'anime'" class="grid gap-3 sm:grid-cols-3">
+            <div v-if="libType === 'movies'" class="space-y-1">
+              <Label class="text-xs">Default Min. Availability</Label>
+              <select
+                v-model="libMinAvailability"
+                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
+            <template v-else>
+              <div class="space-y-1">
+                <Label class="text-xs">Default Monitor Preset</Label>
+                <select
+                  v-model="libMonitorPreset"
+                  class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                >
+                  <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+              </div>
+              <div class="flex items-end pb-1">
+                <label class="flex items-center gap-2 text-xs cursor-pointer">
+                  <input v-model="libUseSeasonFolders" type="checkbox" class="accent-primary" />
+                  Use Season Folders
+                </label>
+              </div>
+            </template>
           </div>
           <div class="flex gap-2">
             <Input v-model="libPath" placeholder="/data/media/movies" class="font-mono text-xs" />

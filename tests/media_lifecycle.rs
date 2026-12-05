@@ -1,0 +1,555 @@
+mod common;
+
+use axum::{
+    Json, Router,
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+    routing::get,
+};
+use common::{TestApp, body_json, extract_cookie_pair};
+use marquee::{
+    db::{
+        entities::{episodes, import_exclusions, media_items, seasons},
+        settings_store::set_setting,
+    },
+    library::tmdb::{SETTING_TMDB_API_KEY, SETTING_TMDB_BASE_URL},
+};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn setup_admin(app: &TestApp) -> String {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/setup")
+        .header("content-type", "application/json")
+        .header("x-requested-with", "Marquee")
+        .body(Body::from(
+            json!({
+                "username": "admin",
+                "password": "supersecurepassword"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    extract_cookie_pair(&res)
+}
+
+async fn start_mock_tmdb() -> String {
+    let router = Router::new()
+        .route(
+            "/movie/575264",
+            get(|| async {
+                Json(json!({
+                    "id": 575264,
+                    "title": "Mission: Impossible - Dead Reckoning",
+                    "release_date": "2023-07-08",
+                    "overview": "Ethan Hunt races against time.",
+                    "status": "Released",
+                    "runtime": 163,
+                    "imdb_id": "tt9603212",
+                    "genres": [{"name": "Action"}],
+                    "external_ids": {"imdb_id": "tt9603212"},
+                    "belongs_to_collection": {"id": 87359, "name": "Mission: Impossible Collection"},
+                    "release_dates": {
+                        "results": [{
+                            "iso_3166_1": "US",
+                            "release_dates": [
+                                {"certification": "PG-13", "release_date": "2023-07-12T00:00:00.000Z", "type": 3},
+                                {"certification": "", "release_date": "2023-10-10T00:00:00.000Z", "type": 4},
+                                {"certification": "", "release_date": "2023-10-31T00:00:00.000Z", "type": 5}
+                            ]
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/tv/1399",
+            get(|| async {
+                Json(json!({
+                    "id": 1399,
+                    "name": "Test Series",
+                    "first_air_date": "2020-01-01",
+                    "overview": "A great test show.",
+                    "status": "Returning Series",
+                    "episode_run_time": [50],
+                    "genres": [{"name": "Drama"}],
+                    "external_ids": {"tvdb_id": 121361, "imdb_id": "tt0944947"},
+                    "content_ratings": {"results": [{"iso_3166_1": "US", "rating": "TV-MA"}]},
+                    "seasons": [
+                        {"season_number": 1, "name": "Season 1", "air_date": "2020-01-01"},
+                        {"season_number": 2, "name": "Season 2", "air_date": "2022-01-01"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/tv/1399/season/1",
+            get(|| async {
+                Json(json!({
+                    "episodes": [
+                        {"season_number": 1, "episode_number": 1, "name": "Pilot", "air_date": "2020-01-01", "runtime": 50},
+                        {"season_number": 1, "episode_number": 2, "name": "Second", "air_date": "2020-01-08", "runtime": 50}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/tv/1399/season/2",
+            get(|| async {
+                Json(json!({
+                    "episodes": [
+                        {"season_number": 2, "episode_number": 1, "name": "Return", "air_date": "2022-01-01", "runtime": 52}
+                    ]
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock_tmdb = start_mock_tmdb().await;
+
+    // Configure mock TMDB URL + dummy API key
+    set_setting(&app.state.db, &app.state.secret_key, SETTING_TMDB_BASE_URL, &mock_tmdb, false)
+        .await
+        .unwrap();
+    set_setting(&app.state.db, &app.state.secret_key, SETTING_TMDB_API_KEY, "test-tmdb-key", true)
+        .await
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let movies_dir = tmp.path().join("movies");
+    let tv_dir = tmp.path().join("tv");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+    std::fs::create_dir_all(&tv_dir).unwrap();
+
+    // Fetch seeded quality profiles
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/quality/profiles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let profiles = body_json(res).await;
+    let profile_1080 = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "HD-1080p")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let profile_4k = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Ultra-HD (4K HDR)")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Create a Movies library (auto-resolves HD-1080p default profile) and a TV library
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [movies_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let movie_lib = body_json(res).await;
+    let movie_lib_id = movie_lib["id"].as_str().unwrap().to_string();
+    assert_eq!(movie_lib["default_quality_profile_id"], profile_1080);
+
+    // Create a library with NO root folder to verify validation prevents orphan items
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Empty Movies",
+                        "media_type": "movies",
+                        "default_tier": "4K"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let empty_lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // 2. Adding with empty targets OR library without root folder must fail cleanly (400)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": 575264,
+                        "targets": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": 575264,
+                        "targets": [{ "library_id": empty_lib_id }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(media_items::Entity::find().all(&app.state.db).await.unwrap().is_empty());
+
+    // 3. Add Movie with TWO version targets in the SAME library (1080p + 4K IMAX edition)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": 575264,
+                        "minimum_availability": "in_cinemas",
+                        "tags": ["action", "family"],
+                        "targets": [
+                            {
+                                "library_id": movie_lib_id,
+                                "label": "1080p",
+                                "monitored": true
+                            },
+                            {
+                                "library_id": movie_lib_id,
+                                "quality_profile_id": profile_4k,
+                                "label": "4K IMAX",
+                                "edition": "IMAX",
+                                "monitored": true
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let movie = body_json(res).await;
+    let movie_id = movie["id"].as_str().unwrap().to_string();
+    assert_eq!(movie["minimum_availability"], "in_cinemas");
+    assert_eq!(movie["in_cinemas_date"], "2023-07-12");
+    assert_eq!(movie["digital_release_date"], "2023-10-10");
+    assert_eq!(movie["physical_release_date"], "2023-10-31");
+    assert_eq!(movie["collection_tmdb_id"], 87359);
+    assert_eq!(movie["versions"].as_array().unwrap().len(), 2);
+
+    let v0 = &movie["versions"][0];
+    let v1 = &movie["versions"][1];
+    assert_eq!(v0["quality_profile_id"], profile_1080);
+    assert_eq!(v1["quality_profile_id"], profile_4k);
+    assert_eq!(v1["edition"], "IMAX");
+    // Folder path must be sanitized (no colon from "Mission: Impossible")
+    let folder0 = v0["folder_path"].as_str().unwrap();
+    let leaf0 = folder0.rsplit('/').next().unwrap();
+    assert!(!leaf0.contains(':'), "folder leaf should sanitize colons: {leaf0}");
+
+    // 4. Toggle monitored on v0 and remove v1
+    let v0_id = v0["id"].as_str().unwrap().to_string();
+    let v1_id = v1["id"].as_str().unwrap().to_string();
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/library/items/{movie_id}/versions/{v0_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "monitored": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated = body_json(res).await;
+    assert_eq!(
+        updated["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == v0_id)
+            .unwrap()["monitored"],
+        false
+    );
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{movie_id}/versions/{v1_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["versions"].as_array().unwrap().len(), 1);
+
+    // 5. Delete movie with add_exclusion=true
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{movie_id}?add_exclusion=true"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        import_exclusions::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 6. TV Show with 2 Version Targets + Independent Per-Target Episode Monitoring
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "TV Shows",
+                        "media_type": "tv",
+                        "default_tier": "1080p",
+                        "root_paths": [tv_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let tv_lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "tv",
+                        "tmdb_id": 1399,
+                        "targets": [
+                            {
+                                "library_id": tv_lib_id,
+                                "quality_profile_id": profile_1080,
+                                "label": "1080p",
+                                "monitor_preset": "first_season"
+                            },
+                            {
+                                "library_id": tv_lib_id,
+                                "quality_profile_id": profile_4k,
+                                "label": "4K",
+                                "monitor_preset": "latest_season"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let tv_item = body_json(res).await;
+    let tv_id = tv_item["id"].as_str().unwrap().to_string();
+    let tv_v1080 = tv_item["versions"][0]["id"].as_str().unwrap().to_string();
+    let tv_v4k = tv_item["versions"][1]["id"].as_str().unwrap().to_string();
+
+    // Seed episodes directly (so test doesn't race with background spawn) and apply presets
+    let s1 = seasons::Entity::find().all(&app.state.db).await.unwrap();
+    for s in &s1 {
+        let ep_id = Uuid::new_v4().to_string();
+        let _ = episodes::ActiveModel {
+            id: Set(ep_id),
+            media_item_id: Set(tv_id.clone()),
+            season_id: Set(s.id.clone()),
+            season_number: Set(s.season_number),
+            episode_number: Set(1),
+            absolute_number: Set(None),
+            title: Set(Some(format!("S{}E01", s.season_number))),
+            overview: Set(None),
+            air_date: Set(Some("2020-01-01".to_string())),
+            runtime_mins: Set(Some(50)),
+        }
+        .insert(&app.state.db)
+        .await;
+    }
+
+    // Apply first_season to 1080p and latest_season to 4K
+    for (vt_id, preset) in [(&tv_v1080, "first_season"), (&tv_v4k, "latest_season")] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/library/items/{tv_id}/versions/{vt_id}/monitoring"))
+                    .header(header::COOKIE, &cookie)
+                    .header("content-type", "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .body(Body::from(json!({ "preset": preset }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items/{tv_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tv_detail = body_json(res).await;
+    let s1_ep = &tv_detail["seasons"][0]["episodes"][0]["version_status"];
+    let s2_ep = &tv_detail["seasons"][1]["episodes"][0]["version_status"];
+
+    // Season 1: 1080p monitored = true, 4K monitored = false
+    assert_eq!(
+        s1_ep.as_array().unwrap().iter().find(|s| s["version_target_id"] == tv_v1080).unwrap()["monitored"],
+        true
+    );
+    assert_eq!(
+        s1_ep.as_array().unwrap().iter().find(|s| s["version_target_id"] == tv_v4k).unwrap()["monitored"],
+        false
+    );
+    // Season 2: 1080p monitored = false, 4K monitored = true
+    assert_eq!(
+        s2_ep.as_array().unwrap().iter().find(|s| s["version_target_id"] == tv_v1080).unwrap()["monitored"],
+        false
+    );
+    assert_eq!(
+        s2_ep.as_array().unwrap().iter().find(|s| s["version_target_id"] == tv_v4k).unwrap()["monitored"],
+        true
+    );
+}

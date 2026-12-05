@@ -8,14 +8,13 @@ import {
   Sparkles,
   Star,
   Tv,
-  X,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
+import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ApiError, apiFetch } from '@/lib/api'
 import {
   type DiscoverSearchItem,
@@ -43,11 +42,7 @@ const libraries = ref<SearchLibraryOption[]>([])
 const activeTab = ref<FilterTab>('all')
 
 // Quick-add modal state
-const addTarget = ref<DiscoverSearchItem | null>(null)
-const addAsMediaType = ref<'movies' | 'tv' | 'anime'>('movies')
-const selectedLibIds = ref<string[]>([])
-const adding = ref(false)
-const addError = ref<string | null>(null)
+const addTarget = ref<AddMediaCandidate | null>(null)
 
 const searchQuery = computed(() =>
   typeof route.query.q === 'string' ? route.query.q.trim() : '',
@@ -78,10 +73,6 @@ const filteredDiscover = computed(() => {
   return discoverResults.value
 })
 
-const matchingLibraries = computed(() =>
-  libraries.value.filter((l) => l.media_type === addAsMediaType.value),
-)
-
 const hasAnyVisibleResults = computed(
   () => filteredLibrary.value.length > 0 || filteredDiscover.value.length > 0,
 )
@@ -107,46 +98,14 @@ async function loadLibraries() {
 
 function openAddModal(item: DiscoverSearchItem) {
   addTarget.value = item
-  addError.value = null
-  addAsMediaType.value = item.media_type === 'movies' ? 'movies' : 'tv'
-  const matching = libraries.value.filter((l) => l.media_type === addAsMediaType.value)
-  selectedLibIds.value = matching.length > 0 ? [matching[0].id] : []
 }
 
 function closeAddModal() {
   addTarget.value = null
-  addError.value = null
 }
 
-function setAddMediaType(mt: 'movies' | 'tv' | 'anime') {
-  addAsMediaType.value = mt
-  const matching = libraries.value.filter((l) => l.media_type === mt)
-  selectedLibIds.value = matching.length > 0 ? [matching[0].id] : []
-}
-
-function toggleLib(id: string) {
-  if (selectedLibIds.value.includes(id)) {
-    selectedLibIds.value = selectedLibIds.value.filter((x) => x !== id)
-  } else {
-    selectedLibIds.value = [...selectedLibIds.value, id]
-  }
-}
-
-async function confirmAdd() {
-  if (!addTarget.value) return
-  adding.value = true
-  addError.value = null
-  try {
-    const created = await apiFetch<SearchLibraryItem>('/api/v1/library/items', {
-      method: 'POST',
-      body: JSON.stringify({
-        media_type: addAsMediaType.value,
-        tmdb_id: addTarget.value.tmdb_id,
-        library_ids: selectedLibIds.value,
-      }),
-    })
-
-    // Mark matching discover item as now in library
+function onMediaAdded(created: SearchLibraryItem) {
+  if (addTarget.value) {
     const targetId = addTarget.value.tmdb_id
     const targetType = addTarget.value.media_type
     discoverResults.value = discoverResults.value.map((d) =>
@@ -154,17 +113,13 @@ async function confirmAdd() {
         ? { ...d, library_item_id: created.id }
         : d,
     )
-
-    if (!libraryResults.value.some((i) => i.id === created.id)) {
-      libraryResults.value = [created, ...libraryResults.value]
-    }
-
-    closeAddModal()
-  } catch (err) {
-    addError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add title'
-  } finally {
-    adding.value = false
   }
+
+  if (!libraryResults.value.some((i) => i.id === created.id)) {
+    libraryResults.value = [created, ...libraryResults.value]
+  }
+
+  closeAddModal()
 }
 
 async function runSearch() {
@@ -214,6 +169,21 @@ onMounted(async () => {
 })
 
 watch(searchQuery, runSearch)
+watch(
+  () => route.query.add,
+  (addParam) => {
+    if (typeof addParam !== 'string' || !canManageLibrary.value) return
+    const [mt, idStr] = addParam.split(':')
+    const tmdbId = Number(idStr)
+    const match = discoverResults.value.find(
+      (d) => d.media_type === mt && d.tmdb_id === tmdbId && !d.library_item_id,
+    )
+    if (match) {
+      openAddModal(match)
+      router.replace({ name: 'search', query: { q: searchQuery.value } })
+    }
+  },
+)
 </script>
 
 <template>
@@ -455,104 +425,12 @@ watch(searchQuery, runSearch)
       </template>
     </div>
 
-    <!-- Add to Library Modal -->
-    <div
-      v-if="addTarget"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-      @click.self="closeAddModal"
-    >
-      <Card class="w-full max-w-md shadow-2xl">
-        <CardHeader class="flex-row items-start justify-between gap-3">
-          <div class="min-w-0">
-            <CardTitle class="truncate text-base">
-              Add {{ addTarget.title }}
-              <span v-if="addTarget.year" class="font-normal text-muted-foreground">
-                ({{ addTarget.year }})
-              </span>
-            </CardTitle>
-            <CardDescription>
-              Choose target libraries / version tiers to monitor.
-            </CardDescription>
-          </div>
-          <Button size="icon" variant="ghost" @click="closeAddModal">
-            <X class="size-4" />
-          </Button>
-        </CardHeader>
-
-        <CardContent class="space-y-4">
-          <div v-if="addTarget.media_type !== 'movies'" class="space-y-1.5">
-            <p class="text-xs font-medium text-muted-foreground">Library Type</p>
-            <div class="flex gap-2">
-              <button
-                type="button"
-                class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
-                :class="
-                  addAsMediaType === 'tv'
-                    ? 'border-primary bg-primary text-primary-foreground'
-                    : 'bg-background text-muted-foreground hover:text-foreground'
-                "
-                @click="setAddMediaType('tv')"
-              >
-                TV Shows
-              </button>
-              <button
-                type="button"
-                class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
-                :class="
-                  addAsMediaType === 'anime'
-                    ? 'border-primary bg-primary text-primary-foreground'
-                    : 'bg-background text-muted-foreground hover:text-foreground'
-                "
-                @click="setAddMediaType('anime')"
-              >
-                Anime
-              </button>
-            </div>
-          </div>
-
-          <div class="space-y-1.5">
-            <p class="text-xs font-medium text-muted-foreground">Target Libraries</p>
-            <div v-if="matchingLibraries.length > 0" class="flex flex-wrap gap-2">
-              <button
-                v-for="lib in matchingLibraries"
-                :key="lib.id"
-                type="button"
-                class="rounded-md border px-2.5 py-1.5 text-xs transition-colors cursor-pointer"
-                :class="
-                  selectedLibIds.includes(lib.id)
-                    ? 'border-primary bg-primary text-primary-foreground'
-                    : 'bg-background text-muted-foreground hover:text-foreground'
-                "
-                @click="toggleLib(lib.id)"
-              >
-                {{ lib.name }} ({{ lib.default_tier }})
-              </button>
-            </div>
-            <p v-else class="text-xs text-muted-foreground">
-              No {{ addAsMediaType }} libraries configured yet. You can still add the title or
-              <RouterLink to="/settings/libraries" class="underline" @click="closeAddModal">
-                create a library
-              </RouterLink>
-              first.
-            </p>
-          </div>
-
-          <div
-            v-if="addError"
-            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
-          >
-            {{ addError }}
-          </div>
-
-          <div class="flex justify-end gap-2 pt-1">
-            <Button variant="ghost" size="sm" @click="closeAddModal">Cancel</Button>
-            <Button size="sm" :disabled="adding" @click="confirmAdd">
-              <LoaderCircle v-if="adding" class="size-3.5 animate-spin" />
-              {{ adding ? 'Adding…' : 'Add to Library' }}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-    </div>
+    <!-- Unified Add to Library Modal -->
+    <AddMediaModal
+      :target="addTarget"
+      :libraries="libraries"
+      @close="closeAddModal"
+      @added="onMediaAdded"
+    />
   </AppShell>
 </template>

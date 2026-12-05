@@ -298,6 +298,17 @@ pub async fn import_downloaded_file(
         id
     } else {
         let id = Uuid::new_v4().to_string();
+        let tier = crate::library::lifecycle::derive_quality_tier(
+            resolution.as_deref(),
+            parsed.quality_source.as_deref(),
+        );
+        let original_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let media_info_json = probed
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok());
         media_files::ActiveModel {
             id: Set(id.clone()),
             version_target_id: Set(req.version_target_id.clone()),
@@ -311,6 +322,11 @@ pub async fn import_downloaded_file(
             audio_channels: Set(audio_channels),
             release_group: Set(parsed.release_group),
             quality_source: Set(parsed.quality_source),
+            quality_tier: Set(tier),
+            custom_format_score: Set(None),
+            edition: Set(parsed.edition),
+            original_filename: Set(original_name),
+            media_info_json: Set(media_info_json),
             discovered_at: Set(Utc::now().fixed_offset()),
         }
         .insert(db)

@@ -15,6 +15,8 @@ pub struct Model {
     pub monitored: bool,
     pub monitor_preset: String,
     pub edition: Option<String>,
+    pub minimum_availability: Option<String>,
+    pub tags_json: String,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

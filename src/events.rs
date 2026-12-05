@@ -35,6 +35,10 @@ pub enum AppEvent {
         library_name: String,
         error: String,
     },
+    MediaUpdated {
+        media_item_id: String,
+        reason: String,
+    },
 }
 
 impl AppEvent {
@@ -44,6 +48,7 @@ impl AppEvent {
             Self::ScanProgress { .. } => "scan_progress",
             Self::ScanCompleted { .. } => "scan_completed",
             Self::ScanFailed { .. } => "scan_failed",
+            Self::MediaUpdated { .. } => "media_updated",
         }
     }
 }

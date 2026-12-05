@@ -1,0 +1,360 @@
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+
+use crate::{
+    crypto::SecretKey,
+    db::entities::{
+        episodes, libraries, media_files, media_items, quality_profiles, version_target_episodes,
+    },
+    library::{
+        MediaType,
+        media_management::load_config as load_media_management_config,
+        naming::{NamingContext, render_movie_folder, render_series_folder},
+    },
+    quality::CANONICAL_QUALITIES,
+};
+
+pub const VALID_MIN_AVAILABILITY: &[&str] = &["announced", "in_cinemas", "released"];
+pub const VALID_MONITOR_PRESETS: &[&str] = &[
+    "all",
+    "future",
+    "missing",
+    "existing",
+    "first_season",
+    "latest_season",
+    "pilot",
+    "none",
+];
+pub const VALID_SERIES_TYPES: &[&str] = &["standard", "daily", "anime"];
+
+pub fn normalize_min_availability(raw: Option<&str>, fallback: &str) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some(v) if VALID_MIN_AVAILABILITY.contains(&v) => v.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+pub fn normalize_monitor_preset(raw: Option<&str>, fallback: &str) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some(v) if VALID_MONITOR_PRESETS.contains(&v) => v.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+pub fn normalize_series_type(raw: Option<&str>, media_type: MediaType) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some(v) if VALID_SERIES_TYPES.contains(&v) => v.to_string(),
+        _ => {
+            if media_type == MediaType::Anime {
+                "anime".to_string()
+            } else {
+                "standard".to_string()
+            }
+        }
+    }
+}
+
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in tags {
+        let t = raw.trim().to_ascii_lowercase();
+        if !t.is_empty() && t.len() <= 48 && seen.insert(t.clone()) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+pub fn parse_tags_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+/// Resolve the Quality Profile ID for a version target using strict fallback order:
+/// 1. Explicit profile ID (if present and valid in DB)
+/// 2. Library's `default_quality_profile_id` (if present and valid in DB)
+/// 3. Tier heuristic matching the library's `default_tier` against built-in/existing profiles
+/// 4. First compatible quality profile in DB
+pub async fn resolve_quality_profile_id(
+    db: &DatabaseConnection,
+    explicit_profile_id: Option<&str>,
+    library: &libraries::Model,
+) -> Result<Option<String>> {
+    let all_profiles = quality_profiles::Entity::find().all(db).await?;
+    if all_profiles.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(pid) = explicit_profile_id.map(str::trim).filter(|s| !s.is_empty())
+        && all_profiles.iter().any(|p| p.id == pid)
+    {
+        return Ok(Some(pid.to_string()));
+    }
+
+    if let Some(lib_pid) = library
+        .default_quality_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && all_profiles.iter().any(|p| p.id == lib_pid)
+    {
+        return Ok(Some(lib_pid.to_string()));
+    }
+
+    Ok(pick_profile_for_tier(
+        &all_profiles,
+        &library.media_type,
+        &library.default_tier,
+    ))
+}
+
+/// Choose the best matching Quality Profile ID for a given media type + tier label.
+pub fn pick_profile_for_tier(
+    profiles: &[quality_profiles::Model],
+    media_type: &str,
+    tier: &str,
+) -> Option<String> {
+    if profiles.is_empty() {
+        return None;
+    }
+
+    let tier_l = tier.trim().to_ascii_lowercase();
+    let is_compatible = |p: &&quality_profiles::Model| {
+        p.media_type == "any" || p.media_type.eq_ignore_ascii_case(media_type)
+    };
+
+    let compatible: Vec<&quality_profiles::Model> = profiles.iter().filter(is_compatible).collect();
+    let pool: Vec<&quality_profiles::Model> = if compatible.is_empty() {
+        profiles.iter().collect()
+    } else {
+        compatible
+    };
+
+    // Exact or strong tier match
+    if tier_l.contains("remux") && (tier_l.contains("4k") || tier_l.contains("2160")) {
+        if let Some(p) = pool
+            .iter()
+            .find(|p| p.name.to_ascii_lowercase().contains("remux") && p.name.contains("2160"))
+        {
+            return Some(p.id.clone());
+        }
+    }
+    if tier_l.contains("4k") || tier_l.contains("2160") || tier_l.contains("uhd") {
+        if let Some(p) = pool.iter().find(|p| {
+            let n = p.name.to_ascii_lowercase();
+            n.contains("4k") || n.contains("2160") || n.contains("ultra-hd") || n.contains("uhd")
+        }) {
+            return Some(p.id.clone());
+        }
+    }
+    if tier_l.contains("1080") {
+        if let Some(p) = pool
+            .iter()
+            .find(|p| p.name.to_ascii_lowercase().contains("hd-1080p"))
+        {
+            return Some(p.id.clone());
+        }
+        if let Some(p) = pool.iter().find(|p| p.name.contains("1080")) {
+            return Some(p.id.clone());
+        }
+    }
+
+    // Default to HD-1080p if present, else first compatible profile
+    pool.iter()
+        .find(|p| p.name.eq_ignore_ascii_case("HD-1080p"))
+        .or_else(|| pool.first())
+        .map(|p| p.id.clone())
+}
+
+/// Render a sanitized target folder path inside `root_path` using the configured naming template.
+pub async fn render_target_folder_path(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    root_path: &str,
+    item: &media_items::Model,
+    edition: Option<&str>,
+) -> String {
+    let config = load_media_management_config(db, secret_key)
+        .await
+        .unwrap_or_default();
+    let ctx = NamingContext {
+        title: item.title.clone(),
+        year: item.year,
+        tmdb_id: item.tmdb_id,
+        tvdb_id: item.tvdb_id,
+        imdb_id: item.imdb_id.clone(),
+        edition: edition.map(str::to_string),
+        ..Default::default()
+    };
+
+    let folder_name = if item.media_type == "movies" {
+        render_movie_folder(&config, &ctx)
+    } else {
+        render_series_folder(&config, &ctx)
+    };
+
+    let root = root_path.trim_end_matches(['/', '\\']);
+    format!("{root}/{folder_name}")
+}
+
+/// Initialize or re-apply a TV/Anime `monitor_preset` to `version_target_episodes`.
+/// Specials (`season_number == 0`) default to unmonitored unless already explicitly monitored.
+pub async fn apply_monitor_preset_to_target(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    version_target_id: &str,
+    preset: &str,
+) -> Result<()> {
+    let ep_rows = episodes::Entity::find()
+        .filter(episodes::Column::MediaItemId.eq(media_item_id))
+        .all(db)
+        .await?;
+
+    if ep_rows.is_empty() {
+        return Ok(());
+    }
+
+    let owned_ep_ids: HashSet<String> = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(version_target_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|f| f.episode_id)
+        .collect();
+
+    let existing_map: HashMap<String, version_target_episodes::Model> =
+        version_target_episodes::Entity::find()
+            .filter(version_target_episodes::Column::VersionTargetId.eq(version_target_id))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|r| (r.episode_id.clone(), r))
+            .collect();
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let max_season = ep_rows
+        .iter()
+        .filter(|e| e.season_number > 0)
+        .map(|e| e.season_number)
+        .max()
+        .unwrap_or(1);
+
+    for ep in ep_rows {
+        let monitored = if ep.season_number == 0 {
+            // Specials default to unmonitored unless preset is explicitly "none" (false)
+            // or already explicitly set by user.
+            if preset == "none" {
+                false
+            } else {
+                existing_map
+                    .get(&ep.id)
+                    .map(|r| r.monitored)
+                    .unwrap_or(false)
+            }
+        } else {
+            let has_file = owned_ep_ids.contains(&ep.id);
+            let is_future = match ep.air_date.as_deref() {
+                Some(d) if !d.is_empty() => d > today.as_str(),
+                _ => true,
+            };
+
+            match preset {
+                "all" => true,
+                "future" => is_future,
+                "missing" => !has_file,
+                "existing" => has_file,
+                "first_season" => ep.season_number == 1,
+                "latest_season" => ep.season_number == max_season,
+                "pilot" => ep.season_number == 1 && ep.episode_number == 1,
+                "none" => false,
+                _ => true,
+            }
+        };
+
+        if let Some(existing) = existing_map.get(&ep.id) {
+            if existing.monitored != monitored {
+                let mut active: version_target_episodes::ActiveModel = existing.clone().into();
+                active.monitored = Set(monitored);
+                active.update(db).await?;
+            }
+        } else {
+            version_target_episodes::ActiveModel {
+                version_target_id: Set(version_target_id.to_string()),
+                episode_id: Set(ep.id.clone()),
+                monitored: Set(monitored),
+            }
+            .insert(db)
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Derive a canonical quality tier name (matching `CANONICAL_QUALITIES`) from resolution + source.
+pub fn derive_quality_tier(resolution: Option<&str>, source: Option<&str>) -> Option<String> {
+    let res = resolution.map(str::to_ascii_lowercase);
+    let src = source.map(str::to_ascii_lowercase);
+
+    let tier = match (src.as_deref(), res.as_deref()) {
+        (Some("remux"), Some("2160p")) => "Remux-2160p",
+        (Some("bluray"), Some("2160p")) => "Bluray-2160p",
+        (Some("web-dl") | Some("webdl"), Some("2160p")) => "WEBDL-2160p",
+        (Some("webrip"), Some("2160p")) => "WEBRip-2160p",
+        (Some("remux"), Some("1080p")) => "Remux-1080p",
+        (Some("bluray"), Some("1080p")) => "Bluray-1080p",
+        (Some("web-dl") | Some("webdl"), Some("1080p")) => "WEBDL-1080p",
+        (Some("webrip"), Some("1080p")) => "WEBRip-1080p",
+        (Some("hdtv"), Some("1080p")) => "HDTV-1080p",
+        (Some("bluray"), Some("720p")) => "Bluray-720p",
+        (Some("web-dl") | Some("webdl"), Some("720p")) => "WEBDL-720p",
+        (Some("webrip"), Some("720p")) => "WEBRip-720p",
+        (Some("hdtv"), Some("720p")) => "HDTV-720p",
+        (_, Some("2160p")) => "WEBDL-2160p",
+        (_, Some("1080p")) => "WEBDL-1080p",
+        (_, Some("720p")) => "WEBDL-720p",
+        (_, Some("480p") | Some("576p") | Some("sd")) => "SD",
+        _ => return None,
+    };
+
+    Some(tier.to_string())
+}
+
+/// Evaluate whether a version target's files meet its quality profile cutoff.
+pub fn compute_target_cutoff_met(
+    profile: Option<&quality_profiles::Model>,
+    files: &[media_files::Model],
+) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    let Some(profile) = profile else {
+        return true;
+    };
+    if !profile.upgrade_allowed {
+        return true;
+    }
+
+    let cutoff_rank = quality_rank(&profile.cutoff_quality);
+    files.iter().all(|f| {
+        let tier = f
+            .quality_tier
+            .clone()
+            .or_else(|| derive_quality_tier(f.resolution.as_deref(), f.quality_source.as_deref()));
+        let Some(t) = tier else {
+            return false;
+        };
+        let rank = quality_rank(&t);
+        rank <= cutoff_rank
+    })
+}
+
+fn quality_rank(name: &str) -> usize {
+    CANONICAL_QUALITIES
+        .iter()
+        .position(|q| q.eq_ignore_ascii_case(name))
+        .unwrap_or(CANONICAL_QUALITIES.len())
+}

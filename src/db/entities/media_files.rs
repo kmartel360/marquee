@@ -17,6 +17,11 @@ pub struct Model {
     pub audio_channels: Option<String>,
     pub release_group: Option<String>,
     pub quality_source: Option<String>,
+    pub quality_tier: Option<String>,
+    pub custom_format_score: Option<i32>,
+    pub edition: Option<String>,
+    pub original_filename: Option<String>,
+    pub media_info_json: Option<String>,
     pub discovered_at: DateTimeWithTimeZone,
 }
 

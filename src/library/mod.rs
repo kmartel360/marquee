@@ -1,5 +1,6 @@
 pub mod fs;
 pub mod importer;
+pub mod lifecycle;
 pub mod media_management;
 pub mod mediainfo;
 pub mod naming;

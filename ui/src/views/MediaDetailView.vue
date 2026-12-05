@@ -2,27 +2,46 @@
 import {
   ArrowLeft,
   ArrowRight,
+  Bookmark,
+  BookmarkCheck,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Download,
   ExternalLink,
   FileVideo,
   Film,
   FolderSync,
   HardDrive,
   Layers,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   Tv,
   Wrench,
   X,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { ApiError, apiFetch } from '@/lib/api'
+import { Label } from '@/components/ui/label'
+import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import {
+  MINIMUM_AVAILABILITY_OPTIONS,
+  MONITOR_PRESET_OPTIONS,
+  type QualityProfileOption,
+  SERIES_TYPE_OPTIONS,
+  type SearchLibraryOption,
+} from '@/lib/search'
+import { useAuthStore } from '@/stores/auth'
 
 interface MediaFile {
   id: string
@@ -36,16 +55,35 @@ interface MediaFile {
   audio_channels: string | null
   release_group: string | null
   quality_source: string | null
+  quality_tier?: string | null
+  custom_format_score?: number | null
+  edition?: string | null
 }
 
 interface VersionTarget {
   id: string
   library_id: string
+  root_folder_id?: string
   label: string
   folder_path: string
+  quality_profile_id?: string | null
+  quality_profile_name?: string | null
   monitored: boolean
+  monitor_preset?: string
   edition: string | null
+  minimum_availability?: string | null
+  tags?: string[]
+  cutoff_met?: boolean
+  total_size_bytes?: number
   files: MediaFile[]
+}
+
+interface EpisodeVersionStatus {
+  version_target_id: string
+  label: string
+  monitored: boolean
+  has_file: boolean
+  quality_tier: string | null
 }
 
 interface EpisodeItem {
@@ -56,6 +94,7 @@ interface EpisodeItem {
   title: string | null
   air_date: string | null
   has_file: boolean
+  version_status?: EpisodeVersionStatus[]
 }
 
 interface SeasonItem {
@@ -81,6 +120,16 @@ interface MediaItemDetail {
   genres: string[]
   content_rating: string | null
   status: string
+  in_cinemas_date?: string | null
+  digital_release_date?: string | null
+  physical_release_date?: string | null
+  minimum_availability?: string
+  collection_tmdb_id?: number | null
+  collection_name?: string | null
+  series_type?: string
+  use_season_folders?: boolean
+  tags?: string[]
+  last_metadata_sync_at?: string | null
   versions: VersionTarget[]
   seasons: SeasonItem[]
 }
@@ -109,10 +158,70 @@ interface OrganizePreview {
   items: OrganizePlan[]
 }
 
+interface ScoredRelease {
+  release_token: string
+  release: {
+    indexer_name: string
+    protocol: string
+    title: string
+    size_bytes: number | null
+    seeders: number | null
+    download_url: string | null
+    magnet_url: string | null
+  }
+  evaluation: {
+    quality_tier: string | null
+    total_format_score: number
+  } | null
+  accepted: boolean
+  rejection_reasons: string[]
+}
+
+interface InteractiveSearchResponse {
+  query_used: string
+  profile_name: string | null
+  releases: ScoredRelease[]
+}
+
 const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+
 const item = ref<MediaItemDetail | null>(null)
+const libraries = ref<SearchLibraryOption[]>([])
+const profiles = ref<QualityProfileOption[]>([])
+const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
 const activeVersionId = ref<string>('')
+const refreshing = ref(false)
+
+// TV season accordion & filter state
+const expandedSeasons = ref<Record<string, boolean>>({})
+const episodeFilter = ref<'all' | 'missing' | 'on_disk'>('all')
+
+// Edit Media Item drawer
+const showEdit = ref(false)
+const editMinAvail = ref('released')
+const editSeriesType = ref('standard')
+const editSeasonFolders = ref(true)
+const editTags = ref('')
+const savingEdit = ref(false)
+
+// Add Version drawer
+const showAddVersion = ref(false)
+const newVerLibraryId = ref('')
+const newVerRootFolderId = ref('')
+const newVerProfileId = ref('')
+const newVerLabel = ref('')
+const newVerEdition = ref('')
+const newVerPreset = ref('all')
+const addingVersion = ref(false)
+
+// Delete Modal
+const showDeleteModal = ref(false)
+const deleteFiles = ref(false)
+const addExclusion = ref(false)
+const deleting = ref(false)
 
 // Fix Match state
 const showFixMatch = ref(false)
@@ -126,6 +235,36 @@ const organizePreview = ref<OrganizePreview | null>(null)
 const loadingOrganize = ref(false)
 const applyingOrganize = ref(false)
 const organizeNotice = ref<string | null>(null)
+
+// Interactive Search Modal
+const showSearchModal = ref(false)
+const searchContextLabel = ref('')
+const searchingReleases = ref(false)
+const searchResp = ref<InteractiveSearchResponse | null>(null)
+const grabbingToken = ref<string | null>(null)
+
+let eventSource: EventSource | null = null
+
+const canManage = computed(() => auth.user?.permissions.includes('library.manage') ?? false)
+const canDelete = computed(() => auth.user?.permissions.includes('library.delete') ?? false)
+const isMovie = computed(() => item.value?.media_type === 'movies')
+const isSeries = computed(() => item.value != null && item.value.media_type !== 'movies')
+
+const matchingLibraries = computed(() =>
+  item.value ? libraries.value.filter((l) => l.media_type === item.value?.media_type) : [],
+)
+
+const compatibleProfiles = computed(() =>
+  item.value
+    ? profiles.value.filter(
+        (p) => p.media_type === 'any' || p.media_type === item.value?.media_type,
+      )
+    : profiles.value,
+)
+
+const newVerRootFolders = computed(
+  () => matchingLibraries.value.find((l) => l.id === newVerLibraryId.value)?.root_folders ?? [],
+)
 
 const activeVersion = computed<VersionTarget | null>(() => {
   if (!item.value || item.value.versions.length === 0) return null
@@ -157,6 +296,44 @@ const isAnyMonitored = computed(
   () => item.value?.versions.some((v) => v.monitored) ?? false,
 )
 
+// Series-specific computed helpers
+const regularSeasons = computed(
+  () => item.value?.seasons.filter((s) => s.season_number > 0) ?? [],
+)
+
+const hasSpecials = computed(
+  () => item.value?.seasons.some((s) => s.season_number === 0) ?? false,
+)
+
+const totalRegularEpisodes = computed(() =>
+  regularSeasons.value.reduce((sum, s) => sum + s.episodes.length, 0),
+)
+
+const onDiskRegularEpisodes = computed(() =>
+  regularSeasons.value.reduce(
+    (sum, s) => sum + s.episodes.filter((e) => episodeHasFile(e)).length,
+    0,
+  ),
+)
+
+const sortedSeasons = computed(() => {
+  if (!item.value) return []
+  return [...item.value.seasons].sort((a, b) => {
+    if (a.season_number === 0) return 1
+    if (b.season_number === 0) return -1
+    return b.season_number - a.season_number
+  })
+})
+
+const activeVersionEpisodeFiles = computed(() => {
+  const map = new Map<string, MediaFile>()
+  if (!activeVersion.value) return map
+  for (const f of activeVersion.value.files) {
+    if (f.episode_id) map.set(f.episode_id, f)
+  }
+  return map
+})
+
 const tmdbExternalUrl = computed(() => {
   if (!item.value?.tmdb_id) return null
   const kind = item.value.media_type === 'movies' ? 'movie' : 'tv'
@@ -168,8 +345,8 @@ const imdbExternalUrl = computed(() => {
   return `https://www.imdb.com/title/${item.value.imdb_id}`
 })
 
-function formatSize(bytes: number): string {
-  if (bytes <= 0) return '0 B'
+function formatSize(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '0 B'
   const gb = bytes / (1024 * 1024 * 1024)
   if (gb >= 1) return `${gb.toFixed(2)} GB`
   const mb = bytes / (1024 * 1024)
@@ -209,6 +386,61 @@ function iconForType(mediaType: string) {
   }
 }
 
+function epStatusForActive(ep: EpisodeItem): EpisodeVersionStatus | undefined {
+  if (!ep.version_status || ep.version_status.length === 0) return undefined
+  if (!activeVersion.value) return ep.version_status[0]
+  return ep.version_status.find((s) => s.version_target_id === activeVersion.value?.id)
+}
+
+function episodeHasFile(ep: EpisodeItem): boolean {
+  if (activeVersionEpisodeFiles.value.has(ep.id)) return true
+  const st = epStatusForActive(ep)
+  if (st) return st.has_file
+  return ep.has_file
+}
+
+function episodeQualityLabel(ep: EpisodeItem): string | null {
+  const f = activeVersionEpisodeFiles.value.get(ep.id)
+  if (f) {
+    const parts = [f.resolution, f.quality_source, f.hdr_format].filter(Boolean)
+    if (parts.length > 0) return parts.join(' ')
+  }
+  const st = epStatusForActive(ep)
+  return st?.quality_tier ?? null
+}
+
+function seasonAllMonitored(season: SeasonItem): boolean {
+  if (season.episodes.length === 0) return false
+  return season.episodes.every((ep) => epStatusForActive(ep)?.monitored ?? true)
+}
+
+function filteredEpisodesForSeason(season: SeasonItem): EpisodeItem[] {
+  if (episodeFilter.value === 'missing') {
+    return season.episodes.filter((e) => !episodeHasFile(e))
+  }
+  if (episodeFilter.value === 'on_disk') {
+    return season.episodes.filter((e) => episodeHasFile(e))
+  }
+  return season.episodes
+}
+
+function toggleSeason(seasonId: string) {
+  expandedSeasons.value[seasonId] = !expandedSeasons.value[seasonId]
+}
+
+function initExpandedSeasons(seasons: SeasonItem[]) {
+  const next: Record<string, boolean> = {}
+  for (const s of seasons) {
+    if (s.season_number === 0) {
+      next[s.id] = false
+    } else {
+      const onDisk = s.episodes.filter((e) => e.has_file).length
+      next[s.id] = s.episodes.length > 0 && onDisk < s.episodes.length
+    }
+  }
+  expandedSeasons.value = next
+}
+
 async function load() {
   error.value = null
   showFixMatch.value = false
@@ -216,17 +448,271 @@ async function load() {
   organizePreview.value = null
   organizeNotice.value = null
   try {
-    const loaded = await apiFetch<MediaItemDetail>(`/api/v1/library/items/${route.params.id}`)
+    const [loaded, libs, profs] = await Promise.all([
+      apiFetch<MediaItemDetail>(`/api/v1/library/items/${route.params.id}`),
+      apiFetch<SearchLibraryOption[]>('/api/v1/libraries').catch(() => []),
+      apiFetch<QualityProfileOption[]>('/api/v1/quality/profiles').catch(() => []),
+    ])
     item.value = loaded
+    libraries.value = libs
+    profiles.value = profs
     matchQuery.value = loaded.title
+    editMinAvail.value = loaded.minimum_availability ?? 'released'
+    editSeriesType.value = loaded.series_type ?? 'standard'
+    editSeasonFolders.value = loaded.use_season_folders ?? true
+    editTags.value = (loaded.tags ?? []).join(', ')
     if (
       loaded.versions.length > 0 &&
       !loaded.versions.some((v) => v.id === activeVersionId.value)
     ) {
       activeVersionId.value = loaded.versions[0].id
     }
+    initExpandedSeasons(loaded.seasons)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load media item'
+  }
+}
+
+function connectEvents() {
+  if (typeof EventSource === 'undefined') return
+  eventSource?.close()
+  eventSource = new EventSource(`${getBasePath()}/api/v1/events`)
+  eventSource.addEventListener('media_updated', (ev) => {
+    try {
+      const payload = JSON.parse((ev as MessageEvent).data)
+      if (payload.media_item_id === route.params.id) {
+        load()
+      }
+    } catch {
+      // ignore
+    }
+  })
+}
+
+async function refreshMetadata() {
+  if (!item.value) return
+  refreshing.value = true
+  error.value = null
+  notice.value = null
+  try {
+    item.value = await apiFetch<MediaItemDetail>(`/api/v1/library/items/${item.value.id}/refresh`, {
+      method: 'POST',
+    })
+    notice.value = 'Metadata refreshed from TMDB.'
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Refresh failed'
+  } finally {
+    refreshing.value = false
+  }
+}
+
+async function saveEdit() {
+  if (!item.value) return
+  savingEdit.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const tags = editTags.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    item.value = await apiFetch<MediaItemDetail>(`/api/v1/library/items/${item.value.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        minimum_availability: isMovie.value ? editMinAvail.value : undefined,
+        series_type: !isMovie.value ? editSeriesType.value : undefined,
+        use_season_folders: !isMovie.value ? editSeasonFolders.value : undefined,
+        tags,
+      }),
+    })
+    showEdit.value = false
+    notice.value = 'Media settings updated.'
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update media'
+  } finally {
+    savingEdit.value = false
+  }
+}
+
+function openAddVersion() {
+  showAddVersion.value = !showAddVersion.value
+  if (showAddVersion.value && matchingLibraries.value.length > 0) {
+    const usedLibs = new Set(item.value?.versions.map((v) => v.library_id) ?? [])
+    const lib = matchingLibraries.value.find((l) => !usedLibs.has(l.id)) ?? matchingLibraries.value[0]
+    newVerLibraryId.value = lib.id
+    onNewVerLibraryChange()
+  }
+}
+
+function onNewVerLibraryChange() {
+  const lib = matchingLibraries.value.find((l) => l.id === newVerLibraryId.value)
+  if (!lib) return
+  const rfs = lib.root_folders ?? []
+  newVerRootFolderId.value = (rfs.find((r) => r.is_default) ?? rfs[0])?.id ?? ''
+  newVerProfileId.value = lib.default_quality_profile_id ?? compatibleProfiles.value[0]?.id ?? ''
+  newVerLabel.value = lib.default_tier || '1080p'
+  newVerPreset.value = lib.default_monitor_preset || 'all'
+  newVerEdition.value = ''
+}
+
+async function submitAddVersion() {
+  if (!item.value || !newVerLibraryId.value) return
+  addingVersion.value = true
+  error.value = null
+  notice.value = null
+  try {
+    item.value = await apiFetch<MediaItemDetail>(`/api/v1/library/items/${item.value.id}/versions`, {
+      method: 'POST',
+      body: JSON.stringify({
+        library_id: newVerLibraryId.value,
+        root_folder_id: newVerRootFolderId.value || undefined,
+        quality_profile_id: newVerProfileId.value || undefined,
+        label: newVerLabel.value.trim() || undefined,
+        edition: isMovie.value && newVerEdition.value.trim() ? newVerEdition.value.trim() : undefined,
+        monitor_preset: !isMovie.value ? newVerPreset.value : 'all',
+        monitored: true,
+      }),
+    })
+    showAddVersion.value = false
+    notice.value = 'Added new version target.'
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add version target'
+  } finally {
+    addingVersion.value = false
+  }
+}
+
+async function patchVersion(vt: VersionTarget, payload: Record<string, unknown>) {
+  if (!item.value) return
+  error.value = null
+  try {
+    item.value = await apiFetch<MediaItemDetail>(
+      `/api/v1/library/items/${item.value.id}/versions/${vt.id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    )
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update version target'
+  }
+}
+
+async function removeVersion(vt: VersionTarget) {
+  if (!item.value) return
+  error.value = null
+  notice.value = null
+  try {
+    item.value = await apiFetch<MediaItemDetail>(
+      `/api/v1/library/items/${item.value.id}/versions/${vt.id}`,
+      { method: 'DELETE' },
+    )
+    if (activeVersionId.value === vt.id) {
+      activeVersionId.value = item.value.versions[0]?.id ?? ''
+    }
+    notice.value = `Removed version target '${vt.label}'.`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove version target'
+  }
+}
+
+async function updateMonitoring(payload: Record<string, unknown>) {
+  if (!item.value || !activeVersion.value) return
+  error.value = null
+  try {
+    item.value = await apiFetch<MediaItemDetail>(
+      `/api/v1/library/items/${item.value.id}/versions/${activeVersion.value.id}/monitoring`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    )
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update monitoring'
+  }
+}
+
+async function confirmDeleteMedia() {
+  if (!item.value) return
+  deleting.value = true
+  error.value = null
+  try {
+    const qs = new URLSearchParams({
+      delete_files: String(deleteFiles.value),
+      add_exclusion: String(addExclusion.value),
+    })
+    await apiFetch(`/api/v1/library/items/${item.value.id}?${qs.toString()}`, {
+      method: 'DELETE',
+    })
+    router.push('/')
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete title'
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function openInteractiveSearch(
+  vt: VersionTarget,
+  opts?: { season?: number; episode?: number },
+) {
+  if (!item.value) return
+  showSearchModal.value = true
+  searchingReleases.value = true
+  searchResp.value = null
+  error.value = null
+  const epSuffix =
+    opts?.season !== undefined && opts?.episode !== undefined
+      ? ` S${pad2(opts.season)}E${pad2(opts.episode)}`
+      : opts?.season !== undefined
+        ? ` Season ${opts.season}`
+        : ''
+  searchContextLabel.value = `${item.value.title}${epSuffix} (${vt.label})`
+
+  try {
+    searchResp.value = await apiFetch<InteractiveSearchResponse>('/api/v1/indexers/search', {
+      method: 'POST',
+      body: JSON.stringify({
+        media_item_id: item.value.id,
+        search_type: isMovie.value ? 'movie' : 'tvsearch',
+        season: opts?.season,
+        episode: opts?.episode,
+        quality_profile_id: vt.quality_profile_id || undefined,
+      }),
+    })
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Interactive search failed'
+  } finally {
+    searchingReleases.value = false
+  }
+}
+
+async function grabRelease(rel: ScoredRelease) {
+  if (!item.value) return
+  const downloadUrl = rel.release.download_url || rel.release.magnet_url
+  if (!downloadUrl) {
+    error.value = 'Release has no download URL or magnet link.'
+    return
+  }
+  grabbingToken.value = rel.release_token
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<{ client_name: string }>('/api/v1/downloads/grab', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol: rel.release.protocol,
+        download_url: downloadUrl,
+        title: rel.release.title,
+        media_type: item.value.media_type,
+      }),
+    })
+    notice.value = `Sent '${rel.release.title}' to ${res.client_name}.`
+    showSearchModal.value = false
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab release'
+  } finally {
+    grabbingToken.value = null
   }
 }
 
@@ -264,6 +750,7 @@ async function toggleOrganize() {
   showOrganize.value = !showOrganize.value
   if (showOrganize.value) {
     showFixMatch.value = false
+    showEdit.value = false
     if (item.value) {
       await loadOrganizePreview()
     }
@@ -274,6 +761,15 @@ function toggleFixMatch() {
   showFixMatch.value = !showFixMatch.value
   if (showFixMatch.value) {
     showOrganize.value = false
+    showEdit.value = false
+  }
+}
+
+function toggleEdit() {
+  showEdit.value = !showEdit.value
+  if (showEdit.value) {
+    showOrganize.value = false
+    showFixMatch.value = false
   }
 }
 
@@ -323,13 +819,25 @@ async function applyOrganize() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  connectEvents()
+})
+onBeforeUnmount(() => {
+  eventSource?.close()
+})
 watch(() => route.params.id, load)
 </script>
 
 <template>
   <AppShell :title="item?.title ?? 'Media Details'">
     <div class="mx-auto max-w-6xl space-y-6">
+      <div
+        v-if="notice"
+        class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
+      >
+        {{ notice }}
+      </div>
       <div
         v-if="error"
         class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
@@ -340,7 +848,6 @@ watch(() => route.params.id, load)
       <template v-if="item">
         <!-- Cinematic Backdrop Hero -->
         <section class="relative overflow-hidden rounded-xl border bg-card">
-          <!-- Backdrop Layer -->
           <div class="pointer-events-none absolute inset-0">
             <img
               v-if="item.backdrop_url"
@@ -357,7 +864,6 @@ watch(() => route.params.id, load)
           </div>
 
           <div class="relative z-10 p-5 sm:p-6">
-            <!-- Top Breadcrumb Row -->
             <div class="mb-5 flex items-center justify-between gap-3">
               <RouterLink to="/">
                 <Button size="sm" variant="ghost" class="bg-background/50 backdrop-blur-xs hover:bg-background/80">
@@ -390,7 +896,6 @@ watch(() => route.params.id, load)
               </div>
             </div>
 
-            <!-- Poster + Hero Details -->
             <div class="flex flex-col gap-6 sm:flex-row sm:items-end">
               <div class="h-52 w-36 shrink-0 overflow-hidden rounded-lg border bg-muted shadow-xl sm:h-60 sm:w-40">
                 <img
@@ -406,10 +911,16 @@ watch(() => route.params.id, load)
               </div>
 
               <div class="min-w-0 flex-1 space-y-3">
-                <!-- Status & Quick Meta Strip -->
                 <div class="flex flex-wrap items-center gap-2 text-xs">
                   <Badge
-                    v-if="totalFileCount > 0"
+                    v-if="isSeries && totalRegularEpisodes > 0"
+                    variant="secondary"
+                    class="bg-emerald-500/15 text-emerald-400"
+                  >
+                    {{ onDiskRegularEpisodes }} / {{ totalRegularEpisodes }} Episodes On Disk
+                  </Badge>
+                  <Badge
+                    v-else-if="totalFileCount > 0"
                     variant="secondary"
                     class="bg-emerald-500/15 text-emerald-400"
                   >
@@ -425,7 +936,6 @@ watch(() => route.params.id, load)
                   </span>
                 </div>
 
-                <!-- Title & Genres -->
                 <div>
                   <h1 class="text-2xl font-bold tracking-tight sm:text-3xl">
                     {{ item.title }}
@@ -445,13 +955,16 @@ watch(() => route.params.id, load)
                   </div>
                 </div>
 
-                <!-- Overview -->
                 <p v-if="item.overview" class="max-w-3xl text-sm leading-relaxed text-muted-foreground">
                   {{ item.overview }}
                 </p>
 
                 <!-- Primary Action Bar -->
                 <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <Button v-if="canManage" size="sm" variant="outline" :disabled="refreshing" @click="refreshMetadata">
+                    <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshing }" />
+                    Refresh
+                  </Button>
                   <Button size="sm" variant="outline" @click="toggleOrganize">
                     <FolderSync class="size-3.5" />
                     Organize / Rename
@@ -460,11 +973,82 @@ watch(() => route.params.id, load)
                     <Wrench class="size-3.5" />
                     Fix Match
                   </Button>
+                  <Button v-if="canManage" size="sm" variant="outline" @click="toggleEdit">
+                    <Pencil class="size-3.5" />
+                    Edit
+                  </Button>
+                  <Button
+                    v-if="canDelete"
+                    size="sm"
+                    variant="outline"
+                    class="text-destructive hover:text-destructive"
+                    @click="showDeleteModal = true"
+                  >
+                    <Trash2 class="size-3.5" />
+                    Delete
+                  </Button>
                 </div>
               </div>
             </div>
           </div>
         </section>
+
+        <!-- Edit Settings Drawer -->
+        <Card v-if="showEdit">
+          <CardHeader class="flex-row items-start justify-between gap-2 space-y-0">
+            <div>
+              <CardTitle class="text-base">Edit Media Settings</CardTitle>
+              <CardDescription>Configure lifecycle flags, availability, and routing tags.</CardDescription>
+            </div>
+            <Button size="icon" variant="ghost" @click="showEdit = false">
+              <X class="size-4" />
+            </Button>
+          </CardHeader>
+          <CardContent class="space-y-4">
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div v-if="isMovie" class="space-y-1">
+                <Label class="text-xs">Minimum Availability</Label>
+                <select
+                  v-model="editMinAvail"
+                  class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                >
+                  <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+              </div>
+              <template v-else>
+                <div class="space-y-1">
+                  <Label class="text-xs">Series Type</Label>
+                  <select
+                    v-model="editSeriesType"
+                    class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                  >
+                    <option v-for="opt in SERIES_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                </div>
+                <div class="flex items-end pb-2">
+                  <label class="flex items-center gap-2 text-sm cursor-pointer">
+                    <input v-model="editSeasonFolders" type="checkbox" class="accent-primary" />
+                    Use Season Folders
+                  </label>
+                </div>
+              </template>
+              <div class="space-y-1 sm:col-span-2">
+                <Label class="text-xs">Tags (comma-separated)</Label>
+                <Input v-model="editTags" placeholder="e.g. hdr, family, anime" />
+              </div>
+            </div>
+            <div class="flex justify-end gap-2">
+              <Button size="sm" variant="ghost" @click="showEdit = false">Cancel</Button>
+              <Button size="sm" :disabled="savingEdit" @click="saveEdit">
+                {{ savingEdit ? 'Saving…' : 'Save Changes' }}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
 
         <!-- Organize / Rename Drawer -->
         <Card v-if="showOrganize">
@@ -578,7 +1162,7 @@ watch(() => route.params.id, load)
         <div class="grid gap-6 lg:grid-cols-[1fr_260px]">
           <div class="min-w-0 space-y-6">
             <!-- Version Target Switcher + Active Version Files -->
-            <section v-if="item.versions.length > 0" class="space-y-3">
+            <section class="space-y-3">
               <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <button
@@ -609,12 +1193,100 @@ watch(() => route.params.id, load)
                     </span>
                   </button>
                 </div>
+
+                <Button v-if="canManage" size="sm" variant="outline" class="h-7 text-xs" @click="openAddVersion">
+                  <Plus class="size-3" />
+                  Add Version
+                </Button>
               </div>
+
+              <!-- Add Version Drawer -->
+              <Card v-if="showAddVersion">
+                <CardHeader class="py-3">
+                  <CardTitle class="text-sm">Add Version Target</CardTitle>
+                  <CardDescription>
+                    Track an additional quality tier (e.g. 4K HDR) or movie edition on this title.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent class="space-y-3">
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <div class="space-y-1">
+                      <Label class="text-xs">Library</Label>
+                      <select
+                        v-model="newVerLibraryId"
+                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                        @change="onNewVerLibraryChange"
+                      >
+                        <option v-for="lib in matchingLibraries" :key="lib.id" :value="lib.id">
+                          {{ lib.name }} ({{ lib.default_tier }})
+                        </option>
+                      </select>
+                    </div>
+                    <div class="space-y-1">
+                      <Label class="text-xs">Quality Profile</Label>
+                      <select
+                        v-model="newVerProfileId"
+                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                      >
+                        <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
+                          {{ p.name }}
+                        </option>
+                      </select>
+                    </div>
+                    <div class="space-y-1">
+                      <Label class="text-xs">Root Folder</Label>
+                      <select
+                        v-model="newVerRootFolderId"
+                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 font-mono text-[11px]"
+                      >
+                        <option v-for="rf in newVerRootFolders" :key="rf.id" :value="rf.id">
+                          {{ rf.path }}
+                        </option>
+                      </select>
+                    </div>
+                    <div class="space-y-1">
+                      <Label class="text-xs">Version Label</Label>
+                      <Input v-model="newVerLabel" class="h-8 text-xs" placeholder="4K HDR / Director's Cut" />
+                    </div>
+                    <div v-if="isMovie" class="space-y-1 sm:col-span-2">
+                      <Label class="text-xs">Edition (optional)</Label>
+                      <Input v-model="newVerEdition" class="h-8 text-xs" placeholder="Director's Cut, Extended, IMAX" />
+                    </div>
+                    <div v-else class="space-y-1 sm:col-span-2">
+                      <Label class="text-xs">Monitor Preset</Label>
+                      <select
+                        v-model="newVerPreset"
+                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                      >
+                        <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+                          {{ opt.label }}
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="flex justify-end gap-2">
+                    <Button size="sm" variant="ghost" @click="showAddVersion = false">Cancel</Button>
+                    <Button size="sm" :disabled="addingVersion" @click="submitAddVersion">
+                      {{ addingVersion ? 'Adding…' : 'Add Version Target' }}
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
 
               <Card v-if="activeVersion">
                 <CardHeader class="space-y-1">
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <CardTitle class="flex items-center gap-2 text-base">
+                    <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+                      <button
+                        v-if="canManage"
+                        type="button"
+                        class="text-muted-foreground hover:text-foreground cursor-pointer"
+                        :title="activeVersion.monitored ? 'Monitored (click to unmonitor)' : 'Unmonitored (click to monitor)'"
+                        @click="patchVersion(activeVersion, { monitored: !activeVersion.monitored })"
+                      >
+                        <BookmarkCheck v-if="activeVersion.monitored" class="size-4 text-emerald-400" />
+                        <Bookmark v-else class="size-4 opacity-50" />
+                      </button>
                       <span>{{ activeVersion.label }}</span>
                       <Badge v-if="activeVersion.edition" variant="outline">
                         {{ activeVersion.edition }}
@@ -626,10 +1298,55 @@ watch(() => route.params.id, load)
                       >
                         {{ activeVersion.monitored ? 'Monitored' : 'Unmonitored' }}
                       </Badge>
+                      <Badge
+                        v-if="activeVersion.cutoff_met !== undefined"
+                        :variant="activeVersion.files.length === 0 ? 'outline' : activeVersion.cutoff_met ? 'success' : 'secondary'"
+                        class="text-[10px]"
+                      >
+                        {{ activeVersion.files.length === 0 ? 'Missing' : activeVersion.cutoff_met ? 'Cutoff Met' : 'Upgrade Wanted' }}
+                      </Badge>
                     </CardTitle>
-                    <span class="text-xs text-muted-foreground">
-                      {{ activeVersion.files.length }} {{ activeVersion.files.length === 1 ? 'file' : 'files' }}
-                    </span>
+
+                    <div class="flex flex-wrap items-center gap-2">
+                      <select
+                        v-if="canManage && compatibleProfiles.length > 0"
+                        :value="activeVersion.quality_profile_id ?? ''"
+                        class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                        title="Quality Profile"
+                        @change="patchVersion(activeVersion, { quality_profile_id: ($event.target as HTMLSelectElement).value })"
+                      >
+                        <option v-if="!activeVersion.quality_profile_id" value="">Select Profile…</option>
+                        <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
+                          {{ p.name }}
+                        </option>
+                      </select>
+                      <Badge v-else-if="activeVersion.quality_profile_name" variant="secondary" class="text-[10px]">
+                        {{ activeVersion.quality_profile_name }}
+                      </Badge>
+                      <Button
+                        v-if="canManage"
+                        size="sm"
+                        variant="outline"
+                        class="h-7 text-xs"
+                        @click="openInteractiveSearch(activeVersion)"
+                      >
+                        <Search class="size-3" />
+                        Search
+                      </Button>
+                      <Button
+                        v-if="canManage && item.versions.length > 1"
+                        size="icon"
+                        variant="ghost"
+                        class="size-7"
+                        title="Remove version target"
+                        @click="removeVersion(activeVersion)"
+                      >
+                        <Trash2 class="size-3.5 text-destructive" />
+                      </Button>
+                      <span class="text-xs text-muted-foreground">
+                        {{ activeVersion.files.length }} {{ activeVersion.files.length === 1 ? 'file' : 'files' }}
+                      </span>
+                    </div>
                   </div>
                   <CardDescription class="font-mono text-xs break-all">
                     {{ activeVersion.folder_path }}
@@ -666,38 +1383,131 @@ watch(() => route.params.id, load)
               </Card>
             </section>
 
-            <!-- Seasons & Episodes (TV / Anime) -->
+            <!-- Collapsible Seasons & Episodes (TV / Anime) -->
             <section v-if="item.seasons.length > 0" class="space-y-3">
-              <h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Seasons &amp; Episodes
-              </h2>
-              <Card v-for="s in item.seasons" :key="s.id">
-                <CardHeader>
-                  <div class="flex items-center justify-between">
-                    <CardTitle class="text-base">
-                      {{ s.name || (s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`) }}
-                    </CardTitle>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Seasons &amp; Episodes
+                </h2>
+                <div class="flex flex-wrap items-center gap-2">
+                  <select
+                    v-if="canManage && activeVersion"
+                    :value="activeVersion.monitor_preset || 'all'"
+                    class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                    title="Monitor Preset"
+                    @change="updateMonitoring({ preset: ($event.target as HTMLSelectElement).value })"
+                  >
+                    <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <div class="flex items-center gap-1 rounded-md border bg-card p-0.5 text-xs">
+                    <button
+                      type="button"
+                      class="rounded px-2 py-1 transition-colors cursor-pointer"
+                      :class="episodeFilter === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
+                      @click="episodeFilter = 'all'"
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded px-2 py-1 transition-colors cursor-pointer"
+                      :class="episodeFilter === 'missing' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
+                      @click="episodeFilter = 'missing'"
+                    >
+                      Missing
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded px-2 py-1 transition-colors cursor-pointer"
+                      :class="episodeFilter === 'on_disk' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
+                      @click="episodeFilter = 'on_disk'"
+                    >
+                      On Disk
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <Card v-for="s in sortedSeasons" :key="s.id">
+                <CardHeader class="py-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                      <button
+                        v-if="canManage && activeVersion"
+                        type="button"
+                        class="text-muted-foreground hover:text-foreground cursor-pointer"
+                        :title="seasonAllMonitored(s) ? 'Unmonitor season' : 'Monitor season'"
+                        @click.stop="updateMonitoring({ season_number: s.season_number, monitored: !seasonAllMonitored(s) })"
+                      >
+                        <BookmarkCheck v-if="seasonAllMonitored(s)" class="size-4 text-emerald-400" />
+                        <Bookmark v-else class="size-4 opacity-50" />
+                      </button>
+                      <button
+                        type="button"
+                        class="flex items-center gap-1.5 text-left font-semibold text-base hover:text-primary cursor-pointer"
+                        @click="toggleSeason(s.id)"
+                      >
+                        <ChevronDown v-if="expandedSeasons[s.id]" class="size-4 text-muted-foreground" />
+                        <ChevronRight v-else class="size-4 text-muted-foreground" />
+                        <span>{{ s.name || (s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`) }}</span>
+                      </button>
+                    </div>
                     <Badge variant="secondary" class="text-xs">
-                      {{ s.episodes.filter((e) => e.has_file).length }} / {{ s.episodes.length }} On Disk
+                      {{ s.episodes.filter((e) => episodeHasFile(e)).length }} / {{ s.episodes.length }} On Disk
                     </Badge>
                   </div>
                 </CardHeader>
-                <CardContent class="divide-y text-xs">
+                <CardContent v-if="expandedSeasons[s.id]" class="divide-y text-xs">
                   <div
-                    v-for="ep in s.episodes"
+                    v-for="ep in filteredEpisodesForSeason(s)"
                     :key="ep.id"
                     class="flex items-center justify-between gap-3 py-2"
                   >
-                    <div class="min-w-0">
-                      <span class="font-mono text-muted-foreground">
-                        S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
-                      </span>
-                      <span class="ml-2 font-medium">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
-                      <span v-if="ep.air_date" class="ml-2 text-muted-foreground">{{ ep.air_date }}</span>
+                    <div class="flex min-w-0 items-center gap-2">
+                      <button
+                        v-if="canManage && activeVersion"
+                        type="button"
+                        class="shrink-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                        @click="updateMonitoring({ episode_ids: [ep.id], monitored: !(epStatusForActive(ep)?.monitored ?? true) })"
+                      >
+                        <BookmarkCheck
+                          v-if="epStatusForActive(ep)?.monitored ?? true"
+                          class="size-3.5 text-emerald-400"
+                        />
+                        <Bookmark v-else class="size-3.5 opacity-40" />
+                      </button>
+                      <div class="min-w-0">
+                        <span class="font-mono text-muted-foreground">
+                          S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
+                        </span>
+                        <span class="ml-2 font-medium">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
+                        <span v-if="ep.air_date" class="ml-2 text-muted-foreground">{{ ep.air_date }}</span>
+                      </div>
                     </div>
-                    <Badge :variant="ep.has_file ? 'success' : 'outline'" class="shrink-0 text-[10px]">
-                      {{ ep.has_file ? 'On Disk' : 'Missing' }}
-                    </Badge>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <Badge
+                        v-if="episodeQualityLabel(ep)"
+                        variant="secondary"
+                        class="text-[10px]"
+                      >
+                        {{ episodeQualityLabel(ep) }}
+                      </Badge>
+                      <Badge :variant="episodeHasFile(ep) ? 'success' : 'outline'" class="text-[10px]">
+                        {{ episodeHasFile(ep) ? 'On Disk' : 'Missing' }}
+                      </Badge>
+                      <Button
+                        v-if="canManage && activeVersion"
+                        size="icon"
+                        variant="ghost"
+                        class="size-6"
+                        title="Interactive Search for episode"
+                        @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number })"
+                      >
+                        <Search class="size-3" />
+                      </Button>
+                    </div>
                   </div>
                 </CardContent>
               </Card>
@@ -709,13 +1519,39 @@ watch(() => route.params.id, load)
             <Card>
               <CardHeader class="pb-3">
                 <CardTitle class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Media Info
+                  {{ isSeries ? 'Series Info' : 'Media Info' }}
                 </CardTitle>
               </CardHeader>
               <CardContent class="space-y-2.5 text-xs">
                 <div class="flex items-center justify-between">
                   <span class="text-muted-foreground">Status</span>
                   <span class="font-medium">{{ formatStatus(item.status) }}</span>
+                </div>
+                <div v-if="isSeries" class="flex items-center justify-between">
+                  <span class="text-muted-foreground">Seasons</span>
+                  <span class="font-medium">
+                    {{ regularSeasons.length }}{{ hasSpecials ? ' + Specials' : '' }}
+                  </span>
+                </div>
+                <div v-if="isMovie && item.minimum_availability" class="flex items-center justify-between">
+                  <span class="text-muted-foreground">Min. Avail.</span>
+                  <span class="capitalize">{{ item.minimum_availability.replace('_', ' ') }}</span>
+                </div>
+                <div v-if="item.in_cinemas_date" class="flex items-center justify-between">
+                  <span class="text-muted-foreground">In Cinemas</span>
+                  <span class="font-mono">{{ item.in_cinemas_date }}</span>
+                </div>
+                <div v-if="item.digital_release_date" class="flex items-center justify-between">
+                  <span class="text-muted-foreground">Digital</span>
+                  <span class="font-mono">{{ item.digital_release_date }}</span>
+                </div>
+                <div v-if="item.physical_release_date" class="flex items-center justify-between">
+                  <span class="text-muted-foreground">Physical</span>
+                  <span class="font-mono">{{ item.physical_release_date }}</span>
+                </div>
+                <div v-if="isSeries && item.series_type" class="flex items-center justify-between">
+                  <span class="text-muted-foreground">Series Type</span>
+                  <span class="capitalize">{{ item.series_type }}</span>
                 </div>
                 <div v-if="item.runtime_mins" class="flex items-center justify-between">
                   <span class="text-muted-foreground">Runtime</span>
@@ -735,6 +1571,11 @@ watch(() => route.params.id, load)
                     {{ isAnyMonitored ? 'Monitored' : 'Unmonitored' }}
                   </span>
                 </div>
+                <div v-if="item.tags && item.tags.length > 0" class="flex flex-wrap gap-1 pt-1">
+                  <Badge v-for="t in item.tags" :key="t" variant="outline" class="text-[10px]">
+                    #{{ t }}
+                  </Badge>
+                </div>
                 <div class="flex items-center justify-between border-t pt-2.5">
                   <span class="inline-flex items-center gap-1.5 text-muted-foreground">
                     <HardDrive class="size-3.5" />
@@ -747,6 +1588,104 @@ watch(() => route.params.id, load)
           </aside>
         </div>
       </template>
+    </div>
+
+    <!-- Delete Confirmation Modal -->
+    <div
+      v-if="showDeleteModal && item"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      @click.self="showDeleteModal = false"
+    >
+      <Card class="w-full max-w-md shadow-2xl">
+        <CardHeader>
+          <CardTitle class="text-base text-destructive">Delete {{ item.title }}?</CardTitle>
+          <CardDescription>
+            This removes the title and all version targets from Marquee.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-4">
+          <label class="flex items-center gap-2 text-sm cursor-pointer">
+            <input v-model="deleteFiles" type="checkbox" class="accent-destructive" />
+            Also delete tracked media files from disk
+          </label>
+          <label class="flex items-center gap-2 text-sm cursor-pointer">
+            <input v-model="addExclusion" type="checkbox" class="accent-primary" />
+            Prevent re-adding from import lists (add to exclusions)
+          </label>
+          <div class="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" @click="showDeleteModal = false">Cancel</Button>
+            <Button size="sm" variant="destructive" :disabled="deleting" @click="confirmDeleteMedia">
+              {{ deleting ? 'Deleting…' : 'Delete Title' }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+
+    <!-- Interactive Search Modal -->
+    <div
+      v-if="showSearchModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      @click.self="showSearchModal = false"
+    >
+      <Card class="max-h-[85vh] w-full max-w-3xl overflow-y-auto shadow-2xl">
+        <CardHeader class="flex-row items-center justify-between gap-2">
+          <div>
+            <CardTitle class="text-base">Interactive Search — {{ searchContextLabel }}</CardTitle>
+            <CardDescription v-if="searchResp">
+              Query: <span class="font-mono">{{ searchResp.query_used }}</span>
+              <span v-if="searchResp.profile_name"> · Profile: {{ searchResp.profile_name }}</span>
+            </CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" @click="showSearchModal = false">
+            <X class="size-4" />
+          </Button>
+        </CardHeader>
+        <CardContent class="space-y-3">
+          <div v-if="searchingReleases" class="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+            <LoaderCircle class="size-4 animate-spin" />
+            Searching configured indexers…
+          </div>
+          <div v-else-if="searchResp && searchResp.releases.length === 0" class="py-8 text-center text-xs text-muted-foreground">
+            No releases returned by your configured indexers.
+          </div>
+          <div v-else-if="searchResp" class="divide-y rounded-md border text-xs">
+            <div
+              v-for="rel in searchResp.releases.slice(0, 50)"
+              :key="rel.release_token"
+              class="flex items-center justify-between gap-3 p-2.5"
+            >
+              <div class="min-w-0 space-y-1">
+                <p class="truncate font-mono font-medium" :title="rel.release.title">
+                  {{ rel.release.title }}
+                </p>
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <Badge variant="outline" class="text-[10px]">{{ rel.release.indexer_name }}</Badge>
+                  <Badge v-if="rel.evaluation?.quality_tier" variant="secondary" class="text-[10px]">
+                    {{ rel.evaluation.quality_tier }}
+                  </Badge>
+                  <span v-if="rel.evaluation">Score: {{ rel.evaluation.total_format_score }}</span>
+                  <span v-if="rel.release.size_bytes">{{ formatSize(rel.release.size_bytes) }}</span>
+                  <span v-if="rel.release.seeders !== null">{{ rel.release.seeders }} seeds</span>
+                  <Badge v-if="!rel.accepted" variant="destructive" class="text-[10px]">
+                    {{ rel.rejection_reasons[0] || 'Rejected' }}
+                  </Badge>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                :variant="rel.accepted ? 'default' : 'outline'"
+                class="shrink-0 h-7 text-xs"
+                :disabled="grabbingToken === rel.release_token"
+                @click="grabRelease(rel)"
+              >
+                <Download class="size-3" />
+                {{ grabbingToken === rel.release_token ? 'Grabbing…' : 'Grab' }}
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
     </div>
   </AppShell>
 </template>
