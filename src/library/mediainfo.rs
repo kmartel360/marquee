@@ -42,6 +42,7 @@ pub async fn probe_file(path: &Path) -> Option<ProbedMediaInfo> {
                 "json",
                 "-show_format",
                 "-show_streams",
+                "-i",
             ])
             .arg(path)
             .output(),

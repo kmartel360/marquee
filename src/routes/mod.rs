@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod downloads;
 pub mod iam;
 pub mod indexers;
 pub mod libraries;
@@ -99,6 +100,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/media-management", media_management::router())
         .nest("/quality", quality::router())
         .nest("/indexers", indexers::router())
+        .nest("/downloads", downloads::router())
         .nest("/iam", iam::router())
         .nest("/security", security::router())
         .nest("/system", system::router())

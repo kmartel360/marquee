@@ -368,6 +368,11 @@ async fn verify_cloudflare_jwt(
         format!("https://{team_domain}/cdn-cgi/access/certs")
     };
 
+    let audience = cfg.cf_audience_tag.trim();
+    if audience.is_empty() {
+        bail!("Cloudflare Access Application Audience (AUD) tag is required when JWT verification is enabled");
+    }
+
     let jwks = jwks_cache.get_or_fetch(http, &jwks_url).await?;
     let header = decode_header(token).context("Malformed Cloudflare JWT header")?;
     let jwk = match header.kid.as_deref() {
@@ -380,14 +385,24 @@ async fn verify_cloudflare_jwt(
             .context("Cloudflare JWKS returned no keys")?,
     };
 
+    // Pin validation algorithm to the JWK's declared algorithm when present to prevent
+    // JWT algorithm confusion attacks.
+    let alg = match jwk.common.key_algorithm {
+        Some(key_alg) => {
+            let expected = key_alg.to_string();
+            let actual = format!("{:?}", header.alg);
+            if !expected.eq_ignore_ascii_case(&actual) {
+                bail!("Cloudflare JWT algorithm '{actual}' does not match JWK algorithm '{expected}'");
+            }
+            header.alg
+        }
+        None => jsonwebtoken::Algorithm::RS256,
+    };
+
     let key = DecodingKey::from_jwk(jwk).context("Invalid Cloudflare JWK")?;
-    let mut validation = Validation::new(header.alg);
+    let mut validation = Validation::new(alg);
     validation.validate_exp = true;
-    if !cfg.cf_audience_tag.trim().is_empty() {
-        validation.set_audience(&[cfg.cf_audience_tag.trim()]);
-    } else {
-        validation.validate_aud = false;
-    }
+    validation.set_audience(&[audience]);
 
     let data = decode::<Value>(token, &key, &validation)
         .context("Cloudflare Access JWT signature/claims validation failed")?;

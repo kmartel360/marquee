@@ -356,12 +356,26 @@ async fn login(
             },
         )
         .await;
-        return Err(AppError::Forbidden("User account is disabled".to_string()));
+        return Err(AppError::Unauthorized(
+            "Invalid username or password".to_string(),
+        ));
     }
 
     let Some(stored_hash) = user.password_hash.clone() else {
+        record_audit(
+            &state.db,
+            AuditEvent {
+                user_id: Some(&user.id),
+                event_type: "auth.login.failed",
+                provider: Some("local"),
+                ip_address: Some(&ip_str),
+                user_agent: ctx.user_agent.as_deref(),
+                details: Some(serde_json::json!({ "reason": "no_local_password" })),
+            },
+        )
+        .await;
         return Err(AppError::Unauthorized(
-            "This account does not have a local password configured".to_string(),
+            "Invalid username or password".to_string(),
         ));
     };
 

@@ -69,7 +69,14 @@ pub async fn csrf_guard_middleware(
     }
 
     // API key requests are decoupled from browser session cookies & CSRF.
-    if req.headers().contains_key(API_KEY_HEADER_NAME) {
+    // Only bypass CSRF when X-Api-Key is present AND non-empty.
+    let has_non_empty_api_key = req
+        .headers()
+        .get(API_KEY_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_non_empty_api_key {
         return next.run(req).await;
     }
 

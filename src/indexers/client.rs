@@ -1,9 +1,59 @@
 use anyhow::{Context, Result, bail};
 use quick_xml::{Reader, events::Event};
+use url::Url;
 
 use crate::{db::entities::indexers, http_client::HttpClientFactory};
 
 use super::{IndexerCapabilities, IndexerCategory, RawRelease, SearchQueryParams};
+
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "apikey",
+    "api_key",
+    "passkey",
+    "authkey",
+    "rsskey",
+    "token",
+    "access_token",
+    "key",
+    "secret",
+    "password",
+    "pwd",
+    "auth",
+];
+
+/// Redact credentials and sensitive query parameters (e.g. `apikey`, `passkey`) from a URL
+/// before returning it to clients or logging it.
+pub fn redact_url_secrets(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            if SENSITIVE_QUERY_KEYS.contains(&lower.as_str()) {
+                (k.into_owned(), "REDACTED".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+
+    if pairs.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in pairs {
+            ser.append_pair(&k, &v);
+        }
+    }
+
+    parsed.to_string()
+}
 
 /// Build the canonical Newznab/Torznab `/api` URL from a configured base URL.
 pub fn build_api_url(base_url: &str) -> String {
@@ -34,13 +84,18 @@ pub async fn test_indexer(
         .header("User-Agent", "Marquee/0.1")
         .send()
         .await
-        .with_context(|| format!("Failed to connect to indexer at {url}"))?;
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("Failed to connect to indexer at {}", redact_url_secrets(&url)))?;
 
     if !res.status().is_success() {
         bail!("Indexer returned HTTP {}", res.status());
     }
 
-    let xml = res.text().await.context("Failed to read indexer caps XML")?;
+    let xml = res
+        .text()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Failed to read indexer caps XML")?;
     check_newznab_error(&xml)?;
     parse_caps_xml(&xml)
 }
@@ -107,6 +162,7 @@ pub async fn search_indexer(
         .header("User-Agent", "Marquee/0.1")
         .send()
         .await
+        .map_err(|e| e.without_url())
         .with_context(|| format!("Indexer '{}' request failed", indexer.name))?;
 
     if !res.status().is_success() {
@@ -116,6 +172,7 @@ pub async fn search_indexer(
     let xml = res
         .text()
         .await
+        .map_err(|e| e.without_url())
         .with_context(|| format!("Failed to read XML from '{}'", indexer.name))?;
     check_newznab_error(&xml)?;
     parse_rss_xml(&xml, &indexer.id, &indexer.name, &indexer.protocol)

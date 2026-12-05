@@ -209,7 +209,7 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
     );
     let path = dir.join(&filename);
     let payload = serde_json::to_vec_pretty(&bundle)?;
-    std::fs::write(&path, &payload)
+    write_private_file(&path, &payload)
         .with_context(|| format!("Failed to write backup file {}", path.display()))?;
 
     Ok(BackupFileInfo {
@@ -217,6 +217,29 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
         size_bytes: payload.len() as u64,
         created_at: bundle.created_at,
     })
+}
+
+fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content)?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+        Ok(())
+    }
 }
 
 pub fn list_backups(config: &Config) -> Vec<BackupFileInfo> {

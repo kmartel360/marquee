@@ -7,6 +7,7 @@ import MediaDetailView from '@/views/MediaDetailView.vue'
 import SearchView from '@/views/SearchView.vue'
 import SetupView from '@/views/SetupView.vue'
 import AuthSettings from '@/views/settings/AuthSettings.vue'
+import DownloadClientsSettings from '@/views/settings/DownloadClientsSettings.vue'
 import GeneralSettings from '@/views/settings/GeneralSettings.vue'
 import IamSettings from '@/views/settings/IamSettings.vue'
 import IndexersSettings from '@/views/settings/IndexersSettings.vue'
@@ -55,6 +56,7 @@ const router = createRouter({
         { path: 'media-management', name: 'settings-media-management', component: MediaManagementSettings },
         { path: 'quality', name: 'settings-quality', component: QualitySettings },
         { path: 'indexers', name: 'settings-indexers', component: IndexersSettings },
+        { path: 'downloads', name: 'settings-downloads', component: DownloadClientsSettings },
         { path: 'auth', name: 'settings-auth', component: AuthSettings },
         { path: 'iam', name: 'settings-iam', component: IamSettings },
         { path: 'security', name: 'settings-security', component: SecuritySettings },

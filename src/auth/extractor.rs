@@ -60,13 +60,14 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         // 1. Try X-Api-Key header first (decoupled from browser sessions/CSRF).
-        if let Some(raw_key) = parts
-            .headers
-            .get(API_KEY_HEADER_NAME)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        // If the header is present at all, never fall through to session cookies or forward-auth.
+        if let Some(val) = parts.headers.get(API_KEY_HEADER_NAME) {
+            let raw_key = val
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Unauthorized("Invalid API key".to_string()))?;
             return authenticate_api_key(state, raw_key).await;
         }
 

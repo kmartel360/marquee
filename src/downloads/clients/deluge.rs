@@ -1,0 +1,257 @@
+use anyhow::{Context, Result, bail};
+use reqwest::header::{COOKIE, SET_COOKIE};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
+
+#[derive(Deserialize)]
+struct DelugeRpcResponse {
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+fn rpc_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/json") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/json")
+    }
+}
+
+async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option<String>> {
+    let url = rpc_url(&conn.base_url);
+    let password = conn.secret.as_deref().unwrap_or("");
+    let res = http
+        .post(&url)
+        .json(&json!({
+            "id": 1,
+            "method": "auth.login",
+            "params": [password]
+        }))
+        .send()
+        .await
+        .with_context(|| format!("Deluge auth.login failed at {url}"))?;
+
+    if !res.status().is_success() {
+        bail!("Deluge auth.login returned HTTP {}", res.status());
+    }
+
+    let cookie = res
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .find(|pair| pair.starts_with("_session_id="))
+        .map(str::to_string);
+
+    let parsed: DelugeRpcResponse = res.json().await.context("Invalid Deluge auth JSON")?;
+    if parsed.error.is_some() || parsed.result == Some(Value::Bool(false)) {
+        bail!("Deluge rejected password");
+    }
+
+    Ok(cookie)
+}
+
+async fn rpc_call(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    cookie: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let url = rpc_url(&conn.base_url);
+    let mut req = http.post(&url).json(&json!({
+        "id": 2,
+        "method": method,
+        "params": params
+    }));
+    if let Some(c) = cookie {
+        req = req.header(COOKIE, c);
+    }
+    let res = req
+        .send()
+        .await
+        .with_context(|| format!("Deluge RPC '{method}' failed"))?;
+    if !res.status().is_success() {
+        bail!("Deluge RPC '{method}' returned HTTP {}", res.status());
+    }
+    let parsed: DelugeRpcResponse = res.json().await.context("Invalid Deluge JSON")?;
+    if let Some(err) = parsed.error {
+        bail!("Deluge RPC '{method}' error: {err}");
+    }
+    Ok(parsed.result.unwrap_or(Value::Null))
+}
+
+pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
+    let cookie = login(http, conn).await?;
+    let version = rpc_call(http, conn, cookie.as_deref(), "daemon.info", json!([]))
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "connected".to_string());
+
+    Ok(ClientTestResult {
+        ok: true,
+        client_type: "deluge".to_string(),
+        version: Some(version.clone()),
+        message: format!("Connected to Deluge ({version})"),
+    })
+}
+
+pub async fn add_download(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    add: &AddDownloadRequest,
+) -> Result<Option<String>> {
+    let cookie = login(http, conn).await?;
+    let options = json!({ "add_paused": add.paused });
+
+    let method = if add.download_url.starts_with("magnet:") {
+        "core.add_torrent_magnet"
+    } else {
+        "core.add_torrent_url"
+    };
+
+    let hash_val = rpc_call(
+        http,
+        conn,
+        cookie.as_deref(),
+        method,
+        json!([add.download_url, options]),
+    )
+    .await?;
+
+    let hash = hash_val.as_str().map(str::to_string);
+    if let Some(ref h) = hash
+        && !add.category.trim().is_empty()
+    {
+        // Best-effort label plugin assignment (ignored if Label plugin is not enabled)
+        let _ = rpc_call(
+            http,
+            conn,
+            cookie.as_deref(),
+            "label.set_torrent",
+            json!([h, add.category]),
+        )
+        .await;
+    }
+
+    Ok(hash)
+}
+
+pub async fn fetch_queue(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    client_id: &str,
+    client_name: &str,
+) -> Result<Vec<QueueItem>> {
+    let cookie = login(http, conn).await?;
+    let result = rpc_call(
+        http,
+        conn,
+        cookie.as_deref(),
+        "core.get_torrents_status",
+        json!([
+            {},
+            [
+                "name",
+                "state",
+                "total_size",
+                "progress",
+                "download_payload_rate",
+                "eta",
+                "save_path",
+                "label",
+                "message"
+            ]
+        ]),
+    )
+    .await?;
+
+    let Some(map) = result.as_object() else {
+        return Ok(Vec::new());
+    };
+
+    Ok(map
+        .iter()
+        .map(|(hash, t)| {
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown")
+                .to_string();
+            let state = t.get("state").and_then(Value::as_str).unwrap_or("");
+            let progress = t.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
+            let total_size = t.get("total_size").and_then(Value::as_u64).unwrap_or(0);
+            let remaining = ((total_size as f64) * (1.0 - (progress / 100.0).clamp(0.0, 1.0))) as u64;
+            let status = match state {
+                "Error" => "failed",
+                "Paused" if progress >= 100.0 => "completed",
+                "Paused" => "paused",
+                "Seeding" => "seeding",
+                "Queued" | "Checking" => "queued",
+                _ => "downloading",
+            };
+            let save_path = t
+                .get("save_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|dir| format!("{}/{}", dir.trim_end_matches('/'), name));
+            let error_message = if status == "failed" {
+                t.get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+
+            QueueItem {
+                client_id: client_id.to_string(),
+                client_name: client_name.to_string(),
+                client_type: "deluge".to_string(),
+                protocol: "torrent".to_string(),
+                external_id: hash.clone(),
+                title: name,
+                category: t
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                status: status.to_string(),
+                size_bytes: total_size,
+                remaining_bytes: remaining,
+                progress_pct: progress.clamp(0.0, 100.0),
+                download_speed_bps: t
+                    .get("download_payload_rate")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                eta_seconds: t.get("eta").and_then(Value::as_i64).filter(|&e| e > 0),
+                remote_output_path: save_path,
+                mapped_output_path: None,
+                error_message,
+            }
+        })
+        .collect())
+}
+
+pub async fn remove_download(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    external_id: &str,
+    delete_files: bool,
+) -> Result<()> {
+    let cookie = login(http, conn).await?;
+    rpc_call(
+        http,
+        conn,
+        cookie.as_deref(),
+        "core.remove_torrent",
+        json!([external_id, delete_files]),
+    )
+    .await?;
+    Ok(())
+}

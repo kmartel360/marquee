@@ -3,6 +3,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod diagnostics;
+pub mod downloads;
 pub mod error;
 pub mod events;
 pub mod http_client;

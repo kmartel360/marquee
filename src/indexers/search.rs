@@ -266,8 +266,15 @@ pub async fn run_interactive_search(
         });
 
         let accepted = rejection_reasons.is_empty();
+        let mut sanitized = rel;
+        sanitized.download_url = client::redact_url_secrets(&sanitized.download_url);
+        sanitized.guid = client::redact_url_secrets(&sanitized.guid);
+        sanitized.info_url = sanitized
+            .info_url
+            .as_deref()
+            .map(client::redact_url_secrets);
         scored.push(ScoredRelease {
-            release: rel,
+            release: sanitized,
             indexer_priority,
             evaluation,
             accepted,

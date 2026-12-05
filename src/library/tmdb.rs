@@ -285,6 +285,7 @@ pub async fn test_api_key(
     let res = build_tmdb_get(&client, &url, api_key)
         .send()
         .await
+        .map_err(|e| e.without_url())
         .context("Failed to connect to TMDB")?;
 
     if !res.status().is_success() {
@@ -306,11 +307,19 @@ pub async fn search_movie(
     if let Some(y) = year {
         req = req.query(&[("year", y.to_string())]);
     }
-    let res = req.send().await.context("TMDB movie search failed")?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("TMDB movie search failed")?;
     if !res.status().is_success() {
         bail!("TMDB search/movie returned HTTP {}", res.status());
     }
-    let data: TmdbPagedMovies = res.json().await.context("Invalid TMDB movie JSON")?;
+    let data: TmdbPagedMovies = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB movie JSON")?;
     Ok(data
         .results
         .into_iter()
@@ -339,11 +348,19 @@ pub async fn search_tv(
     if let Some(y) = year {
         req = req.query(&[("first_air_date_year", y.to_string())]);
     }
-    let res = req.send().await.context("TMDB TV search failed")?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("TMDB TV search failed")?;
     if !res.status().is_success() {
         bail!("TMDB search/tv returned HTTP {}", res.status());
     }
-    let data: TmdbPagedTv = res.json().await.context("Invalid TMDB TV JSON")?;
+    let data: TmdbPagedTv = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB TV JSON")?;
     Ok(data
         .results
         .into_iter()
@@ -371,11 +388,16 @@ pub async fn search_multi(
         .query(&[("query", query), ("include_adult", "false")])
         .send()
         .await
+        .map_err(|e| e.without_url())
         .context("TMDB multi search failed")?;
     if !res.status().is_success() {
         bail!("TMDB search/multi returned HTTP {}", res.status());
     }
-    let data: TmdbPagedMulti = res.json().await.context("Invalid TMDB multi JSON")?;
+    let data: TmdbPagedMulti = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB multi JSON")?;
     Ok(data
         .results
         .into_iter()
@@ -419,13 +441,18 @@ pub async fn movie_details(
         .query(&[("append_to_response", "external_ids,release_dates")])
         .send()
         .await
+        .map_err(|e| e.without_url())
         .context("TMDB movie details failed")?;
 
     if !res.status().is_success() {
         bail!("TMDB movie/{tmdb_id} returned HTTP {}", res.status());
     }
 
-    let raw: TmdbMovieDetailRaw = res.json().await.context("Invalid TMDB movie detail JSON")?;
+    let raw: TmdbMovieDetailRaw = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB movie detail JSON")?;
     let content_rating = raw
         .release_dates
         .results
@@ -473,13 +500,18 @@ pub async fn tv_details(
         .query(&[("append_to_response", "external_ids,content_ratings")])
         .send()
         .await
+        .map_err(|e| e.without_url())
         .context("TMDB TV details failed")?;
 
     if !res.status().is_success() {
         bail!("TMDB tv/{tmdb_id} returned HTTP {}", res.status());
     }
 
-    let raw: TmdbTvDetailRaw = res.json().await.context("Invalid TMDB TV detail JSON")?;
+    let raw: TmdbTvDetailRaw = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB TV detail JSON")?;
     let content_rating = raw
         .content_ratings
         .results
@@ -532,6 +564,7 @@ pub async fn tv_season_episodes(
     let res = build_tmdb_get(&client, &url, api_key)
         .send()
         .await
+        .map_err(|e| e.without_url())
         .context("TMDB season episodes failed")?;
 
     if !res.status().is_success() {
@@ -541,7 +574,11 @@ pub async fn tv_season_episodes(
         );
     }
 
-    let raw: TmdbSeasonDetailRaw = res.json().await.context("Invalid TMDB season JSON")?;
+    let raw: TmdbSeasonDetailRaw = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB season JSON")?;
     Ok(raw
         .episodes
         .into_iter()

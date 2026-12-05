@@ -1,6 +1,8 @@
 pub mod api_keys;
 pub mod audit_logs;
 pub mod custom_formats;
+pub mod download_blocklist;
+pub mod download_clients;
 pub mod episodes;
 pub mod indexers;
 pub mod libraries;
@@ -8,6 +10,7 @@ pub mod media_files;
 pub mod media_items;
 pub mod profile_sync_sources;
 pub mod quality_profiles;
+pub mod remote_path_mappings;
 pub mod roles;
 pub mod root_folders;
 pub mod seasons;

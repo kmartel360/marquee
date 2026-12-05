@@ -111,12 +111,21 @@ async fn ingest_client_log(
 }
 
 fn truncate(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
+    // Flatten CR/LF and strip control characters to prevent log forging in line-oriented logs.
+    let sanitized: String = s
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            c if c.is_control() => ' ',
+            other => other,
+        })
+        .collect();
+    if sanitized.len() <= max_bytes {
+        return sanitized;
     }
     let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
+    while !sanitized.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &s[..end])
+    format!("{}…", &sanitized[..end])
 }

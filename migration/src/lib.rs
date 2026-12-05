@@ -4,6 +4,7 @@ mod m20260101_000001_initial_auth_iam;
 mod m20260102_000001_libraries_and_media;
 mod m20260103_000001_quality_and_formats;
 mod m20260104_000001_indexers;
+mod m20260105_000001_download_clients;
 
 pub struct Migrator;
 
@@ -15,6 +16,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260102_000001_libraries_and_media::Migration),
             Box::new(m20260103_000001_quality_and_formats::Migration),
             Box::new(m20260104_000001_indexers::Migration),
+            Box::new(m20260105_000001_download_clients::Migration),
         ]
     }
 }

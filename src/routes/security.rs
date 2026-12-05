@@ -14,7 +14,8 @@ use uuid::Uuid;
 use crate::{
     auth::{
         audit::{AuditEvent, record_audit},
-        extractor::AuthUser,
+        extractor::{AuthMethod, AuthUser},
+        permissions::ALL_PERMISSIONS,
     },
     crypto::{generate_opaque_token, sha256_hex},
     db::entities::{api_keys, audit_logs, sessions},
@@ -22,6 +23,16 @@ use crate::{
     middleware::proxy::RequestContext,
     routes::AppState,
 };
+
+fn require_interactive_auth(auth: &AuthUser) -> Result<(), AppError> {
+    if auth.auth_method == AuthMethod::ApiKey {
+        return Err(AppError::Forbidden(
+            "API keys cannot manage sessions or API keys; use an interactive login session"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Serialize)]
 struct SessionView {
@@ -88,6 +99,7 @@ async fn list_sessions(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<SessionView>>, AppError> {
+    require_interactive_auth(&auth)?;
     let rows = sessions::Entity::find()
         .filter(sessions::Column::UserId.eq(&auth.user.id))
         .order_by_desc(sessions::Column::CreatedAt)
@@ -119,6 +131,7 @@ async fn revoke_session(
     auth: AuthUser,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    require_interactive_auth(&auth)?;
     let Some(row) = sessions::Entity::find_by_id(&session_id)
         .one(&state.db)
         .await
@@ -145,6 +158,7 @@ async fn revoke_all_sessions(
     auth: AuthUser,
     ctx: RequestContext,
 ) -> Result<StatusCode, AppError> {
+    require_interactive_auth(&auth)?;
     state
         .sessions
         .revoke_all_for_user(&state.db, &auth.user.id)
@@ -172,6 +186,7 @@ async fn list_api_keys(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<ApiKeyView>>, AppError> {
+    require_interactive_auth(&auth)?;
     let rows = api_keys::Entity::find()
         .filter(api_keys::Column::UserId.eq(&auth.user.id))
         .order_by_desc(api_keys::Column::CreatedAt)
@@ -188,11 +203,27 @@ async fn create_api_key(
     ctx: RequestContext,
     Json(body): Json<CreateApiKeyRequest>,
 ) -> Result<(StatusCode, Json<CreateApiKeyResponse>), AppError> {
+    require_interactive_auth(&auth)?;
     let name = body.name.trim().to_string();
     if name.is_empty() || name.len() > 128 {
         return Err(AppError::BadRequest(
             "API key name must be between 1 and 128 characters".to_string(),
         ));
+    }
+
+    if let Some(scopes) = &body.scopes {
+        for scope in scopes {
+            if !ALL_PERMISSIONS.contains(&scope.as_str()) {
+                return Err(AppError::BadRequest(format!(
+                    "Unknown API key scope: {scope}"
+                )));
+            }
+            if !auth.has_permission(scope) {
+                return Err(AppError::Forbidden(format!(
+                    "Cannot grant scope '{scope}' that your account does not hold"
+                )));
+            }
+        }
     }
 
     let raw_key = format!("mq_{}", generate_opaque_token());
@@ -248,6 +279,7 @@ async fn delete_api_key(
     auth: AuthUser,
     Path(key_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    require_interactive_auth(&auth)?;
     let Some(row) = api_keys::Entity::find_by_id(&key_id)
         .one(&state.db)
         .await

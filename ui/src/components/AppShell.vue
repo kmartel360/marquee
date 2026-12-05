@@ -73,60 +73,64 @@ async function handleLogout() {
     <!-- Sidebar -->
     <aside class="hidden w-60 shrink-0 flex-col border-r bg-card/50 md:flex">
       <div class="flex h-14 items-center gap-2.5 border-b px-4">
-        <div class="flex size-8 items-center justify-center rounded-md border bg-card">
-          <Clapperboard class="size-4" />
-        </div>
-        <span class="font-semibold tracking-tight">Marquee</span>
+        <slot name="sidebar-header">
+          <div class="flex size-8 items-center justify-center rounded-md border bg-card">
+            <Clapperboard class="size-4" />
+          </div>
+          <span class="font-semibold tracking-tight">Marquee</span>
+        </slot>
       </div>
 
       <nav class="flex-1 space-y-1 overflow-y-auto p-3">
-        <RouterLink
-          to="/"
-          class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
-          :class="
-            route.path === '/'
-              ? 'bg-accent text-accent-foreground'
-              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-          "
-        >
-          <House class="size-4" />
-          All Media
-        </RouterLink>
-
-        <div v-if="libraries.length > 0" class="pt-3">
-          <p class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Libraries
-          </p>
+        <slot name="sidebar-nav">
           <RouterLink
-            v-for="lib in libraries"
-            :key="lib.id"
-            :to="`/library/${lib.id}`"
-            class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
-            :class="
-              route.path === `/library/${lib.id}`
-                ? 'bg-accent text-accent-foreground font-medium'
-                : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-            "
-          >
-            <component :is="iconForType(lib.media_type)" class="size-4 shrink-0" />
-            <span class="truncate">{{ lib.name }}</span>
-          </RouterLink>
-        </div>
-
-        <div class="pt-3">
-          <RouterLink
-            to="/settings/general"
+            to="/"
             class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
             :class="
-              route.path.startsWith('/settings')
+              route.path === '/'
                 ? 'bg-accent text-accent-foreground'
                 : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
             "
           >
-            <Settings class="size-4" />
-            Settings
+            <House class="size-4" />
+            All Media
           </RouterLink>
-        </div>
+
+          <div v-if="libraries.length > 0" class="pt-3">
+            <p class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Libraries
+            </p>
+            <RouterLink
+              v-for="lib in libraries"
+              :key="lib.id"
+              :to="`/library/${lib.id}`"
+              class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
+              :class="
+                route.path === `/library/${lib.id}`
+                  ? 'bg-accent text-accent-foreground font-medium'
+                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+              "
+            >
+              <component :is="iconForType(lib.media_type)" class="size-4 shrink-0" />
+              <span class="truncate">{{ lib.name }}</span>
+            </RouterLink>
+          </div>
+
+          <div class="pt-3">
+            <RouterLink
+              to="/settings/general"
+              class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
+              :class="
+                route.path.startsWith('/settings')
+                  ? 'bg-accent text-accent-foreground'
+                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+              "
+            >
+              <Settings class="size-4" />
+              Settings
+            </RouterLink>
+          </div>
+        </slot>
       </nav>
 
       <div class="border-t p-3">

@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use ipnet::IpNet;
 use sea_orm::DatabaseConnection;
 use url::Url;
@@ -100,7 +100,7 @@ impl ProxyConfigStore {
 
         if let Some(raw) = saved_frame {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && validate_frame_ancestors(trimmed).is_ok() {
                 guard.frame_ancestors = trimmed.to_string();
             }
         }
@@ -143,6 +143,7 @@ impl ProxyConfigStore {
             .filter(|s| !s.is_empty())
             .unwrap_or("'none'")
             .to_string();
+        validate_frame_ancestors(&frame_ancestors)?;
 
         // Persist to settings table first.
         set_setting(db, secret_key, SETTING_PROXY_PUBLIC_URL, &url_to_store, false).await?;
@@ -180,4 +181,18 @@ impl ProxyConfigStore {
 
         Ok(updated)
     }
+}
+
+/// Validates a CSP `frame-ancestors` directive value against header/directive injection.
+pub fn validate_frame_ancestors(value: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 512 {
+        bail!("frame_ancestors must be between 1 and 512 characters");
+    }
+    if value
+        .chars()
+        .any(|c| !c.is_ascii() || c.is_ascii_control() || matches!(c, ';' | ',' | '"' | '\\'))
+    {
+        bail!("frame_ancestors contains invalid CSP characters");
+    }
+    Ok(())
 }

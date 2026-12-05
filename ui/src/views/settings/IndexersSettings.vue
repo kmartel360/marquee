@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, Plus, Radio, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import { Check, Download, Plus, Radio, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -88,6 +88,7 @@ const searchQuery = ref('')
 const searchType = ref<'search' | 'movie' | 'tvsearch'>('movie')
 const searchProfileId = ref('')
 const searching = ref(false)
+const grabbingGuid = ref<string | null>(null)
 const searchResult = ref<SearchResponse | null>(null)
 
 async function load() {
@@ -230,6 +231,28 @@ function formatSize(bytes: number | null): string {
   const gb = bytes / (1024 * 1024 * 1024)
   if (gb >= 1) return `${gb.toFixed(2)} GB`
   return `${(bytes / (1024 * 1024)).toFixed(0)} MB`
+}
+
+async function grabRelease(row: ScoredRelease) {
+  grabbingGuid.value = row.release.guid
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<{ client_name: string; category: string }>('/api/v1/downloads/grab', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol: row.release.protocol,
+        download_url: row.release.download_url,
+        title: row.release.title,
+        media_type: searchType.value === 'tvsearch' ? 'tv' : 'movies',
+      }),
+    })
+    notice.value = `Sent to ${res.client_name} (category: ${res.category}).`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab release'
+  } finally {
+    grabbingGuid.value = null
+  }
 }
 </script>
 
@@ -419,6 +442,7 @@ function formatSize(bytes: number | null): string {
                   <th class="px-3 py-2">Size</th>
                   <th class="px-3 py-2">Seeders</th>
                   <th class="px-3 py-2">Indexer</th>
+                  <th class="px-3 py-2">Grab</th>
                 </tr>
               </thead>
               <tbody class="divide-y">
@@ -453,6 +477,17 @@ function formatSize(bytes: number | null): string {
                     {{ row.release.seeders ?? '—' }}
                   </td>
                   <td class="px-3 py-2 whitespace-nowrap">{{ row.release.indexer_name }}</td>
+                  <td class="px-3 py-2 whitespace-nowrap">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      :disabled="grabbingGuid === row.release.guid || !row.release.download_url"
+                      @click="grabRelease(row)"
+                    >
+                      <Download class="mr-1 size-3" />
+                      Grab
+                    </Button>
+                  </td>
                 </tr>
               </tbody>
             </table>
