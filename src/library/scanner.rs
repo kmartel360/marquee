@@ -221,10 +221,9 @@ async fn scan_movies_root(
 
         // Group files inside the same movie folder by (edition, matched_profile_id / resolution)
         // so same-folder multi-version setups (e.g. 1080p + 4K + 4K Extended) become distinct Version Targets.
-        let mut version_buckets: BTreeMap<
-            (String, Option<String>, String),
-            (Option<String>, Option<String>, Option<String>, Vec<PathBuf>),
-        > = BTreeMap::new();
+        type VersionBucketKey = (String, Option<String>, String);
+        type VersionBucketValue = (Option<String>, Option<String>, Option<String>, Vec<PathBuf>);
+        let mut version_buckets: BTreeMap<VersionBucketKey, VersionBucketValue> = BTreeMap::new();
 
         for file_path in movie_files {
             let fname = file_path
