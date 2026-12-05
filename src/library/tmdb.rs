@@ -503,26 +503,22 @@ pub async fn movie_details(
                 continue;
             };
             match entry.release_type {
-                Some(2 | 3) => {
-                    if in_cinemas_date.as_deref().is_none_or(|cur| date_str < cur) {
-                        in_cinemas_date = Some(date_str.to_string());
-                    }
+                Some(2 | 3) if in_cinemas_date.as_deref().is_none_or(|cur| date_str < cur) => {
+                    in_cinemas_date = Some(date_str.to_string());
                 }
-                Some(4) => {
+                Some(4)
                     if digital_release_date
                         .as_deref()
-                        .is_none_or(|cur| date_str < cur)
-                    {
-                        digital_release_date = Some(date_str.to_string());
-                    }
+                        .is_none_or(|cur| date_str < cur) =>
+                {
+                    digital_release_date = Some(date_str.to_string());
                 }
-                Some(5) => {
+                Some(5)
                     if physical_release_date
                         .as_deref()
-                        .is_none_or(|cur| date_str < cur)
-                    {
-                        physical_release_date = Some(date_str.to_string());
-                    }
+                        .is_none_or(|cur| date_str < cur) =>
+                {
+                    physical_release_date = Some(date_str.to_string());
                 }
                 _ => {}
             }

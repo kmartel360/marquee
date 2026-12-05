@@ -281,12 +281,21 @@ pub async fn apply_monitor_preset_to_target(
                 active.update(db).await?;
             }
         } else {
-            version_target_episodes::ActiveModel {
+            // Use atomic upsert so concurrent background TV episode sync cannot trigger a unique conflict.
+            version_target_episodes::Entity::insert(version_target_episodes::ActiveModel {
                 version_target_id: Set(version_target_id.to_string()),
                 episode_id: Set(ep.id.clone()),
                 monitored: Set(monitored),
-            }
-            .insert(db)
+            })
+            .on_conflict(
+                sea_orm::sea_query::OnConflict::columns([
+                    version_target_episodes::Column::VersionTargetId,
+                    version_target_episodes::Column::EpisodeId,
+                ])
+                .update_column(version_target_episodes::Column::Monitored)
+                .to_owned(),
+            )
+            .exec(db)
             .await?;
         }
     }

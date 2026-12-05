@@ -2,12 +2,15 @@ pub mod entities;
 pub mod seed;
 pub mod settings_store;
 
+use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use migration::{Migrator, MigratorTrait};
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
+    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
+    SqlxSqliteConnector, Statement,
+    sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use serde::Serialize;
 
@@ -33,33 +36,46 @@ pub async fn connect_and_migrate(config: &Config) -> Result<DatabaseConnection> 
     let url = config.resolved_database_url();
     let is_sqlite = url.starts_with("sqlite:");
 
-    if is_sqlite && !url.contains(":memory:") {
-        std::fs::create_dir_all(&config.config_dir).with_context(|| {
-            format!(
-                "Failed to create CONFIG_DIR at {}",
-                config.config_dir.display()
-            )
-        })?;
-    }
+    let db = if is_sqlite {
+        if !url.contains(":memory:") {
+            std::fs::create_dir_all(&config.config_dir).with_context(|| {
+                format!(
+                    "Failed to create CONFIG_DIR at {}",
+                    config.config_dir.display()
+                )
+            })?;
+        }
 
-    let mut opts = ConnectOptions::new(url.clone());
-    opts.connect_timeout(Duration::from_secs(10))
-        .acquire_timeout(Duration::from_secs(10))
-        .sqlx_logging(false);
+        // Apply WAL, foreign_keys, synchronous, and busy_timeout to EVERY pooled SQLite connection.
+        let sqlite_opts = SqliteConnectOptions::from_str(&url)
+            .context("Invalid SQLite database URL")?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(10));
 
-    if is_sqlite {
-        opts.max_connections(5).min_connections(1);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .min_connections(1)
+            .acquire_timeout(Duration::from_secs(15))
+            .connect_with(sqlite_opts)
+            .await
+            .context("Failed to connect to SQLite database")?;
+
+        SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
     } else {
-        opts.max_connections(20).min_connections(1);
-    }
+        let mut opts = ConnectOptions::new(url.clone());
+        opts.connect_timeout(Duration::from_secs(10))
+            .acquire_timeout(Duration::from_secs(10))
+            .sqlx_logging(false)
+            .max_connections(20)
+            .min_connections(1);
 
-    let db = Database::connect(opts)
-        .await
-        .context("Failed to connect to database")?;
-
-    if db.get_database_backend() == DatabaseBackend::Sqlite {
-        configure_sqlite(&db).await?;
-    }
+        Database::connect(opts)
+            .await
+            .context("Failed to connect to database")?
+    };
 
     Migrator::up(&db, None)
         .await
@@ -79,21 +95,6 @@ pub async fn connect_and_migrate(config: &Config) -> Result<DatabaseConnection> 
     );
 
     Ok(db)
-}
-
-async fn configure_sqlite(db: &DatabaseConnection) -> Result<()> {
-    let backend = db.get_database_backend();
-    for pragma in [
-        "PRAGMA journal_mode = WAL;",
-        "PRAGMA foreign_keys = ON;",
-        "PRAGMA synchronous = NORMAL;",
-        "PRAGMA busy_timeout = 5000;",
-    ] {
-        db.execute(Statement::from_string(backend, pragma))
-            .await
-            .with_context(|| format!("Failed to apply SQLite pragma: {pragma}"))?;
-    }
-    Ok(())
 }
 
 pub async fn health_check(db: &DatabaseConnection) -> Result<DbEngine> {
