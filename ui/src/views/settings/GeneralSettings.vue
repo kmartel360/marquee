@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { Database, Globe, Shield, TriangleAlert } from 'lucide-vue-next'
+import { CircleCheck, Database, Globe, Save, Shield, TriangleAlert } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
-import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
 
 interface GeneralSettings {
@@ -18,19 +20,69 @@ interface GeneralSettings {
 }
 
 const data = ref<GeneralSettings | null>(null)
+const publicUrlInput = ref('')
+const trustedProxiesInput = ref('')
+const frameAncestorsInput = ref("'none'")
+const saving = ref(false)
+const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
 
-onMounted(async () => {
+const PRIVATE_CIDR_PRESET = '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16'
+
+async function load() {
+  error.value = null
   try {
-    data.value = await apiFetch<GeneralSettings>('/api/v1/settings/general')
+    const res = await apiFetch<GeneralSettings>('/api/v1/settings/general')
+    data.value = res
+    publicUrlInput.value = res.public_url ?? ''
+    trustedProxiesInput.value = res.trusted_proxies.join(',')
+    frameAncestorsInput.value = res.frame_ancestors
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load general settings'
   }
-})
+}
+
+onMounted(load)
+
+function fillPrivateCidrs() {
+  trustedProxiesInput.value = PRIVATE_CIDR_PRESET
+}
+
+async function saveGeneral() {
+  error.value = null
+  notice.value = null
+  saving.value = true
+  try {
+    const res = await apiFetch<GeneralSettings>('/api/v1/settings/general', {
+      method: 'PUT',
+      body: JSON.stringify({
+        public_url: publicUrlInput.value.trim() || null,
+        trusted_proxies: trustedProxiesInput.value.trim(),
+        frame_ancestors: frameAncestorsInput.value.trim() || "'none'",
+      }),
+    })
+    data.value = res
+    publicUrlInput.value = res.public_url ?? ''
+    trustedProxiesInput.value = res.trusted_proxies.join(',')
+    frameAncestorsInput.value = res.frame_ancestors
+    notice.value = 'Proxy & URL settings saved and applied immediately (no restart needed).'
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save settings'
+  } finally {
+    saving.value = false
+  }
+}
 </script>
 
 <template>
   <div class="space-y-4">
+    <div
+      v-if="notice"
+      class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
+    >
+      <CircleCheck class="size-4" />
+      {{ notice }}
+    </div>
     <div
       v-if="error"
       class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
@@ -61,33 +113,60 @@ onMounted(async () => {
           Reverse Proxy &amp; URL Configuration
         </CardTitle>
         <CardDescription>
-          Configured via environment variables. See System &amp; Diagnostics for live header inspection.
+          Changes save to your database and apply immediately—no container restart required (except when changing a URL subpath like <code class="font-mono">/marquee</code>).
         </CardDescription>
       </CardHeader>
-      <CardContent class="grid gap-4 sm:grid-cols-2">
-        <div class="rounded-lg border bg-background/50 p-3">
-          <div class="text-xs text-muted-foreground">PUBLIC_URL</div>
-          <div class="mt-1 font-mono text-sm">{{ data.public_url || '(not set)' }}</div>
-        </div>
-        <div class="rounded-lg border bg-background/50 p-3">
-          <div class="text-xs text-muted-foreground">Subpath Base</div>
-          <div class="mt-1 font-mono text-sm">{{ data.base_path || '/' }}</div>
-        </div>
-        <div class="rounded-lg border bg-background/50 p-3">
-          <div class="text-xs text-muted-foreground">TRUSTED_PROXIES</div>
-          <div class="mt-1 flex flex-wrap gap-1">
-            <Badge v-for="cidr in data.trusted_proxies" :key="cidr" variant="secondary" class="font-mono text-xs">
-              {{ cidr }}
-            </Badge>
-            <span v-if="data.trusted_proxies.length === 0" class="text-xs text-muted-foreground">
-              (none — forwarded headers ignored)
-            </span>
+      <CardContent>
+        <form class="space-y-4" @submit.prevent="saveGeneral">
+          <div class="space-y-1.5">
+            <Label for="public-url">Public URL</Label>
+            <Input
+              id="public-url"
+              v-model="publicUrlInput"
+              placeholder="https://marquee.example.com"
+              class="font-mono text-xs"
+            />
+            <p class="text-xs text-muted-foreground">
+              Canonical external URL used for CSRF origin validation, OIDC/Plex callbacks, and HTTPS detection.
+            </p>
           </div>
-        </div>
-        <div class="rounded-lg border bg-background/50 p-3">
-          <div class="text-xs text-muted-foreground">CSP frame-ancestors</div>
-          <div class="mt-1 font-mono text-sm">{{ data.frame_ancestors }}</div>
-        </div>
+
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between">
+              <Label for="trusted-proxies">Trusted Proxies (CIDRs or IPs, comma-separated)</Label>
+              <Button type="button" size="sm" variant="ghost" class="h-7 text-xs" @click="fillPrivateCidrs">
+                Fill Docker / LAN Private CIDRs
+              </Button>
+            </div>
+            <Input
+              id="trusted-proxies"
+              v-model="trustedProxiesInput"
+              placeholder="127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+              class="font-mono text-xs"
+            />
+            <p class="text-xs text-muted-foreground">
+              Required for reverse proxies (Pangolin, Nginx, Caddy, Traefik, Cloudflare Tunnel, Tailscale) so Marquee trusts <code class="font-mono">X-Forwarded-*</code> headers and enables Forward-Auth.
+            </p>
+          </div>
+
+          <div class="space-y-1.5">
+            <Label for="frame-ancestors">CSP frame-ancestors</Label>
+            <Input
+              id="frame-ancestors"
+              v-model="frameAncestorsInput"
+              placeholder="'none'"
+              class="font-mono text-xs"
+            />
+            <p class="text-xs text-muted-foreground">
+              Default <code class="font-mono">'none'</code> blocks iframe embedding. Set to e.g. <code class="font-mono">'self' https://home.example.com</code> for Homarr/Homepage iframes.
+            </p>
+          </div>
+
+          <Button type="submit" size="sm" :disabled="saving">
+            <Save class="size-3.5" />
+            {{ saving ? 'Saving…' : 'Save Proxy Settings' }}
+          </Button>
+        </form>
       </CardContent>
     </Card>
 

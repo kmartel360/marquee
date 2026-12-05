@@ -9,4 +9,5 @@ pub mod library;
 pub mod logging;
 pub mod middleware;
 pub mod routes;
+pub mod runtime_config;
 pub mod tasks;

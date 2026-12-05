@@ -261,7 +261,8 @@ async fn get_diagnostics(
     headers: HeaderMap,
 ) -> Result<Json<ProxyDiagnostics>, AppError> {
     auth.require_permission("system.settings")?;
-    Ok(Json(build_diagnostics(&state.config, &ctx, &headers)))
+    let proxy = state.proxy_config.snapshot();
+    Ok(Json(build_diagnostics(&state.config, &proxy, &ctx, &headers)))
 }
 
 async fn browse_fs(

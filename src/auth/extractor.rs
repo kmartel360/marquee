@@ -90,11 +90,12 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         }
 
         // 3. Try Trusted Header / Forward-Auth (strictly gated by TRUSTED_PROXIES).
+        let proxy_snap = state.proxy_config.snapshot();
         if let Some(ctx) = parts.extensions.get::<crate::middleware::proxy::RequestContext>()
             && let Some(user) = crate::auth::forward_auth::try_authenticate(
                 &state.db,
                 &state.secret_key,
-                &state.config,
+                &proxy_snap,
                 &state.http_client,
                 &state.jwks_cache,
                 ctx,

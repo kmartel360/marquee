@@ -1,5 +1,4 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
@@ -9,8 +8,11 @@ use axum::{
 };
 use serde::Serialize;
 
-use crate::config::Config;
-use crate::error::AppError;
+use crate::{
+    config::Config,
+    error::AppError,
+    runtime_config::{ProxyConfigStore, RuntimeProxyConfig},
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ObservedProxyHeaders {
@@ -41,6 +43,15 @@ impl RequestContext {
     }
 
     pub fn from_headers(config: &Config, peer_ip: IpAddr, headers: &HeaderMap) -> Self {
+        let runtime = RuntimeProxyConfig::from_env_config(config);
+        Self::from_runtime_headers(&runtime, peer_ip, headers)
+    }
+
+    pub fn from_runtime_headers(
+        config: &RuntimeProxyConfig,
+        peer_ip: IpAddr,
+        headers: &HeaderMap,
+    ) -> Self {
         let is_trusted_proxy = config.is_trusted_proxy(peer_ip);
 
         let raw_host = header_str(headers, "host");
@@ -101,7 +112,7 @@ impl RequestContext {
 /// Prefers `CF-Connecting-IP` if valid, otherwise walks `X-Forwarded-For` right-to-left,
 /// stripping trusted proxy hops and stopping at the first untrusted IP to prevent spoofing.
 fn resolve_trusted_client_ip(
-    config: &Config,
+    config: &RuntimeProxyConfig,
     peer_ip: IpAddr,
     cf_ip: Option<&str>,
     xff: Option<&str>,
@@ -141,7 +152,7 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 pub async fn proxy_context_middleware(
-    State(config): State<Arc<Config>>,
+    State(proxy_config): State<ProxyConfigStore>,
     mut req: Request,
     next: Next,
 ) -> Response {
@@ -151,7 +162,8 @@ pub async fn proxy_context_middleware(
         .map(|ci| ci.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let ctx = RequestContext::from_headers(&config, peer_ip, req.headers());
+    let snapshot = proxy_config.snapshot();
+    let ctx = RequestContext::from_runtime_headers(&snapshot, peer_ip, req.headers());
     req.extensions_mut().insert(ctx);
 
     next.run(req).await

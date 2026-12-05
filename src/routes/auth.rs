@@ -153,7 +153,8 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<AuthStatusRes
                 server_type: jf_cfg.server_type,
             },
             forward_auth: ToggleStatus {
-                enabled: fa_cfg.enabled && !state.config.trusted_proxies.is_empty(),
+                enabled: fa_cfg.enabled
+                    && !state.proxy_config.snapshot().trusted_proxies.is_empty(),
             },
         },
     }))

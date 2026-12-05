@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use axum::http::HeaderMap;
 use serde::Serialize;
 
-use crate::{config::Config, middleware::proxy::RequestContext};
+use crate::{
+    config::Config,
+    middleware::proxy::RequestContext,
+    runtime_config::RuntimeProxyConfig,
+};
 
 #[derive(Debug, Serialize)]
 pub struct ProxyDiagnostics {
@@ -42,6 +46,7 @@ const FORWARD_AUTH_HEADER_NAMES: &[&str] = &[
 
 pub fn build_diagnostics(
     config: &Config,
+    proxy: &RuntimeProxyConfig,
     ctx: &RequestContext,
     headers: &HeaderMap,
 ) -> ProxyDiagnostics {
@@ -62,13 +67,13 @@ pub fn build_diagnostics(
         }
     }
 
-    let canonical_base = if let Some(pub_url) = &config.public_url {
+    let canonical_base = if let Some(pub_url) = &proxy.public_url {
         pub_url.as_str().trim_end_matches('/').to_string()
     } else {
         let origin = ctx
             .effective_origin()
             .unwrap_or_else(|| format!("http://{}", config.bind_addr));
-        format!("{origin}{}", config.base_path)
+        format!("{origin}{}", proxy.base_path)
     };
 
     let mut suggestions = Vec::new();
@@ -83,17 +88,17 @@ pub fn build_diagnostics(
             ctx.peer_ip, ctx.peer_ip
         ));
     }
-    if config.public_url.is_none() {
+    if proxy.public_url.is_none() {
         suggestions.push(
-            "PUBLIC_URL is not set. Set PUBLIC_URL (e.g. https://marquee.example.com) for reliable OIDC/Plex callback URLs behind reverse proxies."
+            "PUBLIC_URL is not set. Set Public URL in Settings → General & Proxy (e.g. https://marquee.example.com) for reliable OIDC/Plex callback URLs behind reverse proxies."
                 .to_string(),
         );
     }
 
     ProxyDiagnostics {
-        configured_public_url: config.public_url.as_ref().map(|u| u.to_string()),
-        configured_base_path: config.base_path.clone(),
-        configured_trusted_proxies: config
+        configured_public_url: proxy.public_url.as_ref().map(|u| u.to_string()),
+        configured_base_path: proxy.base_path.clone(),
+        configured_trusted_proxies: proxy
             .trusted_proxies
             .iter()
             .map(|n| n.to_string())

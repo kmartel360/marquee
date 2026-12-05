@@ -87,13 +87,14 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 }
 
 fn canonical_base_url(state: &AppState, ctx: &RequestContext) -> String {
-    if let Some(public) = &state.config.public_url {
+    let proxy = state.proxy_config.snapshot();
+    if let Some(public) = &proxy.public_url {
         return public.as_str().trim_end_matches('/').to_string();
     }
     let origin = ctx
         .effective_origin()
         .unwrap_or_else(|| format!("http://{}", state.config.bind_addr));
-    format!("{origin}{}", state.config.base_path)
+    format!("{origin}{}", proxy.base_path)
 }
 
 async fn oidc_login(

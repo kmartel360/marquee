@@ -43,6 +43,7 @@ use crate::{
         request_id::request_id_middleware,
         security::{csrf_guard_middleware, security_headers_middleware},
     },
+    runtime_config::ProxyConfigStore,
     tasks::TaskRegistry,
 };
 
@@ -53,6 +54,7 @@ struct UiAssets;
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    pub proxy_config: ProxyConfigStore,
     pub db: DatabaseConnection,
     pub secret_key: Arc<SecretKey>,
     pub sessions: SessionStore,
@@ -97,7 +99,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             Duration::from_secs(30),
         ))
         .layer(middleware::from_fn_with_state(
-            state.config.clone(),
+            state.proxy_config.clone(),
             csrf_guard_middleware,
         ));
 
@@ -123,12 +125,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
-            state.config.clone(),
+            state.proxy_config.clone(),
             proxy_context_middleware,
         ))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(middleware::from_fn_with_state(
-            state.config.clone(),
+            state.proxy_config.clone(),
             security_headers_middleware,
         ));
 

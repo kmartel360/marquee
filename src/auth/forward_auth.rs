@@ -16,7 +16,6 @@ use crate::{
             ExternalIdentity, ProvisionOptions, map_groups_to_roles, resolve_or_provision_user,
         },
     },
-    config::Config,
     crypto::SecretKey,
     db::{
         entities::users,
@@ -25,6 +24,7 @@ use crate::{
     error::AppError,
     http_client::HttpClientFactory,
     middleware::proxy::RequestContext,
+    runtime_config::RuntimeProxyConfig,
 };
 
 pub const SETTING_FORWARD_AUTH_CONFIG: &str = "auth.forward_auth.config";
@@ -190,13 +190,13 @@ pub async fn load_config(
 pub async fn save_config(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
-    app_config: &Config,
+    proxy_config: &RuntimeProxyConfig,
     cfg: &ForwardAuthConfig,
 ) -> Result<(), AppError> {
     // Hard guardrail from SPEC.md: cannot be enabled unless TRUSTED_PROXIES is configured.
-    if cfg.enabled && app_config.trusted_proxies.is_empty() {
+    if cfg.enabled && proxy_config.trusted_proxies.is_empty() {
         return Err(AppError::BadRequest(
-            "Forward-Auth cannot be enabled unless TRUSTED_PROXIES is explicitly configured"
+            "Forward-Auth cannot be enabled unless Trusted Proxies are explicitly configured"
                 .to_string(),
         ));
     }
@@ -229,7 +229,7 @@ pub async fn save_config(
 pub async fn try_authenticate(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
-    app_config: &Config,
+    proxy_config: &RuntimeProxyConfig,
     http: &HttpClientFactory,
     jwks_cache: &JwksCache,
     ctx: &RequestContext,
@@ -237,7 +237,7 @@ pub async fn try_authenticate(
 ) -> Result<Option<users::Model>, AppError> {
     // Hard guardrail: NEVER trust forward-auth headers unless TRUSTED_PROXIES is configured
     // AND the current TCP peer IP matched it.
-    if app_config.trusted_proxies.is_empty() || !ctx.is_trusted_proxy {
+    if proxy_config.trusted_proxies.is_empty() || !ctx.is_trusted_proxy {
         return Ok(None);
     }
 

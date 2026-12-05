@@ -20,6 +20,7 @@ use marquee::{
     logging::{self, LogReloadHandle},
     middleware::rate_limit::new_auth_rate_limiter,
     routes::{self, AppState},
+    runtime_config::ProxyConfigStore,
     tasks::TaskRegistry,
 };
 
@@ -94,6 +95,8 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
         &config.config_dir,
     )?);
     let http_client = HttpClientFactory::from_config_dir(&config.config_dir);
+    let proxy_config = ProxyConfigStore::from_env_config(&config);
+    proxy_config.load_overrides(&db, &secret_key).await?;
     let config_arc = Arc::new(config);
     let sessions = SessionStore::new();
     let tasks = TaskRegistry::new(db.clone(), sessions.clone(), config_arc.clone());
@@ -101,6 +104,7 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
 
     let state = Arc::new(AppState {
         config: config_arc,
+        proxy_config,
         db,
         secret_key,
         sessions,

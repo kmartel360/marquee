@@ -66,9 +66,16 @@ struct UpdateOidcRequest {
     client_secret: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UpdateGeneralRequest {
+    public_url: Option<String>,
+    trusted_proxies: String,
+    frame_ancestors: Option<String>,
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/general", get(get_general))
+        .route("/general", get(get_general).put(update_general))
         .route("/auth", get(get_auth))
         .route("/auth/local", put(update_local_auth))
         .route("/auth/oidc", put(update_oidc))
@@ -84,17 +91,73 @@ async fn get_general(
     auth.require_permission("system.settings")?;
     let is_pg = state.config.is_postgres();
     let key_from_file = state.secret_key.source == SecretKeySource::File;
+    let proxy = state.proxy_config.snapshot();
 
     Ok(Json(GeneralSettingsResponse {
-        public_url: state.config.public_url.as_ref().map(|u| u.to_string()),
-        base_path: state.config.base_path.clone(),
-        trusted_proxies: state
-            .config
+        public_url: proxy.public_url.as_ref().map(|u| u.to_string()),
+        base_path: proxy.base_path,
+        trusted_proxies: proxy.trusted_proxies.iter().map(|n| n.to_string()).collect(),
+        frame_ancestors: proxy.frame_ancestors,
+        config_dir: state.config.config_dir.display().to_string(),
+        database_engine: if is_pg { "postgres" } else { "sqlite" },
+        secret_key_source: match state.secret_key.source {
+            SecretKeySource::EnvVar => "env",
+            SecretKeySource::File => "file",
+        },
+        postgres_key_warning: is_pg && key_from_file,
+        loaded_ca_certs: state.http_client.loaded_cert_files().to_vec(),
+    }))
+}
+
+async fn update_general(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<UpdateGeneralRequest>,
+) -> Result<Json<GeneralSettingsResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    let updated = state
+        .proxy_config
+        .update(
+            &state.db,
+            &state.secret_key,
+            body.public_url.as_deref(),
+            &body.trusted_proxies,
+            body.frame_ancestors.as_deref(),
+        )
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.general.updated",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "public_url": updated.public_url.as_ref().map(|u| u.as_str()),
+                "trusted_proxies_count": updated.trusted_proxies.len(),
+            })),
+        },
+    )
+    .await;
+
+    let is_pg = state.config.is_postgres();
+    let key_from_file = state.secret_key.source == SecretKeySource::File;
+
+    Ok(Json(GeneralSettingsResponse {
+        public_url: updated.public_url.as_ref().map(|u| u.to_string()),
+        base_path: updated.base_path,
+        trusted_proxies: updated
             .trusted_proxies
             .iter()
             .map(|n| n.to_string())
             .collect(),
-        frame_ancestors: state.config.frame_ancestors.clone(),
+        frame_ancestors: updated.frame_ancestors,
         config_dir: state.config.config_dir.display().to_string(),
         database_engine: if is_pg { "postgres" } else { "sqlite" },
         secret_key_source: match state.secret_key.source {
@@ -136,7 +199,7 @@ async fn get_auth(
 
     Ok(Json(AuthSettingsResponse {
         local_login_enabled,
-        trusted_proxies_configured: !state.config.trusted_proxies.is_empty(),
+        trusted_proxies_configured: !state.proxy_config.snapshot().trusted_proxies.is_empty(),
         oidc: OidcSettingsView {
             config: oidc_cfg,
             has_client_secret: oidc_secret.is_some(),
@@ -173,7 +236,7 @@ async fn update_local_auth(
         let has_external = oidc_cfg.enabled
             || plex_cfg.enabled
             || jf_cfg.enabled
-            || (fa_cfg.enabled && !state.config.trusted_proxies.is_empty());
+            || (fa_cfg.enabled && !state.proxy_config.snapshot().trusted_proxies.is_empty());
 
         if !has_external {
             return Err(AppError::BadRequest(
@@ -307,7 +370,8 @@ async fn update_forward_auth(
     Json(body): Json<ForwardAuthConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
-    forward_auth::save_config(&state.db, &state.secret_key, &state.config, &body).await?;
+    let proxy_snap = state.proxy_config.snapshot();
+    forward_auth::save_config(&state.db, &state.secret_key, &proxy_snap, &body).await?;
 
     let ip = ctx.client_ip.to_string();
     record_audit(

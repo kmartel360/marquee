@@ -58,6 +58,52 @@ async fn settings_general_and_local_lockout_guardrail() {
     assert_eq!(general["database_engine"], "sqlite");
     assert_eq!(general["postgres_key_warning"], false);
 
+    // Hot-reload PUBLIC_URL & TRUSTED_PROXIES via UI API (no restart needed)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/general")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "public_url": "https://marquee.kmartel.com",
+                        "trusted_proxies": "127.0.0.1/32,172.16.0.0/12",
+                        "frame_ancestors": "'self'"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated = body_json(res).await;
+    assert_eq!(updated["public_url"], "https://marquee.kmartel.com/");
+    assert_eq!(updated["frame_ancestors"], "'self'");
+
+    // Immediately verify new Origin https://marquee.kmartel.com passes CSRF guard!
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/logs/client")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header("origin", "https://marquee.kmartel.com")
+                .body(Body::from(json!({ "message": "pangolin origin ok" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
     // Lockout guardrail: cannot disable local login when no external provider is enabled
     let res = app
         .router

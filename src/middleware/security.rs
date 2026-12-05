@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::{
     extract::{Request, State},
     http::{HeaderValue, Method, header},
@@ -8,14 +6,14 @@ use axum::{
 };
 use url::Url;
 
-use crate::{config::Config, error::AppError, middleware::proxy::RequestContext};
+use crate::{error::AppError, middleware::proxy::RequestContext, runtime_config::ProxyConfigStore};
 
 pub const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub const CSRF_HEADER_VALUE: &str = "Marquee";
 pub const API_KEY_HEADER_NAME: &str = "x-api-key";
 
 pub async fn security_headers_middleware(
-    State(config): State<Arc<Config>>,
+    State(proxy_config): State<ProxyConfigStore>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -23,6 +21,8 @@ pub async fn security_headers_middleware(
         .extensions()
         .get::<RequestContext>()
         .is_some_and(|ctx| ctx.is_https);
+
+    let frame_ancestors = proxy_config.snapshot().frame_ancestors;
 
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -38,7 +38,7 @@ pub async fn security_headers_middleware(
 
     let csp = format!(
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors {}; base-uri 'self'; form-action 'self'",
-        config.frame_ancestors
+        frame_ancestors
     );
     if let Ok(val) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, val);
@@ -55,7 +55,7 @@ pub async fn security_headers_middleware(
 }
 
 pub async fn csrf_guard_middleware(
-    State(config): State<Arc<Config>>,
+    State(proxy_config): State<ProxyConfigStore>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -108,7 +108,8 @@ pub async fn csrf_guard_middleware(
             .get::<RequestContext>()
             .and_then(RequestContext::effective_origin);
 
-        let matches_public = config
+        let snapshot = proxy_config.snapshot();
+        let matches_public = snapshot
             .public_origin
             .as_deref()
             .is_some_and(|pub_orig| pub_orig.eq_ignore_ascii_case(&origin));

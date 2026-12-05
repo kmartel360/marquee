@@ -18,6 +18,7 @@ use marquee::{
     logging::LogReloadHandle,
     middleware::rate_limit::new_auth_rate_limiter,
     routes::{AppState, build_router},
+    runtime_config::ProxyConfigStore,
     tasks::TaskRegistry,
 };
 use serde_json::Value;
@@ -75,12 +76,14 @@ impl TestApp {
 
         let http_client = HttpClientFactory::from_config_dir(&config.config_dir);
         let log_reload = LogReloadHandle::noop(&config.config_dir);
+        let proxy_config = ProxyConfigStore::from_env_config(&config);
         let config_arc = Arc::new(config);
         let sessions = SessionStore::new();
         let tasks = TaskRegistry::new(db.clone(), sessions.clone(), config_arc.clone());
 
         let state = Arc::new(AppState {
             config: config_arc,
+            proxy_config,
             db,
             secret_key,
             sessions,

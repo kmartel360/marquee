@@ -409,7 +409,7 @@ async fn forward_auth_guardrail_authelia_tailscale_and_cloudflare_jwks() {
         forward_auth::save_config(
             &no_proxy_app.state.db,
             &no_proxy_app.state.secret_key,
-            &no_proxy_app.state.config,
+            &no_proxy_app.state.proxy_config.snapshot(),
             &fa_enabled,
         )
         .await
@@ -429,7 +429,7 @@ async fn forward_auth_guardrail_authelia_tailscale_and_cloudflare_jwks() {
     forward_auth::save_config(
         &app.state.db,
         &app.state.secret_key,
-        &app.state.config,
+        &app.state.proxy_config.snapshot(),
         &authelia_cfg,
     )
     .await
@@ -477,7 +477,7 @@ async fn forward_auth_guardrail_authelia_tailscale_and_cloudflare_jwks() {
     forward_auth::save_config(
         &app.state.db,
         &app.state.secret_key,
-        &app.state.config,
+        &app.state.proxy_config.snapshot(),
         &ts_cfg,
     )
     .await
@@ -516,7 +516,7 @@ async fn forward_auth_guardrail_authelia_tailscale_and_cloudflare_jwks() {
     forward_auth::save_config(
         &app.state.db,
         &app.state.secret_key,
-        &app.state.config,
+        &app.state.proxy_config.snapshot(),
         &cf_cfg,
     )
     .await
