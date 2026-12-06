@@ -230,14 +230,14 @@ function closeForm() {
   showForm.value = false
 }
 
-function selectDiscoveredPlexServer(srv: DiscoveredPlexServer) {
+function selectDiscoveredPlexServer(srv: DiscoveredPlexServer, preserveExistingUrl = false) {
   selectedPlexMachineId.value = srv.machine_id
   testResult.value = null
   if (!form.value.name.trim() || form.value.name === lastAutoFilledPlexName) {
     form.value.name = srv.name
     lastAutoFilledPlexName = srv.name
   }
-  if (srv.connections.length > 0 && srv.connections[0]) {
+  if ((!preserveExistingUrl || !form.value.base_url.trim()) && srv.connections.length > 0 && srv.connections[0]) {
     form.value.base_url = srv.connections[0].uri
   }
 }
@@ -266,13 +266,16 @@ async function startPlexSignIn() {
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer')
 
     let attempts = 0
+    let pollInFlight = false
     plexTimer = setInterval(async () => {
+      if (pollInFlight) return
       attempts += 1
       if (attempts > 90) {
         stopPlexPolling()
         error.value = 'Plex sign-in timed out. Please try again.'
         return
       }
+      pollInFlight = true
       try {
         const res = await apiFetch<PlexDiscoveryPollResponse>(
           `/api/v1/media-servers/plex/pin/${pin.pin_id}`,
@@ -285,7 +288,7 @@ async function startPlexSignIn() {
           form.value.api_token = ''
 
           if (res.servers.length > 0 && res.servers[0]) {
-            selectDiscoveredPlexServer(res.servers[0])
+            selectDiscoveredPlexServer(res.servers[0], Boolean(editingId.value))
             notice.value = `Signed in to Plex — found ${res.servers.length} server(s).`
           } else {
             notice.value =
@@ -295,6 +298,8 @@ async function startPlexSignIn() {
       } catch (err) {
         stopPlexPolling()
         error.value = err instanceof ApiError ? err.displayMessage() : 'Plex sign-in failed'
+      } finally {
+        pollInFlight = false
       }
     }, 2000)
   } catch (err) {

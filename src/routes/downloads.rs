@@ -841,14 +841,18 @@ async fn manual_import_tracked(
     .insert(&state.db)
     .await;
 
-    notify_media_servers_on_import(
-        &state.db,
-        &state.secret_key,
-        &state.http_client,
-        Some(&result.destination_path),
-        is_upgrade,
-    )
-    .await;
+    let ms_state = state.clone();
+    let ms_dest = result.destination_path.clone();
+    tokio::spawn(async move {
+        notify_media_servers_on_import(
+            &ms_state.db,
+            &ms_state.secret_key,
+            &ms_state.http_client,
+            Some(&ms_dest),
+            is_upgrade,
+        )
+        .await;
+    });
 
     let notif_event = if is_upgrade {
         NotificationEvent::Upgrade

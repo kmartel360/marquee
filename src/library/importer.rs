@@ -224,51 +224,62 @@ pub async fn import_downloaded_file(
         ext,
     );
 
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-        apply_permissions(parent, config, true);
-    }
-
-    // If destination already exists and is a different file, recycle or remove it before importing.
-    if dest_path.exists() && !same_path(&source, &dest_path) {
-        recycle_or_remove(&dest_path, config)?;
-    }
-
     let mode = req.mode.unwrap_or(if config.use_hardlinks {
         ImportMode::HardlinkOrCopy
     } else {
         ImportMode::Copy
     });
 
-    let transfer_method = transfer_file(&source, &dest_path, mode)?;
-    apply_permissions(&dest_path, config, false);
-
-    // Import matching sidecar files (.srt, .ass, .nfo, etc.)
-    let mut sidecars_imported = Vec::new();
-    if config.import_extra_files {
-        for (src_sidecar, suffix) in find_matching_sidecars(&source, &config.extra_file_extensions) {
-            let dest_stem = dest_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("video");
-            let dest_sidecar = dest_path
-                .parent()
-                .unwrap_or(&root_path)
-                .join(format!("{dest_stem}{suffix}"));
-            if dest_sidecar.exists() && !same_path(&src_sidecar, &dest_sidecar) {
-                let _ = recycle_or_remove(&dest_sidecar, config);
+    // Perform potentially multi-GB filesystem transfers off Tokio worker threads.
+    let fs_source = source.clone();
+    let fs_dest = dest_path.clone();
+    let fs_root = root_path.clone();
+    let fs_config = config.clone();
+    let (transfer_method, sidecars_imported, size_bytes) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, i64)> {
+            if let Some(parent) = fs_dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create directory {}", parent.display()))?;
+                apply_permissions(parent, &fs_config, true);
             }
-            if transfer_file(&src_sidecar, &dest_sidecar, mode).is_ok() {
-                apply_permissions(&dest_sidecar, config, false);
-                sidecars_imported.push(dest_sidecar.to_string_lossy().to_string());
-            }
-        }
-    }
 
-    let size_bytes = std::fs::metadata(&dest_path)
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
+            if fs_dest.exists() && !same_path(&fs_source, &fs_dest) {
+                recycle_or_remove(&fs_dest, &fs_config)?;
+            }
+
+            let method = transfer_file(&fs_source, &fs_dest, mode)?;
+            apply_permissions(&fs_dest, &fs_config, false);
+
+            let mut sidecars = Vec::new();
+            if fs_config.import_extra_files {
+                for (src_sidecar, suffix) in
+                    find_matching_sidecars(&fs_source, &fs_config.extra_file_extensions)
+                {
+                    let dest_stem = fs_dest
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("video");
+                    let dest_sidecar = fs_dest
+                        .parent()
+                        .unwrap_or(&fs_root)
+                        .join(format!("{dest_stem}{suffix}"));
+                    if dest_sidecar.exists() && !same_path(&src_sidecar, &dest_sidecar) {
+                        let _ = recycle_or_remove(&dest_sidecar, &fs_config);
+                    }
+                    if transfer_file(&src_sidecar, &dest_sidecar, mode).is_ok() {
+                        apply_permissions(&dest_sidecar, &fs_config, false);
+                        sidecars.push(dest_sidecar.to_string_lossy().to_string());
+                    }
+                }
+            }
+
+            let size = std::fs::metadata(&fs_dest)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            Ok((method.to_string(), sidecars, size))
+        })
+        .await
+        .map_err(|e| anyhow!("Import filesystem task panicked: {e}"))??;
     let rel = dest_path
         .strip_prefix(&root_path)
         .unwrap_or(&dest_path)
@@ -293,6 +304,17 @@ pub async fn import_downloaded_file(
 
     let media_file_id = if let Some(row) = existing {
         let id = row.id.clone();
+        let tier = crate::library::lifecycle::derive_quality_tier(
+            resolution.as_deref(),
+            parsed.quality_source.as_deref(),
+        );
+        let original_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let media_info_json = probed
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok());
         let mut active: media_files::ActiveModel = row.into();
         active.episode_id = Set(req.episode_id.clone());
         active.size_bytes = Set(size_bytes);
@@ -303,6 +325,10 @@ pub async fn import_downloaded_file(
         active.audio_channels = Set(audio_channels);
         active.release_group = Set(parsed.release_group);
         active.quality_source = Set(parsed.quality_source);
+        active.quality_tier = Set(tier);
+        active.edition = Set(parsed.edition);
+        active.original_filename = Set(original_name);
+        active.media_info_json = Set(media_info_json);
         active.update(db).await?;
         id
     } else {
@@ -524,7 +550,10 @@ pub async fn preview_organize(
                 "conflict".to_string(),
                 Some("Multiple files map to the same destination path".to_string()),
             )
-        } else if target_full.exists() && !is_case_only_rename(&current_full, &target_full) {
+        } else if current_rel != target_rel
+            && target_full.exists()
+            && !is_case_only_rename(&current_full, &target_full)
+        {
             (
                 "conflict".to_string(),
                 Some("Destination file already exists on disk".to_string()),
@@ -608,48 +637,76 @@ pub async fn execute_organize(
 
         let src = PathBuf::from(&plan.current_full_path);
         let dst = PathBuf::from(&plan.target_full_path);
+        let needs_video_move = plan.current_relative_path != plan.target_relative_path;
+        let sidecar_pairs: Vec<(PathBuf, PathBuf)> = plan
+            .sidecars
+            .iter()
+            .map(|sc| (PathBuf::from(&sc.current_path), PathBuf::from(&sc.target_path)))
+            .collect();
+        let fs_config = config.clone();
+        let fs_src = src.clone();
+        let fs_dst = dst.clone();
+        let media_title = plan.media_title.clone();
+        let cur_rel = plan.current_relative_path.clone();
+        let tgt_rel = plan.target_relative_path.clone();
 
-        if let Some(parent) = dst.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
+        let move_outcome = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+            if let Some(parent) = fs_dst.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    return Err(format!("Failed creating directory for {media_title}: {err}"));
+                }
+                apply_permissions(parent, &fs_config, true);
+            }
+
+            if needs_video_move {
+                if let Err(err) = safe_move_file(&fs_src, &fs_dst) {
+                    return Err(format!("Failed moving {cur_rel} -> {tgt_rel}: {err}"));
+                }
+                apply_permissions(&fs_dst, &fs_config, false);
+            }
+
+            let mut moved_sidecars = 0usize;
+            for (sc_src, sc_dst) in sidecar_pairs {
+                if sc_src.exists() && safe_move_file(&sc_src, &sc_dst).is_ok() {
+                    apply_permissions(&sc_dst, &fs_config, false);
+                    moved_sidecars += 1;
+                }
+            }
+            Ok(moved_sidecars)
+        })
+        .await;
+
+        match move_outcome {
+            Ok(Ok(sc_count)) => result.sidecars_moved += sc_count,
+            Ok(Err(msg)) => {
                 result.failed += 1;
-                result.errors.push(format!(
-                    "Failed creating directory for {}: {err}",
-                    plan.media_title
-                ));
+                result.errors.push(msg);
                 continue;
             }
-            apply_permissions(parent, config, true);
-        }
-
-        if let Err(err) = safe_move_file(&src, &dst) {
-            result.failed += 1;
-            result.errors.push(format!(
-                "Failed moving {} -> {}: {err}",
-                plan.current_relative_path, plan.target_relative_path
-            ));
-            continue;
-        }
-        apply_permissions(&dst, config, false);
-
-        // Move sidecars
-        for sc in &plan.sidecars {
-            let sc_src = PathBuf::from(&sc.current_path);
-            let sc_dst = PathBuf::from(&sc.target_path);
-            if sc_src.exists() && safe_move_file(&sc_src, &sc_dst).is_ok() {
-                apply_permissions(&sc_dst, config, false);
-                result.sidecars_moved += 1;
+            Err(join_err) => {
+                result.failed += 1;
+                result
+                    .errors
+                    .push(format!("Organize filesystem task panicked: {join_err}"));
+                continue;
             }
         }
 
         // Update DB `media_files.relative_path`
-        if let Ok(Some(row)) = media_files::Entity::find_by_id(&plan.media_file_id)
-            .one(db)
-            .await
+        if needs_video_move
+            && let Ok(Some(row)) = media_files::Entity::find_by_id(&plan.media_file_id)
+                .one(db)
+                .await
         {
             let mut active: media_files::ActiveModel = row.into();
             active.relative_path = Set(plan.target_relative_path.clone());
             if let Err(err) = active.update(db).await {
-                result.errors.push(format!("DB update failed for file {}: {err}", plan.media_file_id));
+                result.failed += 1;
+                result.errors.push(format!(
+                    "DB update failed for file {}: {err}",
+                    plan.media_file_id
+                ));
+                continue;
             }
         }
 
@@ -705,6 +762,14 @@ pub async fn probe_media_file_record(
         return Ok(None);
     };
 
+    let quality_source = file.quality_source.clone();
+    let new_res = probed.resolution.clone().or(file.resolution.clone());
+    let new_tier = crate::library::lifecycle::derive_quality_tier(
+        new_res.as_deref(),
+        quality_source.as_deref(),
+    );
+    let media_info_json = serde_json::to_string(&probed).ok();
+
     let mut active: media_files::ActiveModel = file.into();
     if probed.resolution.is_some() {
         active.resolution = Set(probed.resolution.clone());
@@ -720,6 +785,12 @@ pub async fn probe_media_file_record(
     }
     if probed.audio_channels.is_some() {
         active.audio_channels = Set(probed.audio_channels.clone());
+    }
+    if new_tier.is_some() {
+        active.quality_tier = Set(new_tier);
+    }
+    if media_info_json.is_some() {
+        active.media_info_json = Set(media_info_json);
     }
     active.update(db).await?;
 

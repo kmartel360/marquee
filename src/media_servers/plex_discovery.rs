@@ -252,9 +252,6 @@ pub async fn poll_discovery_pin(
         return Ok(PlexDiscoveryPollResponse::Pending);
     };
 
-    // Consume the PIN now that Plex issued a token.
-    store.pins.invalidate(&pin_id).await;
-
     let resources_url = format!(
         "{}/api/v2/resources?includeHttps=1&includeRelay=1",
         pending.api_base_url
@@ -267,7 +264,10 @@ pub async fn poll_discovery_pin(
         .send()
         .await
         .map_err(|e| {
-            AppError::ServiceUnavailable(format!("Failed to discover Plex servers: {e}"))
+            AppError::ServiceUnavailable(format!(
+                "Failed to discover Plex servers: {}",
+                e.without_url()
+            ))
         })?;
 
     if !res.status().is_success() {
@@ -281,6 +281,10 @@ pub async fn poll_discovery_pin(
         .json()
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    // Consume the PIN only after resource discovery succeeds so transient failures can retry
+    // and concurrent poll ticks don't fail prematurely.
+    store.pins.invalidate(&pin_id).await;
 
     let mut server_tokens = HashMap::new();
     let mut servers = Vec::new();

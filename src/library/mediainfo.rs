@@ -20,11 +20,9 @@ pub struct ProbedMediaInfo {
 
 /// Check if `ffprobe` is available on the system PATH.
 pub async fn ffprobe_available() -> bool {
-    let res = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("ffprobe").arg("-version").output(),
-    )
-    .await;
+    let mut cmd = Command::new("ffprobe");
+    cmd.arg("-version").kill_on_drop(true);
+    let res = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await;
     matches!(res, Ok(Ok(out)) if out.status.success())
 }
 
@@ -35,24 +33,23 @@ pub async fn probe_file(path: &Path) -> Option<ProbedMediaInfo> {
         return None;
     }
 
-    let output = tokio::time::timeout(
-        Duration::from_secs(15),
-        Command::new("ffprobe")
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                "-i",
-            ])
-            .arg(path)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-i",
+    ])
+    .arg(path)
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
 
     if !output.status.success() {
         return None;
@@ -233,12 +230,12 @@ fn classify_audio_codec(codec: Option<&str>, profile: Option<&str>) -> Option<St
         }
         "ac3" => Some("AC3".to_string()),
         "dts" => {
-            if p.contains("ma") {
+            if p.contains("dts:x") || p.contains("dtsx") {
+                Some("DTS-X".to_string())
+            } else if p.contains("ma") {
                 Some("DTS-HD MA".to_string())
             } else if p.contains("hra") {
                 Some("DTS-HD HRA".to_string())
-            } else if p.contains("dts:x") || p.contains("dtsx") {
-                Some("DTS-X".to_string())
             } else {
                 Some("DTS".to_string())
             }

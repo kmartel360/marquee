@@ -184,7 +184,7 @@ async fn refresh_plex(
 ) -> Result<String> {
     if let Some(raw_path) = mapped_path.map(str::trim).filter(|s| !s.is_empty()) {
         let scan_dir = directory_for_plex_scan(raw_path);
-        let sections = fetch_plex_sections(client, base, token).await.unwrap_or_default();
+        let sections = fetch_plex_sections(client, base, token).await?;
         let matched: Vec<&RemoteLibraryInfo> = sections
             .iter()
             .filter(|sec| {
@@ -242,7 +242,9 @@ async fn refresh_plex(
 fn directory_for_plex_scan(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     let p = Path::new(&normalized);
-    if p.extension().is_some()
+    // Only strip the filename when it has a real video/media extension so directories with
+    // dots in their title (e.g. "Mr. Robot" or "Dr. Strangelove (1964)") stay intact.
+    if crate::library::parser::is_video_file(p)
         && let Some(parent) = p.parent()
     {
         let s = parent.to_string_lossy().replace('\\', "/");

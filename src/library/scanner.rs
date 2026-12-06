@@ -70,6 +70,20 @@ impl ScanProgressCtx {
     }
 }
 
+/// Per-library mutex table preventing overlapping scans from racing on SELECT-then-INSERT.
+fn library_scan_lock(library_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().expect("scan lock map poisoned");
+    guard
+        .entry(library_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Non-destructive, read-only scan of a single library's root folders.
 pub async fn scan_library(
     db: &DatabaseConnection,
@@ -79,6 +93,9 @@ pub async fn scan_library(
     progress: Option<&ScanProgressCtx>,
     monitor_new_items: bool,
 ) -> Result<ScanSummary> {
+    let lock = library_scan_lock(&library.id);
+    let _scan_guard = lock.lock().await;
+
     let mut summary = ScanSummary {
         libraries_scanned: 1,
         ..Default::default()
@@ -510,26 +527,41 @@ async fn scan_movies_root(
                 .await;
         }
 
-        let tmdb_hit = match tmdb_key {
-            Some(key) => tmdb::search_movie(http, tmdb_base, key, &fallback_title, parsed.year)
-                .await
-                .ok()
-                .and_then(|mut list| list.drain(..).next()),
-            None => None,
+        // If this folder is already linked to an existing version_target (e.g. from a prior scan
+        // or manual Fix Match), reuse its media_item_id instead of re-searching TMDB by folder name.
+        let folder_str = folder.to_string_lossy().to_string();
+        let existing_target_item = version_targets::Entity::find()
+            .filter(version_targets::Column::RootFolderId.eq(&rf.id))
+            .filter(version_targets::Column::FolderPath.eq(&folder_str))
+            .one(db)
+            .await?
+            .map(|vt| vt.media_item_id);
+
+        let (item_id, enriched) = if let Some(existing_id) = existing_target_item {
+            (existing_id, false)
+        } else {
+            let tmdb_hit = match tmdb_key {
+                Some(key) => tmdb::search_movie(http, tmdb_base, key, &fallback_title, parsed.year)
+                    .await
+                    .ok()
+                    .and_then(|mut list| list.drain(..).next()),
+                None => None,
+            };
+
+            let (id, was_enriched) = upsert_media_item(
+                db,
+                MediaType::Movies,
+                &fallback_title,
+                parsed.year,
+                tmdb_hit.clone(),
+            )
+            .await?;
+
+            if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
+                let _ = enrich_movie_details(db, http, tmdb_base, key, &id, hit.tmdb_id).await;
+            }
+            (id, was_enriched)
         };
-
-        let (item_id, enriched) = upsert_media_item(
-            db,
-            MediaType::Movies,
-            &fallback_title,
-            parsed.year,
-            tmdb_hit.clone(),
-        )
-        .await?;
-
-        if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
-            let _ = enrich_movie_details(db, http, tmdb_base, key, &item_id, hit.tmdb_id).await;
-        }
 
         summary.items_discovered += 1;
         if enriched {
@@ -701,27 +733,41 @@ async fn scan_series_root(
                 .await;
         }
 
-        let tmdb_hit = match tmdb_key {
-            Some(key) => tmdb::search_tv(http, tmdb_base, key, &fallback_title, parsed.year)
-                .await
-                .ok()
-                .and_then(|mut list| list.drain(..).next()),
-            None => None,
+        // Reuse existing media_item_id if this show folder is already linked (preserves Fix Match).
+        let show_folder_str = show_dir.to_string_lossy().to_string();
+        let existing_target_item = version_targets::Entity::find()
+            .filter(version_targets::Column::RootFolderId.eq(&rf.id))
+            .filter(version_targets::Column::FolderPath.eq(&show_folder_str))
+            .one(db)
+            .await?
+            .map(|vt| vt.media_item_id);
+
+        let (item_id, enriched) = if let Some(existing_id) = existing_target_item {
+            (existing_id, false)
+        } else {
+            let tmdb_hit = match tmdb_key {
+                Some(key) => tmdb::search_tv(http, tmdb_base, key, &fallback_title, parsed.year)
+                    .await
+                    .ok()
+                    .and_then(|mut list| list.drain(..).next()),
+                None => None,
+            };
+
+            let (id, was_enriched) = upsert_media_item(
+                db,
+                media_type,
+                &fallback_title,
+                parsed.year,
+                tmdb_hit.clone(),
+            )
+            .await?;
+
+            if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
+                let _ = enrich_tv_details_and_seasons(db, http, tmdb_base, key, &id, hit.tmdb_id)
+                    .await;
+            }
+            (id, was_enriched)
         };
-
-        let (item_id, enriched) = upsert_media_item(
-            db,
-            media_type,
-            &fallback_title,
-            parsed.year,
-            tmdb_hit.clone(),
-        )
-        .await?;
-
-        if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
-            let _ = enrich_tv_details_and_seasons(db, http, tmdb_base, key, &item_id, hit.tmdb_id)
-                .await;
-        }
 
         summary.items_discovered += 1;
         if enriched {

@@ -858,15 +858,16 @@ async fn handle_completed_download(
         )
         .await?;
 
-        // Notify media servers (Plex / Jellyfin / Emby)
-        notify_media_servers_on_import(
-            &deps.db,
-            &deps.secret_key,
-            &deps.http_client,
-            Some(&res.destination_path),
-            is_upgrade,
-        )
-        .await;
+        // Notify media servers (Plex / Jellyfin / Emby) asynchronously so an offline
+        // media server never stalls multi-episode imports.
+        let ms_db = deps.db.clone();
+        let ms_key = deps.secret_key.clone();
+        let ms_http = deps.http_client.clone();
+        let ms_dest = res.destination_path.clone();
+        tokio::spawn(async move {
+            notify_media_servers_on_import(&ms_db, &ms_key, &ms_http, Some(&ms_dest), is_upgrade)
+                .await;
+        });
 
         // Dispatch Import / Upgrade notification
         let notif_event = if is_upgrade {

@@ -223,11 +223,13 @@ async function save() {
   }
 }
 
-async function runOrganizePreview() {
+async function runOrganizePreview(preserveBanner = false) {
   if (!selectedLibraryId.value) return
   previewingOrganize.value = true
-  error.value = null
-  notice.value = null
+  if (!preserveBanner) {
+    error.value = null
+    notice.value = null
+  }
   try {
     organizePreview.value = await apiFetch<OrganizePreview>(
       '/api/v1/media-management/organize/preview',
@@ -263,7 +265,7 @@ async function applyOrganize() {
     if (res.errors.length > 0) {
       error.value = res.errors.join(' · ')
     }
-    await runOrganizePreview()
+    await runOrganizePreview(true)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to organize files'
   } finally {

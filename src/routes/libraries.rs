@@ -864,10 +864,12 @@ async fn add_root_folder(
 async fn delete_root_folder(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    Path((_library_id, rf_id)): Path<(String, String)>,
+    Path((library_id, rf_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
     auth.require_permission("system.settings")?;
-    let res = root_folders::Entity::delete_by_id(&rf_id)
+    let res = root_folders::Entity::delete_many()
+        .filter(root_folders::Column::Id.eq(&rf_id))
+        .filter(root_folders::Column::LibraryId.eq(&library_id))
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -955,7 +957,7 @@ async fn scan_single_library(
             .into_response());
     }
 
-    let summary = scanner::scan_library(
+    let summary = match scanner::scan_library(
         &state.db,
         &state.secret_key,
         &state.http_client,
@@ -964,7 +966,20 @@ async fn scan_single_library(
         monitor_new,
     )
     .await
-    .map_err(AppError::Internal)?;
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = err.to_string();
+            state.scan_jobs.fail(&job_id, msg.clone()).await;
+            state.events.publish(AppEvent::ScanFailed {
+                job_id,
+                library_id: Some(lib.id),
+                library_name: lib.name,
+                error: msg,
+            });
+            return Err(AppError::Internal(err));
+        }
+    };
 
     state.scan_jobs.complete(&job_id, summary.clone()).await;
     state.events.publish(AppEvent::ScanCompleted {
@@ -1063,7 +1078,7 @@ async fn scan_all_libraries(
     let mut total = ScanSummary::default();
     for lib in libs {
         let monitor_new = query.monitor_new.unwrap_or(lib.monitor_on_scan);
-        let s = scanner::scan_library(
+        let s = match scanner::scan_library(
             &state.db,
             &state.secret_key,
             &state.http_client,
@@ -1072,7 +1087,20 @@ async fn scan_all_libraries(
             monitor_new,
         )
         .await
-        .map_err(AppError::Internal)?;
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                state.scan_jobs.fail(&job_id, msg.clone()).await;
+                state.events.publish(AppEvent::ScanFailed {
+                    job_id,
+                    library_id: Some(lib.id),
+                    library_name: lib.name,
+                    error: msg,
+                });
+                return Err(AppError::Internal(err));
+            }
+        };
         total.libraries_scanned += s.libraries_scanned;
         total.items_discovered += s.items_discovered;
         total.files_indexed += s.files_indexed;
@@ -1142,7 +1170,7 @@ async fn search_tmdb(
         .map_err(AppError::Internal)?
     else {
         return Err(AppError::BadRequest(
-            "TMDB API key is not configured. Add one in Settings → Libraries.".to_string(),
+            "TMDB API key is not configured. Add one in Settings → Metadata Providers.".to_string(),
         ));
     };
 
@@ -1561,7 +1589,7 @@ async fn add_media_item(
         .map_err(AppError::Internal)?
     else {
         return Err(AppError::BadRequest(
-            "TMDB API key is required to add titles. Configure one in Settings → Libraries."
+            "TMDB API key is required to add titles. Configure one in Settings → Metadata Providers."
                 .to_string(),
         ));
     };
@@ -1813,7 +1841,7 @@ async fn delete_media_item(
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         for t in &targets {
-            delete_target_files_on_disk(&state.db, t).await;
+            delete_target_files_on_disk(&state.db, &state.secret_key, t).await;
         }
     }
 
@@ -1850,6 +1878,7 @@ async fn delete_media_item(
 
 async fn delete_target_files_on_disk(
     db: &sea_orm::DatabaseConnection,
+    secret_key: &crate::crypto::SecretKey,
     target: &version_targets::Model,
 ) {
     let Ok(Some(rf)) = root_folders::Entity::find_by_id(&target.root_folder_id)
@@ -1858,6 +1887,9 @@ async fn delete_target_files_on_disk(
     else {
         return;
     };
+    let mm_cfg = crate::library::media_management::load_config(db, secret_key)
+        .await
+        .unwrap_or_default();
     let root_canon = std::fs::canonicalize(&rf.path).ok();
     let files = media_files::Entity::find()
         .filter(media_files::Column::VersionTargetId.eq(&target.id))
@@ -1870,7 +1902,11 @@ async fn delete_target_files_on_disk(
         if let (Some(root), Ok(target_canon)) = (&root_canon, std::fs::canonicalize(&full))
             && target_canon.starts_with(root)
         {
-            let _ = std::fs::remove_file(&target_canon);
+            let cfg_clone = mm_cfg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::library::importer::recycle_or_remove(&target_canon, &cfg_clone)
+            })
+            .await;
         }
     }
 }
@@ -2192,7 +2228,7 @@ async fn delete_version_target(
     };
 
     if query.delete_files {
-        delete_target_files_on_disk(&state.db, &target).await;
+        delete_target_files_on_disk(&state.db, &state.secret_key, &target).await;
     }
 
     version_targets::Entity::delete_by_id(&target.id)
@@ -2484,6 +2520,17 @@ async fn fix_match_media_item(
             .map_err(|e| AppError::ServiceUnavailable(format!("TMDB movie lookup failed: {e}")))?;
         }
         _ => {
+            // If switching to a different TMDB show, prune stale seasons/episodes from the old match.
+            if item.tmdb_id != Some(body.tmdb_id) {
+                let _ = episodes::Entity::delete_many()
+                    .filter(episodes::Column::MediaItemId.eq(&item.id))
+                    .exec(&state.db)
+                    .await;
+                let _ = seasons::Entity::delete_many()
+                    .filter(seasons::Column::MediaItemId.eq(&item.id))
+                    .exec(&state.db)
+                    .await;
+            }
             scanner::enrich_tv_details_and_seasons(
                 &state.db,
                 &state.http_client,

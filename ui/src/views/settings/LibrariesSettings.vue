@@ -462,11 +462,11 @@ async function scanLibrary(lib: LibraryItem) {
   notice.value = null
   scanningId.value = lib.id
   try {
-    const res = await apiFetch<{ items_discovered: number; files_indexed: number }>(
-      `/api/v1/libraries/${lib.id}/scan`,
+    await apiFetch<{ job_id: string; status: string }>(
+      `/api/v1/libraries/${lib.id}/scan?background=true`,
       { method: 'POST' },
     )
-    notice.value = `Scan complete for '${lib.name}': ${res.items_discovered} title(s), ${res.files_indexed} file(s)`
+    notice.value = `Background scan started for '${lib.name}'.`
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Scan failed'
   } finally {
