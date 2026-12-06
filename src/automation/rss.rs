@@ -284,6 +284,18 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
     // Group best candidate per (version_target_id, episode_id)
     let mut best_by_slot: HashMap<(String, Option<String>), CandidateGrab> = HashMap::new();
 
+    let enabled_clients = crate::db::entities::download_clients::Entity::find()
+        .filter(crate::db::entities::download_clients::Column::Enabled.eq(true))
+        .all(&deps.db)
+        .await?;
+    let has_usenet_client = enabled_clients
+        .iter()
+        .any(|c| matches!(c.client_type.as_str(), "sabnzbd" | "nzbget"));
+    let has_torrent_client = enabled_clients
+        .iter()
+        .any(|c| matches!(c.client_type.as_str(), "qbittorrent" | "transmission" | "deluge"));
+
+    // Check availability / air date
     for (rel, indexer_priority, min_seeders, freeleech_mode) in new_releases {
         if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
             continue;
@@ -304,12 +316,16 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         };
 
         // Check availability / air date
-        let (matched_episode_id, matched_episode_air_ts): (Option<String>, Option<DateTime<Utc>>) =
+        let (matched_episode_id, matched_episode_air_ts, matched_episode_runtime): (
+            Option<String>,
+            Option<DateTime<Utc>>,
+            Option<i32>,
+        ) =
             if item.media_type == "movies" {
                 if !movie_is_available(item, &today_str) {
                     continue;
                 }
-                (None, None)
+                (None, None, None)
             } else {
                 let Some(item_eps) = episodes_by_item.get(&item.id) else {
                     continue;
@@ -335,7 +351,7 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 {
                     continue;
                 }
-                (Some(ep.id.clone()), air_ts)
+                (Some(ep.id.clone()), air_ts, ep.runtime_mins)
             };
 
         let item_tags: Vec<String> = serde_json::from_str(&item.tags_json).unwrap_or_default();
@@ -373,8 +389,9 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
             let (quality, quality_rank, cf_score, meets_cutoff, cutoff_quality_name) =
                 if let Some(prof) = profile {
+                    let effective_runtime = matched_episode_runtime.or(item.runtime_mins);
                     let cand_eval =
-                        score_release(&rel.title, rel.size_bytes, item.runtime_mins, prof, &formats);
+                        score_release(&rel.title, rel.size_bytes, effective_runtime, prof, &formats);
                     if !cand_eval.accepted {
                         continue;
                     }
@@ -387,7 +404,7 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                         let cur_eval = score_release(
                             existing_name,
                             Some(existing_file.size_bytes.max(0) as u64),
-                            item.runtime_mins,
+                            effective_runtime,
                             prof,
                             &formats,
                         );
@@ -441,9 +458,21 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 published_at,
             };
 
+            let effective_proto_pref = if cfg.protocol_preference == "score_only" {
+                match resolve_delay_profile(&item_tags, &all_delay_profiles)
+                    .map(|dp| dp.preferred_protocol.as_str())
+                {
+                    Some("usenet") if has_usenet_client => "usenet_first",
+                    Some("torrent") if has_torrent_client => "torrent_first",
+                    _ => cfg.protocol_preference.as_str(),
+                }
+            } else {
+                cfg.protocol_preference.as_str()
+            };
+
             let replace = match best_by_slot.get(&slot_key) {
                 None => true,
-                Some(prev) => is_better_candidate(&cand, prev, &cfg.protocol_preference),
+                Some(prev) => is_better_candidate(&cand, prev, effective_proto_pref),
             };
             if replace {
                 best_by_slot.insert(slot_key, cand);
@@ -463,6 +492,13 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             serde_json::to_string(&episode_ids).unwrap_or_else(|_| "[]".to_string());
 
         if let Some(delay_profile) = resolve_delay_profile(&cand.item_tags, &all_delay_profiles) {
+            let mut effective_dp = delay_profile.clone();
+            // Do not delay a fallback protocol waiting for a preferred protocol that has no enabled download client.
+            if (effective_dp.preferred_protocol == "usenet" && !has_usenet_client)
+                || (effective_dp.preferred_protocol == "torrent" && !has_torrent_client)
+            {
+                effective_dp.fallback_protocol_delay_mins = 0;
+            }
             let decision = evaluate_delay(
                 &DelayCandidate {
                     protocol: &cand.release.protocol,
@@ -476,7 +512,7 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                     episode_air_timestamp: cand.episode_air_timestamp,
                     cutoff_quality_name: cand.cutoff_quality_name.as_deref(),
                 },
-                delay_profile,
+                &effective_dp,
                 &cfg,
                 now,
             );

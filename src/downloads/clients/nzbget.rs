@@ -236,19 +236,18 @@ pub async fn remove_download(
     http: &reqwest::Client,
     conn: &ClientConnection,
     external_id: &str,
-    _delete_files: bool,
+    delete_files: bool,
 ) -> Result<()> {
     let id_num: i64 = external_id
         .parse()
         .context("NZBGet external_id must be a numeric NZBID")?;
-    let group_res = rpc_call(http, conn, "editqueue", json!(["GroupDelete", "", [id_num]])).await;
-    let hist_res = rpc_call(
-        http,
-        conn,
-        "editqueue",
-        json!(["HistoryDelete", "", [id_num]]),
-    )
-    .await;
+    let (group_cmd, hist_cmd) = if delete_files {
+        ("GroupFinalDelete", "HistoryFinalDelete")
+    } else {
+        ("GroupDelete", "HistoryDelete")
+    };
+    let group_res = rpc_call(http, conn, "editqueue", json!([group_cmd, "", [id_num]])).await;
+    let hist_res = rpc_call(http, conn, "editqueue", json!([hist_cmd, "", [id_num]])).await;
     if let (Err(e1), Err(_)) = (group_res, hist_res) {
         return Err(e1);
     }

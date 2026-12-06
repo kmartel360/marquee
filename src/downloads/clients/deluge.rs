@@ -209,6 +209,7 @@ pub async fn fetch_queue(
             let remaining = ((total_size as f64) * (1.0 - (progress / 100.0).clamp(0.0, 1.0))) as u64;
             let status = match state {
                 "Error" => "failed",
+                "Moving" => "moving",
                 "Paused" if progress >= 100.0 => "completed",
                 "Paused" => "paused",
                 "Seeding" => "seeding",

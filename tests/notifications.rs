@@ -315,3 +315,66 @@ async fn ntfy_delivers_non_ascii_utf8_titles_via_json_publish() {
     assert_eq!(body["title"], "Imported: Amélie — 千と千尋の神隠し 🎬");
     assert_eq!(body["priority"], 4);
 }
+
+#[tokio::test]
+async fn ntfy_preserves_subpath_and_handles_trailing_slash() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock = MockServer::start().await;
+
+    // Expect JSON publish to `/ntfy/` (preserving the subpath) even when topic URL ends with `/`
+    Mock::given(method("POST"))
+        .and(path("/ntfy/"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Subpath ntfy",
+                        "channel_type": "ntfy",
+                        "enabled": true,
+                        "on_import": true,
+                        "config": {
+                            "url": format!("{}/ntfy/marquee-alerts/", mock.uri())
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let payload = NotificationPayload::new(
+        NotificationEvent::Import,
+        "Subpath Test",
+        "Delivered via subpath",
+        None,
+    );
+    dispatch_notification(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        payload,
+    )
+    .await;
+
+    let received = mock.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].url.path(), "/ntfy/");
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["topic"], "marquee-alerts");
+}

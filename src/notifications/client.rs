@@ -95,17 +95,23 @@ async fn send_ntfy(
     reject_cloud_metadata_url(raw_url)?;
 
     let parsed = url::Url::parse(raw_url).context("Invalid ntfy topic URL")?;
-    let topic = parsed
+    let segments: Vec<&str> = parsed
         .path_segments()
-        .and_then(|mut s| s.next_back())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+    let topic = segments.last().map(|s| (*s).to_string());
 
     let mut req = if let Some(topic_name) = topic {
         // Use ntfy's JSON publish endpoint so non-ASCII UTF-8 / emoji titles work reliably
         // without violating HTTP header ASCII restrictions.
+        // Preserve any reverse-proxy subpath preceding the topic segment.
+        let prefix_segments = &segments[..segments.len() - 1];
         let mut root = parsed.clone();
-        root.set_path("/");
+        if prefix_segments.is_empty() {
+            root.set_path("/");
+        } else {
+            root.set_path(&format!("/{}/", prefix_segments.join("/")));
+        }
         root.set_query(None);
         root.set_fragment(None);
         let mut body = serde_json::json!({

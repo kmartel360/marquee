@@ -218,6 +218,11 @@ pub async fn upsert_pending_delayed_grab(
     let new_proto = canonical_protocol(&input.protocol);
     let new_is_pref = new_proto == input.preferred_protocol.as_str();
     let new_cf = input.custom_format_score.unwrap_or(0);
+    let new_q_rank = input
+        .quality
+        .as_deref()
+        .map(crate::library::lifecycle::quality_rank)
+        .unwrap_or(usize::MAX);
 
     for row in &existing {
         if row
@@ -228,10 +233,19 @@ pub async fn upsert_pending_delayed_grab(
             return Ok(false);
         }
         let cur_is_pref = canonical_protocol(&row.protocol) == input.preferred_protocol.as_str();
+        let cur_q_rank = row
+            .quality
+            .as_deref()
+            .map(crate::library::lifecycle::quality_rank)
+            .unwrap_or(usize::MAX);
         let cur_cf = row.custom_format_score.unwrap_or(0);
-        // If existing pending grab is strictly better on preferred protocol, or same protocol with >= CF score and earlier grab_after_at, keep existing.
+        // Keep existing pending grab if it is strictly better on preferred protocol,
+        // or same protocol with strictly higher quality tier (lower rank index),
+        // or same protocol + quality with >= CF score and earlier-or-equal grab_after_at.
         if (cur_is_pref && !new_is_pref)
+            || (cur_is_pref == new_is_pref && cur_q_rank < new_q_rank)
             || (cur_is_pref == new_is_pref
+                && cur_q_rank == new_q_rank
                 && cur_cf >= new_cf
                 && row.grab_after_at.with_timezone(&Utc) <= input.grab_after_at)
         {
@@ -312,6 +326,10 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         return Ok(0);
     }
 
+    let cfg = crate::automation::config::load_automation_config(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
+
     let blocklisted: HashSet<String> = download_blocklist::Entity::find()
         .all(&deps.db)
         .await?
@@ -328,6 +346,14 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         ]))
         .all(&deps.db)
         .await?;
+
+    let mut active_count = active_tracked.len();
+    let one_hour_ago = (Utc::now() - Duration::hours(1)).fixed_offset();
+    let mut recent_grabs = tracked_downloads::Entity::find()
+        .filter(tracked_downloads::Column::GrabbedAt.gte(one_hour_ago))
+        .all(&deps.db)
+        .await?
+        .len();
 
     // Track active slots per individual episode_id (or "" for movies/whole-target) so an active
     // season pack ["ep1","ep2"] properly suppresses a due single-episode delayed grab ["ep1"].
@@ -355,6 +381,9 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
     let mut grabbed_count = 0usize;
 
     for row in due {
+        if active_count >= cfg.max_active_downloads || recent_grabs >= cfg.max_auto_grabs_per_hour {
+            break;
+        }
         let row_eps: Vec<String> = serde_json::from_str(&row.episode_ids_json).unwrap_or_default();
         let slot_busy = if row_eps.is_empty() {
             active_slots.contains(&(row.version_target_id.clone(), String::new()))
@@ -418,6 +447,8 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
                 let vt_id = row.version_target_id.clone();
                 let mut active: pending_delayed_grabs::ActiveModel = row.into();
                 active.state = Set("grabbed".to_string());
+                active_count += 1;
+                recent_grabs += 1;
                 active.updated_at = Set(Utc::now().fixed_offset());
                 let _ = active.update(&deps.db).await;
                 if row_eps.is_empty() {

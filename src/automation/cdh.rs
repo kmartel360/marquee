@@ -71,19 +71,18 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
         .await
         .unwrap_or_default();
 
-    if !cfg.cdh_enabled {
-        return Ok(CdhSummary {
-            disabled: true,
-            ..Default::default()
-        });
-    }
-
     let mut summary = CdhSummary::default();
 
     // 0. Grab any pending delayed releases whose wait window has expired
+    // (runs even if completed-download importing is disabled so RSS delayed grabs never freeze)
     match process_due_delayed_grabs(deps).await {
         Ok(n) => summary.delayed_grabbed = n,
         Err(err) => tracing::warn!(error = ?err, "failed processing due delayed grabs"),
+    }
+
+    if !cfg.cdh_enabled {
+        summary.disabled = true;
+        return Ok(summary);
     }
 
     let queue = fetch_all_queues(&deps.db, &deps.secret_key, &deps.http_client).await?;
@@ -269,9 +268,14 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
             continue;
         };
 
+        let indexer_opt = tracked
+            .indexer_id
+            .as_deref()
+            .and_then(|id| indexers_by_id.get(id));
+
         // Case A: Post-seed cleanup for already-imported torrents
         if tracked.state == "imported_seeding" {
-            if is_seeding_finished(q_item) {
+            if is_seeding_finished(q_item, &tracked, &cfg, indexer_opt) {
                 if client_row.remove_completed {
                     if let Err(err) = remove_queue_item(
                         &deps.db,
@@ -415,7 +419,7 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                 _ => false,
             };
             if moved {
-                match handle_completed_download(deps, &cfg, &tracked, q_item, client_row).await {
+                match handle_completed_download(deps, &cfg, &tracked, q_item, client_row, indexer_opt).await {
                     Ok(ImportOutcome::Imported) => summary.imported += 1,
                     Ok(ImportOutcome::NeedsManual) => summary.needs_manual += 1,
                     Ok(ImportOutcome::Killed { fallback_grabbed }) => {
@@ -504,7 +508,7 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                 }
             }
 
-            match handle_completed_download(deps, &cfg, &tracked, q_item, client_row).await {
+            match handle_completed_download(deps, &cfg, &tracked, q_item, client_row, indexer_opt).await {
                 Ok(ImportOutcome::Imported) => summary.imported += 1,
                 Ok(ImportOutcome::NeedsManual) => summary.needs_manual += 1,
                 Ok(ImportOutcome::Killed { fallback_grabbed }) => {
@@ -626,8 +630,49 @@ fn is_ready_to_import(tracked: &tracked_downloads::Model, item: &QueueItem) -> b
             && item.progress_pct >= 100.0)
 }
 
-fn is_seeding_finished(item: &QueueItem) -> bool {
-    item.status == "completed" || (item.status == "paused" && item.progress_pct >= 100.0)
+fn is_seeding_finished(
+    item: &QueueItem,
+    tracked: &tracked_downloads::Model,
+    cfg: &AutomationConfig,
+    indexer: Option<&indexers::Model>,
+) -> bool {
+    if item.status == "completed" || (item.status == "paused" && item.progress_pct >= 100.0) {
+        return true;
+    }
+    if item.status != "seeding" || item.progress_pct < 100.0 {
+        return false;
+    }
+
+    let ratio_limit = indexer
+        .and_then(|i| i.seed_ratio_limit)
+        .or(cfg.default_seed_ratio_limit);
+    if let Some(limit) = ratio_limit.filter(|r| *r >= 0.0)
+        && item.seed_ratio.is_some_and(|r| r >= limit)
+    {
+        return true;
+    }
+
+    let is_season_pack = serde_json::from_str::<Vec<String>>(&tracked.episode_ids_json)
+        .map(|eps| eps.len() > 1)
+        .unwrap_or(false);
+    let time_limit_mins = if is_season_pack {
+        indexer
+            .and_then(|i| i.season_pack_seed_time_mins)
+            .or_else(|| indexer.and_then(|i| i.seed_time_limit_mins))
+            .or(cfg.default_seed_time_limit_mins)
+    } else {
+        indexer
+            .and_then(|i| i.seed_time_limit_mins)
+            .or(cfg.default_seed_time_limit_mins)
+    };
+    if let Some(mins) = time_limit_mins.filter(|m| *m >= 0) {
+        let limit_secs = i64::from(mins).saturating_mul(60);
+        if item.seed_time_secs.is_some_and(|s| s >= limit_secs) {
+            return true;
+        }
+    }
+
+    false
 }
 
 async fn handle_completed_download(
@@ -636,6 +681,7 @@ async fn handle_completed_download(
     tracked: &tracked_downloads::Model,
     q_item: &QueueItem,
     client_row: &download_clients::Model,
+    indexer_opt: Option<&indexers::Model>,
 ) -> Result<ImportOutcome> {
     let raw_path = q_item
         .mapped_output_path
@@ -906,7 +952,12 @@ async fn handle_completed_download(
                 "is_upgrade": is_upgrade,
             })),
         );
-        dispatch_notification(&deps.db, &deps.secret_key, &deps.http_client, payload).await;
+        let notif_db = deps.db.clone();
+        let notif_key = deps.secret_key.clone();
+        let notif_http = deps.http_client.clone();
+        tokio::spawn(async move {
+            dispatch_notification(&notif_db, &notif_key, &notif_http, payload).await;
+        });
 
         deps.events.publish(AppEvent::MediaUpdated {
             media_item_id: media_item.id.clone(),
@@ -957,10 +1008,9 @@ async fn handle_completed_download(
             }
         }
         "imported"
-    } else if client_row.remove_completed && q_item.status == "seeding" {
-        // Private tracker / seeding torrent: wait until client finishes seeding before removing
-        "imported_seeding"
-    } else if client_row.remove_completed && is_seeding_finished(q_item) {
+    } else if client_row.remove_completed
+        && is_seeding_finished(q_item, &importing_row, cfg, indexer_opt)
+    {
         if let Err(err) = remove_queue_item(
             &deps.db,
             &deps.secret_key,
@@ -981,6 +1031,9 @@ async fn handle_completed_download(
             );
         }
         "imported"
+    } else if client_row.remove_completed && q_item.status == "seeding" {
+        // Private tracker / seeding torrent: wait until client finishes seeding before removing
+        "imported_seeding"
     } else {
         "imported"
     };
@@ -1147,7 +1200,12 @@ async fn handle_failed_download_with_reason(
             "offending_file": offending_file,
         })),
     );
-    dispatch_notification(&deps.db, &deps.secret_key, &deps.http_client, payload).await;
+    let notif_db = deps.db.clone();
+    let notif_key = deps.secret_key.clone();
+    let notif_http = deps.http_client.clone();
+    tokio::spawn(async move {
+        dispatch_notification(&notif_db, &notif_key, &notif_http, payload).await;
+    });
 
     // 6. Trigger at most 1x automatic fallback search
     if cfg.auto_fallback_on_failure

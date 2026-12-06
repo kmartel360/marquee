@@ -332,8 +332,13 @@ async fn test_client(
         if let Some(url) = body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             saved.base_url = url.to_string();
         }
-        if body.username.is_some() {
-            saved.username = body.username;
+        if let Some(u) = body.username {
+            let trimmed = u.trim();
+            saved.username = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         if let Some(sec) = body.secret.as_deref().filter(|s| !s.is_empty()) {
             saved.secret = Some(sec.to_string());

@@ -98,4 +98,93 @@ describe('IndexersSettings', () => {
     expect(wrapper.text()).toContain('1 native to Marquee')
     expect(wrapper.text()).toContain('Manage Prowlarr Sync')
   })
+
+  it('opens the edit modal for an existing indexer and saves updated tracker settings via PUT', async () => {
+    const tracker = {
+      id: 'idx-private',
+      name: 'PrivateTracker',
+      protocol: 'torznab',
+      base_url: 'http://prowlarr:9696/12/api',
+      has_api_key: true,
+      categories: [2000, 5000],
+      enabled: true,
+      enable_rss: true,
+      enable_automatic_search: true,
+      enable_interactive_search: true,
+      priority: 15,
+      rate_limit_per_min: 30,
+      minimum_seeders: 2,
+      tags: ['prowlarr'],
+      prowlarr_synced: true,
+      seed_ratio_limit: null,
+      seed_time_limit_mins: null,
+      season_pack_seed_time_mins: null,
+      freeleech_mode: 'none',
+      skip_stalled_strikes: false,
+      total_queries: 1,
+      total_failures: 0,
+      consecutive_failures: 0,
+      avg_response_ms: 80,
+      last_error: null,
+      backoff_until: null,
+      healthy: true,
+    }
+
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/v1/indexers') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify([tracker]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/v1/quality/profiles')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/v1/indexers/idx-private') && init?.method === 'PUT') {
+        return new Response(JSON.stringify(tracker), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const wrapper = mount(IndexersSettings, {
+      global: {
+        stubs: {
+          RouterLink: { template: '<a><slot /></a>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    const editBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Edit')
+    expect(editBtn).toBeDefined()
+    await editBtn!.trigger('click')
+
+    expect(wrapper.text()).toContain('Edit Indexer — PrivateTracker')
+    expect(wrapper.text()).toContain('Torrent & Private Tracker Rules')
+    expect(wrapper.text()).toContain('Enable RSS Sync')
+
+    await wrapper.find('#idx-ratio').setValue('2.5')
+    await wrapper.find('#idx-fl').setValue('prefer')
+
+    const saveBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Save Changes')
+    expect(saveBtn).toBeDefined()
+    await saveBtn!.trigger('click')
+    await flushPromises()
+
+    const putCall = fetchMock.mock.calls.find(
+      ([u, init]) => String(u).endsWith('/api/v1/indexers/idx-private') && init?.method === 'PUT',
+    )
+    expect(putCall).toBeDefined()
+    const body = JSON.parse(String(putCall![1].body))
+    expect(body.tags).toEqual(['prowlarr'])
+    expect(body.seed_ratio_limit).toBe(2.5)
+    expect(body.freeleech_mode).toBe('prefer')
+    expect(body.enable_rss).toBe(true)
+  })
 })

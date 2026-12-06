@@ -481,6 +481,12 @@ pub async fn remove_queue_item(
         ]))
         .all(db)
         .await?;
+    let first_media_item_id = active_rows
+        .iter()
+        .find_map(|r| r.media_item_id.clone());
+    let first_indexer_name = active_rows
+        .iter()
+        .find_map(|r| r.indexer_name.clone());
     let now_fixed = Utc::now().fixed_offset();
     for row in active_rows {
         let mut active: tracked_downloads::ActiveModel = row.into();
@@ -497,8 +503,8 @@ pub async fn remove_queue_item(
     if blocklist {
         download_blocklist::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
-            media_item_id: Set(None),
-            indexer_name: Set(None),
+            media_item_id: Set(first_media_item_id),
+            indexer_name: Set(first_indexer_name),
             protocol: Set(client_row.protocol),
             release_title: Set(release_title.unwrap_or_else(|| external_id.to_string())),
             download_id: Set(Some(external_id.to_string())),

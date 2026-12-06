@@ -1,5 +1,17 @@
 <script setup lang="ts">
-import { ArrowRight, Check, Download, Plug, Plus, Radio, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import {
+  ArrowRight,
+  Check,
+  Download,
+  Pencil,
+  Plug,
+  Plus,
+  Radio,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
@@ -94,13 +106,27 @@ function isProwlarrSynced(idx: IndexerItem): boolean {
 const prowlarrCount = computed(() => indexers.value.filter(isProwlarrSynced).length)
 const nativeCount = computed(() => indexers.value.length - prowlarrCount.value)
 
-// Add Indexer Form
-const showAdd = ref(false)
+// Add / Edit Indexer Modal State
+const modalOpen = ref(false)
+const editingId = ref<string | null>(null)
+const editingHasApiKey = ref(false)
+const editingTags = ref<string[]>([])
+const editingRateLimit = ref(30)
+const editingUseProxy = ref(false)
+const saving = ref(false)
+const testing = ref(false)
+const modalError = ref<string | null>(null)
+const modalNotice = ref<string | null>(null)
+
 const name = ref('')
 const protocol = ref<'newznab' | 'torznab'>('newznab')
 const baseUrl = ref('')
 const apiKey = ref('')
 const categoriesText = ref('2000,5000')
+const enabled = ref(true)
+const enableRss = ref(true)
+const enableAutomaticSearch = ref(true)
+const enableInteractiveSearch = ref(true)
 const priority = ref(25)
 const minSeeders = ref(1)
 const seedRatioLimit = ref<string>('')
@@ -108,7 +134,6 @@ const seedTimeLimitMins = ref<string>('')
 const seasonPackSeedTimeMins = ref<string>('')
 const freeleechMode = ref<'none' | 'prefer' | 'only'>('none')
 const skipStalledStrikes = ref(false)
-const testing = ref(false)
 
 // Interactive Search
 const searchQuery = ref('')
@@ -144,72 +169,153 @@ function parseCategories(raw: string): number[] {
     .filter((n) => Number.isFinite(n) && n > 0)
 }
 
+function openAddModal() {
+  editingId.value = null
+  editingHasApiKey.value = false
+  editingTags.value = []
+  editingRateLimit.value = 30
+  editingUseProxy.value = false
+  modalError.value = null
+  modalNotice.value = null
+
+  name.value = ''
+  protocol.value = 'newznab'
+  baseUrl.value = ''
+  apiKey.value = ''
+  categoriesText.value = '2000,5000'
+  enabled.value = true
+  enableRss.value = true
+  enableAutomaticSearch.value = true
+  enableInteractiveSearch.value = true
+  priority.value = 25
+  minSeeders.value = 1
+  seedRatioLimit.value = ''
+  seedTimeLimitMins.value = ''
+  seasonPackSeedTimeMins.value = ''
+  freeleechMode.value = 'none'
+  skipStalledStrikes.value = false
+  modalOpen.value = true
+}
+
+function openEditModal(idx: IndexerItem) {
+  editingId.value = idx.id
+  editingHasApiKey.value = idx.has_api_key
+  editingTags.value = [...(idx.tags ?? [])]
+  editingRateLimit.value = idx.rate_limit_per_min || 30
+  editingUseProxy.value = Boolean(idx.use_proxy)
+  modalError.value = null
+  modalNotice.value = null
+
+  name.value = idx.name
+  protocol.value = idx.protocol.toLowerCase() === 'torznab' ? 'torznab' : 'newznab'
+  baseUrl.value = idx.base_url
+  apiKey.value = ''
+  categoriesText.value = (idx.categories ?? []).join(',')
+  enabled.value = idx.enabled
+  enableRss.value = idx.enable_rss ?? true
+  enableAutomaticSearch.value = idx.enable_automatic_search ?? true
+  enableInteractiveSearch.value = idx.enable_interactive_search ?? true
+  priority.value = idx.priority
+  minSeeders.value = idx.minimum_seeders
+  seedRatioLimit.value = idx.seed_ratio_limit != null ? String(idx.seed_ratio_limit) : ''
+  seedTimeLimitMins.value =
+    idx.seed_time_limit_mins != null ? String(idx.seed_time_limit_mins) : ''
+  seasonPackSeedTimeMins.value =
+    idx.season_pack_seed_time_mins != null ? String(idx.season_pack_seed_time_mins) : ''
+  freeleechMode.value =
+    idx.freeleech_mode === 'prefer' || idx.freeleech_mode === 'only'
+      ? idx.freeleech_mode
+      : 'none'
+  skipStalledStrikes.value = Boolean(idx.skip_stalled_strikes)
+  modalOpen.value = true
+}
+
+function closeModal() {
+  modalOpen.value = false
+  editingId.value = null
+}
+
 async function testFormConnection() {
   testing.value = true
-  error.value = null
-  notice.value = null
+  modalError.value = null
+  modalNotice.value = null
   try {
     const caps = await apiFetch<{ categories: { id: number; name: string }[] }>(
       '/api/v1/indexers/test',
       {
         method: 'POST',
         body: JSON.stringify({
+          id: editingId.value || undefined,
           base_url: baseUrl.value.trim(),
           api_key: apiKey.value.trim() || null,
         }),
       },
     )
-    notice.value = `Connection OK — discovered ${caps.categories.length} categories.`
+    modalNotice.value = `Connection OK — discovered ${caps.categories.length} categories.`
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Indexer connection test failed'
+    modalError.value =
+      err instanceof ApiError ? err.displayMessage() : 'Indexer connection test failed'
   } finally {
     testing.value = false
   }
 }
 
-async function createIndexer() {
+async function saveIndexer() {
+  modalError.value = null
+  modalNotice.value = null
   error.value = null
   notice.value = null
+  saving.value = true
   try {
-    await apiFetch('/api/v1/indexers', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: name.value,
-        protocol: protocol.value,
-        base_url: baseUrl.value,
-        api_key: apiKey.value.trim() || null,
-        categories: parseCategories(categoriesText.value),
-        priority: Number(priority.value) || 25,
-        minimum_seeders: Number(minSeeders.value) || 0,
-        seed_ratio_limit:
-          protocol.value === 'torznab' && seedRatioLimit.value.trim() !== ''
-            ? Number(seedRatioLimit.value)
-            : null,
-        seed_time_limit_mins:
-          protocol.value === 'torznab' && seedTimeLimitMins.value.trim() !== ''
-            ? Number.parseInt(seedTimeLimitMins.value, 10)
-            : null,
-        season_pack_seed_time_mins:
-          protocol.value === 'torznab' && seasonPackSeedTimeMins.value.trim() !== ''
-            ? Number.parseInt(seasonPackSeedTimeMins.value, 10)
-            : null,
-        freeleech_mode: protocol.value === 'torznab' ? freeleechMode.value : 'none',
-        skip_stalled_strikes: protocol.value === 'torznab' ? skipStalledStrikes.value : false,
-      }),
-    })
-    name.value = ''
-    baseUrl.value = ''
-    apiKey.value = ''
-    seedRatioLimit.value = ''
-    seedTimeLimitMins.value = ''
-    seasonPackSeedTimeMins.value = ''
-    freeleechMode.value = 'none'
-    skipStalledStrikes.value = false
-    showAdd.value = false
-    notice.value = 'Indexer saved (API key encrypted at rest).'
+    const isTorrent = protocol.value === 'torznab'
+    const payload = {
+      name: name.value.trim(),
+      protocol: protocol.value,
+      base_url: baseUrl.value.trim(),
+      api_key: apiKey.value.trim() || null,
+      categories: parseCategories(categoriesText.value),
+      enabled: enabled.value,
+      enable_rss: enableRss.value,
+      enable_interactive_search: enableInteractiveSearch.value,
+      enable_automatic_search: enableAutomaticSearch.value,
+      priority: Number(priority.value) || 25,
+      rate_limit_per_min: editingRateLimit.value,
+      minimum_seeders: isTorrent ? Math.max(0, Number(minSeeders.value) || 0) : 0,
+      use_proxy: editingUseProxy.value,
+      tags: editingTags.value,
+      seed_ratio_limit:
+        isTorrent && seedRatioLimit.value.trim() !== '' ? Number(seedRatioLimit.value) : null,
+      seed_time_limit_mins:
+        isTorrent && seedTimeLimitMins.value.trim() !== ''
+          ? Number.parseInt(seedTimeLimitMins.value, 10)
+          : null,
+      season_pack_seed_time_mins:
+        isTorrent && seasonPackSeedTimeMins.value.trim() !== ''
+          ? Number.parseInt(seasonPackSeedTimeMins.value, 10)
+          : null,
+      freeleech_mode: isTorrent ? freeleechMode.value : 'none',
+      skip_stalled_strikes: isTorrent ? skipStalledStrikes.value : false,
+    }
+
+    if (editingId.value) {
+      await apiFetch(`/api/v1/indexers/${editingId.value}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      })
+      notice.value = `Updated indexer "${payload.name}".`
+    } else {
+      await apiFetch('/api/v1/indexers', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+      notice.value = `Added indexer "${payload.name}".`
+    }
+    closeModal()
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add indexer'
+    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save indexer'
+  } finally {
+    saving.value = false
   }
 }
 
@@ -242,14 +348,14 @@ async function toggleIndexerEnabled(idx: IndexerItem) {
         base_url: idx.base_url,
         categories: idx.categories,
         enabled: !idx.enabled,
-        enable_rss: idx.enable_rss,
-        enable_interactive_search: idx.enable_interactive_search,
-        enable_automatic_search: idx.enable_automatic_search,
+        enable_rss: idx.enable_rss ?? true,
+        enable_interactive_search: idx.enable_interactive_search ?? true,
+        enable_automatic_search: idx.enable_automatic_search ?? true,
         priority: idx.priority,
         rate_limit_per_min: idx.rate_limit_per_min,
         minimum_seeders: idx.minimum_seeders,
-        use_proxy: idx.use_proxy,
-        tags: idx.tags,
+        use_proxy: idx.use_proxy ?? false,
+        tags: idx.tags ?? [],
         seed_ratio_limit: idx.seed_ratio_limit,
         seed_time_limit_mins: idx.seed_time_limit_mins,
         season_pack_seed_time_mins: idx.season_pack_seed_time_mins,
@@ -339,13 +445,12 @@ async function grabRelease(row: ScoredRelease) {
 <template>
   <div class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-lg font-semibold">Indexers (Newznab & Torznab)</h2>
+      <div class="min-w-0">
         <p class="text-sm text-muted-foreground">
-          Connect Usenet (Newznab) and Torrent / Prowlarr / Jackett (Torznab) indexers directly with encrypted API keys and automatic health backoff.
+          Connect Usenet (Newznab) and Torrent / Prowlarr / Jackett (Torznab) indexers directly with encrypted API keys, per-tracker seeding rules, and automatic health backoff.
         </p>
       </div>
-      <Button size="sm" @click="showAdd = !showAdd">
+      <Button size="sm" class="min-h-10 sm:min-h-9 shrink-0" @click="openAddModal">
         <Plus class="mr-1.5 size-4" />
         Add Indexer
       </Button>
@@ -391,91 +496,6 @@ async function grabRelease(row: ScoredRelease) {
       </Button>
     </div>
 
-    <!-- Add Indexer Form -->
-    <Card v-if="showAdd">
-      <CardHeader>
-        <CardTitle class="text-base">Add Native Indexer</CardTitle>
-        <CardDescription>Supports any Newznab or Torznab compatible endpoint (including Prowlarr/Jackett).</CardDescription>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <div class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label>Name</Label>
-            <Input v-model="name" placeholder="e.g. NZBgeek or Prowlarr 1337x" />
-          </div>
-          <div class="space-y-1.5">
-            <Label>Protocol</Label>
-            <select
-              v-model="protocol"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
-            >
-              <option value="newznab">Newznab (Usenet)</option>
-              <option value="torznab">Torznab (Torrent / Prowlarr / Jackett)</option>
-            </select>
-          </div>
-          <div class="space-y-1.5">
-            <Label>Base URL</Label>
-            <Input v-model="baseUrl" placeholder="https://api.nzbgeek.info" />
-          </div>
-          <div class="space-y-1.5">
-            <Label>API Key</Label>
-            <Input v-model="apiKey" type="password" placeholder="Encrypted at rest" />
-          </div>
-          <div class="space-y-1.5">
-            <Label>Categories (comma-separated)</Label>
-            <Input v-model="categoriesText" placeholder="2000,5000" />
-          </div>
-          <div class="grid grid-cols-2 gap-3">
-            <div class="space-y-1.5">
-              <Label>Priority (1–50)</Label>
-              <Input v-model.number="priority" type="number" min="1" max="50" />
-            </div>
-            <div class="space-y-1.5">
-              <Label>Min Seeders</Label>
-              <Input v-model.number="minSeeders" type="number" min="0" />
-            </div>
-          </div>
-          <div v-if="protocol === 'torznab'" class="space-y-1.5">
-            <Label>Seed Ratio Limit (Optional)</Label>
-            <Input v-model="seedRatioLimit" type="number" step="0.1" min="0" placeholder="e.g. 2.0" />
-          </div>
-          <div v-if="protocol === 'torznab'" class="space-y-1.5">
-            <Label>Seed Time Limit in Minutes (Optional)</Label>
-            <Input v-model="seedTimeLimitMins" type="number" min="0" placeholder="e.g. 10080 (7 days)" />
-          </div>
-          <div v-if="protocol === 'torznab'" class="space-y-1.5">
-            <Label>Season Pack Seed Time in Minutes (Optional)</Label>
-            <Input v-model="seasonPackSeedTimeMins" type="number" min="0" placeholder="e.g. 20160 (14 days)" />
-          </div>
-          <div v-if="protocol === 'torznab'" class="space-y-1.5">
-            <Label>Freeleech Mode</Label>
-            <select
-              v-model="freeleechMode"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
-            >
-              <option value="none">None (all releases)</option>
-              <option value="prefer">Prefer Freeleech</option>
-              <option value="only">Freeleech Only</option>
-            </select>
-          </div>
-          <div v-if="protocol === 'torznab'" class="sm:col-span-2">
-            <label class="flex cursor-pointer items-center gap-2 text-xs">
-              <input v-model="skipStalledStrikes" type="checkbox" class="accent-primary" />
-              Protect private tracker from stalled strikes (never auto-kill slow seeders from this indexer)
-            </label>
-          </div>
-        </div>
-        <div class="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" :disabled="testing || !baseUrl" @click="testFormConnection">
-            <Radio class="mr-1.5 size-3.5" />
-            {{ testing ? 'Testing…' : 'Test Connection' }}
-          </Button>
-          <Button size="sm" @click="createIndexer">Save Indexer</Button>
-          <Button size="sm" variant="ghost" @click="showAdd = false">Cancel</Button>
-        </div>
-      </CardContent>
-    </Card>
-
     <!-- Configured Indexers List -->
     <div v-if="indexers.length === 0" class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
       No indexers configured yet. Add a Newznab or Torznab indexer to start searching releases.
@@ -510,27 +530,43 @@ async function grabRelease(row: ScoredRelease) {
               <span class="text-xs text-muted-foreground">Priority {{ idx.priority }}</span>
             </div>
             <div class="font-mono text-xs text-muted-foreground break-all">{{ idx.base_url }}</div>
-            <div class="text-xs text-muted-foreground">
-              Queries: {{ idx.total_queries }} · Failures: {{ idx.total_failures }} · Avg:
-              {{ idx.avg_response_ms }}ms
-              <span v-if="idx.seed_ratio_limit != null"> · Ratio {{ idx.seed_ratio_limit }}</span>
-              <span v-if="idx.seed_time_limit_mins != null"> · Seed {{ idx.seed_time_limit_mins }}m</span>
-              <span v-if="idx.season_pack_seed_time_mins != null"> · Pack {{ idx.season_pack_seed_time_mins }}m</span>
-              <span v-if="idx.freeleech_mode && idx.freeleech_mode !== 'none'"> · FL: {{ idx.freeleech_mode }}</span>
-              <span v-if="idx.skip_stalled_strikes"> · Stalled-Protected</span>
-              <span v-if="idx.last_error" class="block break-all text-destructive">Error: {{ idx.last_error }}</span>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+              <span>Queries: {{ idx.total_queries }} · Failures: {{ idx.total_failures }} · Avg: {{ idx.avg_response_ms }}ms</span>
+              <span v-if="idx.enable_rss === false" class="text-amber-400">· RSS Off</span>
+              <span v-if="idx.enable_automatic_search === false" class="text-amber-400">· Auto Off</span>
+              <span v-if="idx.enable_interactive_search === false" class="text-amber-400">· Interactive Off</span>
+              <span v-if="idx.seed_ratio_limit != null">· Ratio {{ idx.seed_ratio_limit }}</span>
+              <span v-if="idx.seed_time_limit_mins != null">· Seed {{ idx.seed_time_limit_mins }}m</span>
+              <span v-if="idx.season_pack_seed_time_mins != null">· Pack {{ idx.season_pack_seed_time_mins }}m</span>
+              <span v-if="idx.freeleech_mode && idx.freeleech_mode !== 'none'">· FL: {{ idx.freeleech_mode }}</span>
+              <span v-if="idx.skip_stalled_strikes">· Stalled-Protected</span>
+            </div>
+            <div v-if="idx.last_error" class="text-xs break-all text-destructive">
+              Error: {{ idx.last_error }}
             </div>
           </div>
-          <div class="flex shrink-0 items-center gap-2">
-            <Button size="sm" variant="outline" @click="toggleIndexerEnabled(idx)">
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="openEditModal(idx)">
+              <Pencil class="mr-1 size-3.5" />
+              Edit
+            </Button>
+            <Button size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="toggleIndexerEnabled(idx)">
               {{ idx.enabled ? 'Disable' : 'Enable' }}
             </Button>
-            <Button size="sm" variant="outline" @click="testExisting(idx.id)">Test</Button>
-            <Button v-if="!idx.healthy" size="sm" variant="outline" @click="resetHealth(idx.id)">
+            <Button size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="testExisting(idx.id)">
+              Test
+            </Button>
+            <Button v-if="!idx.healthy" size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="resetHealth(idx.id)">
               <RefreshCw class="mr-1 size-3.5" />
               Reset
             </Button>
-            <Button size="icon" variant="ghost" aria-label="Delete indexer" @click="removeIndexer(idx.id)">
+            <Button
+              size="icon"
+              variant="ghost"
+              class="size-9 sm:size-8"
+              :aria-label="`Delete indexer ${idx.name}`"
+              @click="removeIndexer(idx.id)"
+            >
               <Trash2 class="size-4 text-muted-foreground" />
             </Button>
           </div>
@@ -547,16 +583,16 @@ async function grabRelease(row: ScoredRelease) {
         </CardDescription>
       </CardHeader>
       <CardContent class="space-y-4">
-        <div class="grid gap-3 sm:grid-cols-4">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Input
             v-model="searchQuery"
             placeholder="e.g. Dune Part Two 2024"
-            class="sm:col-span-2"
+            class="text-base sm:text-sm sm:col-span-2"
             @keyup.enter="runSearch"
           />
           <select
             v-model="searchType"
-            class="h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
+            class="h-10 sm:h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
             <option value="movie">Movies</option>
             <option value="tvsearch">TV Shows</option>
@@ -564,14 +600,14 @@ async function grabRelease(row: ScoredRelease) {
           </select>
           <select
             v-model="searchProfileId"
-            class="h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
+            class="h-10 sm:h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
             <option value="">No Quality Profile</option>
             <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
         </div>
 
-        <Button size="sm" :disabled="searching || !searchQuery.trim()" @click="runSearch">
+        <Button size="sm" class="min-h-10 sm:min-h-9" :disabled="searching || !searchQuery.trim()" @click="runSearch">
           <Search class="mr-1.5 size-4" />
           {{ searching ? 'Searching Indexers…' : 'Search All Indexers' }}
         </Button>
@@ -659,5 +695,232 @@ async function grabRelease(row: ScoredRelease) {
         </div>
       </CardContent>
     </Card>
+
+    <!-- Add / Edit Indexer Modal -->
+    <div
+      v-if="modalOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      @click.self="closeModal"
+    >
+      <div class="flex max-h-[90dvh] w-full max-w-2xl flex-col rounded-lg border bg-card shadow-lg">
+        <!-- Pinned Header -->
+        <div class="flex items-center justify-between gap-2 border-b px-4 py-3 shrink-0">
+          <div class="min-w-0">
+            <h3 class="font-semibold truncate">
+              {{ editingId ? `Edit Indexer — ${name || 'Indexer'}` : 'Add Indexer' }}
+            </h3>
+            <p class="text-xs text-muted-foreground">
+              Configure Newznab or Torznab endpoint credentials, search modes, and tracker seeding rules.
+            </p>
+          </div>
+          <Button size="icon" variant="ghost" aria-label="Close modal" @click="closeModal">
+            <X class="size-4" />
+          </Button>
+        </div>
+
+        <!-- Scrollable Body -->
+        <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
+          <div
+            v-if="modalError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {{ modalError }}
+          </div>
+          <div
+            v-if="modalNotice"
+            class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+          >
+            {{ modalNotice }}
+          </div>
+
+          <!-- Core Connection Settings -->
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label for="idx-name">Name</Label>
+              <Input
+                id="idx-name"
+                v-model="name"
+                class="text-base sm:text-sm"
+                placeholder="e.g. NZBgeek or Prowlarr 1337x"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="idx-protocol">Protocol</Label>
+              <select
+                id="idx-protocol"
+                v-model="protocol"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+              >
+                <option value="newznab">Newznab (Usenet)</option>
+                <option value="torznab">Torznab (Torrent / Prowlarr / Jackett)</option>
+              </select>
+            </div>
+            <div class="space-y-1.5">
+              <Label for="idx-url">Base URL</Label>
+              <Input
+                id="idx-url"
+                v-model="baseUrl"
+                class="text-base sm:text-sm"
+                placeholder="https://api.nzbgeek.info"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="idx-key">API Key</Label>
+              <Input
+                id="idx-key"
+                v-model="apiKey"
+                type="password"
+                class="text-base sm:text-sm"
+                :placeholder="editingHasApiKey ? 'Saved (leave blank to keep)' : 'Encrypted at rest'"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="idx-cats">Categories (comma-separated)</Label>
+              <Input
+                id="idx-cats"
+                v-model="categoriesText"
+                class="text-base sm:text-sm"
+                placeholder="2000,5000"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="idx-priority">Priority (1–50, lower = preferred)</Label>
+              <Input
+                id="idx-priority"
+                v-model.number="priority"
+                type="number"
+                min="1"
+                max="50"
+                class="text-base sm:text-sm"
+              />
+            </div>
+          </div>
+
+          <!-- Search & Sync Modes -->
+          <div class="space-y-2 border-t pt-4">
+            <Label>Availability &amp; Search Modes</Label>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label class="flex cursor-pointer items-center gap-2.5 rounded-md border px-3 py-2 text-sm">
+                <input v-model="enabled" type="checkbox" class="size-4 accent-primary" />
+                <span>Indexer Enabled</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2.5 rounded-md border px-3 py-2 text-sm">
+                <input v-model="enableRss" type="checkbox" class="size-4 accent-primary" />
+                <span>Enable RSS Sync</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2.5 rounded-md border px-3 py-2 text-sm">
+                <input v-model="enableAutomaticSearch" type="checkbox" class="size-4 accent-primary" />
+                <span>Enable Automatic Search</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2.5 rounded-md border px-3 py-2 text-sm">
+                <input v-model="enableInteractiveSearch" type="checkbox" class="size-4 accent-primary" />
+                <span>Enable Interactive Search</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Torrent / Private Tracker Rules (Torznab only) -->
+          <div v-if="protocol === 'torznab'" class="space-y-4 border-t pt-4">
+            <div>
+              <Label>Torrent &amp; Private Tracker Rules</Label>
+              <p class="text-xs text-muted-foreground">
+                Override global seeding goals and configure freeleech or hit-and-run protections for this tracker.
+              </p>
+            </div>
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div class="space-y-1.5">
+                <Label for="idx-seeders">Min Seeders</Label>
+                <Input
+                  id="idx-seeders"
+                  v-model.number="minSeeders"
+                  type="number"
+                  min="0"
+                  class="text-base sm:text-sm"
+                />
+              </div>
+              <div class="space-y-1.5">
+                <Label for="idx-fl">Freeleech Mode</Label>
+                <select
+                  id="idx-fl"
+                  v-model="freeleechMode"
+                  class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                >
+                  <option value="none">None (all releases)</option>
+                  <option value="prefer">Prefer Freeleech</option>
+                  <option value="only">Freeleech Only</option>
+                </select>
+              </div>
+              <div class="space-y-1.5">
+                <Label for="idx-ratio">Seed Ratio Limit (Optional)</Label>
+                <Input
+                  id="idx-ratio"
+                  v-model="seedRatioLimit"
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  class="text-base sm:text-sm"
+                  placeholder="e.g. 2.0"
+                />
+              </div>
+              <div class="space-y-1.5">
+                <Label for="idx-seed-time">Seed Time Limit in Minutes (Optional)</Label>
+                <Input
+                  id="idx-seed-time"
+                  v-model="seedTimeLimitMins"
+                  type="number"
+                  min="0"
+                  class="text-base sm:text-sm"
+                  placeholder="e.g. 10080 (7 days)"
+                />
+              </div>
+              <div class="space-y-1.5 sm:col-span-2">
+                <Label for="idx-pack-time">Season Pack Seed Time in Minutes (Optional)</Label>
+                <Input
+                  id="idx-pack-time"
+                  v-model="seasonPackSeedTimeMins"
+                  type="number"
+                  min="0"
+                  class="text-base sm:text-sm"
+                  placeholder="e.g. 20160 (14 days)"
+                />
+              </div>
+            </div>
+            <label class="flex cursor-pointer items-start gap-2.5 rounded-md border px-3 py-2.5 text-xs">
+              <input v-model="skipStalledStrikes" type="checkbox" class="mt-0.5 size-4 accent-primary shrink-0" />
+              <span>
+                Protect private tracker from stalled strikes (never auto-kill slow seeders from this indexer)
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Pinned Footer -->
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 shrink-0">
+          <Button
+            size="sm"
+            variant="outline"
+            class="min-h-10 sm:min-h-9"
+            :disabled="testing || !baseUrl.trim()"
+            @click="testFormConnection"
+          >
+            <Radio class="mr-1.5 size-3.5" />
+            {{ testing ? 'Testing…' : 'Test Connection' }}
+          </Button>
+          <div class="flex items-center gap-2">
+            <Button size="sm" variant="outline" class="min-h-10 sm:min-h-9" @click="closeModal">
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              class="min-h-10 sm:min-h-9"
+              :disabled="saving || !name.trim() || !baseUrl.trim()"
+              @click="saveIndexer"
+            >
+              {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Save Indexer' }}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

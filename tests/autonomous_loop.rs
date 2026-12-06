@@ -490,9 +490,9 @@ async fn torrent_happy_path_seed_limits_hardlink_import_and_post_seed_cleanup() 
         0,
         "torrent must NOT be deleted while still seeding"
     );
-    // Media server refresh is dispatched asynchronously in the background; wait briefly for delivery.
+    // Media server refresh & notifications are dispatched asynchronously in the background; wait briefly for delivery.
     for _ in 0..100 {
-        if plex_refreshes.load(Ordering::SeqCst) >= 1 {
+        if plex_refreshes.load(Ordering::SeqCst) >= 1 && webhook_calls.load(Ordering::SeqCst) >= 2 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -3155,4 +3155,162 @@ async fn upgrade_sweep_skips_same_or_lower_quality_and_grabs_genuine_upgrade() {
         .unwrap();
     assert_eq!(tracked.len(), 1, "upgrade sweep must grab genuine higher-tier upgrade");
     assert!(tracked[0].release_title.contains("BluRay"));
+}
+
+#[tokio::test]
+async fn cdh_enforces_seed_time_goal_and_runs_delayed_grabs_when_cdh_disabled() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Seed Time Movie", 2024).await;
+
+    // 1. Seed-time enforcement in CDH for an already-imported seeding torrent (e.g. Deluge/Transmission)
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let indexer_id = insert_torznab_indexer(&app, &mock.uri(), Some(5.0), Some(60)).await; // 60 mins = 3600s
+    let now = Utc::now().fixed_offset();
+
+    let tracked_id = Uuid::new_v4().to_string();
+    tracked_downloads::ActiveModel {
+        id: Set(tracked_id.clone()),
+        client_id: Set(client_id),
+        external_id: Set(Some("seedhash60".to_string())),
+        protocol: Set("torrent".to_string()),
+        category: Set(Some("marquee-movies".to_string())),
+        release_title: Set("Seed.Time.Movie.2024.1080p.WEB-DL-GRP".to_string()),
+        media_item_id: Set(Some(fixture.media_item_id.clone())),
+        version_target_id: Set(Some(fixture.version_target_id.clone())),
+        episode_ids_json: Set("[]".to_string()),
+        indexer_id: Set(Some(indexer_id)),
+        indexer_name: Set(Some("TestTracker".to_string())),
+        quality: Set(Some("WEBDL-1080p".to_string())),
+        custom_format_score: Set(Some(0)),
+        size_bytes: Set(Some(1024)),
+        state: Set("imported_seeding".to_string()),
+        status_message: Set(None),
+        retry_count: Set(0),
+        fallback_triggered: Set(false),
+        files_checked: Set(true),
+        stalled_since: Set(None),
+        grabbed_at: Set(now),
+        imported_at: Set(Some(now)),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Torrent is still actively "seeding" (ratio 0.1 < 5.0), but seeding_time = 3700s >= 3600s!
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "seedhash60",
+                "name": "Seed.Time.Movie.2024.1080p.WEB-DL-GRP",
+                "category": "marquee-movies",
+                "state": "uploading",
+                "size": 1024,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "eta": 8640000,
+                "ratio": 0.1,
+                "seeding_time": 3700,
+                "content_path": "/downloads/seed.mkv"
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_clone = delete_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/delete"))
+        .respond_with(move |_req: &WireRequest| {
+            delete_calls_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .unwrap();
+
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1, "CDH must remove torrent once seed_time_secs meets limit");
+    let after = tracked_downloads::Entity::find_by_id(&tracked_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, "imported");
+
+    // 2. Disabling cdh_enabled must NOT freeze due pending_delayed_grabs
+    let mut auto_cfg =
+        marquee::automation::config::load_automation_config(&app.state.db, &app.state.secret_key)
+            .await
+            .unwrap();
+    auto_cfg.cdh_enabled = false;
+    save_automation_config(&app.state.db, &app.state.secret_key, &auto_cfg)
+        .await
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let dp = delay_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let delayed_id = Uuid::new_v4().to_string();
+    let enc_url = app
+        .state
+        .secret_key
+        .encrypt("magnet:?xt=urn:btih:4444444444444444444444444444444444444444")
+        .unwrap();
+    pending_delayed_grabs::ActiveModel {
+        id: Set(delayed_id.clone()),
+        delay_profile_id: Set(Some(dp.id)),
+        media_item_id: Set(fixture.media_item_id.clone()),
+        version_target_id: Set(fixture.version_target_id.clone()),
+        episode_ids_json: Set("[]".to_string()),
+        indexer_id: Set(None),
+        indexer_name: Set(Some("TestTracker".to_string())),
+        protocol: Set("torrent".to_string()),
+        release_title: Set("Seed.Time.Movie.2024.1080p.BluRay-DELAYED".to_string()),
+        download_url_enc: Set(enc_url),
+        quality: Set(Some("Bluray-1080p".to_string())),
+        custom_format_score: Set(Some(0)),
+        size_bytes: Set(Some(8_000_000_000)),
+        reason: Set("Due now".to_string()),
+        published_at: Set((Utc::now() - chrono::Duration::hours(2)).fixed_offset()),
+        grab_after_at: Set((Utc::now() - chrono::Duration::minutes(1)).fixed_offset()),
+        state: Set("pending".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .unwrap();
+
+    let delayed_after = pending_delayed_grabs::Entity::find_by_id(&delayed_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delayed_after.state, "grabbed",
+        "due delayed grabs must still be processed when cdh_enabled is false"
+    );
 }

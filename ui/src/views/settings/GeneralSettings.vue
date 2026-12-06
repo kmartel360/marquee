@@ -163,10 +163,10 @@ async function saveGeneral() {
     publicUrlInput.value = res.public_url ?? ''
     trustedProxiesInput.value = res.trusted_proxies.join(',')
     frameAncestorsInput.value = res.frame_ancestors
-    notice.value =
-      res.base_path !== prevBase
-        ? 'Proxy & URL settings saved. Restart Marquee for the new URL subpath to take effect.'
-        : 'Proxy & URL settings saved and applied immediately (no restart needed).'
+        notice.value =
+          res.base_path !== prevBase
+            ? 'Proxy & URL settings saved. Restart Marquee so the server mounts the new URL subpath (cookies and OAuth callbacks already use the new path).'
+            : 'Proxy & URL settings saved and applied immediately (no restart needed).'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save settings'
   } finally {

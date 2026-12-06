@@ -396,7 +396,16 @@ pub fn compute_target_cutoff_met(
         return true;
     }
 
-    let cutoff_rank = quality_rank(&profile.cutoff_quality);
+    let custom_tiers: Vec<crate::quality::QualityTierConfig> =
+        serde_json::from_str(&profile.qualities_json).unwrap_or_default();
+    let tier_rank = |name: &str| -> usize {
+        custom_tiers
+            .iter()
+            .position(|q| q.name.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| quality_rank(name))
+    };
+
+    let cutoff_rank = tier_rank(&profile.cutoff_quality);
     files.iter().all(|f| {
         let tier = f
             .quality_tier
@@ -405,8 +414,7 @@ pub fn compute_target_cutoff_met(
         let Some(t) = tier else {
             return false;
         };
-        let rank = quality_rank(&t);
-        rank <= cutoff_rank
+        tier_rank(&t) <= cutoff_rank
     })
 }
 
@@ -531,7 +539,7 @@ pub async fn prune_orphaned_media_items(db: &DatabaseConnection) -> Result<u64> 
     Ok(res.rows_affected)
 }
 
-fn quality_rank(name: &str) -> usize {
+pub fn quality_rank(name: &str) -> usize {
     CANONICAL_QUALITIES
         .iter()
         .position(|q| q.eq_ignore_ascii_case(name))

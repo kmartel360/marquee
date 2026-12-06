@@ -97,9 +97,14 @@ pub async fn add_download(
         "filename": add.download_url,
         "paused": add.paused,
     });
-    let mut labels = add.tags.clone();
-    if !add.category.trim().is_empty() && !labels.contains(&add.category) {
+    let mut labels = Vec::new();
+    if !add.category.trim().is_empty() {
         labels.push(add.category.clone());
+    }
+    for tag in &add.tags {
+        if !tag.trim().is_empty() && !labels.contains(tag) {
+            labels.push(tag.clone());
+        }
     }
     if !labels.is_empty() {
         args["labels"] = json!(labels);
@@ -113,18 +118,17 @@ pub async fn add_download(
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    // Transmission only supports ratio limits natively (`seedIdleLimit` is an inactivity
+    // timeout, not total seeding time, and would violate private tracker H&R rules).
+    // Total seed-time limits are enforced by CDH via `secondsSeeding`.
     if let Some(ref h) = hash
-        && (add.seed_ratio_limit.is_some() || add.seed_time_limit_mins.is_some())
+        && let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0)
     {
-        let mut set_args = json!({ "ids": [h] });
-        if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
-            set_args["seedRatioLimit"] = json!(ratio);
-            set_args["seedRatioMode"] = json!(1);
-        }
-        if let Some(mins) = add.seed_time_limit_mins.filter(|m| *m >= 0) {
-            set_args["seedIdleLimit"] = json!(mins);
-            set_args["seedIdleMode"] = json!(1);
-        }
+        let set_args = json!({
+            "ids": [h],
+            "seedRatioLimit": ratio,
+            "seedRatioMode": 1
+        });
         let _ = rpc_call(http, conn, "torrent-set", set_args).await;
     }
 

@@ -308,7 +308,7 @@ async fn test_indexer_connection(
 ) -> Result<Json<IndexerCapabilities>, AppError> {
     auth.require_permission("system.settings")?;
 
-    let (existing_model, base_url, api_key) =
+    let (existing_model_for_health, base_url, api_key) =
         if let Some(id) = body.id.as_deref().filter(|s| !s.is_empty()) {
             let Some(existing) = indexers::Entity::find_by_id(id)
                 .one(&state.db)
@@ -317,17 +317,40 @@ async fn test_indexer_connection(
             else {
                 return Err(AppError::NotFound);
             };
-            let decrypted = existing.api_key_enc.as_deref().and_then(|enc| {
-                match state.secret_key.decrypt(enc) {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        tracing::warn!(indexer_id = %existing.id, error = ?err, "failed to decrypt indexer api_key");
-                        None
+            let override_url = body
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let override_key = body
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_unsaved_override = override_url.is_some() || override_key.is_some();
+
+            let key = if let Some(raw) = override_key {
+                Some(raw.to_string())
+            } else {
+                existing.api_key_enc.as_deref().and_then(|enc| {
+                    match state.secret_key.decrypt(enc) {
+                        Ok(v) => Some(v),
+                        Err(err) => {
+                            tracing::warn!(indexer_id = %existing.id, error = ?err, "failed to decrypt indexer api_key");
+                            None
+                        }
                     }
-                }
-            });
-            let url = existing.base_url.clone();
-            (Some(existing), url, decrypted)
+                })
+            };
+            let url = override_url
+                .map(str::to_string)
+                .unwrap_or_else(|| existing.base_url.clone());
+            let health_model = if is_unsaved_override {
+                None
+            } else {
+                Some(existing)
+            };
+            (health_model, url, key)
         } else {
             let url = body
                 .base_url
@@ -346,7 +369,7 @@ async fn test_indexer_connection(
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    if let Some(model) = existing_model {
+    if let Some(model) = existing_model_for_health {
         let elapsed_ms = started.elapsed().as_millis() as i32;
         let _ = crate::indexers::record_success(&state.db, &model.id, elapsed_ms).await;
     }

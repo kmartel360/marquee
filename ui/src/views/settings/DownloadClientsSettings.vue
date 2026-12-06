@@ -21,6 +21,8 @@ interface DownloadClientItem {
   category_anime: string
   priority: number
   enabled: boolean
+  remove_completed?: boolean
+  remove_failed?: boolean
   add_paused: boolean
   ignore_tls_errors: boolean
   seed_relocate_path: string | null
@@ -140,6 +142,38 @@ const broadcastPreAirGuard = ref(true)
 const crossSeedWebhookUrl = ref('')
 const crossSeedApiKey = ref('')
 const hasCrossSeedApiKey = ref(false)
+const clearCrossSeedApiKey = ref(false)
+const clientStatusOverrides = ref<Record<string, { ok: boolean; error: string | null }>>({})
+const testingClientId = ref<string | null>(null)
+
+function getClientStatus(c: DownloadClientItem): {
+  state: 'disabled' | 'ok' | 'error' | 'checking' | 'unknown'
+  label: string
+  error: string | null
+} {
+  if (!c.enabled) {
+    return { state: 'disabled', label: 'Disabled', error: null }
+  }
+  const override = clientStatusOverrides.value[c.id]
+  if (override) {
+    return override.ok
+      ? { state: 'ok', label: 'Working', error: null }
+      : { state: 'error', label: 'Not Working', error: override.error }
+  }
+  const qClient = queue.value?.clients.find((qc) => qc.client_id === c.id)
+  if (qClient) {
+    return qClient.ok
+      ? { state: 'ok', label: 'Working', error: null }
+      : { state: 'error', label: 'Not Working', error: qClient.error }
+  }
+  if (loadingQueue.value) {
+    return { state: 'checking', label: 'Checking…', error: null }
+  }
+  if (c.last_error) {
+    return { state: 'error', label: 'Not Working', error: c.last_error }
+  }
+  return { state: 'unknown', label: 'Untested', error: null }
+}
 
 // Delay Profile Editor State
 const editingDelayId = ref<string | null>(null)
@@ -330,6 +364,8 @@ const catTv = ref('marquee-tv')
 const catAnime = ref('marquee-anime')
 const priority = ref(1)
 const enabled = ref(true)
+const removeCompleted = ref(true)
+const removeFailed = ref(true)
 const addPaused = ref(false)
 const ignoreTls = ref(false)
 const seedRelocatePath = ref('')
@@ -375,6 +411,8 @@ function openAddModal() {
   catAnime.value = 'marquee-anime'
   priority.value = 1
   enabled.value = true
+  removeCompleted.value = true
+  removeFailed.value = true
   addPaused.value = false
   ignoreTls.value = false
   seedRelocatePath.value = ''
@@ -402,6 +440,8 @@ function openEditModal(c: DownloadClientItem) {
   catAnime.value = c.category_anime
   priority.value = c.priority
   enabled.value = c.enabled
+  removeCompleted.value = c.remove_completed ?? true
+  removeFailed.value = c.remove_failed ?? true
   addPaused.value = c.add_paused
   ignoreTls.value = c.ignore_tls_errors
   seedRelocatePath.value = c.seed_relocate_path ?? ''
@@ -455,10 +495,15 @@ async function loadAll() {
       broadcastPreAirGuard.value = autoCfg.broadcast_pre_air_guard_enabled
       crossSeedWebhookUrl.value = autoCfg.cross_seed_webhook_url ?? ''
       hasCrossSeedApiKey.value = Boolean(autoCfg.has_cross_seed_api_key)
+      clearCrossSeedApiKey.value = false
       protocolPreference.value =
         autoCfg.protocol_preference === 'usenet_first' || autoCfg.protocol_preference === 'torrent_first'
           ? autoCfg.protocol_preference
           : 'score_only'
+    }
+    // Kick off live client health check in background so status pills populate automatically
+    if (c.some((cl) => cl.enabled)) {
+      refreshQueue().catch(() => null)
     }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download clients'
@@ -521,7 +566,7 @@ async function testFormClient() {
       ...(editingClientId.value ? { id: editingClientId.value } : {}),
       client_type: clientType.value,
       base_url: baseUrl.value,
-      username: username.value || null,
+      username: username.value,
       secret: secret.value || null,
       ignore_tls_errors: ignoreTls.value,
     }
@@ -561,6 +606,8 @@ async function saveClient() {
         category_anime: catAnime.value,
         priority: Number(priority.value) || 1,
         enabled: enabled.value,
+        remove_completed: removeCompleted.value,
+        remove_failed: removeFailed.value,
         add_paused: addPaused.value,
         ignore_tls_errors: ignoreTls.value,
         seed_relocate_path: seedRelocatePath.value.trim() || null,
@@ -582,14 +629,26 @@ async function saveClient() {
 async function testExisting(id: string) {
   error.value = null
   notice.value = null
+  testingClientId.value = id
   try {
     const res = await apiFetch<{ message: string }>('/api/v1/downloads/clients/test', {
       method: 'POST',
       body: JSON.stringify({ id }),
     })
+    clientStatusOverrides.value = {
+      ...clientStatusOverrides.value,
+      [id]: { ok: true, error: null },
+    }
     notice.value = res.message
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
+    const msg = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
+    clientStatusOverrides.value = {
+      ...clientStatusOverrides.value,
+      [id]: { ok: false, error: msg },
+    }
+    error.value = msg
+  } finally {
+    testingClientId.value = null
   }
 }
 
@@ -699,13 +758,18 @@ async function saveSeedingDefaults() {
         protocol_preference: protocolPreference.value,
         broadcast_pre_air_guard_enabled: broadcastPreAirGuard.value,
         cross_seed_webhook_url: crossSeedWebhookUrl.value.trim() || null,
-        cross_seed_api_key: crossSeedApiKey.value.trim() ? crossSeedApiKey.value.trim() : null,
+        cross_seed_api_key: clearCrossSeedApiKey.value
+          ? ''
+          : crossSeedApiKey.value.trim()
+            ? crossSeedApiKey.value.trim()
+            : null,
       }),
     })
     automationCfg.value = updated
     blockedExtensions.value = [...updated.blocked_extensions]
     hasCrossSeedApiKey.value = Boolean(updated.has_cross_seed_api_key)
     crossSeedApiKey.value = ''
+    clearCrossSeedApiKey.value = false
     notice.value = 'Torrent, seeding, hygiene & cross-seed settings saved.'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save seeding settings'
@@ -808,7 +872,7 @@ function formatSpeed(bps: number): string {
           <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
           {{ syncingProwlarr ? 'Syncing…' : 'Sync from Prowlarr' }}
         </Button>
-        <RouterLink v-else to="/settings/indexers">
+        <RouterLink v-else to="/settings/integrations">
           <Button size="sm" variant="outline">
             <RefreshCw class="mr-1.5 size-3.5" />
             Configure Prowlarr Sync
@@ -837,30 +901,68 @@ function formatSpeed(bps: number): string {
       <div v-else class="space-y-3">
         <Card v-for="c in clients" :key="c.id" :class="!c.enabled ? 'opacity-65' : ''">
           <CardContent class="flex flex-wrap items-center justify-between gap-3 py-4">
-            <div class="space-y-1">
+            <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2 font-medium">
-                {{ c.name }}
+                <span class="truncate">{{ c.name }}</span>
+                <Badge
+                  variant="outline"
+                  class="gap-1.5 text-[10px]"
+                  :class="{
+                    'border-emerald-500/40 bg-emerald-500/10 text-emerald-400': getClientStatus(c).state === 'ok',
+                    'border-destructive/40 bg-destructive/10 text-destructive': getClientStatus(c).state === 'error',
+                    'text-muted-foreground': getClientStatus(c).state === 'disabled' || getClientStatus(c).state === 'checking' || getClientStatus(c).state === 'unknown',
+                  }"
+                >
+                  <span
+                    class="size-1.5 rounded-full"
+                    :class="{
+                      'bg-emerald-400': getClientStatus(c).state === 'ok',
+                      'bg-destructive': getClientStatus(c).state === 'error',
+                      'bg-muted-foreground/60': getClientStatus(c).state !== 'ok' && getClientStatus(c).state !== 'error',
+                    }"
+                  />
+                  {{ getClientStatus(c).label }}
+                </Badge>
                 <Badge variant="outline" class="uppercase text-[10px]">{{ c.client_type }}</Badge>
                 <Badge variant="secondary" class="uppercase text-[10px]">{{ c.protocol }}</Badge>
-                <Badge v-if="!c.enabled" variant="outline" class="text-[10px] text-muted-foreground">Disabled</Badge>
+                <Badge v-if="c.remove_completed === false" variant="outline" class="text-[10px] text-amber-400">
+                  Keep Completed
+                </Badge>
+                <Badge v-if="c.remove_failed === false" variant="outline" class="text-[10px] text-amber-400">
+                  Keep Failed
+                </Badge>
                 <span class="text-xs text-muted-foreground">Priority {{ c.priority }}</span>
               </div>
-              <div class="font-mono text-xs text-muted-foreground">{{ c.base_url }}</div>
+              <div class="font-mono text-xs text-muted-foreground break-all">{{ c.base_url }}</div>
               <div class="text-xs text-muted-foreground">
                 Categories: {{ c.category_movies }} / {{ c.category_tv }} / {{ c.category_anime }}
                 <span v-if="c.seed_relocate_path" class="ml-1 font-mono text-foreground">
                   · Relocate → {{ c.seed_relocate_path }}
                 </span>
-                <span v-if="c.last_error" class="text-destructive"> — {{ c.last_error }}</span>
+              </div>
+              <div v-if="getClientStatus(c).error" class="text-xs break-all text-destructive">
+                {{ getClientStatus(c).error }}
               </div>
             </div>
-            <div class="flex items-center gap-1.5">
-              <Button size="sm" variant="outline" @click="testExisting(c.id)">Test</Button>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="testingClientId === c.id"
+                @click="testExisting(c.id)"
+              >
+                {{ testingClientId === c.id ? 'Testing…' : 'Test' }}
+              </Button>
               <Button size="sm" variant="outline" @click="openEditModal(c)">
                 <Pencil class="size-3.5" />
                 Edit
               </Button>
-              <Button size="icon" variant="ghost" title="Delete client" @click="removeClient(c.id)">
+              <Button
+                size="icon"
+                variant="ghost"
+                :aria-label="`Delete client ${c.name}`"
+                @click="removeClient(c.id)"
+              >
                 <Trash2 class="size-4 text-muted-foreground" />
               </Button>
             </div>
@@ -875,7 +977,7 @@ function formatSpeed(bps: number): string {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
       @click.self="closeClientModal"
     >
-      <Card class="max-h-[90vh] w-full max-w-2xl overflow-y-auto shadow-2xl">
+      <Card class="max-h-[90dvh] w-full max-w-2xl overflow-y-auto shadow-2xl">
         <CardHeader class="flex-row items-start justify-between gap-3 space-y-0">
           <div>
             <CardTitle class="text-base">
@@ -967,18 +1069,26 @@ function formatSpeed(bps: number): string {
             </div>
           </div>
 
-          <div class="flex flex-wrap gap-4 text-sm">
-            <label class="flex cursor-pointer items-center gap-2">
-              <input v-model="enabled" type="checkbox" class="accent-primary" />
-              Enabled
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-sm">
+            <label class="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2">
+              <input v-model="enabled" type="checkbox" class="size-4 accent-primary" />
+              <span>Enabled</span>
             </label>
-            <label class="flex cursor-pointer items-center gap-2">
-              <input v-model="addPaused" type="checkbox" class="accent-primary" />
-              Add downloads paused
+            <label class="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2">
+              <input v-model="addPaused" type="checkbox" class="size-4 accent-primary" />
+              <span>Add downloads paused</span>
             </label>
-            <label class="flex cursor-pointer items-center gap-2">
-              <input v-model="ignoreTls" type="checkbox" class="accent-primary" />
-              Allow self-signed HTTPS certificate
+            <label class="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2">
+              <input v-model="removeCompleted" type="checkbox" class="size-4 accent-primary" />
+              <span>Auto-remove completed (after import/seed)</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2">
+              <input v-model="removeFailed" type="checkbox" class="size-4 accent-primary" />
+              <span>Auto-remove failed downloads</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 sm:col-span-2">
+              <input v-model="ignoreTls" type="checkbox" class="size-4 accent-primary" />
+              <span>Allow self-signed HTTPS certificate</span>
             </label>
           </div>
 
@@ -1180,12 +1290,31 @@ function formatSpeed(bps: number): string {
             </div>
             <div class="space-y-1.5">
               <Label>API Key (Optional)</Label>
-              <Input
-                v-model="crossSeedApiKey"
-                type="password"
-                class="text-base sm:text-sm"
-                :placeholder="hasCrossSeedApiKey ? 'Encrypted key saved (leave blank to keep)' : 'Sent via X-Api-Key header'"
-              />
+              <div class="flex items-center gap-2">
+                <Input
+                  v-model="crossSeedApiKey"
+                  type="password"
+                  class="text-base sm:text-sm"
+                  :placeholder="
+                    clearCrossSeedApiKey
+                      ? 'Will be cleared on save'
+                      : hasCrossSeedApiKey
+                        ? 'Encrypted key saved (leave blank to keep)'
+                        : 'Sent via X-Api-Key header'
+                  "
+                  @input="clearCrossSeedApiKey = false"
+                />
+                <Button
+                  v-if="hasCrossSeedApiKey && !clearCrossSeedApiKey"
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="shrink-0"
+                  @click="clearCrossSeedApiKey = true; crossSeedApiKey = ''"
+                >
+                  Clear
+                </Button>
+              </div>
             </div>
           </div>
           <div class="flex justify-end">
@@ -1210,6 +1339,7 @@ function formatSpeed(bps: number): string {
           >
             {{ p.name }}
             <Badge v-if="p.is_default" variant="secondary" class="ml-1.5 text-[10px]">Default</Badge>
+            <Badge v-if="!p.enabled" variant="outline" class="ml-1.5 text-[10px] text-muted-foreground">Disabled</Badge>
           </Button>
         </div>
         <Button size="sm" variant="outline" @click="startNewDelayProfile">
@@ -1251,7 +1381,7 @@ function formatSpeed(bps: number): string {
             {{ liveDelaySummary }}
           </div>
 
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div class="space-y-1.5">
               <Label>Profile Name</Label>
               <Input v-model="dpName" class="text-base sm:text-sm" placeholder="e.g. Primetime Broadcast TV" />
@@ -1260,7 +1390,15 @@ function formatSpeed(bps: number): string {
               <Label>Tags (comma-separated)</Label>
               <Input v-model="dpTagsText" class="text-base sm:text-sm" placeholder="e.g. broadcast, anime, 4k" />
             </div>
+            <div class="space-y-1.5">
+              <Label>Priority (lower = checked first)</Label>
+              <Input v-model.number="dpPriority" type="number" min="1" max="100" class="text-base sm:text-sm" />
+            </div>
           </div>
+          <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
+            <input v-model="dpEnabled" type="checkbox" class="size-4 accent-primary" />
+            <span>Delay profile enabled (uncheck to disable delays for matching items)</span>
+          </label>
 
           <!-- Source Priority Cards -->
           <div class="space-y-2">
@@ -1337,7 +1475,7 @@ function formatSpeed(bps: number): string {
             <div class="space-y-2.5">
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
                 <input v-model="dpBypassHighest" type="checkbox" class="accent-primary" />
-                <span>Instant-grab bypass when release meets quality &amp; CF cutoff</span>
+                <span>Bypass Quality Patience wait when release meets quality &amp; CF cutoff (Usenet propagation age &amp; protocol wait still apply)</span>
               </label>
               <div class="space-y-1.5">
                 <Label class="text-xs">Optional CF Score Bypass Threshold</Label>
@@ -1364,7 +1502,7 @@ function formatSpeed(bps: number): string {
               </div>
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
                 <input v-model="broadcastPreAirGuard" type="checkbox" class="accent-primary" />
-                <span>Broadcast Pre-Air Guard (TVMaze) — block broadcast TV before airstamp</span>
+                <span>Broadcast Pre-Air Guard (TVMaze, global) — block broadcast TV before airstamp</span>
               </label>
             </div>
           </div>
