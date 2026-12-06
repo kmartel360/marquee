@@ -2874,3 +2874,285 @@ async fn stage4_manual_grab_now_override_and_cross_seed_webhook() {
         .unwrap();
     assert_eq!(cs_hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn torrent_cdh_respects_use_hardlinks_false_without_copy_fallback_warning() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Copy Mode Movie", 2024).await;
+
+    // Disable use_hardlinks in Media Management config
+    let mut mm_cfg = marquee::library::media_management::load_config(
+        &app.state.db,
+        &app.state.secret_key,
+    )
+    .await
+    .unwrap();
+    mm_cfg.use_hardlinks = false;
+    marquee::library::media_management::save_config(
+        &app.state.db,
+        &app.state.secret_key,
+        &mm_cfg,
+    )
+    .await
+    .unwrap();
+
+    // Put download dir on the same filesystem as root_path so hardlink WOULD succeed if attempted
+    let dl_dir = fixture.root_path.join("_downloads_copy_test");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let release_title = "Copy.Mode.Movie.2024.1080p.WEB-DL.H264-GRP";
+    let src_file = dl_dir.join(format!("{release_title}.mkv"));
+    std::fs::write(&src_file, b"fake-mkv-payload-for-copy-mode-test").unwrap();
+
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let now = Utc::now().fixed_offset();
+
+    let tracked_id = Uuid::new_v4().to_string();
+    tracked_downloads::ActiveModel {
+        id: Set(tracked_id.clone()),
+        client_id: Set(client_id),
+        external_id: Set(Some("copyhash123".to_string())),
+        protocol: Set("torrent".to_string()),
+        category: Set(Some("marquee-movies".to_string())),
+        release_title: Set(release_title.to_string()),
+        media_item_id: Set(Some(fixture.media_item_id.clone())),
+        version_target_id: Set(Some(fixture.version_target_id.clone())),
+        episode_ids_json: Set("[]".to_string()),
+        indexer_id: Set(None),
+        indexer_name: Set(Some("TestTracker".to_string())),
+        quality: Set(Some("WEBDL-1080p".to_string())),
+        custom_format_score: Set(Some(0)),
+        size_bytes: Set(Some(35)),
+        state: Set("downloading".to_string()),
+        status_message: Set(None),
+        retry_count: Set(0),
+        fallback_triggered: Set(false),
+        files_checked: Set(true),
+        stalled_since: Set(None),
+        grabbed_at: Set(now),
+        imported_at: Set(None),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "copyhash123",
+                "name": release_title,
+                "category": "marquee-movies",
+                "state": "uploading",
+                "size": 35,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "eta": 8640000,
+                "ratio": 0.5,
+                "seeding_time": 120,
+                "content_path": src_file.to_string_lossy().to_string()
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .unwrap();
+
+    let tracked = tracked_downloads::Entity::find_by_id(&tracked_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.state, "imported_seeding");
+    assert!(
+        tracked
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .is_empty(),
+        "copy_fallback warning should not be set when use_hardlinks=false, got: {:?}",
+        tracked.status_message
+    );
+
+    let history = activity_history::Entity::find()
+        .filter(activity_history::Column::TrackedDownloadId.eq(&tracked_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    let imported = history
+        .iter()
+        .find(|h| h.event_type == "imported")
+        .expect("expected imported activity event");
+    let details: serde_json::Value = serde_json::from_str(&imported.details_json).unwrap();
+    assert_eq!(details["transfer_method"], "copy");
+    assert_eq!(details["copy_fallback_warning"], false);
+
+    let dest_path = PathBuf::from(details["destination_path"].as_str().unwrap());
+    assert!(src_file.exists(), "source torrent file must remain for seeding");
+    assert!(dest_path.exists(), "copied destination file must exist");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let src_ino = std::fs::metadata(&src_file).unwrap().ino();
+        let dst_ino = std::fs::metadata(&dest_path).unwrap().ino();
+        assert_ne!(
+            src_ino, dst_ino,
+            "use_hardlinks=false must create an independent copy, not a hardlink"
+        );
+    }
+}
+
+#[tokio::test]
+async fn upgrade_sweep_skips_same_or_lower_quality_and_grabs_genuine_upgrade() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Upgrade Loop Movie", 2024).await;
+
+    // Assign built-in HD-1080p profile (cutoff = Bluray-1080p, cutoff_format_score = 10000)
+    let hd_profile = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Name.eq("HD-1080p"))
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .expect("seeded HD-1080p profile must exist");
+    let vt = version_targets::Entity::find_by_id(&fixture.version_target_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut vt_active: version_targets::ActiveModel = vt.into();
+    vt_active.quality_profile_id = Set(Some(hd_profile.id.clone()));
+    vt_active.update(&app.state.db).await.unwrap();
+
+    // Existing WEBDL-1080p file on disk (below Bluray-1080p cutoff and below CF cutoff 10000)
+    let now = Utc::now().fixed_offset();
+    media_files::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        version_target_id: Set(fixture.version_target_id.clone()),
+        episode_id: Set(None),
+        relative_path: Set("Upgrade Loop Movie (2024)/Upgrade Loop Movie (2024) [WEBDL-1080p].mkv".to_string()),
+        size_bytes: Set(3_000_000_000),
+        resolution: Set(Some("1080p".to_string())),
+        video_codec: Set(Some("x264".to_string())),
+        hdr_format: Set(None),
+        audio_codec: Set(Some("DDP".to_string())),
+        audio_channels: Set(Some("5.1".to_string())),
+        release_group: Set(Some("GRP".to_string())),
+        quality_source: Set(Some("WEBDL".to_string())),
+        quality_tier: Set(Some("WEBDL-1080p".to_string())),
+        custom_format_score: Set(None),
+        edition: Set(None),
+        original_filename: Set(Some("Upgrade.Loop.Movie.2024.1080p.WEB-DL.DDP5.1.H264-GRP.mkv".to_string())),
+        media_info_json: Set(None),
+        discovered_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Enable upgrade sweep with zero cooldown so we can test two consecutive ticks
+    let mut auto_cfg =
+        marquee::automation::config::load_automation_config(&app.state.db, &app.state.secret_key)
+            .await
+            .unwrap();
+    auto_cfg.sweep_enabled = false;
+    auto_cfg.upgrade_sweep_enabled = true;
+    auto_cfg.sweep_cooldown_hours = 0;
+    save_automation_config(&app.state.db, &app.state.secret_key, &auto_cfg)
+        .await
+        .unwrap();
+
+    insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    insert_torznab_indexer(&app, &mock.uri(), None, None).await;
+
+    let pub_date = (Utc::now() - chrono::Duration::hours(1)).to_rfc2822();
+    let indexer_xml = Arc::new(std::sync::RwLock::new(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Upgrade.Loop.Movie.2024.1080p.WEB-DL.DDP5.1.H264-OTHER</title>
+      <guid>same-quality-1</guid>
+      <link>magnet:?xt=urn:btih:1111111111111111111111111111111111111111</link>
+      <pubDate>{pub_date}</pubDate>
+      <size>3000000000</size>
+      <torznab:attr name="seeders" value="20"/>
+    </item>
+    <item>
+      <title>Upgrade.Loop.Movie.2024.1080p.HDTV.H264-LOWER</title>
+      <guid>lower-quality-1</guid>
+      <link>magnet:?xt=urn:btih:2222222222222222222222222222222222222222</link>
+      <pubDate>{pub_date}</pubDate>
+      <size>2500000000</size>
+      <torznab:attr name="seeders" value="30"/>
+    </item>
+  </channel>
+</rss>"#
+    )));
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(DynamicXmlResponder {
+            xml: indexer_xml.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    // 1. Tick 1: only same-quality WEBDL-1080p and lower HDTV-1080p exist -> MUST NOT grab!
+    app.state
+        .tasks
+        .run_now("missing_upgrade_sweep")
+        .await
+        .unwrap();
+    let tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked.len(),
+        0,
+        "upgrade sweep must not re-grab same or lower quality release"
+    );
+
+    // 2. Tick 2: a genuine Bluray-1080p upgrade appears -> MUST grab it!
+    *indexer_xml.write().unwrap() = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Upgrade.Loop.Movie.2024.1080p.BluRay.x264-UPGRADE</title>
+      <guid>bluray-upgrade-1</guid>
+      <link>magnet:?xt=urn:btih:3333333333333333333333333333333333333333</link>
+      <pubDate>{pub_date}</pubDate>
+      <size>14000000000</size>
+      <torznab:attr name="seeders" value="25"/>
+    </item>
+  </channel>
+</rss>"#
+    );
+
+    app.state
+        .tasks
+        .run_now("missing_upgrade_sweep")
+        .await
+        .unwrap();
+    let tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(tracked.len(), 1, "upgrade sweep must grab genuine higher-tier upgrade");
+    assert!(tracked[0].release_title.contains("BluRay"));
+}

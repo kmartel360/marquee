@@ -368,6 +368,9 @@ async fn test_client(
         }
     };
 
+    crate::http_client::reject_cloud_metadata_url(&conn.base_url)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
     let result = test_connection(&state.http_client, &conn)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
@@ -738,6 +741,10 @@ async fn manual_import_tracked(
     Json(body): Json<ManualImportTrackedRequest>,
 ) -> Result<Json<ImportFileResult>, AppError> {
     auth.require_permission("queue.manage")?;
+    crate::routes::media_management::validate_import_source_path(
+        &body.source_path,
+        &state.config.config_dir,
+    )?;
 
     let Some(tracked) = tracked_downloads::Entity::find_by_id(&id)
         .one(&state.db)
@@ -769,7 +776,11 @@ async fn manual_import_tracked(
         .await
         .unwrap_or_default();
     let default_mode = if tracked.protocol == "torrent" {
-        ImportMode::HardlinkOrCopy
+        if mm_cfg.use_hardlinks {
+            ImportMode::HardlinkOrCopy
+        } else {
+            ImportMode::Copy
+        }
     } else {
         ImportMode::Move
     };
@@ -1156,5 +1167,7 @@ fn validate_client_input(body: &UpsertClientRequest) -> Result<ClientType, AppEr
             "Base URL must start with http:// or https://".to_string(),
         ));
     }
+    crate::http_client::reject_cloud_metadata_url(url)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(ct)
 }

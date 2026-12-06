@@ -135,6 +135,11 @@ export const useAuthStore = defineStore('auth', () => {
     return false
   }
 
+  function hasPermission(permission: string): boolean {
+    const perms = user.value?.permissions ?? []
+    return perms.includes('*') || perms.includes(permission)
+  }
+
   async function logout() {
     await apiFetch<void>('/api/v1/auth/logout', { method: 'POST' })
     applyUser(null)
@@ -146,6 +151,7 @@ export const useAuthStore = defineStore('auth', () => {
     localLoginEnabled,
     providers,
     user,
+    hasPermission,
     bootstrap,
     setup,
     login,

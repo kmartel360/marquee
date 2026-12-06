@@ -11,7 +11,6 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import AppShell from '@/components/AppShell.vue'
 import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -24,12 +23,14 @@ import {
   unifiedSearch,
 } from '@/lib/search'
 import { useAuthStore } from '@/stores/auth'
+import { useShellStore } from '@/stores/shell'
 
 type FilterTab = 'all' | 'library' | 'movies' | 'tv'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const shell = useShellStore()
 
 const loading = ref(false)
 const error = ref<string | null>(null)
@@ -168,6 +169,13 @@ onMounted(async () => {
   await runSearch()
 })
 
+watch(
+  searchQuery,
+  (q) => {
+    shell.setTitle(q ? `Search: ${q}` : 'Search')
+  },
+  { immediate: true },
+)
 watch(searchQuery, runSearch)
 watch(
   () => route.query.add,
@@ -187,8 +195,7 @@ watch(
 </script>
 
 <template>
-  <AppShell :title="searchQuery ? `Search: ${searchQuery}` : 'Search'">
-    <div class="mx-auto max-w-6xl space-y-6">
+  <div class="mx-auto max-w-6xl space-y-6">
       <!-- Header & Filter Tabs -->
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -432,5 +439,4 @@ watch(
       @close="closeAddModal"
       @added="onMediaAdded"
     />
-  </AppShell>
 </template>

@@ -17,7 +17,6 @@ import {
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AddMediaModal from '@/components/AddMediaModal.vue'
-import AppShell from '@/components/AppShell.vue'
 import LibraryScrubber from '@/components/LibraryScrubber.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -45,11 +44,13 @@ import {
   type SortDirection,
 } from '@/lib/libraryView'
 import type { SearchLibraryItem, SearchLibraryOption } from '@/lib/search'
+import { useShellStore } from '@/stores/shell'
 
 const PREFS_STORAGE_KEY = 'marquee.library.viewPrefs.v1'
 
 const route = useRoute()
 const router = useRouter()
+const shell = useShellStore()
 
 const items = ref<LibraryMediaItem[]>([])
 const libraries = ref<SearchLibraryOption[]>([])
@@ -116,6 +117,14 @@ const activeVirtualLibrary = computed(() =>
 
 const pageTitle = computed(
   () => activeVirtualLibrary.value?.name || activeLibrary.value?.name || 'Library',
+)
+
+watch(
+  pageTitle,
+  (title) => {
+    shell.setTitle(title)
+  },
+  { immediate: true },
 )
 
 const activeMediaType = computed<'movies' | 'tv' | 'anime'>(() => {
@@ -449,8 +458,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
 </script>
 
 <template>
-  <AppShell :title="pageTitle">
-    <div class="w-full space-y-4">
+  <div class="w-full space-y-4">
       <!-- Top Summary & Actions Row -->
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="min-w-0">
@@ -1184,7 +1192,8 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
     <!-- Floating Bulk Action Bar -->
     <div
       v-if="selectMode"
-      class="fixed inset-x-0 bottom-0 z-40 border-t bg-card/95 px-4 py-2.5 backdrop-blur-xs md:left-60"
+      class="fixed inset-x-0 bottom-0 z-40 border-t bg-card/95 px-4 py-2.5 backdrop-blur-xs transition-[left] duration-200"
+      :class="shell.sidebarCollapsed ? 'md:left-16' : 'md:left-60'"
     >
       <div class="flex w-full flex-wrap items-center justify-between gap-2 text-xs">
         <div class="flex items-center gap-3">
@@ -1221,5 +1230,4 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
       @close="showAddModal = false"
       @added="onMediaAdded"
     />
-  </AppShell>
 </template>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  ArrowLeft,
   BookOpen,
   ChevronDown,
   Clapperboard,
@@ -13,6 +14,9 @@ import {
   Moon,
   Music,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
   Settings,
   Sparkles,
   Sun,
@@ -26,21 +30,10 @@ import GlobalSearch from '@/components/GlobalSearch.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { apiFetch, getBasePath } from '@/lib/api'
+import { SETTINGS_NAV_GROUPS } from '@/lib/settingsNav'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
-
-interface SidebarLibrary {
-  id: string
-  name: string
-  media_type: string
-}
-
-interface SidebarVirtualLibrary {
-  id: string
-  name: string
-  media_type: string
-  enabled: boolean
-}
+import { useShellStore } from '@/stores/shell'
 
 interface SidebarQueueItem {
   status: string
@@ -62,24 +55,56 @@ function isCompletedQueueItem(item: SidebarQueueItem): boolean {
   )
 }
 
-defineProps<{
-  title: string
+const props = defineProps<{
+  title?: string
 }>()
 
 const appearance = useAppearanceStore()
 const auth = useAuthStore()
+const shell = useShellStore()
 const route = useRoute()
 const router = useRouter()
-const libraries = ref<SidebarLibrary[]>([])
-const virtualLibraries = ref<SidebarVirtualLibrary[]>([])
+
 const activeQueueCount = ref(0)
 const isActivelyDownloading = ref(false)
 const hasFailedQueueItem = ref(false)
 const mobileNavOpen = ref(false)
 const userMenuOpen = ref(false)
 const userMenuRef = ref<HTMLElement | null>(null)
+const settingsFilterQuery = ref('')
+
 let queueEventSource: EventSource | null = null
 let queuePollTimer: ReturnType<typeof setInterval> | null = null
+
+const isSettingsRoute = computed(() => route.path.startsWith('/settings'))
+
+const resolvedTitle = computed(() => {
+  if (props.title) return props.title
+  if (shell.pageTitle) return shell.pageTitle
+  if (typeof route.meta.title === 'string') return route.meta.title
+  return 'Marquee'
+})
+
+const filteredSettingsGroups = computed(() => {
+  const q = settingsFilterQuery.value.trim().toLowerCase()
+
+  return SETTINGS_NAV_GROUPS.map((group) => {
+    const allowedItems = group.items.filter(
+      (item) => !item.permission || !auth.user || auth.hasPermission(item.permission),
+    )
+    if (!q) return { ...group, items: allowedItems }
+    const groupMatches = group.label.toLowerCase().includes(q)
+    const items = groupMatches
+      ? allowedItems
+      : allowedItems.filter(
+          (item) =>
+            item.label.toLowerCase().includes(q) ||
+            item.description.toLowerCase().includes(q) ||
+            (item.keywords?.some((kw) => kw.includes(q)) ?? false),
+        )
+    return { ...group, items }
+  }).filter((group) => group.items.length > 0)
+})
 
 async function refreshQueueBadge() {
   try {
@@ -120,25 +145,23 @@ function onDocumentClick(e: MouseEvent) {
 
 watch(
   () => route.path,
-  () => {
+  (nextPath, prevPath) => {
     mobileNavOpen.value = false
     userMenuOpen.value = false
+    if (prevPath?.startsWith('/settings') && !nextPath.startsWith('/settings')) {
+      settingsFilterQuery.value = ''
+    }
+    if (typeof route.meta.title === 'string') {
+      shell.setTitle(route.meta.title)
+    }
   },
+  { immediate: true },
 )
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   document.addEventListener('click', onDocumentClick)
-  try {
-    const [libs, vlibs] = await Promise.all([
-      apiFetch<SidebarLibrary[]>('/api/v1/libraries'),
-      apiFetch<SidebarVirtualLibrary[]>('/api/v1/libraries/virtual').catch(() => []),
-    ])
-    libraries.value = libs
-    virtualLibraries.value = vlibs.filter((v) => v.enabled)
-  } catch {
-    // Sidebar gracefully degrades if user lacks library.view
-  }
+  void shell.refreshLibraries()
   void refreshQueueBadge()
   if (typeof EventSource !== 'undefined') {
     queueEventSource = new EventSource(`${getBasePath()}/api/v1/events`)
@@ -195,7 +218,7 @@ async function handleLogout() {
 </script>
 
 <template>
-  <div class="flex min-h-screen bg-background text-foreground">
+  <div class="flex min-h-dvh bg-background text-foreground">
     <!-- Mobile Backdrop -->
     <div
       v-if="mobileNavOpen"
@@ -203,18 +226,53 @@ async function handleLogout() {
       @click="mobileNavOpen = false"
     />
 
-    <!-- Responsive Sidebar (slide-over drawer on mobile, static rail on md+) -->
+    <!-- Persistent Responsive Sidebar (slide-over drawer on mobile, collapsible rail on md+) -->
     <aside
-      class="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] shrink-0 flex-col border-r bg-card shadow-xl transition-transform duration-200 ease-out md:static md:z-auto md:w-60 md:translate-x-0 md:bg-card/50 md:shadow-none"
-      :class="mobileNavOpen ? 'translate-x-0' : '-translate-x-full'"
+      class="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] shrink-0 flex-col border-r bg-card shadow-xl transition-[width,transform] duration-200 ease-out md:sticky md:top-0 md:z-auto md:h-dvh md:translate-x-0 md:bg-card/50 md:shadow-none"
+      :class="[
+        mobileNavOpen ? 'translate-x-0' : '-translate-x-full',
+        shell.sidebarCollapsed ? 'md:w-16' : 'md:w-60',
+      ]"
     >
-      <div class="flex h-14 items-center justify-between gap-2.5 border-b px-4">
-        <div class="flex min-w-0 items-center gap-2.5">
+      <div
+        class="flex h-14 shrink-0 items-center justify-between gap-2.5 border-b px-4"
+        :class="shell.sidebarCollapsed ? 'md:justify-center md:px-2' : ''"
+      >
+        <div
+          class="flex min-w-0 items-center gap-2.5"
+          :class="shell.sidebarCollapsed ? 'md:justify-center' : 'w-full'"
+        >
           <slot name="sidebar-header">
-            <div class="flex size-8 shrink-0 items-center justify-center rounded-md border bg-card">
-              <Clapperboard class="size-4" />
-            </div>
-            <span class="truncate font-semibold tracking-tight">Marquee</span>
+            <RouterLink
+              v-if="isSettingsRoute"
+              to="/"
+              title="Back to Marquee"
+              aria-label="Back to Marquee"
+              class="inline-flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              :class="shell.sidebarCollapsed ? 'md:w-10 md:justify-center md:px-0' : ''"
+            >
+              <ArrowLeft class="size-4 shrink-0" />
+              <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                Back to Marquee
+              </span>
+            </RouterLink>
+            <RouterLink
+              v-else
+              to="/"
+              title="Marquee"
+              aria-label="Marquee Home"
+              class="flex min-w-0 items-center gap-2.5"
+            >
+              <div class="flex size-8 shrink-0 items-center justify-center rounded-md border bg-card">
+                <Clapperboard class="size-4" />
+              </div>
+              <span
+                class="truncate font-semibold tracking-tight"
+                :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
+              >
+                Marquee
+              </span>
+            </RouterLink>
           </slot>
         </div>
         <Button
@@ -228,113 +286,261 @@ async function handleLogout() {
         </Button>
       </div>
 
-      <nav class="flex-1 space-y-1 overflow-y-auto p-3">
+      <nav
+        class="flex-1 space-y-1 overflow-y-auto p-3"
+        :class="shell.sidebarCollapsed ? 'md:px-2' : ''"
+      >
         <slot name="sidebar-nav">
-          <RouterLink
-            to="/"
-            class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
-            :class="
-              route.path === '/'
-                ? 'bg-accent text-accent-foreground'
-                : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-            "
-          >
-            <LayoutDashboard class="size-4" />
-            Dashboard
-          </RouterLink>
-
-          <div v-if="libraries.length > 0" class="pt-3">
-            <p class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Libraries
-            </p>
-            <RouterLink
-              v-for="lib in libraries"
-              :key="lib.id"
-              :to="`/library/${lib.id}`"
-              class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
-              :class="
-                route.path === `/library/${lib.id}`
-                  ? 'bg-accent text-accent-foreground font-medium'
-                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-              "
-            >
-              <component :is="iconForType(lib.media_type)" class="size-4 shrink-0" />
-              <span class="truncate">{{ lib.name }}</span>
-            </RouterLink>
-          </div>
-
-          <div v-if="virtualLibraries.length > 0" class="pt-3">
-            <p class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Virtual Libraries
-            </p>
-            <RouterLink
-              v-for="vl in virtualLibraries"
-              :key="vl.id"
-              :to="`/virtual-library/${vl.id}`"
-              class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
-              :class="
-                route.path === `/virtual-library/${vl.id}`
-                  ? 'bg-accent text-accent-foreground font-medium'
-                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-              "
-            >
-              <Layers class="size-4 shrink-0" />
-              <span class="truncate">{{ vl.name }}</span>
-            </RouterLink>
-          </div>
-
-          <div class="pt-3">
-            <p class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Activity
-            </p>
-            <RouterLink
-              to="/queue"
-              class="flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
-              :class="
-                route.path === '/queue'
-                  ? 'bg-accent text-accent-foreground font-medium'
-                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-              "
-            >
-              <span class="flex min-w-0 items-center gap-2.5">
-                <Download class="size-4 shrink-0" />
-                <span class="truncate">Downloads &amp; Queue</span>
-              </span>
-              <span
-                v-if="activeQueueCount > 0"
-                class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
-                :class="
-                  isActivelyDownloading
-                    ? 'bg-emerald-500/20 text-emerald-400'
-                    : hasFailedQueueItem
-                      ? 'bg-destructive/20 text-destructive'
-                      : 'bg-primary/15 text-primary'
-                "
-                :aria-label="`${activeQueueCount} active download${activeQueueCount === 1 ? '' : 's'}`"
+          <!-- SETTINGS SIDEBAR NAV -->
+          <div v-if="isSettingsRoute" class="space-y-4">
+            <!-- Quick Filter (expanded only on desktop) -->
+            <div class="relative" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+              <Search class="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+              <input
+                v-model="settingsFilterQuery"
+                type="search"
+                aria-label="Filter settings"
+                placeholder="Filter settings…"
+                class="h-8 w-full rounded-md border border-input bg-background/80 pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+              />
+              <button
+                v-if="settingsFilterQuery.length > 0"
+                type="button"
+                aria-label="Clear settings filter"
+                class="absolute right-2 top-2 cursor-pointer text-muted-foreground hover:text-foreground"
+                @click="settingsFilterQuery = ''"
               >
-                <span
-                  v-if="isActivelyDownloading"
-                  class="size-1.5 rounded-full bg-emerald-400 animate-pulse"
+                <X class="size-3.5" />
+              </button>
+            </div>
+
+            <!-- Two-Level Grouped Nav -->
+            <div v-if="filteredSettingsGroups.length > 0" class="space-y-4">
+              <div
+                v-for="(group, groupIdx) in filteredSettingsGroups"
+                :key="group.id"
+                class="space-y-1"
+              >
+                <div
+                  v-if="shell.sidebarCollapsed && groupIdx > 0"
+                  class="mx-2 my-2 hidden h-px bg-border md:block"
                 />
-                {{ activeQueueCount }}
-              </span>
-            </RouterLink>
+                <p
+                  class="px-2.5 pb-0.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
+                  :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
+                >
+                  {{ group.label }}
+                </p>
+                <RouterLink
+                  v-for="item in group.items"
+                  :key="item.to"
+                  :to="item.to"
+                  :title="item.label"
+                  :aria-label="item.label"
+                  class="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm transition-colors"
+                  :class="[
+                    route.path === item.to
+                      ? 'bg-primary font-medium text-primary-foreground'
+                      : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+                    shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                  ]"
+                >
+                  <component :is="item.icon" class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    {{ item.label }}
+                  </span>
+                </RouterLink>
+              </div>
+            </div>
+
+            <p
+              v-else
+              class="px-2.5 py-4 text-center text-xs text-muted-foreground"
+              :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
+            >
+              No settings match “{{ settingsFilterQuery }}”
+            </p>
           </div>
 
-          <div class="pt-3">
+          <!-- MAIN APP SIDEBAR NAV -->
+          <template v-else>
             <RouterLink
-              to="/settings/general"
+              to="/"
+              title="Dashboard"
+              aria-label="Dashboard"
               class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
-              :class="
-                route.path.startsWith('/settings')
+              :class="[
+                route.path === '/'
                   ? 'bg-accent text-accent-foreground'
-                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-              "
+                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+              ]"
             >
-              <Settings class="size-4" />
-              Settings
+              <LayoutDashboard class="size-4 shrink-0" />
+              <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                Dashboard
+              </span>
             </RouterLink>
-          </div>
+
+            <div v-if="shell.libraries.length > 0" class="pt-3" :class="shell.sidebarCollapsed ? 'md:pt-2' : ''">
+              <div
+                v-if="shell.sidebarCollapsed"
+                class="mx-2 mb-2 hidden h-px bg-border md:block"
+              />
+              <p
+                class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
+                :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
+              >
+                Libraries
+              </p>
+              <div class="space-y-0.5">
+                <RouterLink
+                  v-for="lib in shell.libraries"
+                  :key="lib.id"
+                  :to="`/library/${lib.id}`"
+                  :title="lib.name"
+                  :aria-label="lib.name"
+                  class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
+                  :class="[
+                    route.path === `/library/${lib.id}`
+                      ? 'bg-accent font-medium text-accent-foreground'
+                      : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                    shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                  ]"
+                >
+                  <component :is="iconForType(lib.media_type)" class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    {{ lib.name }}
+                  </span>
+                </RouterLink>
+              </div>
+            </div>
+
+            <div
+              v-if="shell.virtualLibraries.length > 0"
+              class="pt-3"
+              :class="shell.sidebarCollapsed ? 'md:pt-2' : ''"
+            >
+              <div
+                v-if="shell.sidebarCollapsed"
+                class="mx-2 mb-2 hidden h-px bg-border md:block"
+              />
+              <p
+                class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
+                :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
+              >
+                Virtual Libraries
+              </p>
+              <div class="space-y-0.5">
+                <RouterLink
+                  v-for="vl in shell.virtualLibraries"
+                  :key="vl.id"
+                  :to="`/virtual-library/${vl.id}`"
+                  :title="vl.name"
+                  :aria-label="vl.name"
+                  class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
+                  :class="[
+                    route.path === `/virtual-library/${vl.id}`
+                      ? 'bg-accent font-medium text-accent-foreground'
+                      : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                    shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                  ]"
+                >
+                  <Layers class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    {{ vl.name }}
+                  </span>
+                </RouterLink>
+              </div>
+            </div>
+
+            <div class="pt-3" :class="shell.sidebarCollapsed ? 'md:pt-2' : ''">
+              <div
+                v-if="shell.sidebarCollapsed"
+                class="mx-2 mb-2 hidden h-px bg-border md:block"
+              />
+              <p
+                class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
+                :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
+              >
+                Activity
+              </p>
+              <RouterLink
+                to="/queue"
+                title="Downloads & Queue"
+                aria-label="Downloads & Queue"
+                class="relative flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
+                :class="[
+                  route.path === '/queue'
+                    ? 'bg-accent font-medium text-accent-foreground'
+                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                  shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                ]"
+              >
+                <span class="flex min-w-0 items-center gap-2.5">
+                  <Download class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    Downloads &amp; Queue
+                  </span>
+                </span>
+                <span
+                  v-if="activeQueueCount > 0"
+                  class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                  :class="[
+                    isActivelyDownloading
+                      ? 'bg-emerald-500/20 text-emerald-400'
+                      : hasFailedQueueItem
+                        ? 'bg-destructive/20 text-destructive'
+                        : 'bg-primary/15 text-primary',
+                    shell.sidebarCollapsed ? 'md:hidden' : '',
+                  ]"
+                  :aria-label="`${activeQueueCount} active download${activeQueueCount === 1 ? '' : 's'}`"
+                >
+                  <span
+                    v-if="isActivelyDownloading"
+                    class="size-1.5 animate-pulse rounded-full bg-emerald-400"
+                  />
+                  {{ activeQueueCount }}
+                </span>
+                <!-- Compact dot when sidebar is collapsed on desktop -->
+                <span
+                  v-if="activeQueueCount > 0 && shell.sidebarCollapsed"
+                  class="absolute right-1.5 top-1.5 hidden size-2 rounded-full md:block"
+                  :class="
+                    isActivelyDownloading
+                      ? 'animate-pulse bg-emerald-400'
+                      : hasFailedQueueItem
+                        ? 'bg-destructive'
+                        : 'bg-primary'
+                  "
+                />
+              </RouterLink>
+            </div>
+
+            <div class="pt-3" :class="shell.sidebarCollapsed ? 'md:pt-2' : ''">
+              <div
+                v-if="shell.sidebarCollapsed"
+                class="mx-2 mb-2 hidden h-px bg-border md:block"
+              />
+              <RouterLink
+                to="/settings/general"
+                title="Settings"
+                aria-label="Settings"
+                class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
+                :class="[
+                  route.path.startsWith('/settings')
+                    ? 'bg-accent text-accent-foreground'
+                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                  shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                ]"
+              >
+                <Settings class="size-4 shrink-0" />
+                <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                  Settings
+                </span>
+              </RouterLink>
+            </div>
+          </template>
         </slot>
       </nav>
     </aside>
@@ -343,10 +549,11 @@ async function handleLogout() {
     <div class="flex min-w-0 flex-1 flex-col">
       <header class="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b bg-background/95 px-3 backdrop-blur-xs sm:gap-4 md:px-6">
         <div class="flex shrink-0 items-center gap-2">
+          <!-- Mobile Drawer Trigger -->
           <Button
             variant="ghost"
             size="icon"
-            class="relative size-8 md:hidden"
+            class="relative size-9 md:hidden"
             aria-label="Open navigation menu"
             @click="mobileNavOpen = true"
           >
@@ -356,18 +563,35 @@ async function handleLogout() {
               class="absolute right-1 top-1 size-2 rounded-full"
               :class="
                 isActivelyDownloading
-                  ? 'bg-emerald-400 animate-pulse'
+                  ? 'animate-pulse bg-emerald-400'
                   : hasFailedQueueItem
                     ? 'bg-destructive'
                     : 'bg-primary'
               "
             />
           </Button>
-          <span class="hidden shrink-0 text-sm font-medium sm:inline">{{ title }}</span>
+
+          <!-- Desktop Collapsible Rail Trigger -->
+          <Button
+            variant="ghost"
+            size="icon"
+            class="hidden size-8 md:inline-flex"
+            :title="shell.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+            :aria-label="shell.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+            :aria-expanded="!shell.sidebarCollapsed"
+            @click="shell.toggleSidebar()"
+          >
+            <PanelLeftOpen v-if="shell.sidebarCollapsed" class="size-4" />
+            <PanelLeftClose v-else class="size-4" />
+          </Button>
+
+          <span class="hidden shrink-0 text-sm font-medium sm:inline">{{ resolvedTitle }}</span>
         </div>
+
         <div class="flex min-w-0 flex-1 justify-center">
           <GlobalSearch />
         </div>
+
         <div class="flex shrink-0 items-center gap-2">
           <Button
             variant="ghost"
@@ -463,7 +687,9 @@ async function handleLogout() {
       </header>
 
       <main class="flex-1 p-4 md:p-6">
-        <slot />
+        <slot>
+          <RouterView />
+        </slot>
       </main>
     </div>
   </div>

@@ -727,3 +727,175 @@ async fn external_profilarr_arr_v3_compatibility_shim() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn arr_v3_json_404_subpath_urlbase_and_media_type_preservation() {
+    let app = TestApp::with_options(Some("https://media.example.com/marquee"), None, 100).await;
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/marquee/api/v1/auth/setup")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "v3admin",
+                        "email": "v3admin@example.com",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let cookie = extract_cookie_pair(&res);
+
+    // Create API key
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/marquee/api/v1/security/api-keys")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "name": "Recyclarr" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let api_key = body_json(res).await["raw_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. system/status reports urlBase including PUBLIC_URL subpath
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/marquee/radarr/api/v3/system/status")
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let status = body_json(res).await;
+    assert_eq!(status["urlBase"], "/marquee/radarr");
+
+    // 2. Unmatched Arr v3 endpoint returns 404 JSON (not 200 index.html)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/marquee/radarr/api/v3/movie")
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let ct = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.contains("application/json"), "expected JSON 404, got {ct}");
+
+    // 3. Updating a built-in "any" quality profile via /radarr preserves media_type="any"
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/marquee/radarr/api/v3/qualityprofile")
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let profiles = body_json(res).await;
+    let hd_profile = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "HD-1080p")
+        .expect("HD-1080p should exist")
+        .clone();
+    let hd_id = hd_profile["id"].as_i64().unwrap();
+
+    // Empty name must be rejected with 400
+    let mut bad_profile = hd_profile.clone();
+    bad_profile["name"] = json!("   ");
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/marquee/radarr/api/v3/qualityprofile/{hd_id}"))
+                .header("content-type", "application/json")
+                .header("x-api-key", &api_key)
+                .body(Body::from(bad_profile.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Valid PUT via /radarr must NOT remove HD-1080p from /sonarr
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/marquee/radarr/api/v3/qualityprofile/{hd_id}"))
+                .header("content-type", "application/json")
+                .header("x-api-key", &api_key)
+                .body(Body::from(hd_profile.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/marquee/sonarr/api/v3/qualityprofile")
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let sonarr_profiles = body_json(res).await;
+    assert!(
+        sonarr_profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "HD-1080p"),
+        "HD-1080p ('any') must remain visible on /sonarr after PUT via /radarr"
+    );
+}

@@ -11,8 +11,8 @@ use crate::{
     automation::config::load_automation_config,
     crypto::SecretKey,
     db::entities::{
-        custom_formats, download_blocklist, indexers, media_items, quality_profiles,
-        version_targets,
+        custom_formats, download_blocklist, episodes, indexers, media_files, media_items,
+        quality_profiles, version_targets,
     },
     downloads::manager::{GrabReleaseRequest, grab_release},
     events::EventBus,
@@ -20,7 +20,7 @@ use crate::{
     library::parser::{ParsedRelease, parse_release_name},
     quality::{
         CustomFormat, QualityProfile, resolve_quality_name,
-        scorer::{ReleaseEvaluation, score_release},
+        scorer::{ReleaseEvaluation, is_upgrade, score_release},
     },
 };
 
@@ -147,6 +147,7 @@ pub async fn run_automatic_search(
     let episode_ids = req.episode_ids.clone();
     let mut resolved_version_target_id = req.version_target_id.clone();
 
+    let mut slot_runtime_mins: Option<i32> = None;
     let media_type = if let Some(item_id) = req.media_item_id.as_deref().filter(|s| !s.is_empty()) {
         if resolved_version_target_id.is_none()
             && let Some(vt) = version_targets::Entity::find()
@@ -156,10 +157,9 @@ pub async fn run_automatic_search(
         {
             resolved_version_target_id = Some(vt.id);
         }
-        media_items::Entity::find_by_id(item_id)
-            .one(db)
-            .await?
-            .map(|m| m.media_type)
+        let item = media_items::Entity::find_by_id(item_id).one(db).await?;
+        slot_runtime_mins = item.as_ref().and_then(|m| m.runtime_mins);
+        item.map(|m| m.media_type)
     } else {
         None
     }
@@ -168,16 +168,99 @@ pub async fn run_automatic_search(
         _ => "movies".to_string(),
     });
 
+    if episode_ids.len() == 1
+        && let Some(ep) = episodes::Entity::find_by_id(&episode_ids[0]).one(db).await?
+        && ep.runtime_mins.is_some()
+    {
+        slot_runtime_mins = ep.runtime_mins;
+    }
+
     let search = run_search_internal(db, secret_key, http, release_tokens, req, SearchMode::Automatic).await?;
     let total_found = search.releases.len();
     let accepted_count = search.releases.iter().filter(|r| r.accepted).count();
     let queried_count = search.indexer_statuses.len();
 
-    let Some(best) = search.releases.iter().find(|r| r.accepted) else {
+    // If a file already exists on disk for this target slot (movie or single episode),
+    // only grab a candidate that is a genuine upgrade according to the quality profile.
+    // This prevents upgrade sweeps and automatic searches from re-downloading the same
+    // or lower quality/CF score in an infinite loop.
+    let existing_upgrade_ctx: Option<(ReleaseEvaluation, QualityProfile)> =
+        if let (Some(vt_id), Some(pid)) =
+            (resolved_version_target_id.as_deref(), search.profile_id.as_deref())
+        {
+            let existing_file = if episode_ids.len() == 1 {
+                media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.eq(vt_id))
+                    .filter(media_files::Column::EpisodeId.eq(&episode_ids[0]))
+                    .one(db)
+                    .await?
+            } else if episode_ids.is_empty() && media_type == "movies" {
+                media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.eq(vt_id))
+                    .filter(media_files::Column::EpisodeId.is_null())
+                    .one(db)
+                    .await?
+            } else {
+                None
+            };
+
+            if let Some(existing) = existing_file {
+                let global_limits = crate::quality::load_global_size_limits(db, secret_key)
+                    .await
+                    .unwrap_or_else(|_| crate::quality::preset_size_limits("trash"));
+                if let Some(prof_model) = quality_profiles::Entity::find_by_id(pid).one(db).await? {
+                    let profile =
+                        QualityProfile::from_model(prof_model).with_global_size_limits(&global_limits);
+                    let formats: Vec<CustomFormat> = custom_formats::Entity::find()
+                        .all(db)
+                        .await?
+                        .into_iter()
+                        .map(CustomFormat::from_model)
+                        .collect();
+                    let fname = existing
+                        .original_filename
+                        .as_deref()
+                        .unwrap_or(&existing.relative_path);
+                    let current_eval = score_release(
+                        fname,
+                        Some(existing.size_bytes.max(0) as u64),
+                        slot_runtime_mins,
+                        &profile,
+                        &formats,
+                    );
+                    Some((current_eval, profile))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let best = match &existing_upgrade_ctx {
+        Some((current_eval, profile)) => search.releases.iter().find(|r| {
+            r.accepted
+                && r.evaluation
+                    .as_ref()
+                    .is_some_and(|cand| is_upgrade(current_eval, cand, profile).should_upgrade)
+        }),
+        None => search.releases.iter().find(|r| r.accepted),
+    };
+
+    let Some(best) = best else {
         let message = if queried_count == 0 {
             "No indexers enabled for automatic search.".to_string()
         } else if total_found == 0 {
             format!("No releases found across {queried_count} indexer(s).")
+        } else if let Some((current_eval, _)) = &existing_upgrade_ctx
+            && accepted_count > 0
+        {
+            format!(
+                "Found {total_found} release(s) across {queried_count} indexer(s), but none were an upgrade over the existing file ({}, CF {}).",
+                current_eval.quality, current_eval.custom_format_score
+            )
         } else {
             format!(
                 "Found {total_found} release(s) across {queried_count} indexer(s), but none met your quality profile or edition requirements."
@@ -292,6 +375,12 @@ async fn run_search_internal(
         params.tmdb_id = item.tmdb_id;
         params.tvdb_id = item.tvdb_id;
         runtime_mins = item.runtime_mins;
+        if req.episode_ids.len() == 1
+            && let Some(ep) = episodes::Entity::find_by_id(&req.episode_ids[0]).one(db).await?
+            && ep.runtime_mins.is_some()
+        {
+            runtime_mins = ep.runtime_mins;
+        }
 
         if req.search_type.is_none() {
             params.search_type = match item.media_type.as_str() {

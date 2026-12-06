@@ -242,12 +242,16 @@ async fn test_channel(
             let pub_cfg = body.config.unwrap_or_else(|| {
                 serde_json::from_str(&existing.config_json).unwrap_or_default()
             });
-            let mut sec_cfg: ChannelSecretConfig = existing
-                .secret_config_enc
-                .as_deref()
-                .and_then(|enc| state.secret_key.decrypt(enc).ok())
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
+            let mut sec_cfg: ChannelSecretConfig = if existing.channel_type == ct.as_str() {
+                existing
+                    .secret_config_enc
+                    .as_deref()
+                    .and_then(|enc| state.secret_key.decrypt(enc).ok())
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default()
+            } else {
+                ChannelSecretConfig::default()
+            };
             if let Some(incoming) = body.secrets {
                 sec_cfg.merge_from(&incoming);
             }

@@ -359,7 +359,23 @@ async fn update_oidc(
     Json(body): Json<UpdateOidcRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
-    if !body.config.enabled {
+    let issuer = body.config.issuer_url.trim();
+    if !issuer.is_empty() {
+        crate::http_client::reject_cloud_metadata_url(issuer)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+    if body.config.enabled {
+        if issuer.is_empty() {
+            return Err(AppError::BadRequest(
+                "OIDC Issuer URL is required when OIDC is enabled".to_string(),
+            ));
+        }
+        if body.config.client_id.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "OIDC Client ID is required when OIDC is enabled".to_string(),
+            ));
+        }
+    } else {
         ensure_auth_method_remains(&state, None, Some(false), None, None, None, None).await?;
     }
     let secret = body
@@ -396,6 +412,11 @@ async fn update_plex(
     Json(body): Json<PlexConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    let api_base = body.api_base_url.trim();
+    if !api_base.is_empty() {
+        crate::http_client::reject_cloud_metadata_url(api_base)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
     if !body.enabled {
         ensure_auth_method_remains(&state, None, None, Some(false), None, None, None).await?;
     }
@@ -427,7 +448,18 @@ async fn update_jellyfin(
     Json(body): Json<JellyfinConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
-    if !body.enabled {
+    let server_url = body.server_url.trim();
+    if !server_url.is_empty() {
+        crate::http_client::reject_cloud_metadata_url(server_url)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+    if body.enabled {
+        if server_url.is_empty() {
+            return Err(AppError::BadRequest(
+                "Jellyfin / Emby Server URL is required when enabled".to_string(),
+            ));
+        }
+    } else {
         ensure_auth_method_remains(&state, None, None, None, Some(false), None, None).await?;
     }
     jellyfin::save_config(&state.db, &state.secret_key, &body)
@@ -458,7 +490,34 @@ async fn update_forward_auth(
     Json(body): Json<ForwardAuthConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
-    if !body.enabled {
+    let cf_domain = body.cf_team_domain.trim();
+    if !cf_domain.is_empty() {
+        let candidate = if cf_domain.starts_with("http://") || cf_domain.starts_with("https://") {
+            cf_domain.to_string()
+        } else {
+            format!("https://{cf_domain}")
+        };
+        crate::http_client::reject_cloud_metadata_url(&candidate)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+    if body.enabled {
+        match body.preset {
+            forward_auth::ForwardAuthPreset::Cloudflare
+                if body.cf_verify_jwt
+                    && (cf_domain.is_empty() || body.cf_audience_tag.trim().is_empty()) =>
+            {
+                return Err(AppError::BadRequest(
+                    "Cloudflare Team Domain and Audience Tag are required when Cloudflare Access JWT verification is enabled".to_string(),
+                ));
+            }
+            forward_auth::ForwardAuthPreset::Custom if body.user_header.trim().is_empty() => {
+                return Err(AppError::BadRequest(
+                    "User header name is required for Custom Forward-Auth".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    } else {
         ensure_auth_method_remains(&state, None, None, None, None, Some(false), None).await?;
     }
     let proxy_snap = state.proxy_config.snapshot();

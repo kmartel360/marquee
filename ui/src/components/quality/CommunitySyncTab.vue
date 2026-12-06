@@ -10,12 +10,13 @@ import {
   Upload,
 } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { apiFetch } from '@/lib/api'
+import { apiFetch, getBasePath } from '@/lib/api'
 import type { CatalogProfileEntry, SyncSource, SyncSummary } from '@/lib/quality'
 
 const props = defineProps<{
@@ -29,7 +30,9 @@ const emit = defineEmits<{
 }>()
 
 // External Profilarr / Recyclarr URLs
-const origin = computed(() => (typeof window !== 'undefined' ? window.location.origin : 'http://marquee:9898'))
+const origin = computed(() =>
+  typeof window !== 'undefined' ? `${window.location.origin}${getBasePath()}` : 'http://marquee:9898',
+)
 const radarrUrl = computed(() => `${origin.value}/radarr`)
 const sonarrUrl = computed(() => `${origin.value}/sonarr`)
 const copiedKey = ref<string | null>(null)
@@ -230,13 +233,13 @@ async function importRaw() {
               <strong>Settings → Security</strong>.
             </CardDescription>
           </div>
-          <a
-            href="/settings/security"
+          <RouterLink
+            to="/settings/security"
             class="inline-flex items-center gap-1 text-xs text-primary hover:underline"
           >
             Manage API Keys
             <ExternalLink class="h-3 w-3" />
-          </a>
+          </RouterLink>
         </div>
       </CardHeader>
       <CardContent class="grid gap-3 sm:grid-cols-2">

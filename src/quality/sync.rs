@@ -653,6 +653,7 @@ async fn resolve_source_files(
 
     // Custom mirror / test server: fetch `{base}/manifest.json`
     let manifest_url = format!("{base}/manifest.json");
+    crate::http_client::reject_cloud_metadata_url(&manifest_url)?;
     let res = client
         .get(&manifest_url)
         .header("User-Agent", "Marquee/0.1")
@@ -719,6 +720,7 @@ async fn list_github_dir(
 }
 
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
+    crate::http_client::reject_cloud_metadata_url(url)?;
     let res = client
         .get(url)
         .header("User-Agent", "Marquee/0.1")

@@ -2,32 +2,39 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import AppShell from '@/components/AppShell.vue'
 import SettingsLayout from './SettingsLayout.vue'
 
 function makeRouter() {
   return createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/', name: 'home', component: { template: '<div />' } },
-      { path: '/search', name: 'search', component: { template: '<div />' } },
       {
-        path: '/settings',
-        component: SettingsLayout,
+        path: '/',
+        component: AppShell,
         children: [
-          { path: 'general', component: { template: '<div>General Content</div>' } },
-          { path: 'libraries', component: { template: '<div>Libraries Content</div>' } },
-          { path: 'media-management', component: { template: '<div />' } },
-          { path: 'quality', component: { template: '<div />' } },
-          { path: 'indexers', component: { template: '<div />' } },
-          { path: 'downloads', component: { template: '<div />' } },
-          { path: 'media-servers', component: { template: '<div />' } },
-          { path: 'integrations', component: { template: '<div />' } },
-          { path: 'metadata', component: { template: '<div />' } },
-          { path: 'notifications', component: { template: '<div />' } },
-          { path: 'auth', component: { template: '<div>Auth Content</div>' } },
-          { path: 'iam', component: { template: '<div />' } },
-          { path: 'security', component: { template: '<div />' } },
-          { path: 'system', component: { template: '<div />' } },
+          { path: '', name: 'home', component: { template: '<div />' } },
+          { path: 'search', name: 'search', component: { template: '<div />' } },
+          {
+            path: 'settings',
+            component: SettingsLayout,
+            children: [
+              { path: 'general', component: { template: '<div>General Content</div>' } },
+              { path: 'libraries', component: { template: '<div>Libraries Content</div>' } },
+              { path: 'media-management', component: { template: '<div />' } },
+              { path: 'quality', component: { template: '<div />' } },
+              { path: 'indexers', component: { template: '<div />' } },
+              { path: 'downloads', component: { template: '<div />' } },
+              { path: 'media-servers', component: { template: '<div />' } },
+              { path: 'integrations', component: { template: '<div />' } },
+              { path: 'metadata', component: { template: '<div />' } },
+              { path: 'notifications', component: { template: '<div />' } },
+              { path: 'auth', component: { template: '<div>Auth Content</div>' } },
+              { path: 'iam', component: { template: '<div />' } },
+              { path: 'security', component: { template: '<div />' } },
+              { path: 'system', component: { template: '<div />' } },
+            ],
+          },
         ],
       },
     ],
@@ -59,7 +66,7 @@ describe('SettingsLayout', () => {
     await router.push('/settings/auth')
     await router.isReady()
 
-    const wrapper = mount(SettingsLayout, {
+    const wrapper = mount(AppShell, {
       global: { plugins: [router] },
     })
     await flushPromises()

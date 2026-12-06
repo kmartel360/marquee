@@ -97,6 +97,7 @@ async fn settings_general_and_local_lockout_guardrail() {
                 .header("content-type", "application/json")
                 .header("x-requested-with", "Marquee")
                 .header("origin", "https://marquee.kmartel.com")
+                .header(header::COOKIE, &cookie)
                 .body(Body::from(json!({ "message": "pangolin origin ok" }).to_string()))
                 .unwrap(),
         )

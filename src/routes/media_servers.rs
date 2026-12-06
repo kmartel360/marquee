@@ -150,7 +150,7 @@ async fn list_media_servers(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<MediaServerView>>, AppError> {
-    auth.require_permission("library.view")?;
+    auth.require_permission("system.settings")?;
     let rows = media_servers::Entity::find()
         .order_by_asc(media_servers::Column::Name)
         .all(&state.db)
@@ -255,6 +255,7 @@ async fn update_media_server(
     )
     .await?;
 
+    let type_changed = existing.server_type != server_type.as_str();
     let mut active: media_servers::ActiveModel = existing.into();
     active.name = Set(body.name.trim().to_string());
     active.server_type = Set(server_type.as_str().to_string());
@@ -263,6 +264,8 @@ async fn update_media_server(
         active.api_token_enc = Set(Some(
             state.secret_key.encrypt(&raw).map_err(AppError::Internal)?,
         ));
+    } else if type_changed {
+        active.api_token_enc = Set(None);
     }
     active.allow_insecure_tls = Set(body.allow_insecure_tls);
     active.enabled = Set(body.enabled);
@@ -337,11 +340,12 @@ async fn test_media_server(
             .await?;
             let token = match resolved_incoming {
                 Some(raw) => raw,
-                None => existing
+                None if existing.server_type == st.as_str() => existing
                     .api_token_enc
                     .as_deref()
                     .and_then(|enc| state.secret_key.decrypt(enc).ok())
                     .unwrap_or_default(),
+                None => String::new(),
             };
             let insecure = body.allow_insecure_tls.unwrap_or(existing.allow_insecure_tls);
             (Some(existing), st, url, token, insecure)

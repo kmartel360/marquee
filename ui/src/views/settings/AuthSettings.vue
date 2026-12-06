@@ -449,9 +449,26 @@ async function saveForwardAuth() {
           </div>
         </div>
 
+        <div
+          v-if="!(settings.plex.server_machine_id ?? '').trim()"
+          class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
+        >
+          <strong>Warning:</strong> Leaving <em>PMS Machine Identifier</em> blank disables server ownership and
+          shared-user checks — <strong>any</strong> Plex.tv account will be able to sign in regardless of the
+          "Allow shared Plex server users" toggle.
+        </div>
+
         <div class="flex flex-wrap gap-x-6 gap-y-2">
-          <label class="flex cursor-pointer items-center gap-2 text-sm">
-            <input v-model="settings.plex.allow_shared_users" type="checkbox" class="size-4 rounded" />
+          <label
+            class="flex items-center gap-2 text-sm"
+            :class="(settings.plex.server_machine_id ?? '').trim() ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'"
+          >
+            <input
+              v-model="settings.plex.allow_shared_users"
+              type="checkbox"
+              class="size-4 rounded"
+              :disabled="!(settings.plex.server_machine_id ?? '').trim()"
+            />
             Allow shared Plex server users
           </label>
           <label class="flex cursor-pointer items-center gap-2 text-sm">

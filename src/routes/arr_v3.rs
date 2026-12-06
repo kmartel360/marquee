@@ -135,7 +135,9 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/system/status",
-            get(move |auth: ArrAuth| async move { system_status(auth, flavor).await }),
+            get(move |state: State<Arc<AppState>>, auth: ArrAuth| async move {
+                system_status(state, auth, flavor).await
+            }),
         )
         .route(
             "/customformat",
@@ -180,6 +182,18 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             "/qualitydefinition/{id}",
             get(get_quality_definition).put(update_quality_definition),
         )
+        .fallback(arr_v3_not_found)
+}
+
+async fn arr_v3_not_found() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "message": "NotFound",
+            "error": "Arr v3 endpoint not found",
+            "code": "not_found"
+        })),
+    )
 }
 
 // ============================================================================
@@ -187,10 +201,13 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
 // ============================================================================
 
 async fn system_status(
+    State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
     flavor: ArrFlavor,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("library.view")?;
+    let base_path = state.proxy_config.snapshot().base_path;
+    let url_base = format!("{}{}", base_path, flavor.url_base());
     Ok(Json(serde_json::json!({
         "appName": flavor.app_name(),
         "instanceName": format!("Marquee ({})", flavor.app_name()),
@@ -213,7 +230,7 @@ async fn system_status(
         "branch": "main",
         "authentication": "apiKey",
         "sqliteVersion": "3.45.0",
-        "urlBase": flavor.url_base(),
+        "urlBase": url_base,
         "runtimeVersion": "8.0.0",
         "runtimeName": "marquee"
     })))
@@ -421,9 +438,16 @@ async fn update_custom_format(
         .find(|m| uuid_to_arr_id(&m.id) == id)
         .ok_or(AppError::NotFound)?;
 
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::BadRequest(
+            "Custom format name is required".to_string(),
+        ));
+    }
+
     let conditions = arr_specs_to_conditions(&body.specifications);
     let mut active: custom_formats::ActiveModel = existing.into();
-    active.name = Set(body.name.trim().to_string());
+    active.name = Set(name);
     active.include_when_renaming = Set(body.include_custom_format_when_renaming);
     active.conditions_json =
         Set(serde_json::to_string(&conditions).map_err(|e| AppError::Internal(e.into()))?);
@@ -809,10 +833,19 @@ async fn update_quality_profile(
         .find(|m| uuid_to_arr_id(&m.id) == id)
         .ok_or(AppError::NotFound)?;
 
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::BadRequest(
+            "Quality profile name is required".to_string(),
+        ));
+    }
+
     let (tiers, cutoff, scores) = arr_profile_to_parts(&body, &all_cfs);
+    let keep_existing_media_type = existing.media_type == "any"
+        || (flavor == ArrFlavor::Sonarr && existing.media_type == "anime");
     let mut active: quality_profiles::ActiveModel = existing.into();
-    active.name = Set(body.name.trim().to_string());
-    if flavor != ArrFlavor::Unified {
+    active.name = Set(name);
+    if flavor != ArrFlavor::Unified && !keep_existing_media_type {
         active.media_type = Set(flavor.media_type().to_string());
     }
     active.upgrade_allowed = Set(body.upgrade_allowed);

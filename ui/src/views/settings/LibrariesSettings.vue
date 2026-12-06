@@ -26,6 +26,7 @@ import {
   MONITOR_PRESET_OPTIONS,
   type QualityProfileOption,
 } from '@/lib/search'
+import { useShellStore } from '@/stores/shell'
 
 interface RootFolderItem {
   id: string
@@ -148,6 +149,7 @@ const compatibleProfiles = computed(() =>
 )
 
 async function load() {
+  const shell = useShellStore()
   error.value = null
   try {
     const [libs, vlibs, meta, profs] = await Promise.all([
@@ -158,6 +160,10 @@ async function load() {
     ])
     libraries.value = libs
     virtualLibraries.value = vlibs
+    shell.libraries = libs.map((l) => ({ id: l.id, name: l.name, media_type: l.media_type }))
+    shell.virtualLibraries = vlibs
+      .filter((v) => v.enabled)
+      .map((v) => ({ id: v.id, name: v.name, media_type: v.media_type, enabled: v.enabled }))
     tmdbConfigured.value = meta.tmdb_configured
     profiles.value = profs
   } catch (err) {

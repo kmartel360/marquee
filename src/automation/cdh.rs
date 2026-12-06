@@ -786,7 +786,11 @@ async fn handle_completed_download(
         .await
         .unwrap_or_default();
     let import_mode = if importing_row.protocol == "torrent" {
-        ImportMode::HardlinkOrCopy
+        if mm_cfg.use_hardlinks {
+            ImportMode::HardlinkOrCopy
+        } else {
+            ImportMode::Copy
+        }
     } else {
         ImportMode::Move
     };
@@ -836,7 +840,9 @@ async fn handle_completed_download(
             }
         };
 
-        let is_copy_fallback = importing_row.protocol == "torrent" && res.transfer_method == "copy";
+        let is_copy_fallback = importing_row.protocol == "torrent"
+            && mm_cfg.use_hardlinks
+            && res.transfer_method == "copy";
         if is_copy_fallback {
             copy_fallback_detected = true;
         }

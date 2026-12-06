@@ -118,11 +118,55 @@ async fn nested_spa_route_injects_base_href_and_missing_asset_returns_404() {
 async fn client_log_endpoint_accepts_ui_errors_and_rejects_empty() {
     let app = TestApp::new().await;
 
+    // Unauthenticated client log ingestion must be rejected
+    let unauth = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/logs/client")
+        .header("content-type", "application/json")
+        .header("x-requested-with", "Marquee")
+        .body(Body::from(
+            json!({
+                "level": "error",
+                "source": "vue.errorHandler",
+                "message": "Should require auth"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = app.router.clone().oneshot(unauth).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Bootstrap an authenticated session
+    let setup = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "smokeadmin",
+                        "email": "smoke@example.com",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), StatusCode::CREATED);
+    let cookie = common::extract_cookie_pair(&setup);
+
     let valid = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/logs/client")
         .header("content-type", "application/json")
         .header("x-requested-with", "Marquee")
+        .header(axum::http::header::COOKIE, &cookie)
         .body(Body::from(
             json!({
                 "level": "error",
@@ -143,6 +187,7 @@ async fn client_log_endpoint_accepts_ui_errors_and_rejects_empty() {
         .uri("/api/v1/logs/client")
         .header("content-type", "application/json")
         .header("x-requested-with", "Marquee")
+        .header(axum::http::header::COOKIE, &cookie)
         .body(Body::from(json!({ "message": "   " }).to_string()))
         .unwrap();
     let res = app.router.oneshot(empty).await.unwrap();

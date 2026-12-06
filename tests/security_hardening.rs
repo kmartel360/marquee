@@ -1289,3 +1289,299 @@ async fn iam_builtin_roles_protected_disabled_admin_deletable_and_transactional_
         .unwrap();
     assert_eq!(txn_user["disabled"], false);
 }
+
+#[tokio::test]
+async fn p1_ssrf_recycle_bin_media_servers_rbac_and_notification_secret_isolation() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Auth provider save endpoints block cloud metadata SSRF and incomplete enabled configs
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/oidc")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "issuer_url": "http://169.254.169.254/latest/meta-data",
+                        "client_id": "marquee"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/oidc")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "issuer_url": "",
+                        "client_id": ""
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Download client create and test block cloud metadata SSRF
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "MetadataClient",
+                        "client_type": "qbittorrent",
+                        "base_url": "http://169.254.169.254/latest/meta-data"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "client_type": "qbittorrent",
+                        "base_url": "http://169.254.169.254/latest/meta-data"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Quality sync catalog blocks cloud metadata SSRF
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/catalog")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "kind": "profilarr",
+                        "repo_url": "http://169.254.169.254/latest/meta-data",
+                        "branch": "main",
+                        "media_type": "movies"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 4. recycle_bin_path rejects root, system directories, and config_dir
+    let mm_get = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mm_get.status(), StatusCode::OK);
+    let mut mm_cfg = body_json(mm_get).await["config"].clone();
+
+    for bad_path in ["/", "/etc/marquee-bin", app.state.config.config_dir.to_str().unwrap()] {
+        mm_cfg["recycle_bin_path"] = json!(bad_path);
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1/media-management/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &admin_cookie)
+                    .body(Body::from(mm_cfg.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "recycle_bin_path={bad_path} should be rejected"
+        );
+    }
+
+    // 5. GET /api/v1/media-servers requires system.settings (Viewer gets 403)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "msviewer",
+                        "password": "Password123!",
+                        "role_names": ["Viewer"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let login = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "username": "msviewer", "password": "Password123!" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let viewer_cookie = extract_cookie_pair(&login);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/media-servers")
+                .header(header::COOKIE, &viewer_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 6. Cross-provider secret isolation on POST /api/v1/notifications/test
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock)
+        .await;
+
+    let create_notif = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "MyGotify",
+                        "channel_type": "gotify",
+                        "config": { "url": format!("{}/gotify", mock.uri()) },
+                        "secrets": { "token": "super-secret-gotify-token" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_notif.status(), StatusCode::CREATED);
+    let notif_id = body_json(create_notif).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Switching channel_type to ntfy during /test must NOT forward Gotify's token
+    let test_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "id": notif_id,
+                        "channel_type": "ntfy",
+                        "config": { "url": format!("{}/my-topic", mock.uri()) }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_res.status(), StatusCode::OK);
+
+    let received = mock.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(
+        !received[0].headers.contains_key("authorization"),
+        "Gotify token must not leak into ntfy Authorization header"
+    );
+}

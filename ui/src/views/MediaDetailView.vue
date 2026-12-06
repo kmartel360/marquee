@@ -30,13 +30,13 @@ import {
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import AppShell from '@/components/AppShell.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { useShellStore } from '@/stores/shell'
 import {
   MINIMUM_AVAILABILITY_OPTIONS,
   MONITOR_PRESET_OPTIONS,
@@ -1173,6 +1173,14 @@ onBeforeUnmount(() => {
   eventSource?.close()
 })
 watch(() => route.params.id, () => load())
+const shell = useShellStore()
+watch(
+  () => item.value?.title,
+  (t) => {
+    shell.setTitle(t ?? 'Media Details')
+  },
+  { immediate: true },
+)
 watch(activeVersionId, () => {
   if (showOrganize.value && organizeScopeMode.value === 'version') {
     loadOrganizePreview()
@@ -1181,8 +1189,7 @@ watch(activeVersionId, () => {
 </script>
 
 <template>
-  <AppShell :title="item?.title ?? 'Media Details'">
-    <div class="w-full space-y-6">
+  <div class="w-full space-y-6">
       <div
         v-if="notice"
         class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
@@ -2604,6 +2611,5 @@ watch(activeVersionId, () => {
           </template>
         </CardContent>
       </Card>
-    </div>
-  </AppShell>
+  </div>
 </template>

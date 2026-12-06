@@ -65,13 +65,13 @@ const arrEndpoints = computed(() => [
   {
     id: 'radarr',
     label: 'Radarr v3 Base URL',
-    description: 'For Recyclarr, Profilarr, Seerr / Overseerr (Movies)',
+    description: 'For Recyclarr & Profilarr (Movies — Quality Profiles, Custom Formats & Definitions)',
     url: `${appOrigin.value}/radarr`,
   },
   {
     id: 'sonarr',
     label: 'Sonarr v3 Base URL',
-    description: 'For Recyclarr, Profilarr, Seerr / Overseerr (TV & Anime)',
+    description: 'For Recyclarr & Profilarr (TV & Anime — Quality Profiles, Custom Formats & Definitions)',
     url: `${appOrigin.value}/sonarr`,
   },
 ])
@@ -79,16 +79,14 @@ const arrEndpoints = computed(() => [
 async function load() {
   error.value = null
   try {
-    const pw = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr').catch(() => null)
-    if (pw) {
-      prowlarrUrl.value = pw.base_url
-      prowlarrHasKey.value = pw.has_api_key
-      prowlarrSyncIndexers.value = pw.sync_indexers
-      prowlarrSyncClients.value = pw.sync_download_clients
-      prowlarrLastSyncAt.value = pw.last_sync_at
-      prowlarrLastSummary.value = pw.last_sync_summary
-      savedProwlarrConfigured.value = Boolean(pw.base_url || pw.has_api_key || pw.last_sync_at)
-    }
+    const pw = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr')
+    prowlarrUrl.value = pw.base_url
+    prowlarrHasKey.value = pw.has_api_key
+    prowlarrSyncIndexers.value = pw.sync_indexers
+    prowlarrSyncClients.value = pw.sync_download_clients
+    prowlarrLastSyncAt.value = pw.last_sync_at
+    prowlarrLastSummary.value = pw.last_sync_summary
+    savedProwlarrConfigured.value = Boolean(pw.base_url || pw.has_api_key || pw.last_sync_at)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load integration settings'
   }
@@ -113,7 +111,9 @@ async function saveProwlarr() {
     prowlarrApiKey.value = ''
     savedProwlarrConfigured.value = Boolean(saved.base_url || saved.has_api_key || saved.last_sync_at)
     confirmDeleteProwlarr.value = false
-    notice.value = 'Prowlarr settings saved (API key encrypted at rest).'
+    notice.value = saved.has_api_key
+      ? 'Prowlarr settings saved (API key encrypted at rest).'
+      : 'Prowlarr settings saved.'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Prowlarr settings'
   } finally {
@@ -373,7 +373,7 @@ onMounted(load)
             Radarr &amp; Sonarr v3 Compatibility API
           </CardTitle>
           <CardDescription>
-            Connect external sync tools like Recyclarr, Profilarr, or request apps using Marquee's built-in Arr v3 compatibility endpoints and an API key.
+            Connect external quality sync tools like Recyclarr and Profilarr using Marquee's Radarr/Sonarr v3 compatibility endpoints (system status, custom formats, quality profiles, and quality definitions) with an API key.
           </CardDescription>
         </div>
         <Button as-child size="sm" variant="outline" class="shrink-0">

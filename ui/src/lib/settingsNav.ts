@@ -22,6 +22,8 @@ export interface SettingsNavItem {
   description: string
   icon: Component
   keywords?: string[]
+  /** RBAC permission required to view this settings page; omitted if available to all authenticated users. */
+  permission?: string
 }
 
 export interface SettingsNavGroup {
@@ -41,6 +43,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Root folders, virtual libraries, media types, and default quality tiers.',
         icon: FolderKanban,
         keywords: ['root', 'folders', 'movies', 'tv', 'anime', 'scan', 'virtual'],
+        permission: 'system.settings',
       },
       {
         to: '/settings/media-management',
@@ -48,6 +51,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Naming templates, hardlinks, and file import behavior.',
         icon: FileCode2,
         keywords: ['naming', 'rename', 'hardlink', 'import', 'files'],
+        permission: 'system.settings',
       },
       {
         to: '/settings/quality',
@@ -55,6 +59,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Quality profiles, custom formats, and TRaSH scoring.',
         icon: SlidersHorizontal,
         keywords: ['trash', 'profiles', 'custom formats', '4k', '1080p', 'hdr', 'remux'],
+        permission: 'system.settings',
       },
     ],
   },
@@ -68,6 +73,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Torznab, Newznab, tracker rules, and interactive test search.',
         icon: Radio,
         keywords: ['torznab', 'newznab', 'jackett', 'rss', 'torrent', 'usenet', 'tracker'],
+        permission: 'system.settings',
       },
       {
         to: '/settings/downloads',
@@ -75,6 +81,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'qBittorrent, Transmission, Deluge, SABnzbd, NZBGet, live queue, and remote path mappings.',
         icon: Download,
         keywords: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget', 'queue', 'blocklist', 'mappings'],
+        permission: 'system.settings',
       },
     ],
   },
@@ -88,13 +95,15 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Connect Plex, Jellyfin, and Emby for automatic library refreshes on import and upgrade.',
         icon: Tv,
         keywords: ['plex', 'jellyfin', 'emby', 'refresh', 'sync', 'connections', 'library'],
+        permission: 'system.settings',
       },
       {
         to: '/settings/integrations',
         label: 'Prowlarr & External Apps',
-        description: 'Prowlarr indexer/client sync and Radarr/Sonarr v3 compatibility for Recyclarr, Profilarr, and Seerr.',
+        description: 'Prowlarr indexer/client sync and Radarr/Sonarr v3 quality sync compatibility for Recyclarr and Profilarr.',
         icon: Plug,
-        keywords: ['prowlarr', 'recyclarr', 'profilarr', 'seerr', 'overseerr', 'radarr', 'sonarr', 'sync', 'apps'],
+        keywords: ['prowlarr', 'recyclarr', 'profilarr', 'radarr', 'sonarr', 'sync', 'apps'],
+        permission: 'system.settings',
       },
       {
         to: '/settings/metadata',
@@ -102,6 +111,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Configure TMDB API keys and external metadata enrichment providers.',
         icon: Database,
         keywords: ['tmdb', 'metadata', 'posters', 'artwork', 'enrichment', 'providers'],
+        permission: 'system.settings',
       },
       {
         to: '/settings/notifications',
@@ -109,6 +119,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Discord, ntfy, Gotify, Pushover, Telegram, and signed outbound webhooks.',
         icon: Bell,
         keywords: ['discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts', 'hmac'],
+        permission: 'system.settings',
       },
     ],
   },
@@ -122,6 +133,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Local password login, OIDC, Plex PIN OAuth, Jellyfin/Emby, and Forward-Auth.',
         icon: KeyRound,
         keywords: ['login', 'oidc', 'sso', 'plex', 'jellyfin', 'emby', 'forward', 'authelia', 'authentik'],
+        permission: 'system.settings',
       },
       {
         to: '/settings/iam',
@@ -129,6 +141,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'User accounts, built-in and custom roles, and permission overrides.',
         icon: Users,
         keywords: ['permissions', 'rbac', 'admin', 'roles', 'accounts', 'quotas'],
+        permission: 'system.users',
       },
       {
         to: '/settings/security',
@@ -143,6 +156,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Public URL, base path, reverse proxy / tunnel trust, iframe embedding, and CA certs.',
         icon: Globe,
         keywords: ['general', 'network', 'proxy', 'url', 'domain', 'tunnel', 'tailscale', 'cloudflare', 'trusted', 'tls', 'ca', 'headers'],
+        permission: 'system.settings',
       },
     ],
   },
@@ -156,6 +170,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'Background tasks, backups, live logs, and server health.',
         icon: Activity,
         keywords: ['logs', 'backups', 'tasks', 'health', 'diagnostics'],
+        permission: 'system.settings',
       },
     ],
   },

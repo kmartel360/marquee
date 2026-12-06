@@ -9,6 +9,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
+    auth::extractor::AuthUser,
     error::AppError,
     middleware::{proxy::RequestContext, rate_limit::auth_rate_limit_middleware},
     routes::AppState,
@@ -49,6 +50,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 }
 
 async fn ingest_client_log(
+    auth: AuthUser,
     ctx: RequestContext,
     Json(entry): Json<ClientLogEntry>,
 ) -> Result<StatusCode, AppError> {
@@ -66,11 +68,13 @@ async fn ingest_client_log(
         .map(|s| truncate(s, MAX_FIELD_LEN));
     let client_ip = ctx.client_ip.to_string();
     let user_agent = ctx.user_agent.as_deref().unwrap_or("");
+    let user_id = auth.user.id.as_str();
 
     match entry.level.to_ascii_lowercase().as_str() {
         "warn" | "warning" => {
             tracing::warn!(
                 target: "marquee::ui",
+                user_id = %user_id,
                 source = %source,
                 route = route.as_deref().unwrap_or(""),
                 correlated_request_id = req_id.as_deref().unwrap_or(""),
@@ -84,6 +88,7 @@ async fn ingest_client_log(
         "info" => {
             tracing::info!(
                 target: "marquee::ui",
+                user_id = %user_id,
                 source = %source,
                 route = route.as_deref().unwrap_or(""),
                 correlated_request_id = req_id.as_deref().unwrap_or(""),
@@ -95,6 +100,7 @@ async fn ingest_client_log(
         _ => {
             tracing::error!(
                 target: "marquee::ui",
+                user_id = %user_id,
                 source = %source,
                 route = route.as_deref().unwrap_or(""),
                 correlated_request_id = req_id.as_deref().unwrap_or(""),

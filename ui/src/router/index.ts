@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import AppShell from '@/components/AppShell.vue'
 import { getBasePath } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
 import AccountView from '@/views/AccountView.vue'
@@ -30,78 +31,88 @@ const router = createRouter({
   routes: [
     {
       path: '/',
-      name: 'home',
-      component: DashboardView,
+      component: AppShell,
       meta: { requiresAuth: true },
-    },
-    {
-      path: '/queue',
-      name: 'queue',
-      component: QueueView,
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/library/:libraryId',
-      name: 'library',
-      component: HomeView,
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/virtual-library/:virtualLibraryId',
-      name: 'virtual-library',
-      component: HomeView,
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/media/:id',
-      name: 'media-detail',
-      component: MediaDetailView,
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/search',
-      name: 'search',
-      component: SearchView,
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/account',
-      redirect: '/account/profile',
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/account/profile',
-      name: 'account-profile',
-      component: AccountView,
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/account/appearance',
-      name: 'account-appearance',
-      component: AccountView,
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/settings',
-      component: SettingsLayout,
-      meta: { requiresAuth: true },
-      redirect: '/settings/general',
       children: [
-        { path: 'appearance', redirect: '/account/appearance' },
-        { path: 'general', name: 'settings-general', component: GeneralSettings },
-        { path: 'libraries', name: 'settings-libraries', component: LibrariesSettings },
-        { path: 'media-management', name: 'settings-media-management', component: MediaManagementSettings },
-        { path: 'media-servers', name: 'settings-media-servers', component: MediaServersSettings },
-        { path: 'integrations', name: 'settings-integrations', component: ExternalAppsSettings },
-        { path: 'metadata', name: 'settings-metadata', component: MetadataProvidersSettings },
-        { path: 'notifications', name: 'settings-notifications', component: NotificationsSettings },
-        { path: 'quality', name: 'settings-quality', component: QualitySettings },
-        { path: 'indexers', name: 'settings-indexers', component: IndexersSettings },
-        { path: 'downloads', name: 'settings-downloads', component: DownloadClientsSettings },
-        { path: 'auth', name: 'settings-auth', component: AuthSettings },
-        { path: 'iam', name: 'settings-iam', component: IamSettings },
-        { path: 'security', name: 'settings-security', component: SecuritySettings },
-        { path: 'system', name: 'settings-system', component: SystemSettings },
+        {
+          path: '',
+          name: 'home',
+          component: DashboardView,
+          meta: { title: 'Dashboard' },
+        },
+        {
+          path: 'queue',
+          name: 'queue',
+          component: QueueView,
+          meta: { title: 'Downloads & Queue' },
+        },
+        {
+          path: 'library/:libraryId',
+          name: 'library',
+          component: HomeView,
+          meta: { title: 'Library' },
+        },
+        {
+          path: 'virtual-library/:virtualLibraryId',
+          name: 'virtual-library',
+          component: HomeView,
+          meta: { title: 'Library' },
+        },
+        {
+          path: 'media/:id',
+          name: 'media-detail',
+          component: MediaDetailView,
+          meta: { title: 'Media Details' },
+        },
+        {
+          path: 'search',
+          name: 'search',
+          component: SearchView,
+          meta: { title: 'Search' },
+        },
+        {
+          path: 'account',
+          redirect: '/account/profile',
+        },
+        {
+          path: 'account/profile',
+          name: 'account-profile',
+          component: AccountView,
+          meta: { title: 'Account · Profile' },
+        },
+        {
+          path: 'account/appearance',
+          name: 'account-appearance',
+          component: AccountView,
+          meta: { title: 'Account · Appearance' },
+        },
+        {
+          path: 'settings',
+          component: SettingsLayout,
+          redirect: () => {
+            const auth = useAuthStore()
+            if (auth.hasPermission('system.settings')) return '/settings/general'
+            if (auth.hasPermission('system.users')) return '/settings/iam'
+            return '/settings/security'
+          },
+          children: [
+            { path: 'appearance', redirect: '/account/appearance' },
+            { path: 'general', name: 'settings-general', component: GeneralSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'libraries', name: 'settings-libraries', component: LibrariesSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'media-management', name: 'settings-media-management', component: MediaManagementSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'media-servers', name: 'settings-media-servers', component: MediaServersSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'integrations', name: 'settings-integrations', component: ExternalAppsSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'metadata', name: 'settings-metadata', component: MetadataProvidersSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'notifications', name: 'settings-notifications', component: NotificationsSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'quality', name: 'settings-quality', component: QualitySettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'indexers', name: 'settings-indexers', component: IndexersSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'downloads', name: 'settings-downloads', component: DownloadClientsSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'auth', name: 'settings-auth', component: AuthSettings, meta: { requiredPermission: 'system.settings' } },
+            { path: 'iam', name: 'settings-iam', component: IamSettings, meta: { requiredPermission: 'system.users' } },
+            { path: 'security', name: 'settings-security', component: SecuritySettings },
+            { path: 'system', name: 'settings-system', component: SystemSettings, meta: { requiredPermission: 'system.settings' } },
+          ],
+        },
       ],
     },
     {
@@ -147,6 +158,14 @@ router.beforeEach(async (to) => {
 
   if (to.meta.requiresAuth && !auth.user) {
     return { name: 'login' }
+  }
+
+  if (
+    typeof to.meta.requiredPermission === 'string' &&
+    auth.user &&
+    !auth.hasPermission(to.meta.requiredPermission)
+  ) {
+    return to.path.startsWith('/settings') ? { name: 'settings-security' } : { name: 'home' }
   }
 
   if (to.meta.guestOnly && auth.user) {

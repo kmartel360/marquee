@@ -16,7 +16,6 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import AppShell from '@/components/AppShell.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -381,8 +380,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <AppShell title="Dashboard">
-    <div class="w-full space-y-5">
+  <div class="w-full space-y-5">
       <!-- Top Bar -->
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -1013,6 +1011,5 @@ onBeforeUnmount(() => {
           </Card>
         </div>
       </div>
-    </div>
-  </AppShell>
+  </div>
 </template>

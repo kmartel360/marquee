@@ -564,6 +564,8 @@ async fn list_catalog_route(
     Json(body): Json<CatalogListRequest>,
 ) -> Result<Json<Vec<CatalogProfileEntry>>, AppError> {
     auth.require_permission("system.settings")?;
+    crate::http_client::reject_cloud_metadata_url(body.repo_url.trim())
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
     let entries = list_catalog_profiles(
         &state.db,
         &state.http_client,
@@ -583,6 +585,8 @@ async fn import_catalog_route(
     Json(body): Json<CatalogImportRequest>,
 ) -> Result<Json<SyncSummary>, AppError> {
     auth.require_permission("system.settings")?;
+    crate::http_client::reject_cloud_metadata_url(body.repo_url.trim())
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
     let summary = import_catalog_profiles(
         &state.db,
         &state.http_client,

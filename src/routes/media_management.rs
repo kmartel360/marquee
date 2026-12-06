@@ -102,6 +102,9 @@ async fn update_settings(
             "Series folder and standard episode naming formats cannot be empty".to_string(),
         ));
     }
+    if let Some(ref recycle_path) = req.recycle_bin_path {
+        validate_recycle_bin_path(&state.db, recycle_path, &state.config.config_dir).await?;
+    }
 
     save_config(&state.db, &state.secret_key, &req)
         .await
@@ -232,7 +235,10 @@ async fn import_file(
     Ok(Json(result))
 }
 
-fn validate_import_source_path(raw_source: &str, config_dir: &std::path::Path) -> Result<(), AppError> {
+pub(crate) fn validate_import_source_path(
+    raw_source: &str,
+    config_dir: &std::path::Path,
+) -> Result<(), AppError> {
     let trimmed = raw_source.trim();
     if trimmed.is_empty() {
         return Err(AppError::BadRequest("Source path is required".to_string()));
@@ -253,6 +259,66 @@ fn validate_import_source_path(raw_source: &str, config_dir: &std::path::Path) -
         if canonical_src.starts_with(std::path::Path::new(prefix)) {
             return Err(AppError::Forbidden(
                 "Importing files from system directories is not allowed".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+async fn validate_recycle_bin_path(
+    db: &sea_orm::DatabaseConnection,
+    raw_path: &str,
+    config_dir: &std::path::Path,
+) -> Result<(), AppError> {
+    use sea_orm::EntityTrait;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let candidate = std::path::Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return Err(AppError::BadRequest(
+            "Recycle bin path must be an absolute path".to_string(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+
+    // Reject filesystem root (e.g. "/" or "C:\")
+    if canonical.parent().is_none() {
+        return Err(AppError::BadRequest(
+            "Recycle bin path cannot be the filesystem root".to_string(),
+        ));
+    }
+
+    if let Ok(canonical_cfg) = std::fs::canonicalize(config_dir)
+        && (canonical.starts_with(&canonical_cfg) || canonical_cfg.starts_with(&canonical))
+    {
+        return Err(AppError::BadRequest(
+            "Recycle bin path cannot overlap with the Marquee config directory".to_string(),
+        ));
+    }
+
+    const BLOCKED_PREFIXES: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/root", "/var/run"];
+    for prefix in BLOCKED_PREFIXES {
+        if canonical.starts_with(std::path::Path::new(prefix)) {
+            return Err(AppError::BadRequest(
+                "Recycle bin path cannot point to a system directory".to_string(),
+            ));
+        }
+    }
+
+    let roots = crate::db::entities::root_folders::Entity::find()
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    for root in roots {
+        let root_p = std::path::Path::new(&root.path);
+        let canonical_root = std::fs::canonicalize(root_p).unwrap_or_else(|_| root_p.to_path_buf());
+        if canonical.starts_with(&canonical_root) {
+            return Err(AppError::BadRequest(
+                "Recycle bin path cannot be inside a configured library root folder (scanner would re-index deleted files)".to_string(),
             ));
         }
     }

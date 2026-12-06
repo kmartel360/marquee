@@ -2,7 +2,6 @@
 import { Palette, ShieldCheck, User } from 'lucide-vue-next'
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import AppShell from '@/components/AppShell.vue'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { useAuthStore } from '@/stores/auth'
@@ -35,8 +34,7 @@ const authMethodLabel = computed(() => {
 </script>
 
 <template>
-  <AppShell :title="activeTab === 'appearance' ? 'Account · Appearance' : 'Account · Profile'">
-    <div class="mx-auto max-w-5xl space-y-6">
+  <div class="mx-auto max-w-5xl space-y-6">
       <!-- Account Header -->
       <div class="flex flex-wrap items-center justify-between gap-4 border-b pb-5">
         <div class="flex items-center gap-3.5">
@@ -163,6 +161,5 @@ const authMethodLabel = computed(() => {
 
       <!-- Appearance Tab -->
       <AppearanceSettings v-else />
-    </div>
-  </AppShell>
+  </div>
 </template>
