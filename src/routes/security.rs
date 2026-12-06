@@ -4,8 +4,10 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::IntoResponse,
     routing::{delete, get, post},
 };
+use axum_extra::extract::cookie::CookieJar;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use serde::{Deserialize, Serialize};
@@ -132,8 +134,9 @@ async fn revoke_session(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     ctx: RequestContext,
+    jar: CookieJar,
     Path(session_id): Path<String>,
-) -> Result<StatusCode, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     require_interactive_auth(&auth)?;
     let Some(row) = sessions::Entity::find_by_id(&session_id)
         .one(&state.db)
@@ -170,14 +173,25 @@ async fn revoke_session(
     )
     .await;
 
-    Ok(StatusCode::NO_CONTENT)
+    let out_jar = if auth.session_id.as_deref() == Some(session_id.as_str()) {
+        let proxy_snap = state.proxy_config.snapshot();
+        jar.add(crate::routes::auth::build_removal_cookie(
+            &proxy_snap,
+            ctx.is_https,
+        ))
+    } else {
+        jar
+    };
+
+    Ok((StatusCode::NO_CONTENT, out_jar))
 }
 
 async fn revoke_all_sessions(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     ctx: RequestContext,
-) -> Result<StatusCode, AppError> {
+    jar: CookieJar,
+) -> Result<impl IntoResponse, AppError> {
     require_interactive_auth(&auth)?;
     state
         .sessions
@@ -199,7 +213,9 @@ async fn revoke_all_sessions(
     )
     .await;
 
-    Ok(StatusCode::NO_CONTENT)
+    let proxy_snap = state.proxy_config.snapshot();
+    let removal = crate::routes::auth::build_removal_cookie(&proxy_snap, ctx.is_https);
+    Ok((StatusCode::NO_CONTENT, jar.add(removal)))
 }
 
 async fn list_api_keys(

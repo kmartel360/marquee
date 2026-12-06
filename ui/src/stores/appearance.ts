@@ -65,31 +65,52 @@ export const useAppearanceStore = defineStore('appearance', () => {
     }
   }
 
+  let remoteSyncInFlight = false
+  let remoteSyncQueued = false
+
   async function persistRemote() {
     const auth = useAuthStore()
     if (!auth.user) return
 
-    const appearancePayload: AppearancePreferences = {
+    const buildPayload = (): AppearancePreferences => ({
       color_mode: colorMode.value,
       theme: theme.value,
       radius: radius.value,
-    }
-    if (auth.user.preferences) {
-      auth.user.preferences.appearance = appearancePayload
-    } else {
-      auth.user.preferences = { appearance: appearancePayload }
+    })
+
+    const applyLocalUser = (payload: AppearancePreferences) => {
+      if (!auth.user) return
+      if (auth.user.preferences) {
+        auth.user.preferences.appearance = payload
+      } else {
+        auth.user.preferences = { appearance: payload }
+      }
     }
 
+    applyLocalUser(buildPayload())
+
+    if (remoteSyncInFlight) {
+      remoteSyncQueued = true
+      return
+    }
+
+    remoteSyncInFlight = true
     saving.value = true
     saveError.value = null
     try {
-      await apiFetch<UserPreferences>('/api/v1/auth/me/preferences', {
-        method: 'PATCH',
-        body: JSON.stringify({ appearance: appearancePayload }),
-      })
+      do {
+        remoteSyncQueued = false
+        const appearancePayload = buildPayload()
+        applyLocalUser(appearancePayload)
+        await apiFetch<UserPreferences>('/api/v1/auth/me/preferences', {
+          method: 'PATCH',
+          body: JSON.stringify({ appearance: appearancePayload }),
+        })
+      } while (remoteSyncQueued && auth.user)
     } catch {
       saveError.value = 'Could not sync appearance preferences to server.'
     } finally {
+      remoteSyncInFlight = false
       saving.value = false
     }
   }
@@ -100,16 +121,23 @@ export const useAppearanceStore = defineStore('appearance', () => {
   }
 
   function syncFromServer(prefs?: AppearancePreferences | null) {
-    colorMode.value =
-      prefs?.color_mode === 'dark' || prefs?.color_mode === 'light' || prefs?.color_mode === 'system'
-        ? prefs.color_mode
-        : 'dark'
-    theme.value = THEME_PRESETS.some((t) => t.id === prefs?.theme)
-      ? (prefs!.theme as ThemeId)
-      : 'neutral'
-    radius.value = RADIUS_OPTIONS.some((r) => r.id === prefs?.radius)
-      ? (prefs!.radius as RadiusPreset)
-      : 'compact'
+    if (!prefs) {
+      applyToDocument()
+      return
+    }
+    if (
+      prefs.color_mode === 'dark' ||
+      prefs.color_mode === 'light' ||
+      prefs.color_mode === 'system'
+    ) {
+      colorMode.value = prefs.color_mode
+    }
+    if (THEME_PRESETS.some((t) => t.id === prefs.theme)) {
+      theme.value = prefs.theme as ThemeId
+    }
+    if (RADIUS_OPTIONS.some((r) => r.id === prefs.radius)) {
+      radius.value = prefs.radius as RadiusPreset
+    }
     persistLocal()
     applyToDocument()
   }

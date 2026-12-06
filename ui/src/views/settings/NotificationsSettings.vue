@@ -41,6 +41,8 @@ const notice = ref<string | null>(null)
 
 const showForm = ref(false)
 const editingId = ref<string | null>(null)
+const editingHasSecret = ref(false)
+const clearOptionalSecret = ref(false)
 const saving = ref(false)
 const testing = ref(false)
 const testingId = ref<string | null>(null)
@@ -79,6 +81,8 @@ async function load() {
 
 function openCreate() {
   editingId.value = null
+  editingHasSecret.value = false
+  clearOptionalSecret.value = false
   form.value = {
     name: '',
     channel_type: 'discord',
@@ -102,6 +106,8 @@ function openCreate() {
 
 function openEdit(ch: NotificationChannel) {
   editingId.value = ch.id
+  editingHasSecret.value = ch.has_secret
+  clearOptionalSecret.value = false
   form.value = {
     name: ch.name,
     channel_type: ch.channel_type,
@@ -135,7 +141,7 @@ function buildPayload() {
   } else if (ct === 'ntfy') {
     config.url = form.value.url.trim() || undefined
     config.priority = Number.isFinite(prioNum) ? prioNum : undefined
-    secrets.token = form.value.token.trim() || undefined
+    secrets.token = clearOptionalSecret.value ? '' : form.value.token.trim() || undefined
   } else if (ct === 'gotify') {
     config.url = form.value.url.trim() || undefined
     config.priority = Number.isFinite(prioNum) ? prioNum : undefined
@@ -148,7 +154,9 @@ function buildPayload() {
     secrets.token = form.value.token.trim() || undefined
   } else if (ct === 'webhook') {
     config.url = form.value.url.trim() || undefined
-    secrets.signing_secret = form.value.signing_secret.trim() || undefined
+    secrets.signing_secret = clearOptionalSecret.value
+      ? ''
+      : form.value.signing_secret.trim() || undefined
   }
 
   return {
@@ -355,12 +363,34 @@ onMounted(load)
           </div>
           <div class="space-y-1.5 sm:col-span-3">
             <Label for="nf-ntfy-tok">Access Token (Optional)</Label>
-            <Input
-              id="nf-ntfy-tok"
-              v-model="form.token"
-              type="password"
-              :placeholder="editingId ? 'Leave blank to keep stored token' : 'tk_...'"
-            />
+            <div class="flex items-center gap-2">
+              <Input
+                id="nf-ntfy-tok"
+                v-model="form.token"
+                type="password"
+                :placeholder="
+                  clearOptionalSecret
+                    ? 'Will be cleared on save'
+                    : editingId && editingHasSecret
+                      ? 'Leave blank to keep stored token'
+                      : 'tk_...'
+                "
+                @input="clearOptionalSecret = false"
+              />
+              <Button
+                v-if="editingId && editingHasSecret"
+                type="button"
+                size="sm"
+                :variant="clearOptionalSecret ? 'destructive' : 'outline'"
+                class="shrink-0"
+                @click="
+                  clearOptionalSecret = !clearOptionalSecret;
+                  if (clearOptionalSecret) form.token = ''
+                "
+              >
+                {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
+              </Button>
+            </div>
           </div>
         </div>
 
@@ -432,12 +462,34 @@ onMounted(load)
           </div>
           <div class="space-y-1.5">
             <Label for="nf-wh-sec">HMAC-SHA256 Signing Secret (Optional)</Label>
-            <Input
-              id="nf-wh-sec"
-              v-model="form.signing_secret"
-              type="password"
-              :placeholder="editingId ? 'Leave blank to keep stored secret' : 'Sent as X-Marquee-Signature-256'"
-            />
+            <div class="flex items-center gap-2">
+              <Input
+                id="nf-wh-sec"
+                v-model="form.signing_secret"
+                type="password"
+                :placeholder="
+                  clearOptionalSecret
+                    ? 'Will be cleared on save'
+                    : editingId && editingHasSecret
+                      ? 'Leave blank to keep stored secret'
+                      : 'Sent as X-Marquee-Signature-256'
+                "
+                @input="clearOptionalSecret = false"
+              />
+              <Button
+                v-if="editingId && editingHasSecret"
+                type="button"
+                size="sm"
+                :variant="clearOptionalSecret ? 'destructive' : 'outline'"
+                class="shrink-0"
+                @click="
+                  clearOptionalSecret = !clearOptionalSecret;
+                  if (clearOptionalSecret) form.signing_secret = ''
+                "
+              >
+                {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
+              </Button>
+            </div>
           </div>
         </div>
 

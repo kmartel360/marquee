@@ -77,16 +77,12 @@ Any flex/grid child containing long unbroken text (URLs, paths, API keys, releas
 </div>
 ```
 
-### 3.3 Tab Strips & Filter Toolbars
-Tab bars and segmented controls must never overflow a `375px` viewport. Either wrap (`flex-wrap`) or place inside an explicit horizontal scroll container (`overflow-x-auto max-w-full`).
+### 3.3 Tab Strips, Multi-Section Settings Pages & Filter Toolbars
+Multi-section views and settings pages (e.g. `QualitySettings`, `MediaManagementSettings`, `DownloadClientsSettings`, `QueueView`) should break distinct subsections into tabs using the shared [`PageTabs.vue`](./src/components/PageTabs.vue) component rather than stacking multiple unrelated cards into one long scrollable page. `PageTabs` uses the standard open-button bar (`default` active / `ghost` inactive) with a bottom divider (`border-b border-border pb-3`), an optional `#actions` right-hand slot, `role="tablist"` accessibility, mobile touch targets (`h-9 sm:h-8`), and scrollbar-free horizontal overflow (`overflow-x-auto scrollbar-none`) so tab strips never overflow a `375px` viewport.
 
 ```html
-<!-- DO: Scrollable tab strip on narrow screens -->
-<div class="max-w-full overflow-x-auto">
-  <div class="inline-flex items-center rounded-md border bg-card p-0.5 whitespace-nowrap">
-    ...
-  </div>
-</div>
+<!-- DO: Use the shared PageTabs component for multi-section views & settings -->
+<PageTabs v-model="activeTab" :tabs="tabs" aria-label="Section tabs" />
 
 <!-- DO: Wrapping toolbar with full-width mobile search -->
 <div class="flex flex-wrap items-center gap-2">

@@ -160,11 +160,21 @@ pub async fn refresh_single_server(
     let server_type = MediaServerType::parse(&server.server_type)
         .ok_or_else(|| anyhow::anyhow!("Unsupported media server type: {}", server.server_type))?;
 
-    let token = server
-        .api_token_enc
-        .as_deref()
-        .and_then(|enc| secret_key.decrypt(enc).ok())
-        .unwrap_or_default();
+    let token = match server.api_token_enc.as_deref() {
+        Some(enc) => match secret_key.decrypt(enc) {
+            Ok(raw) => raw,
+            Err(err) => {
+                tracing::warn!(
+                    server_id = %server.id,
+                    server_name = %server.name,
+                    error = %err,
+                    "failed to decrypt media server API token — re-enter credentials in Settings → Media Servers"
+                );
+                String::new()
+            }
+        },
+        None => String::new(),
+    };
 
     let mappings: Vec<PathMapping> =
         serde_json::from_str(&server.path_mappings_json).unwrap_or_default();

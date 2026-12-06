@@ -151,7 +151,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/status", get(status))
         .route("/logout", post(logout))
-        .route("/me", get(me))
+        .route("/me", get(me).patch(update_me))
         .route("/me/preferences", get(get_preferences).patch(update_preferences))
         .merge(rate_limited)
         .merge(crate::routes::providers::router(state))
@@ -536,6 +536,111 @@ async fn logout(
     Ok((StatusCode::NO_CONTENT, jar.add(removal)))
 }
 
+#[derive(Deserialize)]
+struct UpdateMeRequest {
+    email: Option<String>,
+    current_password: Option<String>,
+    new_password: Option<String>,
+}
+
+async fn update_me(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<UpdateMeRequest>,
+) -> Result<Json<AuthUserResponse>, AppError> {
+    if auth.auth_method == AuthMethod::ApiKey {
+        return Err(AppError::Forbidden(
+            "API keys cannot update account profile; use an interactive session".to_string(),
+        ));
+    }
+
+    let mut active: users::ActiveModel = auth.user.clone().into();
+    let mut changed_email = false;
+    let mut changed_password = false;
+
+    if let Some(raw_email) = body.email {
+        let trimmed = raw_email.trim().to_lowercase();
+        let next_email = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        if next_email != auth.user.email {
+            active.email = Set(next_email);
+            changed_email = true;
+        }
+    }
+
+    if let Some(new_pw) = body.new_password.filter(|s| !s.is_empty()) {
+        if new_pw.len() < 8 {
+            return Err(AppError::BadRequest(
+                "New password must be at least 8 characters long".to_string(),
+            ));
+        }
+        if let Some(existing_hash) = auth.user.password_hash.clone() {
+            let cur = body.current_password.unwrap_or_default();
+            if cur.is_empty() {
+                return Err(AppError::BadRequest(
+                    "Current password is required to set a new password".to_string(),
+                ));
+            }
+            let valid = tokio::task::spawn_blocking(move || verify_password(&cur, &existing_hash))
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            if !valid {
+                return Err(AppError::BadRequest(
+                    "Current password is incorrect".to_string(),
+                ));
+            }
+        }
+        let hashed = tokio::task::spawn_blocking(move || hash_password(&new_pw))
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .map_err(AppError::Internal)?;
+        active.password_hash = Set(Some(hashed));
+        changed_password = true;
+    }
+
+    let updated = if changed_email || changed_password {
+        active.updated_at = Set(Utc::now().fixed_offset());
+        let saved = active.update(&state.db).await.map_err(|e| {
+            tracing::warn!(error = ?e, user_id = %auth.user.id, "failed to update profile");
+            AppError::Conflict("Could not update profile (email may already be in use)".to_string())
+        })?;
+        let ip = ctx.client_ip.to_string();
+        record_audit(
+            &state.db,
+            AuditEvent {
+                user_id: Some(&auth.user.id),
+                event_type: "auth.profile.updated",
+                provider: None,
+                ip_address: Some(&ip),
+                user_agent: ctx.user_agent.as_deref(),
+                details: Some(serde_json::json!({
+                    "changed_email": changed_email,
+                    "changed_password": changed_password,
+                })),
+            },
+        )
+        .await;
+        saved
+    } else {
+        auth.user.clone()
+    };
+
+    let preferences = parse_user_preferences(updated.preferences.as_deref());
+    Ok(Json(AuthUserResponse {
+        id: updated.id,
+        username: updated.username,
+        email: updated.email,
+        roles: auth.roles,
+        permissions: auth.permissions.into_iter().collect(),
+        auth_method: auth.auth_method,
+        preferences,
+    }))
+}
+
 async fn me(auth: AuthUser) -> Json<AuthUserResponse> {
     let preferences = parse_user_preferences(auth.user.preferences.as_deref());
     Json(AuthUserResponse {
@@ -608,7 +713,7 @@ pub fn build_session_cookie(
         .build()
 }
 
-fn build_removal_cookie(
+pub(crate) fn build_removal_cookie(
     proxy_config: &crate::runtime_config::RuntimeProxyConfig,
     is_https: bool,
 ) -> Cookie<'static> {

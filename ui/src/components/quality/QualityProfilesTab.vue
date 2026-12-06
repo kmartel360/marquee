@@ -139,13 +139,30 @@ async function runSimulation() {
 
 function toggleTierAllowed(idx: number) {
   if (!draft.value) return
-  draft.value.qualities[idx].allowed = !draft.value.qualities[idx].allowed
+  const tier = draft.value.qualities[idx]
+  if (tier.allowed) {
+    const otherAllowed = draft.value.qualities.filter((q, i) => i !== idx && q.allowed)
+    if (otherAllowed.length === 0) {
+      emit('error', 'At least one quality tier must remain allowed.')
+      return
+    }
+    tier.allowed = false
+    if (draft.value.cutoff_quality === tier.name) {
+      draft.value.cutoff_quality = otherAllowed[0].name
+    }
+  } else {
+    tier.allowed = true
+  }
   dirty.value = true
   scheduleSimulation()
 }
 
 function setCutoff(name: string) {
   if (!draft.value) return
+  const tier = draft.value.qualities.find((q) => q.name === name)
+  if (tier && !tier.allowed) {
+    tier.allowed = true
+  }
   draft.value.cutoff_quality = name
   dirty.value = true
   scheduleSimulation()

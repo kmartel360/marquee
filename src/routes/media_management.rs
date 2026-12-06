@@ -91,15 +91,38 @@ async fn update_settings(
 ) -> Result<Json<MediaManagementSettingsResponse>, AppError> {
     auth.require_permission("system.settings")?;
 
+    let is_valid_octal = |raw: &str| {
+        let t = raw.trim();
+        (3..=4).contains(&t.len()) && t.chars().all(|c| matches!(c, '0'..='7'))
+    };
+    if !req.chmod_folder.trim().is_empty() && !is_valid_octal(&req.chmod_folder) {
+        return Err(AppError::BadRequest(
+            "Folder permissions (chmod) must be a 3- or 4-digit octal mode (e.g. 755 or 0755)"
+                .to_string(),
+        ));
+    }
+    if !req.chmod_file.trim().is_empty() && !is_valid_octal(&req.chmod_file) {
+        return Err(AppError::BadRequest(
+            "File permissions (chmod) must be a 3- or 4-digit octal mode (e.g. 644 or 0644)"
+                .to_string(),
+        ));
+    }
+
     req.normalize();
     if req.movie_folder_format.is_empty() || req.movie_file_format.is_empty() {
         return Err(AppError::BadRequest(
             "Movie folder and file naming formats cannot be empty".to_string(),
         ));
     }
-    if req.series_folder_format.is_empty() || req.standard_episode_format.is_empty() {
+    if req.series_folder_format.is_empty()
+        || req.season_folder_format.is_empty()
+        || req.specials_folder_format.is_empty()
+        || req.standard_episode_format.is_empty()
+        || req.daily_episode_format.is_empty()
+        || req.anime_episode_format.is_empty()
+    {
         return Err(AppError::BadRequest(
-            "Series folder and standard episode naming formats cannot be empty".to_string(),
+            "Series, season, specials, and episode naming formats cannot be empty".to_string(),
         ));
     }
     if let Some(ref recycle_path) = req.recycle_bin_path {
@@ -204,6 +227,21 @@ async fn import_file(
         .await
         .map_err(AppError::Internal)?;
 
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let mut existing_query = crate::db::entities::media_files::Entity::find()
+        .filter(crate::db::entities::media_files::Column::VersionTargetId.eq(&req.version_target_id));
+    existing_query = match req.episode_id.as_deref() {
+        Some(ep_id) => {
+            existing_query.filter(crate::db::entities::media_files::Column::EpisodeId.eq(ep_id))
+        }
+        None => existing_query.filter(crate::db::entities::media_files::Column::EpisodeId.is_null()),
+    };
+    let is_upgrade = existing_query
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .is_some();
+
     let result = import_downloaded_file(&state.db, &config, &req)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
@@ -220,14 +258,25 @@ async fn import_file(
             &secret_key,
             &http,
             Some(&dest),
-            false,
+            is_upgrade,
         )
         .await;
         let payload = crate::notifications::NotificationPayload::new(
-            crate::notifications::NotificationEvent::Import,
-            "Media Imported",
-            format!("Imported {rel_path}"),
-            Some(serde_json::json!({ "relative_path": rel_path })),
+            if is_upgrade {
+                crate::notifications::NotificationEvent::Upgrade
+            } else {
+                crate::notifications::NotificationEvent::Import
+            },
+            if is_upgrade {
+                "Media Upgraded"
+            } else {
+                "Media Imported"
+            },
+            format!(
+                "{} {rel_path}",
+                if is_upgrade { "Upgraded" } else { "Imported" }
+            ),
+            Some(serde_json::json!({ "relative_path": rel_path, "is_upgrade": is_upgrade })),
         );
         crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
     });

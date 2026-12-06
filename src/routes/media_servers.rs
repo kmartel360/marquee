@@ -180,7 +180,11 @@ async fn create_media_server(
 
     let api_token_enc = match resolved_token {
         Some(raw) => Some(state.secret_key.encrypt(&raw).map_err(AppError::Internal)?),
-        None => None,
+        None => {
+            return Err(AppError::BadRequest(
+                "An API token (or Plex sign-in) is required to add a media server".to_string(),
+            ));
+        }
     };
 
     let clean_mappings: Vec<PathMapping> = body
@@ -265,7 +269,9 @@ async fn update_media_server(
             state.secret_key.encrypt(&raw).map_err(AppError::Internal)?,
         ));
     } else if type_changed {
-        active.api_token_enc = Set(None);
+        return Err(AppError::BadRequest(
+            "A new API token is required when changing media server type".to_string(),
+        ));
     }
     active.allow_insecure_tls = Set(body.allow_insecure_tls);
     active.enabled = Set(body.enabled);
@@ -347,8 +353,14 @@ async fn test_media_server(
                     .unwrap_or_default(),
                 None => String::new(),
             };
+            let is_unsaved_override = body.server_type.is_some()
+                || body.base_url.is_some()
+                || body.api_token.is_some()
+                || body.plex_discovery_token.is_some()
+                || body.allow_insecure_tls.is_some();
             let insecure = body.allow_insecure_tls.unwrap_or(existing.allow_insecure_tls);
-            (Some(existing), st, url, token, insecure)
+            let persist_target = if is_unsaved_override { None } else { Some(existing) };
+            (persist_target, st, url, token, insecure)
         } else {
             let st = body
                 .server_type

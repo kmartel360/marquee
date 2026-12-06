@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AuthSettings from './AuthSettings.vue'
 
@@ -58,6 +59,7 @@ describe('AuthSettings', () => {
   const fetchMock = vi.fn()
 
   beforeEach(() => {
+    setActivePinia(createPinia())
     vi.stubGlobal('fetch', fetchMock)
     window.__MARQUEE_BASE__ = ''
   })

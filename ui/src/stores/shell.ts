@@ -59,7 +59,7 @@ export const useShellStore = defineStore('shell', () => {
     try {
       const [libs, vlibs] = await Promise.all([
         apiFetch<SidebarLibrary[]>('/api/v1/libraries'),
-        apiFetch<SidebarVirtualLibrary[]>('/api/v1/libraries/virtual').catch(() => []),
+        apiFetch<SidebarVirtualLibrary[]>('/api/v1/libraries/virtual?enabled_only=true').catch(() => []),
       ])
       libraries.value = libs
       virtualLibraries.value = vlibs.filter((v) => v.enabled)

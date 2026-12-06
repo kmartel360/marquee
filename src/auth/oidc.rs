@@ -187,7 +187,15 @@ pub async fn save_config(
     )
     .await?;
     if let Some(secret) = client_secret {
-        set_setting(db, secret_key, SETTING_OIDC_CLIENT_SECRET, secret, true).await?;
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            use sea_orm::EntityTrait;
+            let _ = crate::db::entities::settings::Entity::delete_by_id(SETTING_OIDC_CLIENT_SECRET)
+                .exec(db)
+                .await?;
+        } else {
+            set_setting(db, secret_key, SETTING_OIDC_CLIENT_SECRET, trimmed, true).await?;
+        }
     }
     Ok(())
 }

@@ -103,7 +103,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 | `ui/src/router/index.ts` | Client-side routes (`/`, `/queue`, `/library/:libraryId`, `/virtual-library/:virtualLibraryId`, `/media/:id`, `/search`, `/account/*`, `/settings/*`, `/setup`, `/login`) and auth/setup navigation guards |
 | `ui/src/stores/` | Pinia stores: `auth.ts`, `dashboard.ts`, `appearance.ts`, `shell.ts` (+ Vitest specs) |
 | `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
-| `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `LibraryScrubber.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
+| `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `LibraryScrubber.vue`, `PageTabs.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
 | `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
 | `ui/vite.config.ts` | Custom Vite plugins (`lucideDirectImports`, `rekaDirectImports`) to avoid Rollup traversing unused barrel modules, plus dev proxy to `127.0.0.1:9898` |
 
@@ -124,7 +124,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | :--- | :--- | :--- |
 | `/healthz`, `/api/v1/health` | `routes/mod.rs` | Health check + DB engine status |
 | `/api/v1/events` | `routes/system.rs` | SSE stream (`scan_started`, `scan_progress`, `scan_completed`, `scan_failed`, `media_updated`, `queue_updated`, `download_imported`, `download_failed`) |
-| `/api/v1/auth/*` | `routes/auth.rs`, `routes/providers.rs` | Setup, login/logout, session bootstrap, OIDC, Plex PIN, Jellyfin/Emby, Forward-Auth, user preferences |
+| `/api/v1/auth/*` | `routes/auth.rs`, `routes/providers.rs` | Setup, login/logout, session bootstrap, self-service profile, OIDC, Plex PIN, Jellyfin/Emby, Forward-Auth, user preferences |
 | `/api/v1/iam/*` | `routes/iam.rs` | Users, roles, permissions, policy overrides |
 | `/api/v1/security/*` | `routes/security.rs` | Active sessions, API keys, audit logs |
 | `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), delay profiles (`/settings/delay-profiles`), metadata (TMDB) settings |

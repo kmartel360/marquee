@@ -102,6 +102,9 @@ const vlGenre = ref('')
 const vlRating = ref('')
 const vlTags = ref('')
 const vlStatus = ref('')
+const vlLibraryIds = ref<string[]>([])
+const vlEnabled = ref(true)
+const togglingVlId = ref<string | null>(null)
 const savingVl = ref(false)
 const vlError = ref<string | null>(null)
 
@@ -184,6 +187,8 @@ function openCreateVlModal() {
   vlRating.value = ''
   vlTags.value = ''
   vlStatus.value = ''
+  vlLibraryIds.value = []
+  vlEnabled.value = true
   vlError.value = null
 }
 
@@ -200,7 +205,18 @@ function openEditVlModal(vl: VirtualLibraryItem) {
   vlRating.value = vl.rules.content_rating ?? ''
   vlTags.value = (vl.rules.tags ?? []).join(', ')
   vlStatus.value = vl.rules.status ?? ''
+  vlLibraryIds.value = [...(vl.rules.library_ids ?? [])]
+  vlEnabled.value = vl.enabled
   vlError.value = null
+}
+
+function toggleVlLibraryId(libraryId: string) {
+  const idx = vlLibraryIds.value.indexOf(libraryId)
+  if (idx >= 0) {
+    vlLibraryIds.value = vlLibraryIds.value.filter((id) => id !== libraryId)
+  } else {
+    vlLibraryIds.value = [...vlLibraryIds.value, libraryId]
+  }
 }
 
 function closeVlModal() {
@@ -226,6 +242,10 @@ function summarizeVlRules(vl: VirtualLibraryItem): string[] {
   if (vl.rules.genre) pills.push(vl.rules.genre)
   if (vl.rules.content_rating) pills.push(vl.rules.content_rating)
   if (vl.rules.status) pills.push(vl.rules.status.replace('_', ' '))
+  for (const libId of vl.rules.library_ids ?? []) {
+    const libName = libraries.value.find((l) => l.id === libId)?.name
+    pills.push(libName ? `Library: ${libName}` : `Library: ${libId}`)
+  }
   for (const t of vl.rules.tags ?? []) pills.push(`#${t}`)
   return pills
 }
@@ -243,7 +263,7 @@ async function submitVlModal() {
     const payload = {
       name,
       media_type: vlMediaType.value,
-      enabled: true,
+      enabled: vlEnabled.value,
       rules: {
         resolution: vlResolution.value || undefined,
         hdr_format: vlHdr.value || undefined,
@@ -256,6 +276,7 @@ async function submitVlModal() {
           .map((s) => s.trim())
           .filter(Boolean),
         status: vlStatus.value || undefined,
+        library_ids: [...vlLibraryIds.value],
       },
     }
 
@@ -278,6 +299,31 @@ async function submitVlModal() {
     vlError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save virtual library'
   } finally {
     savingVl.value = false
+  }
+}
+
+async function toggleVirtualLibraryEnabled(vl: VirtualLibraryItem) {
+  togglingVlId.value = vl.id
+  error.value = null
+  notice.value = null
+  try {
+    const nextEnabled = !vl.enabled
+    await apiFetch(`/api/v1/libraries/virtual/${vl.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        name: vl.name,
+        media_type: vl.media_type,
+        enabled: nextEnabled,
+        rules: vl.rules,
+      }),
+    })
+    notice.value = `${nextEnabled ? 'Enabled' : 'Disabled'} virtual library '${vl.name}'`
+    await load()
+  } catch (err) {
+    error.value =
+      err instanceof ApiError ? err.displayMessage() : 'Failed to update virtual library'
+  } finally {
+    togglingVlId.value = null
   }
 }
 
@@ -640,18 +686,22 @@ async function scanLibrary(lib: LibraryItem) {
             v-for="vl in virtualLibraries"
             :key="vl.id"
             class="flex flex-wrap items-center justify-between gap-3 p-3.5"
+            :class="{ 'opacity-65': !vl.enabled }"
           >
-            <div class="space-y-1">
+            <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
-                <span>{{ vl.name }}</span>
+                <span class="truncate">{{ vl.name }}</span>
                 <Badge variant="secondary" class="text-[10px] uppercase">{{ vl.media_type }}</Badge>
+                <Badge v-if="!vl.enabled" variant="outline" class="text-[10px] uppercase text-muted-foreground">
+                  Disabled
+                </Badge>
               </div>
               <div class="flex flex-wrap gap-1.5">
                 <Badge
                   v-for="pill in summarizeVlRules(vl)"
                   :key="pill"
                   variant="outline"
-                  class="text-[10px] capitalize"
+                  class="text-[10px]"
                 >
                   {{ pill }}
                 </Badge>
@@ -661,7 +711,15 @@ async function scanLibrary(lib: LibraryItem) {
               </div>
             </div>
 
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="togglingVlId === vl.id"
+                @click="toggleVirtualLibraryEnabled(vl)"
+              >
+                {{ vl.enabled ? 'Disable' : 'Enable' }}
+              </Button>
               <Button size="sm" variant="outline" @click="openEditVlModal(vl)">
                 <Pencil class="size-3.5" />
                 Edit
@@ -669,6 +727,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Button
                 size="icon"
                 variant="ghost"
+                aria-label="Delete virtual library"
                 title="Delete virtual library"
                 @click="deleteVirtualLibrary(vl)"
               >
@@ -690,9 +749,9 @@ async function scanLibrary(lib: LibraryItem) {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       @click.self="closeVlModal"
     >
-      <Card class="max-h-[90vh] w-full max-w-xl overflow-y-auto shadow-2xl">
-        <CardHeader class="flex-row items-start justify-between gap-3">
-          <div>
+      <Card class="flex max-h-[90dvh] w-full max-w-xl flex-col shadow-2xl">
+        <CardHeader class="flex-row items-start justify-between gap-3 shrink-0 border-b p-4 sm:p-6">
+          <div class="min-w-0">
             <CardTitle class="text-base">
               {{ vlModalMode === 'create' ? 'Add Virtual Library' : 'Edit Virtual Library' }}
             </CardTitle>
@@ -700,22 +759,26 @@ async function scanLibrary(lib: LibraryItem) {
               Combine any filter rules below. Matching titles appear dynamically in this sidebar view.
             </CardDescription>
           </div>
-          <Button size="icon" variant="ghost" @click="closeVlModal">
+          <Button size="icon" variant="ghost" aria-label="Close modal" class="shrink-0" @click="closeVlModal">
             <X class="size-4" />
           </Button>
         </CardHeader>
 
-        <CardContent class="space-y-4">
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto p-4 sm:p-6">
           <div class="grid gap-3 sm:grid-cols-2">
             <div class="space-y-1">
               <Label class="text-xs">Name</Label>
-              <Input v-model="vlName" placeholder="e.g. 4K Movies or Spanish TV Shows" class="h-9 text-sm" />
+              <Input
+                v-model="vlName"
+                placeholder="e.g. 4K Movies or Spanish TV Shows"
+                class="h-10 text-base sm:h-9 sm:text-sm"
+              />
             </div>
             <div class="space-y-1">
               <Label class="text-xs">Media Type</Label>
               <select
                 v-model="vlMediaType"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-9 sm:text-sm"
               >
                 <option value="any">Any</option>
                 <option value="movies">Movies</option>
@@ -725,12 +788,42 @@ async function scanLibrary(lib: LibraryItem) {
             </div>
           </div>
 
+          <label class="flex min-h-10 cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-sm sm:min-h-8 sm:text-xs">
+            <input v-model="vlEnabled" type="checkbox" class="accent-primary" />
+            <span>Enabled (show in sidebar and allow viewing)</span>
+          </label>
+
+          <div v-if="libraries.length > 0" class="space-y-1.5 border-t pt-3">
+            <Label class="text-xs text-muted-foreground">Source Libraries (optional)</Label>
+            <p class="text-[11px] text-muted-foreground">
+              Restrict this view to specific physical libraries. Leave all unchecked to include every library.
+            </p>
+            <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              <label
+                v-for="lib in libraries"
+                :key="lib.id"
+                class="flex min-h-10 cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-sm sm:min-h-8 sm:text-xs"
+              >
+                <span class="flex min-w-0 items-center gap-2">
+                  <input
+                    type="checkbox"
+                    class="accent-primary shrink-0"
+                    :checked="vlLibraryIds.includes(lib.id)"
+                    @change="toggleVlLibraryId(lib.id)"
+                  />
+                  <span class="truncate">{{ lib.name }}</span>
+                </span>
+                <Badge variant="secondary" class="shrink-0 text-[10px] uppercase">{{ lib.media_type }}</Badge>
+              </label>
+            </div>
+          </div>
+
           <div class="grid gap-3 border-t pt-3 sm:grid-cols-2">
             <div class="space-y-1">
               <Label class="text-xs text-muted-foreground">Resolution</Label>
               <select
                 v-model="vlResolution"
-                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-sm"
               >
                 <option value="">Any Resolution</option>
                 <option value="2160p">4K (2160p)</option>
@@ -744,7 +837,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Label class="text-xs text-muted-foreground">HDR Format</Label>
               <select
                 v-model="vlHdr"
-                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-sm"
               >
                 <option value="">Any</option>
                 <option value="any_hdr">Any HDR</option>
@@ -759,7 +852,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Label class="text-xs text-muted-foreground">Language (Original or Audio Track)</Label>
               <select
                 v-model="vlLanguage"
-                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-sm"
               >
                 <option v-for="l in LANGUAGE_OPTIONS" :key="l.value" :value="l.value">
                   {{ l.label }}
@@ -771,7 +864,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Label class="text-xs text-muted-foreground">Quality Profile</Label>
               <select
                 v-model="vlProfileId"
-                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-sm"
               >
                 <option value="">Any Profile</option>
                 <option v-for="p in profiles" :key="p.id" :value="p.id">
@@ -784,7 +877,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Label class="text-xs text-muted-foreground">Status</Label>
               <select
                 v-model="vlStatus"
-                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-sm"
               >
                 <option value="">Any Status</option>
                 <option value="on_disk">On Disk</option>
@@ -797,17 +890,17 @@ async function scanLibrary(lib: LibraryItem) {
 
             <div class="space-y-1">
               <Label class="text-xs text-muted-foreground">Genre (optional)</Label>
-              <Input v-model="vlGenre" class="h-8 text-xs" placeholder="e.g. Science Fiction, Drama" />
+              <Input v-model="vlGenre" class="h-10 text-base sm:h-8 sm:text-sm" placeholder="e.g. Science Fiction, Drama" />
             </div>
 
             <div class="space-y-1">
               <Label class="text-xs text-muted-foreground">Content Rating (optional)</Label>
-              <Input v-model="vlRating" class="h-8 text-xs" placeholder="e.g. PG, PG-13, TV-MA" />
+              <Input v-model="vlRating" class="h-10 text-base sm:h-8 sm:text-sm" placeholder="e.g. PG, PG-13, TV-MA" />
             </div>
 
             <div class="space-y-1">
               <Label class="text-xs text-muted-foreground">Tags (comma-separated)</Label>
-              <Input v-model="vlTags" class="h-8 text-xs" placeholder="e.g. spanish, family, hdr" />
+              <Input v-model="vlTags" class="h-10 text-base sm:h-8 sm:text-sm" placeholder="e.g. spanish, family, hdr" />
             </div>
           </div>
 
@@ -817,20 +910,20 @@ async function scanLibrary(lib: LibraryItem) {
           >
             {{ vlError }}
           </div>
-
-          <div class="flex justify-end gap-2 pt-1">
-            <Button size="sm" variant="ghost" @click="closeVlModal">Cancel</Button>
-            <Button size="sm" :disabled="savingVl || !vlName.trim()" @click="submitVlModal">
-              {{
-                savingVl
-                  ? 'Saving…'
-                  : vlModalMode === 'create'
-                    ? 'Add Virtual Library'
-                    : 'Save Changes'
-              }}
-            </Button>
-          </div>
         </CardContent>
+
+        <div class="flex justify-end gap-2 border-t p-4 shrink-0 sm:px-6">
+          <Button size="sm" variant="ghost" @click="closeVlModal">Cancel</Button>
+          <Button size="sm" :disabled="savingVl || !vlName.trim()" @click="submitVlModal">
+            {{
+              savingVl
+                ? 'Saving…'
+                : vlModalMode === 'create'
+                  ? 'Add Virtual Library'
+                  : 'Save Changes'
+            }}
+          </Button>
+        </div>
       </Card>
     </div>
 

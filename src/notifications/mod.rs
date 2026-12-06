@@ -155,19 +155,20 @@ impl ChannelSecretConfig {
                 .is_none_or(str::is_empty)
     }
 
-    /// Merge non-empty incoming secret fields on top of an existing secret config.
+    /// Merge incoming secret fields on top of an existing secret config.
+    /// `Some("")` explicitly clears a secret field; `None` preserves the existing value.
     pub fn merge_from(&mut self, incoming: &ChannelSecretConfig) {
-        if let Some(v) = incoming.webhook_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            self.webhook_url = Some(v.to_string());
+        if let Some(v) = incoming.webhook_url.as_deref().map(str::trim) {
+            self.webhook_url = (!v.is_empty()).then(|| v.to_string());
         }
-        if let Some(v) = incoming.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            self.token = Some(v.to_string());
+        if let Some(v) = incoming.token.as_deref().map(str::trim) {
+            self.token = (!v.is_empty()).then(|| v.to_string());
         }
-        if let Some(v) = incoming.user_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            self.user_key = Some(v.to_string());
+        if let Some(v) = incoming.user_key.as_deref().map(str::trim) {
+            self.user_key = (!v.is_empty()).then(|| v.to_string());
         }
-        if let Some(v) = incoming.signing_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            self.signing_secret = Some(v.to_string());
+        if let Some(v) = incoming.signing_secret.as_deref().map(str::trim) {
+            self.signing_secret = (!v.is_empty()).then(|| v.to_string());
         }
     }
 }
@@ -279,12 +280,29 @@ pub async fn dispatch_notification(
             };
             let pub_cfg: ChannelPublicConfig =
                 serde_json::from_str(&ch.config_json).unwrap_or_default();
-            let sec_cfg: ChannelSecretConfig = ch
-                .secret_config_enc
-                .as_deref()
-                .and_then(|enc| secret_key.decrypt(enc).ok())
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
+            let sec_cfg: ChannelSecretConfig = match ch.secret_config_enc.as_deref() {
+                Some(enc) => match secret_key.decrypt(enc) {
+                    Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+                        tracing::warn!(
+                            channel_id = %ch.id,
+                            channel_name = %ch.name,
+                            error = %err,
+                            "failed to parse decrypted notification channel secrets"
+                        );
+                        ChannelSecretConfig::default()
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            channel_id = %ch.id,
+                            channel_name = %ch.name,
+                            error = %err,
+                            "failed to decrypt notification channel secrets — re-enter credentials in Settings → Notifications"
+                        );
+                        ChannelSecretConfig::default()
+                    }
+                },
+                None => ChannelSecretConfig::default(),
+            };
 
             let res = client::send_notification(
                 http,

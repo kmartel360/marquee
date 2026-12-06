@@ -65,6 +65,7 @@ interface DiagnosticsPayload {
   observed_x_forwarded_host: string | null
   observed_x_forwarded_proto: string | null
   observed_x_forwarded_for: string | null
+  observed_cf_connecting_ip?: string | null
   effective_scheme: string
   effective_origin: string | null
   detected_forward_auth_headers: Record<string, string>
@@ -78,9 +79,12 @@ const automation = ref<AutomationConfig | null>(null)
 const savingAutomation = ref(false)
 const backups = ref<BackupItem[]>([])
 const logLines = ref<string[]>([])
+const logsError = ref<string | null>(null)
 const logLevel = ref('info')
 const diag = ref<DiagnosticsPayload | null>(null)
 const sseStatus = ref<'idle' | 'connected' | 'error'>('idle')
+const confirmRestoreFilename = ref<string | null>(null)
+const restoringBackup = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
@@ -88,18 +92,27 @@ let eventSource: EventSource | null = null
 
 async function loadAll() {
   error.value = null
+  logsError.value = null
   try {
     const [t, b, l, d, auto, lvl] = await Promise.all([
       apiFetch<TaskItem[]>('/api/v1/system/tasks'),
       apiFetch<BackupItem[]>('/api/v1/system/backups'),
-      apiFetch<{ lines: string[] }>('/api/v1/system/logs?lines=100'),
+      apiFetch<{ lines: string[] }>('/api/v1/system/logs?lines=100').catch((err) => {
+        logsError.value =
+          err instanceof ApiError && err.status === 403
+            ? 'Viewing application logs requires the system.audit permission.'
+            : err instanceof ApiError
+              ? err.displayMessage()
+              : 'Failed to load application logs.'
+        return null
+      }),
       apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
       apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
       apiFetch<{ level: string }>('/api/v1/system/logs/level').catch(() => null),
     ])
     tasks.value = t
     backups.value = b
-    logLines.value = l.lines
+    logLines.value = l?.lines ?? []
     diag.value = d
     if (auto) automation.value = auto
     if (lvl?.level) logLevel.value = lvl.level
@@ -157,14 +170,20 @@ async function createBackup() {
 
 async function restoreBackup(filename: string) {
   notice.value = null
+  error.value = null
+  restoringBackup.value = true
   try {
     const res = await apiFetch<{ restored_settings: number }>(
       `/api/v1/system/backups/${encodeURIComponent(filename)}/restore`,
       { method: 'POST' },
     )
-    notice.value = `Restored ${res.restored_settings} setting(s) from ${filename}`
+    confirmRestoreFilename.value = null
+    notice.value = `Restored ${res.restored_settings} setting(s) from ${filename}.`
+    await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Backup restore failed'
+  } finally {
+    restoringBackup.value = false
   }
 }
 
@@ -174,7 +193,7 @@ async function updateLogLevel() {
       method: 'PUT',
       body: JSON.stringify({ level: logLevel.value }),
     })
-    notice.value = `Runtime log level set to ${logLevel.value.toUpperCase()}`
+    notice.value = `Runtime log level set to ${logLevel.value.toUpperCase()} (resets on restart).`
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update log level'
   }
@@ -182,13 +201,19 @@ async function updateLogLevel() {
 
 function testSse() {
   eventSource?.close()
+  eventSource = null
   sseStatus.value = 'idle'
-  eventSource = new EventSource(`${getBasePath()}/api/v1/events`)
-  eventSource.addEventListener('connected', () => {
+  const es = new EventSource(`${getBasePath()}/api/v1/events`)
+  eventSource = es
+  es.addEventListener('connected', () => {
     sseStatus.value = 'connected'
+    es.close()
+    if (eventSource === es) eventSource = null
   })
-  eventSource.onerror = () => {
+  es.onerror = () => {
     sseStatus.value = 'error'
+    es.close()
+    if (eventSource === es) eventSource = null
   }
 }
 
@@ -247,7 +272,7 @@ function copyText(text: string) {
         <div class="grid gap-3 sm:grid-cols-3 text-xs">
           <div class="rounded-lg border bg-background/50 p-3">
             <div class="text-muted-foreground">TCP Peer IP</div>
-            <div class="mt-1 flex items-center gap-2 font-mono">
+            <div class="mt-1 flex flex-wrap items-center gap-2 font-mono">
               {{ diag.observed_peer_ip }}
               <Badge :variant="diag.matched_trusted_proxy ? 'success' : 'secondary'" class="text-[10px]">
                 {{ diag.matched_trusted_proxy ? 'Trusted Proxy' : 'Direct / Untrusted' }}
@@ -259,8 +284,27 @@ function copyText(text: string) {
             <div class="mt-1 font-mono">{{ diag.resolved_client_ip }}</div>
           </div>
           <div class="rounded-lg border bg-background/50 p-3">
-            <div class="text-muted-foreground">Effective Origin</div>
-            <div class="mt-1 font-mono">{{ diag.effective_origin || '(unknown)' }}</div>
+            <div class="text-muted-foreground">Effective Origin ({{ diag.effective_scheme }})</div>
+            <div class="mt-1 font-mono break-all">{{ diag.effective_origin || '(unknown)' }}</div>
+          </div>
+        </div>
+
+        <div class="rounded-lg border bg-background/50 p-3 text-xs space-y-1.5">
+          <div class="font-medium text-muted-foreground">Observed Proxy &amp; Forward-Auth Headers</div>
+          <div class="grid gap-x-4 gap-y-1 sm:grid-cols-2 font-mono text-[11px]">
+            <div><span class="text-muted-foreground">Host:</span> {{ diag.observed_host || '—' }}</div>
+            <div><span class="text-muted-foreground">X-Forwarded-Host:</span> {{ diag.observed_x_forwarded_host || '—' }}</div>
+            <div><span class="text-muted-foreground">X-Forwarded-Proto:</span> {{ diag.observed_x_forwarded_proto || '—' }}</div>
+            <div><span class="text-muted-foreground">X-Forwarded-For:</span> {{ diag.observed_x_forwarded_for || '—' }}</div>
+            <div><span class="text-muted-foreground">CF-Connecting-IP:</span> {{ diag.observed_cf_connecting_ip || '—' }}</div>
+            <div>
+              <span class="text-muted-foreground">Forward-Auth Headers:</span>
+              {{
+                Object.keys(diag.detected_forward_auth_headers || {}).length > 0
+                  ? Object.keys(diag.detected_forward_auth_headers).join(', ')
+                  : 'none'
+              }}
+            </div>
           </div>
         </div>
 
@@ -310,9 +354,15 @@ function copyText(text: string) {
               <input v-model="automation.cdh_enabled" type="checkbox" class="accent-primary" />
               Completed Download Handling
             </label>
-            <div class="space-y-1">
-              <Label class="text-[11px]">Poll Interval (sec)</Label>
-              <Input v-model.number="automation.cdh_interval_secs" type="number" min="15" max="3600" class="h-8 text-xs" />
+            <div class="grid grid-cols-2 gap-2">
+              <div class="space-y-1">
+                <Label class="text-[11px]">Poll Interval (sec)</Label>
+                <Input v-model.number="automation.cdh_interval_secs" type="number" min="15" max="3600" class="h-8 text-base sm:text-sm" />
+              </div>
+              <div class="space-y-1">
+                <Label class="text-[11px]">Max Import Retries</Label>
+                <Input v-model.number="automation.max_import_retries" type="number" min="1" max="20" class="h-8 text-base sm:text-sm" />
+              </div>
             </div>
             <label class="flex cursor-pointer items-center gap-2 text-muted-foreground">
               <input v-model="automation.auto_fallback_on_failure" type="checkbox" class="accent-primary" />
@@ -327,11 +377,7 @@ function copyText(text: string) {
             </label>
             <div class="space-y-1">
               <Label class="text-[11px]">Poll Interval (sec)</Label>
-              <Input v-model.number="automation.rss_interval_secs" type="number" min="60" max="86400" class="h-8 text-xs" />
-            </div>
-            <div class="space-y-1">
-              <Label class="text-[11px]">Max Import Retries</Label>
-              <Input v-model.number="automation.max_import_retries" type="number" min="1" max="20" class="h-8 text-xs" />
+              <Input v-model.number="automation.rss_interval_secs" type="number" min="60" max="86400" class="h-8 text-base sm:text-sm" />
             </div>
           </div>
 
@@ -405,32 +451,55 @@ function copyText(text: string) {
             <Archive class="size-4" />
             Config Backups
           </CardTitle>
-          <CardDescription>Encrypted settings snapshots stored in $CONFIG_DIR/backups/.</CardDescription>
+          <CardDescription>
+            JSON settings snapshots stored in <code>$CONFIG_DIR/backups/</code> (encrypted secrets remain ciphertext; restore merges keys from the snapshot).
+          </CardDescription>
         </div>
         <Button size="sm" @click="createBackup">Create Backup</Button>
       </CardHeader>
       <CardContent class="divide-y text-sm">
-        <div v-for="b in backups" :key="b.filename" class="flex items-center justify-between py-2.5">
-          <div>
-            <div class="font-mono text-xs">{{ b.filename }}</div>
-            <div class="text-xs text-muted-foreground">
-              {{ b.size_bytes }} bytes · {{ new Date(b.created_at).toLocaleString() }}
+        <div v-for="b in backups" :key="b.filename" class="space-y-2 py-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-mono text-xs break-all">{{ b.filename }}</div>
+              <div class="text-xs text-muted-foreground">
+                {{ b.size_bytes }} bytes · {{ new Date(b.created_at).toLocaleString() }}
+              </div>
+            </div>
+            <div class="flex gap-2">
+              <Button
+                as="a"
+                :href="`${getBasePath()}/api/v1/system/backups/${encodeURIComponent(b.filename)}/download`"
+                size="sm"
+                variant="outline"
+              >
+                <Download class="size-3.5" />
+                Download
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="restoringBackup"
+                @click="confirmRestoreFilename = b.filename"
+              >
+                <RotateCcw class="size-3.5" />
+                Restore
+              </Button>
             </div>
           </div>
-          <div class="flex gap-2">
-            <Button
-              as="a"
-              :href="`${getBasePath()}/api/v1/system/backups/${encodeURIComponent(b.filename)}/download`"
-              size="sm"
-              variant="outline"
-            >
-              <Download class="size-3.5" />
-              Download
-            </Button>
-            <Button size="sm" variant="outline" @click="restoreBackup(b.filename)">
-              <RotateCcw class="size-3.5" />
-              Restore
-            </Button>
+          <div
+            v-if="confirmRestoreFilename === b.filename"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-300"
+          >
+            <span>Restore settings from <code>{{ b.filename }}</code>? Existing settings present in this snapshot will be overwritten.</span>
+            <div class="flex shrink-0 gap-2">
+              <Button size="sm" variant="ghost" :disabled="restoringBackup" @click="confirmRestoreFilename = null">
+                Cancel
+              </Button>
+              <Button size="sm" variant="destructive" :disabled="restoringBackup" @click="restoreBackup(b.filename)">
+                {{ restoringBackup ? 'Restoring…' : 'Confirm Restore' }}
+              </Button>
+            </div>
           </div>
         </div>
         <p v-if="backups.length === 0" class="py-4 text-center text-xs text-muted-foreground">
@@ -447,12 +516,14 @@ function copyText(text: string) {
             <FileText class="size-4" />
             Application &amp; UI Logs
           </CardTitle>
-          <CardDescription>Unified backend + browser error stream from marquee.log.</CardDescription>
+          <CardDescription>
+            Unified backend + browser error stream from marquee.log. Runtime log level changes reset on restart.
+          </CardDescription>
         </div>
         <div class="flex items-center gap-2">
           <select
             v-model="logLevel"
-            class="h-8 rounded-md border border-input bg-background px-2 text-xs"
+            class="h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
             @change="updateLogLevel"
           >
             <option value="error">ERROR</option>
@@ -468,7 +539,11 @@ function copyText(text: string) {
         </div>
       </CardHeader>
       <CardContent>
+        <p v-if="logsError" class="text-xs text-muted-foreground">
+          {{ logsError }}
+        </p>
         <pre
+          v-else
           class="max-h-72 overflow-auto rounded-md border bg-background p-3 font-mono text-[11px] leading-relaxed text-muted-foreground"
         >{{ logLines.length > 0 ? logLines.join('\n') : 'No log lines recorded yet.' }}</pre>
       </CardContent>

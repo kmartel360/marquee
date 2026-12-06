@@ -28,7 +28,8 @@ const hasExternalProviders = computed(
   () =>
     auth.providers.oidc.enabled ||
     auth.providers.plex.enabled ||
-    auth.providers.jellyfin.enabled,
+    auth.providers.jellyfin.enabled ||
+    auth.providers.forward_auth.enabled,
 )
 
 onBeforeUnmount(() => {

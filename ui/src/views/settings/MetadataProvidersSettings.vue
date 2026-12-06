@@ -65,6 +65,25 @@ async function saveTmdb() {
   }
 }
 
+async function clearTmdb() {
+  saving.value = true
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch('/api/v1/settings/metadata', {
+      method: 'PUT',
+      body: JSON.stringify({ tmdb_api_key: '' }),
+    })
+    tmdbKey.value = ''
+    notice.value = 'TMDB API key cleared.'
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to clear TMDB key'
+  } finally {
+    saving.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -119,13 +138,23 @@ onMounted(load)
               <Button
                 size="sm"
                 variant="outline"
-                :disabled="testing || !tmdbKey.trim()"
+                :disabled="testing || (!tmdbConfigured && !tmdbKey.trim())"
                 @click="testTmdb"
               >
                 {{ testing ? 'Testing…' : 'Test Key' }}
               </Button>
               <Button size="sm" :disabled="saving || !tmdbKey.trim()" @click="saveTmdb">
                 {{ saving ? 'Saving…' : 'Save Key' }}
+              </Button>
+              <Button
+                v-if="tmdbConfigured"
+                size="sm"
+                variant="outline"
+                class="text-destructive hover:text-destructive"
+                :disabled="saving || testing"
+                @click="clearTmdb"
+              >
+                Clear Key
               </Button>
             </div>
           </div>
@@ -134,6 +163,20 @@ onMounted(load)
           </p>
         </div>
       </CardContent>
+    </Card>
+
+    <!-- TVMaze Provider (Built-in) -->
+    <Card>
+      <CardHeader class="p-4 sm:p-6">
+        <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+          <Database class="size-4" />
+          TVMaze (Broadcast Airtimes)
+          <Badge variant="success">Built-In · No Key Required</Badge>
+        </CardTitle>
+        <CardDescription>
+          Marquee queries <code class="font-mono">api.tvmaze.com</code> automatically for exact TV episode broadcast airstamps used by the Broadcast Pre-Air Guard in Download Clients → Delay Profiles.
+        </CardDescription>
+      </CardHeader>
     </Card>
   </div>
 </template>

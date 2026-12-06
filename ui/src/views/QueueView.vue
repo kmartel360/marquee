@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -492,6 +493,13 @@ onMounted(() => {
   }, 5000)
 })
 
+const queueTabs = computed<PageTabItem<'active' | 'completed' | 'history' | 'blocklist'>[]>(() => [
+  { id: 'active', label: 'Downloading & Queued', icon: Download, count: activeItems.value.length },
+  { id: 'completed', label: 'Completed', icon: CircleCheck, count: completedItems.value.length },
+  { id: 'history', label: 'Activity History', icon: History, count: history.value.length },
+  { id: 'blocklist', label: 'Blocklist', icon: Ban, count: blocklist.value.length },
+])
+
 onBeforeUnmount(() => {
   if (pollTimer) clearInterval(pollTimer)
 })
@@ -560,55 +568,18 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Tabs + Search -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center rounded-md border bg-card p-0.5 text-xs">
-          <button
-            type="button"
-            class="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 transition-colors"
-            :class="activeTab === 'active' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-            @click="activeTab = 'active'"
-          >
-            <Download class="size-3.5" />
-            Downloading &amp; Queued
-            <span class="font-mono opacity-80">({{ activeItems.length }})</span>
-          </button>
-          <button
-            type="button"
-            class="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 transition-colors"
-            :class="activeTab === 'completed' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-            @click="activeTab = 'completed'"
-          >
-            <CircleCheck class="size-3.5" />
-            Completed
-            <span class="font-mono opacity-80">({{ completedItems.length }})</span>
-          </button>
-          <button
-            type="button"
-            class="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 transition-colors"
-            :class="activeTab === 'history' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-            @click="activeTab = 'history'"
-          >
-            <History class="size-3.5" />
-            Activity History
-            <span class="font-mono opacity-80">({{ history.length }})</span>
-          </button>
-          <button
-            type="button"
-            class="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 transition-colors"
-            :class="activeTab === 'blocklist' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-            @click="activeTab = 'blocklist'"
-          >
-            <Ban class="size-3.5" />
-            Blocklist
-            <span class="font-mono opacity-80">({{ blocklist.length }})</span>
-          </button>
-        </div>
-
-        <div class="relative w-56 sm:w-72">
-          <Search class="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
-          <Input v-model="search" placeholder="Filter queue or release…" class="h-8 pl-8 text-xs" />
-        </div>
-      </div>
+      <PageTabs
+        v-model="activeTab"
+        :tabs="queueTabs"
+        aria-label="Queue sections"
+      >
+        <template #actions>
+          <div class="relative w-full sm:w-72">
+            <Search class="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+            <Input v-model="search" placeholder="Filter queue or release…" class="h-10 pl-8 text-base sm:h-8 sm:text-xs" />
+          </div>
+        </template>
+      </PageTabs>
 
       <div
         v-if="error"

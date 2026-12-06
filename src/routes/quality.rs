@@ -8,7 +8,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -328,6 +328,23 @@ async fn delete_profile(
     if res.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    // Clear dangling references on version targets and libraries.
+    let _ = version_targets::Entity::update_many()
+        .col_expr(
+            version_targets::Column::QualityProfileId,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .filter(version_targets::Column::QualityProfileId.eq(&id))
+        .exec(&state.db)
+        .await;
+    let _ = crate::db::entities::libraries::Entity::update_many()
+        .col_expr(
+            crate::db::entities::libraries::Column::DefaultQualityProfileId,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .filter(crate::db::entities::libraries::Column::DefaultQualityProfileId.eq(&id))
+        .exec(&state.db)
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -492,6 +509,28 @@ async fn update_size_limits(
     auth.require_permission("system.settings")?;
     if body.tiers.is_empty() {
         return Err(AppError::BadRequest("Size limit tiers cannot be empty".to_string()));
+    }
+    for tier in &body.tiers {
+        if !tier.min_mb_per_min.is_finite() || tier.min_mb_per_min < 0.0 {
+            return Err(AppError::BadRequest(format!(
+                "Invalid minimum size limit for '{}': must be >= 0",
+                tier.name
+            )));
+        }
+        if let Some(max) = tier.max_mb_per_min {
+            if !max.is_finite() || max < 0.0 {
+                return Err(AppError::BadRequest(format!(
+                    "Invalid maximum size limit for '{}': must be >= 0",
+                    tier.name
+                )));
+            }
+            if max < tier.min_mb_per_min {
+                return Err(AppError::BadRequest(format!(
+                    "Invalid size limits for '{}': min ({}) cannot exceed max ({})",
+                    tier.name, tier.min_mb_per_min, max
+                )));
+            }
+        }
     }
     save_global_size_limits(&state.db, &state.secret_key, &body)
         .await

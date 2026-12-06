@@ -122,6 +122,7 @@ const name = ref('')
 const protocol = ref<'newznab' | 'torznab'>('newznab')
 const baseUrl = ref('')
 const apiKey = ref('')
+const clearApiKey = ref(false)
 const categoriesText = ref('2000,5000')
 const enabled = ref(true)
 const enableRss = ref(true)
@@ -172,6 +173,7 @@ function parseCategories(raw: string): number[] {
 function openAddModal() {
   editingId.value = null
   editingHasApiKey.value = false
+  clearApiKey.value = false
   editingTags.value = []
   editingRateLimit.value = 30
   editingUseProxy.value = false
@@ -200,6 +202,7 @@ function openAddModal() {
 function openEditModal(idx: IndexerItem) {
   editingId.value = idx.id
   editingHasApiKey.value = idx.has_api_key
+  clearApiKey.value = false
   editingTags.value = [...(idx.tags ?? [])]
   editingRateLimit.value = idx.rate_limit_per_min || 30
   editingUseProxy.value = Boolean(idx.use_proxy)
@@ -247,7 +250,7 @@ async function testFormConnection() {
         body: JSON.stringify({
           id: editingId.value || undefined,
           base_url: baseUrl.value.trim(),
-          api_key: apiKey.value.trim() || null,
+          api_key: clearApiKey.value ? '' : apiKey.value.trim() || null,
         }),
       },
     )
@@ -272,7 +275,7 @@ async function saveIndexer() {
       name: name.value.trim(),
       protocol: protocol.value,
       base_url: baseUrl.value.trim(),
-      api_key: apiKey.value.trim() || null,
+      api_key: clearApiKey.value ? '' : apiKey.value.trim() || null,
       categories: parseCategories(categoriesText.value),
       enabled: enabled.value,
       enable_rss: enableRss.value,
@@ -766,13 +769,35 @@ async function grabRelease(row: ScoredRelease) {
             </div>
             <div class="space-y-1.5">
               <Label for="idx-key">API Key</Label>
-              <Input
-                id="idx-key"
-                v-model="apiKey"
-                type="password"
-                class="text-base sm:text-sm"
-                :placeholder="editingHasApiKey ? 'Saved (leave blank to keep)' : 'Encrypted at rest'"
-              />
+              <div class="flex items-center gap-2">
+                <Input
+                  id="idx-key"
+                  v-model="apiKey"
+                  type="password"
+                  class="text-base sm:text-sm"
+                  :placeholder="
+                    clearApiKey
+                      ? 'Will be cleared on save'
+                      : editingHasApiKey
+                        ? 'Saved (leave blank to keep)'
+                        : 'Encrypted at rest'
+                  "
+                  @input="clearApiKey = false"
+                />
+                <Button
+                  v-if="editingId && editingHasApiKey"
+                  type="button"
+                  size="sm"
+                  :variant="clearApiKey ? 'destructive' : 'outline'"
+                  class="shrink-0"
+                  @click="
+                    clearApiKey = !clearApiKey;
+                    if (clearApiKey) apiKey = ''
+                  "
+                >
+                  {{ clearApiKey ? 'Undo Clear' : 'Clear' }}
+                </Button>
+              </div>
             </div>
             <div class="space-y-1.5">
               <Label for="idx-cats">Categories (comma-separated)</Label>

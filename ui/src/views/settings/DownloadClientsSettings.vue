@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Ban, Clock, Download, FolderSync, HardDrive, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -119,7 +120,22 @@ interface QueueResponse {
   items: QueueItem[]
 }
 
-const activeTab = ref<'clients' | 'seeding' | 'delay' | 'queue' | 'mappings'>('clients')
+type DownloadClientsTab = 'clients' | 'seeding' | 'delay' | 'queue' | 'mappings'
+const activeTab = ref<DownloadClientsTab>('clients')
+const downloadClientTabs = computed<PageTabItem<DownloadClientsTab>[]>(() => [
+  { id: 'clients', label: 'Clients', icon: Download, count: clients.value.length },
+  { id: 'seeding', label: 'Torrent & Seeding', icon: HardDrive },
+  { id: 'delay', label: 'Delay Profiles', icon: Clock, count: delayProfiles.value.length },
+  { id: 'queue', label: 'Live Queue', icon: RefreshCw },
+  { id: 'mappings', label: 'Path Mappings & Blocklist', icon: FolderSync },
+])
+
+function selectTab(next: DownloadClientsTab) {
+  activeTab.value = next
+  if (next === 'queue') {
+    refreshQueue()
+  }
+}
 const clients = ref<DownloadClientItem[]>([])
 const mappings = ref<RemoteMapping[]>([])
 const blocklist = ref<BlocklistItem[]>([])
@@ -344,6 +360,7 @@ async function deleteDelayProfile(p: DelayProfileItem) {
   }
 }
 const loadingQueue = ref(false)
+const deleteQueueFiles = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const prowlarrConfigured = ref(false)
@@ -369,6 +386,7 @@ const removeFailed = ref(true)
 const addPaused = ref(false)
 const ignoreTls = ref(false)
 const seedRelocatePath = ref('')
+const clearSecret = ref(false)
 const testing = ref(false)
 const saving = ref(false)
 const modalError = ref<string | null>(null)
@@ -391,18 +409,19 @@ const presets: Record<
 }
 
 function selectPreset(kind: 'qbittorrent' | 'transmission' | 'deluge' | 'sabnzbd' | 'nzbget') {
+  if (editingClientId.value) return
   clientType.value = kind
-  if (!editingClientId.value) {
-    name.value = presets[kind].label
-    baseUrl.value = `http://${kind}:${presets[kind].port}`
-    username.value = presets[kind].needsUser ? (kind === 'nzbget' ? 'nzbget' : 'admin') : ''
-    secret.value = ''
-  }
+  name.value = presets[kind].label
+  baseUrl.value = `http://${kind}:${presets[kind].port}`
+  username.value = presets[kind].needsUser ? (kind === 'nzbget' ? 'nzbget' : 'admin') : ''
+  secret.value = ''
+  clearSecret.value = false
 }
 
 function openAddModal() {
   editingClientId.value = null
   editingHasSecret.value = false
+  clearSecret.value = false
   modalError.value = null
   modalNotice.value = null
   selectPreset('qbittorrent')
@@ -428,6 +447,7 @@ function openEditModal(c: DownloadClientItem) {
 
   editingClientId.value = c.id
   editingHasSecret.value = c.has_secret
+  clearSecret.value = false
   modalError.value = null
   modalNotice.value = null
   clientType.value = validKind
@@ -567,7 +587,7 @@ async function testFormClient() {
       client_type: clientType.value,
       base_url: baseUrl.value,
       username: username.value,
-      secret: secret.value || null,
+      secret: clearSecret.value ? '' : secret.value || null,
       ignore_tls_errors: ignoreTls.value,
     }
     const res = await apiFetch<{ message: string }>('/api/v1/downloads/clients/test', {
@@ -600,7 +620,7 @@ async function saveClient() {
         client_type: clientType.value,
         base_url: baseUrl.value,
         username: username.value || null,
-        secret: secret.value || null,
+        secret: clearSecret.value ? '' : secret.value || null,
         category_movies: catMovies.value,
         category_tv: catTv.value,
         category_anime: catAnime.value,
@@ -693,7 +713,7 @@ async function removeMapping(id: string) {
 async function removeQueue(item: QueueItem, blocklistItem: boolean) {
   error.value = null
   const params = new URLSearchParams({
-    delete_files: 'false',
+    delete_files: deleteQueueFiles.value ? 'true' : 'false',
     blocklist: blocklistItem ? 'true' : 'false',
     release_title: item.title,
     reason: item.error_message || 'manual_blocklist',
@@ -795,56 +815,12 @@ function formatSpeed(bps: number): string {
 
 <template>
   <div class="space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-lg font-semibold">Download Clients & Queue</h2>
-        <p class="text-sm text-muted-foreground">
-          Connect qBittorrent, Transmission, Deluge, SABnzbd, and NZBGet with encrypted credentials and Unraid/Docker Remote Path Mappings.
-        </p>
-      </div>
-      <div class="flex flex-wrap gap-1.5">
-        <Button
-          size="sm"
-          :variant="activeTab === 'clients' ? 'default' : 'outline'"
-          @click="activeTab = 'clients'"
-        >
-          <Download class="mr-1.5 size-3.5" />
-          Clients ({{ clients.length }})
-        </Button>
-        <Button
-          size="sm"
-          :variant="activeTab === 'seeding' ? 'default' : 'outline'"
-          @click="activeTab = 'seeding'"
-        >
-          <HardDrive class="mr-1.5 size-3.5" />
-          Torrent &amp; Seeding
-        </Button>
-        <Button
-          size="sm"
-          :variant="activeTab === 'delay' ? 'default' : 'outline'"
-          @click="activeTab = 'delay'"
-        >
-          <Clock class="mr-1.5 size-3.5" />
-          Delay Profiles ({{ delayProfiles.length }})
-        </Button>
-        <Button
-          size="sm"
-          :variant="activeTab === 'queue' ? 'default' : 'outline'"
-          @click="activeTab = 'queue'; refreshQueue()"
-        >
-          <RefreshCw class="mr-1.5 size-3.5" />
-          Live Queue
-        </Button>
-        <Button
-          size="sm"
-          :variant="activeTab === 'mappings' ? 'default' : 'outline'"
-          @click="activeTab = 'mappings'"
-        >
-          <FolderSync class="mr-1.5 size-3.5" />
-          Path Mappings & Blocklist
-        </Button>
-      </div>
-    </div>
+    <PageTabs
+      :model-value="activeTab"
+      :tabs="downloadClientTabs"
+      aria-label="Download client sections"
+      @update:model-value="selectTab"
+    />
 
     <div
       v-if="error"
@@ -1005,7 +981,7 @@ function formatSpeed(bps: number): string {
             {{ modalNotice }}
           </div>
 
-          <div class="flex flex-wrap gap-1.5">
+          <div v-if="!editingClientId" class="flex flex-wrap gap-1.5">
             <Button
               v-for="(info, key) in presets"
               :key="key"
@@ -1015,6 +991,11 @@ function formatSpeed(bps: number): string {
             >
               {{ info.label }}
             </Button>
+          </div>
+          <div v-else class="flex items-center gap-2 text-xs text-muted-foreground">
+            <span>Client Type:</span>
+            <Badge variant="secondary" class="text-xs">{{ presets[clientType].label }}</Badge>
+            <span class="text-[11px]">(locked after creation)</span>
           </div>
 
           <div class="grid gap-4 sm:grid-cols-2">
@@ -1032,11 +1013,33 @@ function formatSpeed(bps: number): string {
             </div>
             <div class="space-y-1.5">
               <Label>{{ presets[clientType].secretLabel }}</Label>
-              <Input
-                v-model="secret"
-                type="password"
-                :placeholder="editingClientId && editingHasSecret ? 'Leave blank to keep existing secret' : 'Encrypted at rest'"
-              />
+              <div class="flex items-center gap-2">
+                <Input
+                  v-model="secret"
+                  type="password"
+                  :placeholder="
+                    clearSecret
+                      ? 'Will be cleared on save'
+                      : editingClientId && editingHasSecret
+                        ? 'Leave blank to keep existing secret'
+                        : 'Encrypted at rest'
+                  "
+                  @input="clearSecret = false"
+                />
+                <Button
+                  v-if="editingClientId && editingHasSecret"
+                  type="button"
+                  size="sm"
+                  :variant="clearSecret ? 'destructive' : 'outline'"
+                  class="shrink-0"
+                  @click="
+                    clearSecret = !clearSecret;
+                    if (clearSecret) secret = ''
+                  "
+                >
+                  {{ clearSecret ? 'Undo Clear' : 'Clear' }}
+                </Button>
+              </div>
             </div>
             <div class="space-y-1.5">
               <Label>Movies Category</Label>
@@ -1512,7 +1515,7 @@ function formatSpeed(bps: number): string {
 
     <!-- TAB 2: LIVE QUEUE -->
     <div v-if="activeTab === 'queue'" class="space-y-4">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap gap-2">
           <Badge
             v-for="ch in queue?.clients || []"
@@ -1522,10 +1525,16 @@ function formatSpeed(bps: number): string {
             {{ ch.client_name }}: {{ ch.ok ? `${ch.items_count} item(s)` : ch.error }}
           </Badge>
         </div>
-        <Button size="sm" variant="outline" :disabled="loadingQueue" @click="refreshQueue">
-          <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': loadingQueue }" />
-          Refresh
-        </Button>
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+            <input v-model="deleteQueueFiles" type="checkbox" class="accent-primary" />
+            <span>Delete files on remove</span>
+          </label>
+          <Button size="sm" variant="outline" :disabled="loadingQueue" @click="refreshQueue">
+            <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': loadingQueue }" />
+            Refresh
+          </Button>
+        </div>
       </div>
 
       <div

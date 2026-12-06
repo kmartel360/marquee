@@ -126,4 +126,19 @@ describe('appearance store', () => {
       appearance: { color_mode: 'dark', theme: 'cobalt', radius: 'rounded' },
     })
   })
+
+  it('preserves pre-login localStorage preferences when server preferences are unset', () => {
+    localStorage.setItem(
+      APPEARANCE_STORAGE_KEY,
+      JSON.stringify({ colorMode: 'light', theme: 'amber', radius: 'sharp' }),
+    )
+    const store = useAppearanceStore()
+    store.init()
+    store.syncFromServer(null)
+
+    expect(store.colorMode).toBe('light')
+    expect(store.theme).toBe('amber')
+    expect(store.radius).toBe('sharp')
+    expect(document.documentElement.getAttribute('data-theme')).toBe('amber')
+  })
 })

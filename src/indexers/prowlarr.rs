@@ -21,6 +21,7 @@ const KEY_PROWLARR_URL: &str = "prowlarr.base_url";
 const KEY_PROWLARR_API_KEY: &str = "prowlarr.api_key";
 const KEY_PROWLARR_SYNC_INDEXERS: &str = "prowlarr.sync_indexers";
 const KEY_PROWLARR_SYNC_CLIENTS: &str = "prowlarr.sync_download_clients";
+const KEY_PROWLARR_ALLOW_INSECURE_TLS: &str = "prowlarr.allow_insecure_tls";
 const KEY_PROWLARR_LAST_SYNC_AT: &str = "prowlarr.last_sync_at";
 const KEY_PROWLARR_LAST_SYNC_SUMMARY: &str = "prowlarr.last_sync_summary";
 
@@ -30,6 +31,7 @@ pub struct ProwlarrConfigView {
     pub has_api_key: bool,
     pub sync_indexers: bool,
     pub sync_download_clients: bool,
+    pub allow_insecure_tls: bool,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub last_sync_summary: Option<String>,
 }
@@ -43,6 +45,8 @@ pub struct SaveProwlarrConfigRequest {
     pub sync_indexers: bool,
     #[serde(default = "default_true")]
     pub sync_download_clients: bool,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +55,8 @@ pub struct TestProwlarrRequest {
     pub base_url: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_tls: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -186,6 +192,8 @@ pub async fn load_config(
     let sync_indexers = get_bool_setting(db, secret_key, KEY_PROWLARR_SYNC_INDEXERS, true).await?;
     let sync_download_clients =
         get_bool_setting(db, secret_key, KEY_PROWLARR_SYNC_CLIENTS, true).await?;
+    let allow_insecure_tls =
+        get_bool_setting(db, secret_key, KEY_PROWLARR_ALLOW_INSECURE_TLS, false).await?;
     let last_sync_at = get_setting(db, secret_key, KEY_PROWLARR_LAST_SYNC_AT)
         .await?
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
@@ -197,6 +205,7 @@ pub async fn load_config(
         has_api_key,
         sync_indexers,
         sync_download_clients,
+        allow_insecure_tls,
         last_sync_at,
         last_sync_summary,
     })
@@ -213,8 +222,15 @@ pub async fn save_config(
     }
 
     set_setting(db, secret_key, KEY_PROWLARR_URL, &url, false).await?;
-    if let Some(key) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        set_setting(db, secret_key, KEY_PROWLARR_API_KEY, key, true).await?;
+    if let Some(raw_key) = req.api_key.as_deref() {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            let _ = crate::db::entities::settings::Entity::delete_by_id(KEY_PROWLARR_API_KEY)
+                .exec(db)
+                .await?;
+        } else {
+            set_setting(db, secret_key, KEY_PROWLARR_API_KEY, trimmed, true).await?;
+        }
     }
     set_setting(
         db,
@@ -229,6 +245,14 @@ pub async fn save_config(
         secret_key,
         KEY_PROWLARR_SYNC_CLIENTS,
         if req.sync_download_clients { "true" } else { "false" },
+        false,
+    )
+    .await?;
+    set_setting(
+        db,
+        secret_key,
+        KEY_PROWLARR_ALLOW_INSECURE_TLS,
+        if req.allow_insecure_tls { "true" } else { "false" },
         false,
     )
     .await?;
@@ -290,6 +314,7 @@ pub async fn delete_config(
         KEY_PROWLARR_API_KEY,
         KEY_PROWLARR_SYNC_INDEXERS,
         KEY_PROWLARR_SYNC_CLIENTS,
+        KEY_PROWLARR_ALLOW_INSECURE_TLS,
         KEY_PROWLARR_LAST_SYNC_AT,
         KEY_PROWLARR_LAST_SYNC_SUMMARY,
     ] {
@@ -332,8 +357,9 @@ async fn prowlarr_get_json<T: serde::de::DeserializeOwned>(
     base_url: &str,
     api_key: &str,
     path: &str,
+    allow_insecure_tls: bool,
 ) -> Result<T> {
-    let client = http.default_client()?;
+    let client = http.build(allow_insecure_tls, None)?;
     let url = format!("{base_url}{path}");
     let res = client
         .get(&url)
@@ -372,17 +398,37 @@ pub async fn test_connection(
         req.api_key.as_deref(),
     )
     .await?;
+    let allow_insecure_tls = match req.allow_insecure_tls {
+        Some(v) => v,
+        None => get_bool_setting(db, secret_key, KEY_PROWLARR_ALLOW_INSECURE_TLS, false).await?,
+    };
 
-    let status: ProwlarrStatus =
-        prowlarr_get_json(http, &base_url, &api_key, "/api/v1/system/status").await?;
-    let idx_list: Vec<ProwlarrIndexer> =
-        prowlarr_get_json(http, &base_url, &api_key, "/api/v1/indexer")
-            .await
-            .unwrap_or_default();
-    let dc_list: Vec<ProwlarrDownloadClient> =
-        prowlarr_get_json(http, &base_url, &api_key, "/api/v1/downloadclient")
-            .await
-            .unwrap_or_default();
+    let status: ProwlarrStatus = prowlarr_get_json(
+        http,
+        &base_url,
+        &api_key,
+        "/api/v1/system/status",
+        allow_insecure_tls,
+    )
+    .await?;
+    let idx_list: Vec<ProwlarrIndexer> = prowlarr_get_json(
+        http,
+        &base_url,
+        &api_key,
+        "/api/v1/indexer",
+        allow_insecure_tls,
+    )
+    .await
+    .unwrap_or_default();
+    let dc_list: Vec<ProwlarrDownloadClient> = prowlarr_get_json(
+        http,
+        &base_url,
+        &api_key,
+        "/api/v1/downloadclient",
+        allow_insecure_tls,
+    )
+    .await
+    .unwrap_or_default();
 
     let app_name = if status.app_name.is_empty() {
         "Prowlarr".to_string()
@@ -425,14 +471,21 @@ pub async fn sync_from_prowlarr(
         Some(v) => v,
         None => get_bool_setting(db, secret_key, KEY_PROWLARR_SYNC_CLIENTS, true).await?,
     };
+    let allow_insecure_tls =
+        get_bool_setting(db, secret_key, KEY_PROWLARR_ALLOW_INSECURE_TLS, false).await?;
 
-    let tags_map: HashMap<i64, String> =
-        prowlarr_get_json::<Vec<ProwlarrTag>>(http, &base_url, &api_key, "/api/v1/tag")
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| (t.id, t.label))
-            .collect();
+    let tags_map: HashMap<i64, String> = prowlarr_get_json::<Vec<ProwlarrTag>>(
+        http,
+        &base_url,
+        &api_key,
+        "/api/v1/tag",
+        allow_insecure_tls,
+    )
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|t| (t.id, t.label))
+    .collect();
 
     let mut warnings = Vec::new();
     let mut indexers_created = 0;
@@ -446,8 +499,14 @@ pub async fn sync_from_prowlarr(
     let now_fixed = now.fixed_offset();
 
     if do_indexers {
-        let remote_indexers: Vec<ProwlarrIndexer> =
-            prowlarr_get_json(http, &base_url, &api_key, "/api/v1/indexer").await?;
+        let remote_indexers: Vec<ProwlarrIndexer> = prowlarr_get_json(
+            http,
+            &base_url,
+            &api_key,
+            "/api/v1/indexer",
+            allow_insecure_tls,
+        )
+        .await?;
         let existing_indexers = indexers::Entity::find().all(db).await?;
         let encrypted_key = secret_key.encrypt(&api_key)?;
 
@@ -524,7 +583,7 @@ pub async fn sync_from_prowlarr(
                     }
                 }
             } else {
-                indexers::ActiveModel {
+                let model = indexers::ActiveModel {
                     id: Set(Uuid::new_v4().to_string()),
                     name: Set(remote.name.trim().to_string()),
                     protocol: Set(protocol.to_string()),
@@ -556,17 +615,30 @@ pub async fn sync_from_prowlarr(
                     last_rss_pub_date: Set(None),
                     created_at: Set(now_fixed),
                     updated_at: Set(now_fixed),
+                };
+                match model.insert(db).await {
+                    Ok(_) => indexers_created += 1,
+                    Err(err) => {
+                        indexers_skipped += 1;
+                        warnings.push(format!(
+                            "Skipped creating indexer '{}': {err}",
+                            remote.name
+                        ));
+                    }
                 }
-                .insert(db)
-                .await?;
-                indexers_created += 1;
             }
         }
     }
 
     if do_clients {
-        let remote_clients: Vec<ProwlarrDownloadClient> =
-            prowlarr_get_json(http, &base_url, &api_key, "/api/v1/downloadclient").await?;
+        let remote_clients: Vec<ProwlarrDownloadClient> = prowlarr_get_json(
+            http,
+            &base_url,
+            &api_key,
+            "/api/v1/downloadclient",
+            allow_insecure_tls,
+        )
+        .await?;
         let existing_clients = download_clients::Entity::find().all(db).await?;
 
         for remote in remote_clients {
@@ -605,16 +677,24 @@ pub async fn sync_from_prowlarr(
                 .map(str::to_string);
             let secret_was_masked = raw_secret.as_deref().is_some_and(is_masked_secret);
 
+            let explicit_movie_cat = field_str(&remote.fields, "movieCategory");
+            let explicit_tv_cat = field_str(&remote.fields, "tvCategory");
+            let explicit_anime_cat = field_str(&remote.fields, "animeCategory");
             let shared_cat = field_str(&remote.fields, "category")
-                .or_else(|| field_str(&remote.fields, "movieCategory"))
-                .or_else(|| field_str(&remote.fields, "tvCategory"));
-            let cat_movies = field_str(&remote.fields, "movieCategory")
+                .or_else(|| explicit_movie_cat.clone())
+                .or_else(|| explicit_tv_cat.clone());
+            let cat_movies = explicit_movie_cat
+                .clone()
                 .or_else(|| shared_cat.clone())
                 .unwrap_or_else(|| "marquee-movies".to_string());
-            let cat_tv = field_str(&remote.fields, "tvCategory")
+            let cat_tv = explicit_tv_cat
+                .clone()
                 .or_else(|| shared_cat.clone())
                 .unwrap_or_else(|| "marquee-tv".to_string());
-            let cat_anime = shared_cat.unwrap_or_else(|| "marquee-anime".to_string());
+            let cat_anime = explicit_anime_cat
+                .clone()
+                .or_else(|| shared_cat.clone())
+                .unwrap_or_else(|| "marquee-anime".to_string());
 
             let add_paused = field_bool(&remote.fields, "addPaused").unwrap_or(false);
 
@@ -649,16 +729,38 @@ pub async fn sync_from_prowlarr(
                 if let Some(sec) = usable_secret {
                     active.secret_enc = Set(Some(secret_key.encrypt(&sec)?));
                 }
-                active.category_movies = Set(cat_movies);
-                active.category_tv = Set(cat_tv);
-                active.category_anime = Set(cat_anime);
+                // Preserve per-media-type categories customized in Marquee unless Prowlarr
+                // explicitly specifies a media-type category or the existing field is empty.
+                if let Some(mc) = explicit_movie_cat {
+                    active.category_movies = Set(mc);
+                } else if existing.category_movies.trim().is_empty() {
+                    active.category_movies = Set(cat_movies);
+                }
+                if let Some(tc) = explicit_tv_cat {
+                    active.category_tv = Set(tc);
+                } else if existing.category_tv.trim().is_empty() {
+                    active.category_tv = Set(cat_tv);
+                }
+                if let Some(ac) = explicit_anime_cat {
+                    active.category_anime = Set(ac);
+                } else if existing.category_anime.trim().is_empty() {
+                    active.category_anime = Set(cat_anime);
+                }
                 active.tags_json = Set(serde_json::to_string(&tags)?);
                 active.priority = Set(remote.priority.clamp(1, 50));
                 active.enabled = Set(remote.enable);
                 active.add_paused = Set(add_paused);
                 active.updated_at = Set(now_fixed);
-                active.update(db).await?;
-                clients_updated += 1;
+                match active.update(db).await {
+                    Ok(_) => clients_updated += 1,
+                    Err(err) => {
+                        clients_skipped += 1;
+                        warnings.push(format!(
+                            "Skipped updating download client '{}': {err}",
+                            remote.name
+                        ));
+                    }
+                }
             } else {
                 let secret_enc = match usable_secret {
                     Some(sec) => Some(secret_key.encrypt(&sec)?),
@@ -671,7 +773,7 @@ pub async fn sync_from_prowlarr(
                     ));
                 }
 
-                download_clients::ActiveModel {
+                let model = download_clients::ActiveModel {
                     id: Set(Uuid::new_v4().to_string()),
                     name: Set(remote.name.trim().to_string()),
                     client_type: Set(client_type.as_str().to_string()),
@@ -694,10 +796,17 @@ pub async fn sync_from_prowlarr(
                     last_checked_at: Set(None),
                     created_at: Set(now_fixed),
                     updated_at: Set(now_fixed),
+                };
+                match model.insert(db).await {
+                    Ok(_) => clients_created += 1,
+                    Err(err) => {
+                        clients_skipped += 1;
+                        warnings.push(format!(
+                            "Skipped creating download client '{}': {err}",
+                            remote.name
+                        ));
+                    }
                 }
-                .insert(db)
-                .await?;
-                clients_created += 1;
             }
         }
     }

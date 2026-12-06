@@ -63,13 +63,18 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  async function bootstrap() {
+  async function refreshStatus() {
     const status = await apiFetch<AuthStatus>('/api/v1/auth/status')
     setupRequired.value = status.setup_required
     localLoginEnabled.value = status.local_login_enabled
     if (status.providers) {
       providers.value = status.providers
     }
+    return status
+  }
+
+  async function bootstrap() {
+    const status = await refreshStatus()
 
     if (!status.setup_required) {
       try {
@@ -152,6 +157,7 @@ export const useAuthStore = defineStore('auth', () => {
     providers,
     user,
     hasPermission,
+    refreshStatus,
     bootstrap,
     setup,
     login,

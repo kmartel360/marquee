@@ -14,6 +14,7 @@ interface ProwlarrConfig {
   has_api_key: boolean
   sync_indexers: boolean
   sync_download_clients: boolean
+  allow_insecure_tls?: boolean
   last_sync_at: string | null
   last_sync_summary: string | null
 }
@@ -41,8 +42,10 @@ const notice = ref<string | null>(null)
 const prowlarrUrl = ref('')
 const prowlarrApiKey = ref('')
 const prowlarrHasKey = ref(false)
+const clearProwlarrApiKey = ref(false)
 const prowlarrSyncIndexers = ref(true)
 const prowlarrSyncClients = ref(true)
+const prowlarrAllowInsecureTls = ref(false)
 const prowlarrLastSyncAt = ref<string | null>(null)
 const prowlarrLastSummary = ref<string | null>(null)
 const prowlarrWarnings = ref<string[]>([])
@@ -82,8 +85,10 @@ async function load() {
     const pw = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr')
     prowlarrUrl.value = pw.base_url
     prowlarrHasKey.value = pw.has_api_key
+    clearProwlarrApiKey.value = false
     prowlarrSyncIndexers.value = pw.sync_indexers
     prowlarrSyncClients.value = pw.sync_download_clients
+    prowlarrAllowInsecureTls.value = Boolean(pw.allow_insecure_tls)
     prowlarrLastSyncAt.value = pw.last_sync_at
     prowlarrLastSummary.value = pw.last_sync_summary
     savedProwlarrConfigured.value = Boolean(pw.base_url || pw.has_api_key || pw.last_sync_at)
@@ -101,14 +106,16 @@ async function saveProwlarr() {
       method: 'PUT',
       body: JSON.stringify({
         base_url: prowlarrUrl.value.trim(),
-        api_key: prowlarrApiKey.value.trim() || null,
+        api_key: clearProwlarrApiKey.value ? '' : prowlarrApiKey.value.trim() || null,
         sync_indexers: prowlarrSyncIndexers.value,
         sync_download_clients: prowlarrSyncClients.value,
+        allow_insecure_tls: prowlarrAllowInsecureTls.value,
       }),
     })
     prowlarrUrl.value = saved.base_url
     prowlarrHasKey.value = saved.has_api_key
     prowlarrApiKey.value = ''
+    clearProwlarrApiKey.value = false
     savedProwlarrConfigured.value = Boolean(saved.base_url || saved.has_api_key || saved.last_sync_at)
     confirmDeleteProwlarr.value = false
     notice.value = saved.has_api_key
@@ -131,6 +138,7 @@ async function testProwlarr() {
       body: JSON.stringify({
         base_url: prowlarrUrl.value.trim() || null,
         api_key: prowlarrApiKey.value.trim() || null,
+        allow_insecure_tls: prowlarrAllowInsecureTls.value,
       }),
     })
     notice.value = res.message
@@ -164,6 +172,7 @@ async function syncProwlarrNow() {
       body: JSON.stringify({
         sync_indexers: prowlarrSyncIndexers.value,
         sync_download_clients: prowlarrSyncClients.value,
+        allow_insecure_tls: prowlarrAllowInsecureTls.value,
       }),
     })
     prowlarrWarnings.value = res.warnings
@@ -187,8 +196,10 @@ async function deleteProwlarr() {
     prowlarrUrl.value = ''
     prowlarrApiKey.value = ''
     prowlarrHasKey.value = false
+    clearProwlarrApiKey.value = false
     prowlarrSyncIndexers.value = true
     prowlarrSyncClients.value = true
+    prowlarrAllowInsecureTls.value = false
     prowlarrLastSyncAt.value = null
     prowlarrLastSummary.value = null
     prowlarrWarnings.value = []
@@ -262,13 +273,35 @@ onMounted(load)
           </div>
           <div class="space-y-1.5">
             <Label for="prowlarr-api-key">Prowlarr API Key</Label>
-            <Input
-              id="prowlarr-api-key"
-              v-model="prowlarrApiKey"
-              type="password"
-              class="text-base sm:text-sm"
-              :placeholder="prowlarrHasKey ? 'Saved (leave blank to keep)' : 'Encrypted at rest'"
-            />
+            <div class="flex items-center gap-2">
+              <Input
+                id="prowlarr-api-key"
+                v-model="prowlarrApiKey"
+                type="password"
+                class="text-base sm:text-sm"
+                :placeholder="
+                  clearProwlarrApiKey
+                    ? 'Will be cleared on save'
+                    : prowlarrHasKey
+                      ? 'Saved (leave blank to keep)'
+                      : 'Encrypted at rest'
+                "
+                @input="clearProwlarrApiKey = false"
+              />
+              <Button
+                v-if="prowlarrHasKey"
+                type="button"
+                size="sm"
+                :variant="clearProwlarrApiKey ? 'destructive' : 'outline'"
+                class="shrink-0"
+                @click="
+                  clearProwlarrApiKey = !clearProwlarrApiKey;
+                  if (clearProwlarrApiKey) prowlarrApiKey = ''
+                "
+              >
+                {{ clearProwlarrApiKey ? 'Undo Clear' : 'Clear' }}
+              </Button>
+            </div>
           </div>
         </div>
 
@@ -280,6 +313,10 @@ onMounted(load)
           <label class="flex items-center gap-2 cursor-pointer">
             <input v-model="prowlarrSyncClients" type="checkbox" class="accent-primary" />
             <span>Sync Download Clients (qBittorrent, Transmission, Deluge, SABnzbd, NZBGet)</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="prowlarrAllowInsecureTls" type="checkbox" class="accent-primary" />
+            <span>Allow Self-Signed TLS</span>
           </label>
         </div>
 

@@ -1,0 +1,275 @@
+# Unfinished Settings & Feature Creep — Cleanup & Wiring Plan
+
+A prioritized working tracker for auditing, fixing, wiring, or pruning dead, ignored, and partially-wired settings across Marquee.
+
+## How to Use This Document
+
+Work through items top-to-bottom by priority tier. For each item, decide one of:
+- **Fix** — Bug or behavioral mismatch in an active feature; fix code/UI to match intent.
+- **Wire** — Finish connecting the backend/scheduler/logic so the setting actually takes effect.
+- **Add UI** — Backend is already wired; expose controls in the Vue settings UI.
+- **Prune** — Remove dead DB columns, struct fields, API payload fields, and unused code (requires dual SQLite/PostgreSQL migration if dropping columns/tables).
+- **Defer** — Intentionally keep as-is for a planned future subsystem (document in `docs/FUTURE_FEATURES.md` if not already tracked).
+
+### Summary by Priority
+
+| Tier | Focus | Items |
+| :--- | :--- | :---: |
+| **P0** | Active bugs, silent data loss, & misleading behavior | 7 |
+| **P1** | Core media, scanner, & automation pipeline gaps | 9 |
+| **P2** | Backend already wired — missing UI (high ROI) | 7 |
+| **P3** | Dead / unwired fields — Wire vs. Prune decisions | 7 |
+| **Total** | | **30** |
+
+---
+
+## P0 — Active Bugs, Silent Data Loss & Misleading Behavior
+
+Fix these first: they silently lose configuration, break external integrations, or violate explicit user toggles.
+
+### - [x] P0.1 — Virtual Libraries: `enabled` & `rules.library_ids`
+- **Where:** `virtual_libraries.rs`, `LibrariesSettings.vue`
+- **Current Status:** Resolved.
+- **Impact:** **Silent data loss** — `rules.library_ids` works in the backend, but editing a virtual library in the UI wipes it. Additionally, `enabled` is never filtered on read and is hardcoded `true` on save.
+- **Recommended Action:** **Fix + Add UI** — Preserve `rules.library_ids` in the edit form (and expose a library multi-select), filter by `enabled` on read, and add an enable/disable toggle (or prune `enabled` if unused).
+- **Decision:** **Keep & Wire + Add UI** — Added `?enabled_only=true` filtering on `GET /api/v1/libraries/virtual`, enforced `enabled` on `GET /api/v1/library/items?virtual_library_id=...` (returns 404 when disabled), normalized `rules.library_ids` on upsert, and added inline Enable/Disable toggle + modal Enabled checkbox and Source Libraries multi-select in `LibrariesSettings.vue`.
+
+### - [ ] P0.2 — Downloads: `tags` (`tags_json`)
+- **Where:** `downloads/manager.rs`
+- **Current Status:** Partially wired, no UI.
+- **Impact:** **Active integration bug** — Sent to qBittorrent and Transmission, where it breaks Transmission category matching. Ignored by Deluge, SABnzbd, and NZBGet; no UI to configure or clear it.
+- **Recommended Action:** **Fix or Prune** — Decide whether download-client tags are needed. If yes, fix Transmission handling and implement/document per-client behavior + UI. If no, stop sending tags to Transmission/qBit and prune `tags_json`.
+- **Decision:** _TBD_
+
+### - [ ] P0.3 — Libraries: `version_targets.minimum_availability`
+- **Where:** `libraries.rs`, `rss.rs`, `sweep.rs`
+- **Current Status:** Dead / ignored.
+- **Impact:** Per-target availability override is never checked in `rss.rs`, and `sweep.rs` ignores movie `minimum_availability` altogether — causing unwanted grabs of unreleased/early titles.
+- **Recommended Action:** **Fix / Wire** — Enforce effective `minimum_availability` (target override → library default) consistently in both `rss.rs` and `sweep.rs`.
+- **Decision:** _TBD_
+
+### - [ ] P0.4 — Automation: `broadcast_pre_air_guard_enabled`
+- **Where:** `delay.rs`, `sweep.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Respected by RSS delay logic, but `sweep.rs` unconditionally enforces `air_timestamp <= now` regardless of this setting or streaming release type.
+- **Recommended Action:** **Fix** — Make `sweep.rs` respect `broadcast_pre_air_guard_enabled` and streaming type consistently with `delay.rs`.
+- **Decision:** _TBD_
+
+### - [ ] P0.5 — Automation: `block_no_video_torrents`
+- **Where:** `cdh.rs`, `DownloadClientsSettings.vue`
+- **Current Status:** Scope mismatch.
+- **Impact:** Labeled in UI as torrents-only, but CDH Hook 2 enforces it on Usenet downloads as well, unexpectedly blocking valid Usenet grabs.
+- **Recommended Action:** **Fix** — Either scope CDH Hook 2 strictly to torrent clients, or rename the setting/UI copy to reflect that it applies to all downloads (e.g., `block_no_video_downloads`).
+- **Decision:** _TBD_
+
+### - [ ] P0.6 — Media Mgmt: `delete_empty_folders`
+- **Where:** `importer.rs`, `routes/libraries.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Respected in `execute_organize`, but `delete_target_files_on_disk` *always* deletes empty folders (ignoring `false`) and `delete_media_file` *never* deletes them (ignoring `true`).
+- **Recommended Action:** **Fix** — Read `delete_empty_folders` consistently across all three code paths (`execute_organize`, `delete_target_files_on_disk`, `delete_media_file`).
+- **Decision:** _TBD_
+
+### - [ ] P0.7 — Automation: `stalled_cleanup_enabled`
+- **Where:** `cdh.rs`, `sabnzbd.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Disabling the setting never clears existing `stalled_since` timestamps (risking immediate cleanup if re-enabled later). Also torrent-only since SABnzbd/NZBGet hardcode `is_stalled: false`.
+- **Recommended Action:** **Fix** — Clear `stalled_since` when `stalled_cleanup_enabled` is disabled, and clearly label the UI option as torrent-only (unless Usenet stalled detection is planned).
+- **Decision:** _TBD_
+
+---
+
+## P1 — Core Media, Scanner & Automation Pipeline Gaps
+
+High-impact inconsistencies where users configure a setting in the UI and expect it to apply across scanning, naming, exclusions, and scheduled tasks.
+
+### - [ ] P1.1 — Libraries: `default_minimum_availability` (Scanner parity)
+- **Where:** `libraries.rs`, `scanner.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Used on Discover add, but ignored by disk scanner (hardcodes `"released"`).
+- **Recommended Action:** **Wire** — Read the library's `default_minimum_availability` during disk scans.
+- **Decision:** _TBD_
+
+### - [ ] P1.2 — Libraries: `default_use_season_folders` (Scanner parity)
+- **Where:** `libraries.rs`, `scanner.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Used on Discover add, but ignored by disk scanner (hardcodes `true`).
+- **Recommended Action:** **Wire** — Read the library's `default_use_season_folders` during disk scans.
+- **Decision:** _TBD_
+
+### - [ ] P1.3 — Libraries: `default_monitor_preset` (Scanner parity)
+- **Where:** `libraries.rs`, `scanner.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Stored on scanned `version_targets`, but `scan_series_root()` never populates `version_target_episodes`, so all episodes default to monitored regardless of preset.
+- **Recommended Action:** **Wire** — Apply the monitor preset in `scan_series_root()` to populate `version_target_episodes` accurately.
+- **Decision:** _TBD_
+
+### - [ ] P1.4 — Media Mgmt: `use_ffprobe`
+- **Where:** `media_management.rs`, `scanner.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Checked by importer, completely ignored by `scan_library` and `rescan_media_item` (users disabling ffprobe for NAS/IO performance still incur probe calls on scan).
+- **Recommended Action:** **Wire** — Gate ffprobe calls in `scan_library` and `rescan_media_item` behind `use_ffprobe`.
+- **Decision:** _TBD_
+
+### - [ ] P1.5 — Media Mgmt: `rename_movies` / `rename_episodes`
+- **Where:** `naming.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Respected for filenames, ignored for folder names (`render_movie_folder` / `render_series_folder`).
+- **Recommended Action:** **Fix / Clarify** — Decide whether folder renaming should follow `rename_movies` / `rename_episodes` (like Radarr/Sonarr) or remain always-on and update UI help text accordingly.
+- **Decision:** _TBD_
+
+### - [ ] P1.6 — Media Mgmt: `import_exclusions` table
+- **Where:** `routes/libraries.rs`
+- **Current Status:** Dead (write-only).
+- **Impact:** Deleting with `?add_exclusion=true` inserts rows, but there are zero read sites and no list/delete API or UI. Users believe excluded titles won't be re-imported, which is false.
+- **Recommended Action:** **Wire or Prune** — Either enforce exclusions in scanner/Discover/import + add list/delete API & UI, or remove `?add_exclusion=true` and drop the table.
+- **Decision:** _TBD_
+
+### - [ ] P1.7 — Quality: `profile_sync_sources` auto-sync & `enabled`
+- **Where:** `CommunitySyncTab.vue`, `tasks.rs`
+- **Current Status:** Dead (manual-only).
+- **Impact:** UI labels this "Saved Auto-Sync Sources" with an `enabled` column, but no scheduled task exists in `tasks.rs`.
+- **Recommended Action:** **Wire or Relabel** — Add a periodic sync task in `tasks.rs` that honors `enabled`, or remove `enabled` and relabel the UI to "Saved Sync Sources" (manual).
+- **Decision:** _TBD_
+
+### - [ ] P1.8 — Libraries: `libraries.default_tier`
+- **Where:** `routes/libraries.rs`, `lifecycle.rs`
+- **Current Status:** Backend fallback, no UI.
+- **Impact:** Hardcoded `"1080p"` default silently assigns `HD-1080p` on Discover add when profile is `"None"`, surprising users who explicitly chose no profile.
+- **Recommended Action:** **Fix or Prune** — Remove the silent fallback when profile is `"None"` (or expose `default_tier` in library settings if it's meant to be user-configurable).
+- **Decision:** _TBD_
+
+### - [ ] P1.9 — Notifications: `on_health_issue`
+- **Where:** `cdh.rs`
+- **Current Status:** Partially wired.
+- **Impact:** Only fires on download failure/blocklist — never fires for actual health issues (offline download clients, failing indexers, unwritable folders, failed media server refreshes).
+- **Recommended Action:** **Wire** — Hook `on_health_issue` into the health check / system diagnostics layer (with deduplication/cooldown so it doesn't spam) so it matches its name.
+- **Decision:** _TBD_
+
+---
+
+## P2 — Backend Already Wired, Missing UI (High ROI)
+
+The backend already supports these settings. Most are quick UI additions — or quick prunes if you decide they aren't worth the UI complexity.
+
+### - [ ] P2.1 — Security: API key `scopes`
+- **Where:** `security.rs`, `SecuritySettings.vue`
+- **Current Status:** Backend wired, no UI.
+- **Impact:** Backend validates and enforces scopes, but UI hardcodes `scopes: null` (full access) and never displays scopes on existing keys.
+- **Recommended Action:** **Add UI** — Expose scope selection on API key creation and display active scopes in the key table (high security value).
+- **Decision:** _TBD_
+
+### - [ ] P2.2 — Auth: `group_role_map` (OIDC & Forward-Auth)
+- **Where:** `oidc.rs`, `forward_auth.rs`
+- **Current Status:** Backend wired, no UI.
+- **Impact:** UI exposes `group_claim` / `groups_header`, which appear broken/useless because `group_role_map` stays `{}` unless edited directly via API.
+- **Recommended Action:** **Add UI** — Add a key-value group → role mapping editor in `AuthSettings.vue` for OIDC and Forward-Auth.
+- **Decision:** _TBD_
+
+### - [ ] P2.3 — Auth: `cf_verify_jwt`
+- **Where:** `forward_auth.rs`, `AuthSettings.vue`
+- **Current Status:** Backend wired, no UI.
+- **Impact:** Defaults safely to `true`, but cannot be viewed or toggled in the Cloudflare Access preset form.
+- **Recommended Action:** **Add UI** — Add a toggle (defaulting to `true`, with a security warning if disabled) in the Cloudflare preset section of `AuthSettings.vue`.
+- **Decision:** _TBD_
+
+### - [ ] P2.4 — Quality: Per-profile `min_mb_per_min` / `max_mb_per_min`
+- **Where:** `FileSizeLimitsTab.vue`, `QualityProfilesTab.vue`
+- **Current Status:** Backend wired, no UI.
+- **Impact:** Populated by Profilarr YAML imports and actively scored by the backend, but invisible in the UI; hints misleadingly show global limits.
+- **Recommended Action:** **Add UI** — Display and allow editing per-profile size limits in `QualityProfilesTab.vue` and clarify global vs. per-profile override hints.
+- **Decision:** _TBD_
+
+### - [ ] P2.5 — Quality: `CustomFormat.include_when_renaming`
+- **Where:** `QualityProfilesTab.vue`
+- **Current Status:** Backend wired, no UI.
+- **Impact:** Hardcoded `false` on UI create with no toggle to enable/edit.
+- **Recommended Action:** **Add UI** — Add an "Include when renaming" toggle to the Custom Format editor in `QualityProfilesTab.vue`.
+- **Decision:** _TBD_
+
+### - [ ] P2.6 — Libraries: `libraries.enabled`
+- **Where:** `libraries.rs`, `routes/libraries.rs`
+- **Current Status:** Partially wired, no UI.
+- **Impact:** Only checked by `scan_all_libraries`; ignored by single library scan, RSS, and sweep. No UI toggle.
+- **Recommended Action:** **Wire + Add UI, or Prune** — If disabling a library is a desired feature, enforce `enabled` in single scan, RSS, and sweep + add a UI toggle. Otherwise prune the column.
+- **Decision:** _TBD_
+
+### - [ ] P2.7 — Notifications: Pushover `priority` & custom `url` override (Pushover/Telegram)
+- **Where:** `notifications/client.rs`
+- **Current Status:** Backend wired, no UI.
+- **Impact:** Supported by the delivery client, but not exposed in `NotificationsSettings.vue`.
+- **Recommended Action:** **Add UI (or Prune)** — Low-effort optional inputs in `NotificationsSettings.vue` (Pushover priority select + optional custom URL override).
+- **Decision:** _TBD_
+
+---
+
+## P3 — Dead / Unwired Features (Wire vs. Prune Decisions)
+
+Completely dead code/columns today. Decide for each whether it belongs on the roadmap (**Defer**), should be built now (**Wire**), or should be deleted (**Prune**).
+
+### - [ ] P3.1 — Media Mgmt: `recycle_bin_cleanup_days`
+- **Where:** `media_management.rs`
+- **Current Status:** Dead.
+- **Impact:** Default `7`; no UI, never read, no cleanup task in `tasks.rs` (recycle bin grows unbounded if used).
+- **Recommended Action:** **Wire + Add UI** (if recycle bin is actively used) or **Prune**.
+- **Decision:** _TBD_
+
+### - [ ] P3.2 — Quality: `media_files.custom_format_score`
+- **Where:** `scanner.rs`, `importer.rs`
+- **Current Status:** Dead column.
+- **Impact:** Always written as `None`; never populated or read.
+- **Recommended Action:** **Wire or Prune** — Wire if you want persisted CF scores for UI display/upgrade decisions without re-parsing filenames; otherwise prune in a cleanup migration.
+- **Decision:** _TBD_
+
+### - [ ] P3.3 — Indexers: `rate_limit_per_min`
+- **Where:** `entities/indexers.rs`
+- **Current Status:** Dead.
+- **Impact:** Persisted in DB & API, never enforced in client/search/RSS, no UI.
+- **Recommended Action:** **Wire or Prune** — Useful for protecting private trackers/indexers from rate-limit bans, or prune if Prowlarr handles rate limiting upstream.
+- **Decision:** _TBD_
+
+### - [ ] P3.4 — Indexers: `use_proxy`
+- **Where:** `entities/indexers.rs`, `indexers/client.rs`
+- **Current Status:** Dead.
+- **Impact:** Persisted in DB, ignored by HTTP client (`default_client()`), no UI and no proxy URL setting exists anywhere.
+- **Recommended Action:** **Prune or Defer** — Wiring requires a full proxy configuration subsystem. Strong candidate to prune until proxy support is explicitly designed.
+- **Decision:** _TBD_
+
+### - [ ] P3.5 — Indexers: `tags` (`tags_json`)
+- **Where:** `entities/indexers.rs`
+- **Current Status:** Dead.
+- **Impact:** Populated by API/Prowlarr sync, never read by search, RSS, or delay profiles; no UI.
+- **Recommended Action:** **Prune or Defer** — Unless tag-based indexer routing/filtering is planned soon, prune or document as deferred.
+- **Decision:** _TBD_
+
+### - [ ] P3.6 — Media Mgmt: `create_empty_folders`
+- **Where:** `media_management.rs`
+- **Current Status:** Dead.
+- **Impact:** Default `false`; no UI, never read anywhere in `src/`.
+- **Recommended Action:** **Prune** — Legacy *arr setting with minimal practical value.
+- **Decision:** _TBD_
+
+### - [ ] P3.7 — `RolePolicy.*` (`allowed_profile_ids`, `auto_approve_profile_ids`, `movie_quota`, `tv_quota`, `watchlist_sync`, `max_content_rating`)
+- **Where:** `permissions.rs`, `seed.rs`
+- **Current Status:** Dead (unbuilt feature).
+- **Impact:** Persisted on roles and `UserPolicyOverrides`; never read anywhere because the requests/quotas subsystem is not yet built.
+- **Recommended Action:** **Defer** — Keep as documented future schema if the Requests/Quotas subsystem is on the roadmap (track in `docs/FUTURE_FEATURES.md`), or prune until that subsystem is designed.
+- **Decision:** _TBD_
+
+---
+
+## Suggested Execution Batches
+
+To keep changes clean, testable, and easy to review, items group naturally into these working batches:
+
+1. **Batch A — P0 Quick Fixes & Data Loss (`P0.1`, `P0.2`, `P0.4`, `P0.5`, `P0.6`, `P0.7`)**
+   Small, targeted backend/UI bugfixes with high immediate payoff.
+2. **Batch B — Library & Scanner Consistency (`P0.3`, `P1.1`, `P1.2`, `P1.3`, `P1.4`, `P1.8`, `P2.6`)**
+   Touches `libraries.rs`, `scanner.rs`, `rss.rs`, and `sweep.rs` together so library settings behave uniformly everywhere.
+3. **Batch C — Media Management & Naming (`P1.5`, `P1.6`, `P3.1`, `P3.6`)**
+   Naming rules, import exclusions, recycle bin cleanup, and pruning `create_empty_folders`.
+4. **Batch D — Auth, Security & Notifications UI (`P2.1`, `P2.2`, `P2.3`, `P2.7`, `P1.9`)**
+   Expose already-wired auth/security/notification features in Vue + wire `on_health_issue`.
+5. **Batch E — Quality Profiles & Community Sync (`P1.7`, `P2.4`, `P2.5`, `P3.2`)**
+   Auto-sync scheduler, per-profile size limits UI, custom format renaming toggle, and `custom_format_score` decision.
+6. **Batch F — Indexer Cleanup & Future Schema (`P3.3`, `P3.4`, `P3.5`, `P3.7`)**
+   Final prune/defer pass + single consolidated SeaORM migration (SQLite + PostgreSQL compatible) for any dropped columns/tables.

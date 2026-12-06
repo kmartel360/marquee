@@ -10,6 +10,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
 import FolderBrowser from '@/components/FolderBrowser.vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -287,6 +288,13 @@ async function applyOrganize() {
   }
 }
 
+const activeTab = ref<'naming' | 'handling' | 'organize'>('naming')
+const tabs: PageTabItem<'naming' | 'handling' | 'organize'>[] = [
+  { id: 'naming', label: 'Naming Templates', icon: FileCode2 },
+  { id: 'handling', label: 'Import & File Handling', icon: HardDrive },
+  { id: 'organize', label: 'Bulk Organize', icon: FolderSync },
+]
+
 onMounted(load)
 </script>
 
@@ -307,8 +315,14 @@ onMounted(load)
     </div>
 
     <template v-if="config">
+      <PageTabs
+        v-model="activeTab"
+        :tabs="tabs"
+        aria-label="Media management sections"
+      />
+
       <!-- Naming Templates -->
-      <Card>
+      <Card v-if="activeTab === 'naming'">
         <CardHeader>
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -486,7 +500,7 @@ onMounted(load)
       </Card>
 
       <!-- File Handling & Import Hygiene -->
-      <Card>
+      <Card v-else-if="activeTab === 'handling'">
         <CardHeader>
           <CardTitle class="flex items-center gap-2">
             <HardDrive class="size-4" />
@@ -610,7 +624,7 @@ onMounted(load)
       </Card>
 
       <!-- Bulk Organize / Rename -->
-      <Card>
+      <Card v-else>
         <CardHeader>
           <CardTitle class="flex items-center gap-2">
             <FolderSync class="size-4" />

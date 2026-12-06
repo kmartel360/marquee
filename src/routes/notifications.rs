@@ -95,6 +95,7 @@ async fn create_channel(
 ) -> Result<(StatusCode, Json<NotificationChannelView>), AppError> {
     auth.require_permission("system.settings")?;
     let ct = validate_channel_input(&body.name, &body.channel_type, &body.config, &body.secrets)?;
+    validate_channel_required_fields(ct, &body.config, &body.secrets)?;
 
     let secret_config_enc = if body.secrets.is_empty() {
         None
@@ -169,6 +170,7 @@ async fn update_channel(
         ChannelSecretConfig::default()
     };
     merged_secrets.merge_from(&body.secrets);
+    validate_channel_required_fields(ct, &body.config, &merged_secrets)?;
 
     let secret_config_enc = if merged_secrets.is_empty() {
         None
@@ -239,6 +241,10 @@ async fn test_channel(
             let ct = ChannelType::parse(ct).ok_or_else(|| {
                 AppError::BadRequest("Unsupported notification channel type".to_string())
             })?;
+            let is_unsaved_override = body.channel_type.is_some()
+                || body.config.is_some()
+                || body.secrets.is_some()
+                || body.allow_insecure_tls.is_some();
             let pub_cfg = body.config.unwrap_or_else(|| {
                 serde_json::from_str(&existing.config_json).unwrap_or_default()
             });
@@ -258,7 +264,8 @@ async fn test_channel(
             let insecure = body
                 .allow_insecure_tls
                 .unwrap_or(existing.allow_insecure_tls);
-            (Some(existing), ct, pub_cfg, sec_cfg, insecure)
+            let persist_target = if is_unsaved_override { None } else { Some(existing) };
+            (persist_target, ct, pub_cfg, sec_cfg, insecure)
         } else {
             let ct = body
                 .channel_type
@@ -342,4 +349,60 @@ fn validate_channel_input(
         reject_cloud_metadata_url(url).map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
     Ok(ct)
+}
+
+fn validate_channel_required_fields(
+    ct: ChannelType,
+    pub_cfg: &ChannelPublicConfig,
+    sec_cfg: &ChannelSecretConfig,
+) -> Result<(), AppError> {
+    let has_non_empty = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    match ct {
+        ChannelType::Discord => {
+            if !has_non_empty(&sec_cfg.webhook_url) {
+                return Err(AppError::BadRequest(
+                    "Discord Webhook URL is required".to_string(),
+                ));
+            }
+        }
+        ChannelType::Ntfy => {
+            if !has_non_empty(&pub_cfg.url) {
+                return Err(AppError::BadRequest("ntfy Topic URL is required".to_string()));
+            }
+        }
+        ChannelType::Gotify => {
+            if !has_non_empty(&pub_cfg.url) {
+                return Err(AppError::BadRequest(
+                    "Gotify Server URL is required".to_string(),
+                ));
+            }
+            if !has_non_empty(&sec_cfg.token) {
+                return Err(AppError::BadRequest(
+                    "Gotify Application Token is required".to_string(),
+                ));
+            }
+        }
+        ChannelType::Pushover => {
+            if !has_non_empty(&sec_cfg.token) || !has_non_empty(&sec_cfg.user_key) {
+                return Err(AppError::BadRequest(
+                    "Pushover API Token and User Key are required".to_string(),
+                ));
+            }
+        }
+        ChannelType::Telegram => {
+            if !has_non_empty(&sec_cfg.token) || !has_non_empty(&pub_cfg.chat_id) {
+                return Err(AppError::BadRequest(
+                    "Telegram Bot Token and Chat ID are required".to_string(),
+                ));
+            }
+        }
+        ChannelType::Webhook => {
+            if !has_non_empty(&pub_cfg.url) {
+                return Err(AppError::BadRequest(
+                    "Webhook Target URL is required".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

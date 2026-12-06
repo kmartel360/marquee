@@ -362,7 +362,9 @@ async function loadLibraries() {
   try {
     const [libs, vlibs] = await Promise.all([
       apiFetch<SearchLibraryOption[]>('/api/v1/libraries'),
-      apiFetch<{ id: string; name: string; media_type: string }[]>('/api/v1/libraries/virtual').catch(() => []),
+      apiFetch<{ id: string; name: string; media_type: string; enabled: boolean }[]>(
+        '/api/v1/libraries/virtual?enabled_only=true',
+      ).catch(() => []),
     ])
     libraries.value = libs
     virtualLibraries.value = vlibs

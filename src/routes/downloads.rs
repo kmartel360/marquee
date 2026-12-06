@@ -244,6 +244,12 @@ async fn update_client(
         return Err(AppError::NotFound);
     };
 
+    if existing.client_type != client_type.as_str() {
+        return Err(AppError::BadRequest(
+            "Download client type cannot be changed after creation".to_string(),
+        ));
+    }
+
     let mut active: download_clients::ActiveModel = existing.into();
     active.name = Set(body.name.trim().to_string());
     active.client_type = Set(client_type.as_str().to_string());
@@ -255,10 +261,14 @@ async fn update_client(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string));
-    if let Some(raw) = body.secret.as_deref().filter(|s| !s.is_empty()) {
-        active.secret_enc = Set(Some(
-            state.secret_key.encrypt(raw).map_err(AppError::Internal)?,
-        ));
+    if let Some(raw) = body.secret.as_deref() {
+        if raw.is_empty() {
+            active.secret_enc = Set(None);
+        } else {
+            active.secret_enc = Set(Some(
+                state.secret_key.encrypt(raw).map_err(AppError::Internal)?,
+            ));
+        }
     }
     active.category_movies = Set(body.category_movies.trim().to_string());
     active.category_tv = Set(body.category_tv.trim().to_string());
@@ -325,9 +335,14 @@ async fn test_client(
             return Err(AppError::NotFound);
         };
         let mut saved = connection_from_model(&row, &state.secret_key).map_err(AppError::Internal)?;
-        // Allow testing edited form fields while still falling back to the saved encrypted secret.
-        if let Some(ct) = body.client_type.as_deref().and_then(ClientType::parse) {
-            saved.client_type = ct;
+        // Allow testing edited form fields while still falling back to the saved encrypted secret,
+        // but disallow changing client_type on an existing client.
+        if let Some(ct) = body.client_type.as_deref().and_then(ClientType::parse)
+            && ct.as_str() != row.client_type
+        {
+            return Err(AppError::BadRequest(
+                "Download client type cannot be changed after creation".to_string(),
+            ));
         }
         if let Some(url) = body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             saved.base_url = url.to_string();
@@ -861,6 +876,9 @@ async fn manual_import_tracked(
 
     let ms_state = state.clone();
     let ms_dest = result.destination_path.clone();
+    let cs_protocol = tracked.protocol.clone();
+    let cs_external_id = tracked.external_id.clone();
+    let cs_source_path = result.source_path.clone();
     tokio::spawn(async move {
         notify_media_servers_on_import(
             &ms_state.db,
@@ -870,6 +888,26 @@ async fn manual_import_tracked(
             is_upgrade,
         )
         .await;
+        if cs_protocol == "torrent"
+            && let Ok(auto_cfg) =
+                crate::automation::config::load_automation_config(&ms_state.db, &ms_state.secret_key)
+                    .await
+            && let Some(cs_url) = auto_cfg
+                .cross_seed_webhook_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            crate::automation::cdh::dispatch_cross_seed_webhook(
+                &ms_state.db,
+                &ms_state.secret_key,
+                &ms_state.http_client,
+                cs_url,
+                cs_external_id.as_deref().unwrap_or(""),
+                &cs_source_path,
+            )
+            .await;
+        }
     });
 
     let notif_event = if is_upgrade {

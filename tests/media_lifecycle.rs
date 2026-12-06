@@ -827,6 +827,146 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
     assert_eq!(vl_es_items.as_array().unwrap().len(), 1);
     assert_eq!(vl_es_items[0]["id"], tv_id);
 
+    // Update "4K Movies" with rules.library_ids and disable it -> verify enabled_only + 404 on items
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/libraries/virtual/{vl_4k_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "4K Movies",
+                        "media_type": "movies",
+                        "enabled": false,
+                        "rules": {
+                            "resolution": "2160p",
+                            "library_ids": [movies_4k_lib_id, movies_4k_lib_id]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let patched_vl = body_json(res).await;
+    assert_eq!(patched_vl["enabled"], false);
+    assert_eq!(
+        patched_vl["rules"]["library_ids"],
+        json!([movies_4k_lib_id]),
+        "library_ids should be preserved and deduplicated on update"
+    );
+
+    // ?enabled_only=true excludes disabled virtual library; default list keeps it for Settings
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/libraries/virtual?enabled_only=true")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let enabled_vls = body_json(res).await;
+    let enabled_ids: Vec<&str> = enabled_vls
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert!(!enabled_ids.contains(&vl_4k_id.as_str()));
+    assert!(enabled_ids.contains(&vl_es_id.as_str()));
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/libraries/virtual")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await.as_array().unwrap().len(), 2);
+
+    // Querying items for a disabled virtual library returns 404
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items?virtual_library_id={vl_4k_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Re-enable "4K Movies" and verify library_ids filter still matches shared_movie_id
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/libraries/virtual/{vl_4k_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "4K Movies",
+                        "media_type": "movies",
+                        "enabled": true,
+                        "rules": {
+                            "resolution": "2160p",
+                            "library_ids": [movies_4k_lib_id]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items?virtual_library_id={vl_4k_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let reenabled_items = body_json(res).await;
+    assert_eq!(reenabled_items.as_array().unwrap().len(), 1);
+    assert_eq!(reenabled_items[0]["id"], shared_movie_id);
+
     // Delete virtual library cleanly
     let res = app
         .router

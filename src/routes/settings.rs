@@ -111,7 +111,10 @@ async fn get_general(
     let proxy = state.proxy_config.snapshot();
 
     Ok(Json(GeneralSettingsResponse {
-        public_url: proxy.public_url.as_ref().map(|u| u.to_string()),
+        public_url: proxy
+            .public_url
+            .as_ref()
+            .map(|u| u.as_str().trim_end_matches('/').to_string()),
         base_path: proxy.base_path,
         trusted_proxies: proxy.trusted_proxies.iter().map(|n| n.to_string()).collect(),
         frame_ancestors: proxy.frame_ancestors,
@@ -243,7 +246,10 @@ async fn update_general(
 
     let matched_after = updated.is_trusted_proxy(ctx.peer_ip);
     Ok(Json(GeneralSettingsResponse {
-        public_url: updated.public_url.as_ref().map(|u| u.to_string()),
+        public_url: updated
+            .public_url
+            .as_ref()
+            .map(|u| u.as_str().trim_end_matches('/').to_string()),
         base_path: updated.base_path,
         trusted_proxies: updated
             .trusted_proxies
@@ -315,14 +321,7 @@ async fn update_local_auth(
 
     // Lockout guardrail: refuse to disable local login unless at least one external provider is enabled.
     if !body.enabled {
-        ensure_auth_method_remains(&state, Some(false), None, None, None, None, None)
-            .await
-            .map_err(|_| {
-                AppError::BadRequest(
-                    "Cannot disable local password login until at least one external provider is enabled."
-                        .to_string(),
-                )
-            })?;
+        ensure_auth_method_remains(&state, Some(false), None, None, None, None, None).await?;
     }
 
     set_setting(
@@ -378,11 +377,9 @@ async fn update_oidc(
     } else {
         ensure_auth_method_remains(&state, None, Some(false), None, None, None, None).await?;
     }
-    let secret = body
-        .client_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    // Pass Some("") through so callers can explicitly clear a saved client secret
+    // (e.g. when switching to a public PKCE-only OIDC client); None keeps the existing secret.
+    let secret = body.client_secret.as_deref().map(str::trim);
 
     oidc::save_config(&state.db, &state.secret_key, &body.config, secret)
         .await

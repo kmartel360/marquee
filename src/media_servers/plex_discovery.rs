@@ -164,7 +164,9 @@ pub async fn create_discovery_pin(
         .header("X-Plex-Client-Identifier", &cfg.client_identifier)
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to reach Plex API: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to reach Plex API: {}", e.without_url()))
+        })?;
 
     if !res.status().is_success() {
         return Err(AppError::ServiceUnavailable(format!(
@@ -234,7 +236,9 @@ pub async fn poll_discovery_pin(
         .query(&[("code", pending.code.as_str())])
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to poll Plex PIN: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to poll Plex PIN: {}", e.without_url()))
+        })?;
 
     if !pin_res.status().is_success() {
         return Err(AppError::ServiceUnavailable(format!(

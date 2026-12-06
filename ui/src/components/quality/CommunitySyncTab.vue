@@ -144,6 +144,30 @@ const syncBranch = ref('main')
 const syncMediaType = ref('movies')
 const syncingId = ref<string | null>(null)
 
+function onSyncKindChange() {
+  if (syncKind.value === 'profilarr') {
+    if (syncRepoUrl.value === 'https://github.com/TRaSH-Guides/Guides' || !syncRepoUrl.value.trim()) {
+      syncRepoUrl.value = 'https://github.com/Dictionarry-Hub/database'
+    }
+    if (syncName.value === 'TRaSH Guides' || !syncName.value.trim()) {
+      syncName.value = 'Dictionarry (Profilarr)'
+    }
+    if (syncBranch.value === 'master' || !syncBranch.value.trim()) {
+      syncBranch.value = 'main'
+    }
+  } else {
+    if (syncRepoUrl.value === 'https://github.com/Dictionarry-Hub/database' || !syncRepoUrl.value.trim()) {
+      syncRepoUrl.value = 'https://github.com/TRaSH-Guides/Guides'
+    }
+    if (syncName.value === 'Dictionarry (Profilarr)' || !syncName.value.trim()) {
+      syncName.value = 'TRaSH Guides'
+    }
+    if (syncBranch.value === 'main' || !syncBranch.value.trim()) {
+      syncBranch.value = 'master'
+    }
+  }
+}
+
 async function addSyncSource() {
   try {
     await apiFetch('/api/v1/quality/sync/sources', {
@@ -393,15 +417,33 @@ async function importRaw() {
         </CardHeader>
         <CardContent class="space-y-3">
           <div class="grid gap-2 sm:grid-cols-2">
-            <Input v-model="syncName" placeholder="Source name" class="h-8 text-xs" />
+            <Input v-model="syncName" placeholder="Source name" class="h-9 sm:h-8 text-base sm:text-xs" />
             <select
               v-model="syncKind"
-              class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+              @change="onSyncKindChange"
             >
               <option value="profilarr">Profilarr / Dictionarry</option>
               <option value="trash">TRaSH Guides</option>
             </select>
-            <Input v-model="syncRepoUrl" placeholder="GitHub repo URL" class="h-8 text-xs font-mono sm:col-span-2" />
+            <Input
+              v-model="syncRepoUrl"
+              placeholder="GitHub repo URL"
+              class="h-9 sm:h-8 text-base sm:text-xs font-mono sm:col-span-2"
+            />
+            <Input
+              v-model="syncBranch"
+              placeholder="Branch (e.g. main or master)"
+              class="h-9 sm:h-8 text-base sm:text-xs font-mono"
+            />
+            <select
+              v-model="syncMediaType"
+              class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+            >
+              <option value="movies">Movies</option>
+              <option value="tv">TV Shows</option>
+              <option value="anime">Anime</option>
+            </select>
           </div>
           <Button size="sm" variant="outline" @click="addSyncSource">
             <Plus class="mr-1.5 h-3.5 w-3.5" />
@@ -415,7 +457,11 @@ async function importRaw() {
               class="flex items-center justify-between gap-2 rounded-lg border border-border p-2.5"
             >
               <div class="min-w-0">
-                <div class="text-xs font-medium truncate">{{ s.name }}</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-medium truncate">{{ s.name }}</span>
+                  <Badge variant="outline" class="text-[10px] font-mono">{{ s.branch }}</Badge>
+                  <Badge variant="secondary" class="text-[10px] uppercase">{{ s.media_type }}</Badge>
+                </div>
                 <div class="text-[11px] text-muted-foreground truncate">
                   {{ s.last_status ?? 'Never synced' }}
                 </div>

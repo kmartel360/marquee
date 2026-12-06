@@ -472,19 +472,21 @@ pub async fn movie_details(
         .await
         .map_err(|e| e.without_url())
         .context("Invalid TMDB movie detail JSON")?;
+    let extract_movie_cert = |c: &TmdbReleaseCountry| {
+        c.release_dates
+            .iter()
+            .filter_map(|r| r.certification.as_deref())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     let content_rating = raw
         .release_dates
         .results
         .iter()
         .find(|c| c.iso_3166_1 == "US")
-        .and_then(|c| {
-            c.release_dates
-                .iter()
-                .filter_map(|r| r.certification.as_deref())
-                .map(str::trim)
-                .find(|s| !s.is_empty())
-                .map(str::to_string)
-        });
+        .and_then(extract_movie_cert)
+        .or_else(|| raw.release_dates.results.iter().find_map(extract_movie_cert));
 
     let imdb_id = raw
         .external_ids
@@ -592,7 +594,16 @@ pub async fn tv_details(
         .and_then(|c| c.rating.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| {
+            raw.content_ratings
+                .results
+                .iter()
+                .filter_map(|c| c.rating.as_deref())
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
     Ok(TmdbTvDetails {
         tmdb_id: raw.id,

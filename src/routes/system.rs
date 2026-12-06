@@ -16,10 +16,13 @@ use axum::{
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
+use tokio_stream::wrappers::BroadcastStream;
 
 use crate::{
-    auth::extractor::AuthUser,
+    auth::{
+        audit::{AuditEvent, record_audit},
+        extractor::AuthUser,
+    },
     diagnostics::{ProxyDiagnostics, build_diagnostics},
     error::AppError,
     middleware::proxy::RequestContext,
@@ -86,13 +89,8 @@ pub async fn sse_events(
         Err(_) => None,
     });
 
-    let ticks = IntervalStream::new(tokio::time::interval(Duration::from_secs(15))).map(|_| {
-        Ok::<Event, Infallible>(Event::default().comment("heartbeat"))
-    });
-
-    let merged = futures::stream::select(live_events, ticks);
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        Box::pin(initial.chain(merged));
+        Box::pin(initial.chain(live_events));
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
@@ -145,11 +143,27 @@ async fn list_backups(
 async fn create_backup(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
 ) -> Result<(StatusCode, Json<BackupFileInfo>), AppError> {
     auth.require_permission("system.settings")?;
     let info = tasks::create_backup(&state.db, &state.config)
         .await
         .map_err(AppError::Internal)?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "system.backup.created",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "filename": info.filename, "size_bytes": info.size_bytes })),
+        },
+    )
+    .await;
+
     Ok((StatusCode::CREATED, Json(info)))
 }
 
@@ -177,6 +191,7 @@ async fn download_backup(
 async fn restore_backup(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
     Path(filename): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
@@ -210,6 +225,20 @@ async fn restore_backup(
             .set_interval("missing_upgrade_sweep", auto_cfg.sweep_interval_secs)
             .await;
     }
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "system.backup.restored",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "filename": filename, "restored_settings": count })),
+        },
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "restored_settings": count })))
 }

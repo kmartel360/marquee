@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { HardDrive, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import CommunitySyncTab from '@/components/quality/CommunitySyncTab.vue'
 import FileSizeLimitsTab from '@/components/quality/FileSizeLimitsTab.vue'
 import QualityProfilesTab from '@/components/quality/QualityProfilesTab.vue'
@@ -14,6 +15,34 @@ import type {
 } from '@/lib/quality'
 
 const activeTab = ref<'profiles' | 'sizes' | 'sync'>('profiles')
+const qualityTabs = computed<PageTabItem<'profiles' | 'sizes' | 'sync'>[]>(() => [
+  { id: 'profiles', label: 'Quality Profiles', icon: SlidersHorizontal, count: profiles.value.length },
+  { id: 'sizes', label: 'File Size Limits', icon: HardDrive },
+  { id: 'sync', label: 'Sync & Profilarr', icon: Sparkles },
+])
+
+const activeTabMeta = computed(() => {
+  switch (activeTab.value) {
+    case 'sizes':
+      return {
+        title: 'File Size Limits',
+        description:
+          'Configure minimum, preferred, and maximum GB/hr limits per quality tier across your library.',
+      }
+    case 'sync':
+      return {
+        title: 'Sync & Profilarr',
+        description:
+          'Sync TRaSH Guides & Profilarr community quality profiles and custom formats.',
+      }
+    default:
+      return {
+        title: 'Quality Profiles',
+        description:
+          'Manage resolution tiers, upgrade cutoffs, and plain-English custom format scoring rules.',
+      }
+  }
+})
 const profiles = ref<QualityProfile[]>([])
 const formats = ref<CustomFormat[]>([])
 const syncSources = ref<SyncSource[]>([])
@@ -58,18 +87,19 @@ onMounted(loadAll)
 
 <template>
   <div class="space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-2xl font-semibold tracking-tight">Quality &amp; Profiles</h2>
-        <p class="text-sm text-muted-foreground">
-          Powered 1-to-1 by TRaSH Guides &amp; Profilarr—with plain-English rules, live release previews, and human file size limits.
-        </p>
-      </div>
-      <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
-        <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
-        Refresh
-      </Button>
-    </div>
+    <!-- Clean 3-Tab Navigation -->
+    <PageTabs
+      v-model="activeTab"
+      :tabs="qualityTabs"
+      aria-label="Quality settings sections"
+    >
+      <template #actions>
+        <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
+          <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
+          Refresh
+        </Button>
+      </template>
+    </PageTabs>
 
     <!-- Status Banners -->
     <div
@@ -85,32 +115,12 @@ onMounted(loadAll)
       {{ notice }}
     </div>
 
-    <!-- Clean 3-Tab Navigation -->
-    <div class="flex flex-wrap gap-2 border-b border-border pb-3">
-      <Button
-        size="sm"
-        :variant="activeTab === 'profiles' ? 'default' : 'ghost'"
-        @click="activeTab = 'profiles'"
-      >
-        <SlidersHorizontal class="mr-1.5 h-4 w-4" />
-        Quality Profiles ({{ profiles.length }})
-      </Button>
-      <Button
-        size="sm"
-        :variant="activeTab === 'sizes' ? 'default' : 'ghost'"
-        @click="activeTab = 'sizes'"
-      >
-        <HardDrive class="mr-1.5 h-4 w-4" />
-        File Size Limits
-      </Button>
-      <Button
-        size="sm"
-        :variant="activeTab === 'sync' ? 'default' : 'ghost'"
-        @click="activeTab = 'sync'"
-      >
-        <Sparkles class="mr-1.5 h-4 w-4" />
-        Sync &amp; Profilarr
-      </Button>
+    <!-- Active Tab Heading -->
+    <div>
+      <h2 class="text-base font-semibold tracking-tight">{{ activeTabMeta.title }}</h2>
+      <p class="text-xs text-muted-foreground">
+        {{ activeTabMeta.description }}
+      </p>
     </div>
 
     <QualityProfilesTab

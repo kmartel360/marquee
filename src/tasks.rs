@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -92,6 +92,19 @@ impl TaskRegistry {
                 status: TaskStatus::Idle,
                 last_run_at: None,
                 next_run_at: now + Duration::seconds(3600),
+                last_message: None,
+            },
+        );
+        map.insert(
+            "audit_log_pruning".to_string(),
+            TaskInfo {
+                id: "audit_log_pruning".to_string(),
+                name: "Audit Log Pruning".to_string(),
+                description: "Deletes security audit log entries older than 90 days.".to_string(),
+                interval_secs: 86_400,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(86_400),
                 last_message: None,
             },
         );
@@ -202,6 +215,18 @@ impl TaskRegistry {
                         .cleanup_expired(&deps.db)
                         .await
                         .map(|removed| format!("Removed {removed} expired session(s)")),
+                    "audit_log_pruning" => {
+                        let cutoff = (Utc::now() - Duration::days(90)).fixed_offset();
+                        let res = crate::db::entities::audit_logs::Entity::delete_many()
+                            .filter(crate::db::entities::audit_logs::Column::CreatedAt.lt(cutoff))
+                            .exec(&deps.db)
+                            .await?;
+                        Ok(format!(
+                            "Pruned {} audit log entr{} older than 90 days",
+                            res.rows_affected,
+                            if res.rows_affected == 1 { "y" } else { "ies" }
+                        ))
+                    }
                     "config_backup" => create_backup(&deps.db, &deps.config)
                         .await
                         .map(|b| format!("Created backup {} ({} bytes)", b.filename, b.size_bytes)),

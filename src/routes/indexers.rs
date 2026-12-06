@@ -222,10 +222,14 @@ async fn update_indexer(
     active.name = Set(body.name.trim().to_string());
     active.protocol = Set(body.protocol.to_ascii_lowercase());
     active.base_url = Set(body.base_url.trim().trim_end_matches('/').to_string());
-    if let Some(raw) = body.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        active.api_key_enc = Set(Some(
-            state.secret_key.encrypt(raw).map_err(AppError::Internal)?,
-        ));
+    if let Some(raw) = body.api_key.as_deref().map(str::trim) {
+        if raw.is_empty() {
+            active.api_key_enc = Set(None);
+        } else {
+            active.api_key_enc = Set(Some(
+                state.secret_key.encrypt(raw).map_err(AppError::Internal)?,
+            ));
+        }
     }
     active.categories_json =
         Set(serde_json::to_string(&body.categories).map_err(|e| AppError::Internal(e.into()))?);

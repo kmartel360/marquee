@@ -1,14 +1,62 @@
 <script setup lang="ts">
-import { Palette, ShieldCheck, User } from 'lucide-vue-next'
-import { computed } from 'vue'
+import { CircleCheck, KeyRound, Palette, Save, ShieldCheck, User } from 'lucide-vue-next'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { useAuthStore } from '@/stores/auth'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ApiError, apiFetch } from '@/lib/api'
+import { type AuthUser, useAuthStore } from '@/stores/auth'
 import AppearanceSettings from '@/views/settings/AppearanceSettings.vue'
 
 const auth = useAuthStore()
 const route = useRoute()
+
+const emailInput = ref(auth.user?.email ?? '')
+const currentPassword = ref('')
+const newPassword = ref('')
+const confirmPassword = ref('')
+const savingProfile = ref(false)
+const profileNotice = ref<string | null>(null)
+const profileError = ref<string | null>(null)
+
+watch(
+  () => auth.user?.email,
+  (next) => {
+    emailInput.value = next ?? ''
+  },
+)
+
+async function saveProfile() {
+  profileError.value = null
+  profileNotice.value = null
+  if (newPassword.value && newPassword.value !== confirmPassword.value) {
+    profileError.value = 'New passwords do not match.'
+    return
+  }
+  savingProfile.value = true
+  try {
+    const updated = await apiFetch<AuthUser>('/api/v1/auth/me', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        email: emailInput.value.trim(),
+        current_password: currentPassword.value || undefined,
+        new_password: newPassword.value || undefined,
+      }),
+    })
+    auth.user = updated
+    currentPassword.value = ''
+    newPassword.value = ''
+    confirmPassword.value = ''
+    profileNotice.value = 'Account profile updated.'
+  } catch (err) {
+    profileError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update profile'
+  } finally {
+    savingProfile.value = false
+  }
+}
 
 const activeTab = computed<'profile' | 'appearance'>(() =>
   route.path.endsWith('/appearance') ? 'appearance' : 'profile',
@@ -133,6 +181,84 @@ const authMethodLabel = computed(() => {
                 </dd>
               </div>
             </dl>
+          </CardContent>
+        </Card>
+
+        <Card v-if="auth.user?.auth_method !== 'api_key'">
+          <CardHeader>
+            <CardTitle class="flex items-center gap-2 text-base">
+              <KeyRound class="size-4" />
+              Edit Profile &amp; Password
+            </CardTitle>
+            <CardDescription>
+              Update your email address or change your local Marquee password.
+            </CardDescription>
+          </CardHeader>
+          <CardContent class="space-y-4">
+            <div
+              v-if="profileNotice"
+              class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300"
+            >
+              <CircleCheck class="size-4 shrink-0" />
+              <span>{{ profileNotice }}</span>
+            </div>
+            <div
+              v-if="profileError"
+              class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+            >
+              {{ profileError }}
+            </div>
+            <form class="space-y-4" @submit.prevent="saveProfile">
+              <div class="space-y-1.5 sm:max-w-md">
+                <Label for="acct-email">Email</Label>
+                <Input
+                  id="acct-email"
+                  v-model="emailInput"
+                  type="email"
+                  class="text-base sm:text-sm"
+                  placeholder="you@example.com"
+                />
+              </div>
+              <div class="grid gap-4 sm:grid-cols-3">
+                <div class="space-y-1.5">
+                  <Label for="acct-cur-pw">Current Password</Label>
+                  <Input
+                    id="acct-cur-pw"
+                    v-model="currentPassword"
+                    type="password"
+                    autocomplete="current-password"
+                    class="text-base sm:text-sm"
+                    placeholder="Required to change password"
+                  />
+                </div>
+                <div class="space-y-1.5">
+                  <Label for="acct-new-pw">New Password</Label>
+                  <Input
+                    id="acct-new-pw"
+                    v-model="newPassword"
+                    type="password"
+                    autocomplete="new-password"
+                    class="text-base sm:text-sm"
+                    placeholder="Min. 8 characters"
+                  />
+                </div>
+                <div class="space-y-1.5">
+                  <Label for="acct-confirm-pw">Confirm New Password</Label>
+                  <Input
+                    id="acct-confirm-pw"
+                    v-model="confirmPassword"
+                    type="password"
+                    autocomplete="new-password"
+                    class="text-base sm:text-sm"
+                    placeholder="Repeat new password"
+                  />
+                </div>
+              </div>
+              <Button type="submit" size="sm" :disabled="savingProfile">
+                <Save class="size-3.5" />
+                {{ savingProfile ? 'Saving…' : 'Save Changes' }}
+              </Button>
+            </form>
           </CardContent>
         </Card>
 

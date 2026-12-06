@@ -16,6 +16,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth'
+
+const authStore = useAuthStore()
 
 interface AuthSettingsPayload {
   local_login_enabled: boolean
@@ -75,6 +78,8 @@ const savedEnabled = ref({
 })
 
 const oidcSecretInput = ref('')
+const clearOidcSecret = ref(false)
+const availableRoles = ref<string[]>(['Admin', 'Moderator', 'User', 'Viewer'])
 const showOidcAdvanced = ref(false)
 const showJellyfinAdvanced = ref(false)
 const statusMessage = ref<string | null>(null)
@@ -85,8 +90,14 @@ const jellyfinResult = ref<string | null>(null)
 async function load() {
   error.value = null
   try {
-    const data = await apiFetch<AuthSettingsPayload>('/api/v1/settings/auth')
+    const [data, rolesRes] = await Promise.all([
+      apiFetch<AuthSettingsPayload>('/api/v1/settings/auth'),
+      apiFetch<{ roles: { name: string }[] }>('/api/v1/iam/roles').catch(() => null),
+    ])
     settings.value = data
+    if (rolesRes?.roles?.length) {
+      availableRoles.value = rolesRes.roles.map((r) => r.name)
+    }
     savedEnabled.value = {
       oidc: data.oidc.enabled,
       plex: data.plex.enabled,
@@ -117,6 +128,7 @@ async function toggleLocal(next: boolean) {
       body: JSON.stringify({ enabled: next }),
     })
     flash(next ? 'Local password login enabled' : 'Local password login disabled')
+    void authStore.refreshStatus().catch(() => null)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update local auth'
     await load()
@@ -130,12 +142,14 @@ async function saveOidc() {
       method: 'PUT',
       body: JSON.stringify({
         ...settings.value.oidc,
-        client_secret: oidcSecretInput.value || null,
+        client_secret: clearOidcSecret.value ? '' : oidcSecretInput.value || null,
       }),
     })
     oidcSecretInput.value = ''
+    clearOidcSecret.value = false
     flash('OIDC settings saved')
     await load()
+    void authStore.refreshStatus().catch(() => null)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save OIDC settings'
   }
@@ -171,6 +185,7 @@ async function savePlex() {
     })
     flash('Plex settings saved')
     await load()
+    void authStore.refreshStatus().catch(() => null)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Plex settings'
   }
@@ -185,6 +200,7 @@ async function saveJellyfin() {
     })
     flash('Jellyfin/Emby settings saved')
     await load()
+    void authStore.refreshStatus().catch(() => null)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Jellyfin settings'
   }
@@ -220,6 +236,7 @@ async function saveForwardAuth() {
     })
     flash('Forward-Auth settings saved')
     await load()
+    void authStore.refreshStatus().catch(() => null)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Forward-Auth'
   }
@@ -335,15 +352,38 @@ async function saveForwardAuth() {
                 Saved (Encrypted)
               </Badge>
             </Label>
-            <Input
-              v-model="oidcSecretInput"
-              type="password"
-              placeholder="Leave blank to keep existing secret"
-            />
+            <div class="flex items-center gap-2">
+              <Input
+                v-model="oidcSecretInput"
+                type="password"
+                class="text-base sm:text-sm"
+                :placeholder="
+                  clearOidcSecret
+                    ? 'Will be cleared on save (public PKCE client)'
+                    : 'Leave blank to keep existing secret'
+                "
+                @input="clearOidcSecret = false"
+              />
+              <Button
+                v-if="settings.oidc.has_client_secret && !clearOidcSecret"
+                type="button"
+                size="sm"
+                variant="outline"
+                class="shrink-0"
+                @click="clearOidcSecret = true; oidcSecretInput = ''"
+              >
+                Clear
+              </Button>
+            </div>
           </div>
           <div class="space-y-1.5">
             <Label>Default Role</Label>
-            <Input v-model="settings.oidc.default_role" placeholder="User" />
+            <select
+              v-model="settings.oidc.default_role"
+              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+            >
+              <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+            </select>
           </div>
           <div class="flex items-end pb-1">
             <label class="flex cursor-pointer items-center gap-2 text-sm">
@@ -445,7 +485,12 @@ async function saveForwardAuth() {
           </div>
           <div class="space-y-1.5">
             <Label>Default Role for Shared Users</Label>
-            <Input v-model="settings.plex.default_role" placeholder="User" />
+            <select
+              v-model="settings.plex.default_role"
+              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+            >
+              <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+            </select>
           </div>
         </div>
 
@@ -539,8 +584,16 @@ async function saveForwardAuth() {
             <Input v-model="settings.jellyfin.server_url" placeholder="http://jellyfin:8096" />
           </div>
           <div class="space-y-1.5">
-            <Label>Default Role</Label>
-            <Input v-model="settings.jellyfin.default_role" placeholder="User" />
+            <Label>Default Role (Non-Admin Users)</Label>
+            <select
+              v-model="settings.jellyfin.default_role"
+              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+            >
+              <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+            </select>
+            <p class="text-[11px] text-muted-foreground">
+              Note: Jellyfin / Emby server administrators are automatically assigned the Marquee <strong>Admin</strong> role.
+            </p>
           </div>
           <div class="flex items-end pb-1">
             <label class="flex cursor-pointer items-center gap-2 text-sm">
@@ -655,7 +708,12 @@ async function saveForwardAuth() {
           </div>
           <div class="space-y-1.5">
             <Label>Default Role</Label>
-            <Input v-model="settings.forward_auth.default_role" placeholder="User" />
+            <select
+              v-model="settings.forward_auth.default_role"
+              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+            >
+              <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+            </select>
           </div>
         </div>
 

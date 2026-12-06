@@ -2,6 +2,8 @@
 import {
   ArrowDown,
   ArrowUp,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Download,
   Film,
@@ -15,7 +17,7 @@ import {
   Tv,
   X,
 } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -368,6 +370,58 @@ function connectEvents() {
   })
 }
 
+const recentShelfEl = ref<HTMLElement | null>(null)
+const canScrollRecentLeft = ref(false)
+const canScrollRecentRight = ref(false)
+let recentShelfResizeObserver: ResizeObserver | null = null
+
+function updateRecentShelfScroll() {
+  const el = recentShelfEl.value
+  if (!el) {
+    canScrollRecentLeft.value = false
+    canScrollRecentRight.value = false
+    return
+  }
+  canScrollRecentLeft.value = el.scrollLeft > 4
+  canScrollRecentRight.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 4
+}
+
+function setRecentShelfRef(el: Element | ComponentPublicInstance | null) {
+  const htmlEl = el instanceof HTMLElement ? el : null
+  if (htmlEl === recentShelfEl.value) return
+  recentShelfResizeObserver?.disconnect()
+  recentShelfResizeObserver = null
+  recentShelfEl.value = htmlEl
+  if (htmlEl) {
+    if (typeof ResizeObserver !== 'undefined') {
+      recentShelfResizeObserver = new ResizeObserver(() => updateRecentShelfScroll())
+      recentShelfResizeObserver.observe(htmlEl)
+    }
+    nextTick(updateRecentShelfScroll)
+  } else {
+    canScrollRecentLeft.value = false
+    canScrollRecentRight.value = false
+  }
+}
+
+function scrollRecentShelf(direction: -1 | 1) {
+  const el = recentShelfEl.value
+  if (!el) return
+  const step = Math.max(240, Math.round(el.clientWidth * 0.8))
+  el.scrollBy({ left: direction * step, behavior: 'smooth' })
+}
+
+watch(recentTab, () => {
+  if (recentShelfEl.value) {
+    recentShelfEl.value.scrollLeft = 0
+  }
+  nextTick(updateRecentShelfScroll)
+})
+
+watch(recentlyAdded, () => {
+  nextTick(updateRecentShelfScroll)
+})
+
 onMounted(() => {
   dashboard.init()
   loadDashboard()
@@ -376,6 +430,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   eventSource?.close()
+  recentShelfResizeObserver?.disconnect()
+  recentShelfResizeObserver = null
 })
 </script>
 
@@ -672,68 +728,116 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: RECENTLY ADDED SHELF -->
           <Card v-else-if="w.id === 'recent'">
-            <CardHeader class="flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
-              <div class="flex items-center gap-3">
+            <CardHeader class="flex flex-col gap-2.5 space-y-0 p-4 pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:p-6 sm:pb-3">
+              <div class="flex flex-wrap items-center gap-2.5 sm:gap-3">
                 <CardTitle class="text-sm">Recently Added</CardTitle>
                 <div class="flex items-center rounded-md border bg-background p-0.5 text-xs">
                   <button
-                    v-for="tab in (['all', 'movies', 'tv'] as const)"
-                    :key="tab"
+                    v-for="tab in ([
+                      { value: 'all', label: 'All' },
+                      { value: 'movies', label: 'Movies' },
+                      { value: 'tv', label: 'TV' },
+                    ] as const)"
+                    :key="tab.value"
                     type="button"
-                    class="cursor-pointer rounded px-2 py-0.5 capitalize transition-colors"
-                    :class="recentTab === tab ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-                    @click="recentTab = tab"
+                    class="h-8 cursor-pointer rounded px-2.5 transition-colors sm:h-6 sm:px-2"
+                    :class="recentTab === tab.value ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+                    @click="recentTab = tab.value"
                   >
-                    {{ tab }}
+                    {{ tab.label }}
                   </button>
                 </div>
               </div>
-              <RouterLink
-                v-if="libraries[0]"
-                :to="`/library/${libraries[0].id}`"
-                class="text-xs text-muted-foreground hover:text-foreground"
-              >
-                Browse libraries →
-              </RouterLink>
+              <div class="flex items-center justify-between gap-2 sm:justify-end">
+                <div
+                  v-if="canScrollRecentLeft || canScrollRecentRight"
+                  class="hidden items-center gap-1 sm:flex"
+                >
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    class="size-7"
+                    :disabled="!canScrollRecentLeft"
+                    aria-label="Scroll recently added left"
+                    @click="scrollRecentShelf(-1)"
+                  >
+                    <ChevronLeft class="size-4" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    class="size-7"
+                    :disabled="!canScrollRecentRight"
+                    aria-label="Scroll recently added right"
+                    @click="scrollRecentShelf(1)"
+                  >
+                    <ChevronRight class="size-4" />
+                  </Button>
+                </div>
+                <RouterLink
+                  v-if="libraries[0]"
+                  :to="`/library/${libraries[0].id}`"
+                  class="text-xs text-muted-foreground hover:text-foreground"
+                >
+                  Browse libraries →
+                </RouterLink>
+              </div>
             </CardHeader>
-            <CardContent>
+            <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
               <div v-if="recentlyAdded.length === 0" class="py-6 text-center text-xs text-muted-foreground">
                 No media indexed yet. Add a library in Settings → Libraries to get started.
               </div>
-              <div v-else class="flex gap-3 overflow-x-auto pb-1">
-                <RouterLink
-                  v-for="item in recentlyAdded"
-                  :key="item.id"
-                  :to="`/media/${item.id}`"
-                  class="group w-32 shrink-0 overflow-hidden rounded-md border bg-background transition-colors hover:border-primary/60"
+              <div v-else class="relative">
+                <!-- Edge Fade Gradients -->
+                <div
+                  v-if="canScrollRecentLeft"
+                  aria-hidden="true"
+                  class="pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-gradient-to-r from-card to-transparent"
+                />
+                <div
+                  v-if="canScrollRecentRight"
+                  aria-hidden="true"
+                  class="pointer-events-none absolute inset-y-0 right-0 z-10 w-10 bg-gradient-to-l from-card to-transparent"
+                />
+                <div
+                  :ref="setRecentShelfRef"
+                  class="scrollbar-none flex snap-x snap-mandatory gap-3 overflow-x-auto scroll-smooth"
+                  @scroll.passive="updateRecentShelfScroll"
                 >
-                  <div class="relative aspect-[2/3] w-full bg-muted">
-                    <img
-                      v-if="item.poster_url"
-                      :src="item.poster_url"
-                      :alt="item.title"
-                      class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                      loading="lazy"
-                    />
-                    <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
-                      {{ item.title }}
+                  <RouterLink
+                    v-for="item in recentlyAdded"
+                    :key="item.id"
+                    :to="`/media/${item.id}`"
+                    class="group w-28 shrink-0 snap-start overflow-hidden rounded-md border bg-background transition-colors hover:border-primary/60 sm:w-32 md:w-36"
+                  >
+                    <div class="relative aspect-[2/3] w-full bg-muted">
+                      <img
+                        v-if="item.poster_url"
+                        :src="item.poster_url"
+                        :alt="item.title"
+                        class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                        loading="lazy"
+                      />
+                      <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
+                        {{ item.title }}
+                      </div>
+                      <div class="absolute right-1.5 top-1.5 flex flex-col items-end gap-1">
+                        <Badge v-if="getItemResolution(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] backdrop-blur-xs">
+                          {{ getItemResolution(item) }}
+                        </Badge>
+                        <Badge v-if="getItemHdr(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] text-amber-400 backdrop-blur-xs">
+                          {{ getItemHdr(item) }}
+                        </Badge>
+                      </div>
                     </div>
-                    <div class="absolute right-1.5 top-1.5 flex flex-col items-end gap-1">
-                      <Badge v-if="getItemResolution(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] backdrop-blur-xs">
-                        {{ getItemResolution(item) }}
-                      </Badge>
-                      <Badge v-if="getItemHdr(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] text-amber-400 backdrop-blur-xs">
-                        {{ getItemHdr(item) }}
-                      </Badge>
+                    <div class="p-2">
+                      <p class="truncate text-xs font-medium">{{ item.title }}</p>
+                      <p class="mt-0.5 truncate text-[11px] text-muted-foreground">
+                        {{ item.year || '—' }} · {{ formatRelativeDate(item.created_at) }}
+                      </p>
                     </div>
-                  </div>
-                  <div class="p-2">
-                    <p class="truncate text-xs font-medium">{{ item.title }}</p>
-                    <p class="mt-0.5 truncate text-[11px] text-muted-foreground">
-                      {{ item.year || '—' }} · {{ formatRelativeDate(item.created_at) }}
-                    </p>
-                  </div>
-                </RouterLink>
+                  </RouterLink>
+                </div>
               </div>
             </CardContent>
           </Card>

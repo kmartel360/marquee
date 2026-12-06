@@ -1053,23 +1053,33 @@ async fn handle_completed_download(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        dispatch_cross_seed_webhook(deps, cs_url, &q_item.external_id, local_path_str).await;
+        dispatch_cross_seed_webhook(
+            &deps.db,
+            &deps.secret_key,
+            &deps.http_client,
+            cs_url,
+            &q_item.external_id,
+            local_path_str,
+        )
+        .await;
     }
 
     deps.events.publish(AppEvent::QueueUpdated);
     Ok(ImportOutcome::Imported)
 }
 
-async fn dispatch_cross_seed_webhook(
-    deps: &TaskDeps,
+pub(crate) async fn dispatch_cross_seed_webhook(
+    db: &DatabaseConnection,
+    secret_key: &crate::crypto::SecretKey,
+    http_client: &crate::http_client::HttpClientFactory,
     webhook_url: &str,
     info_hash: &str,
     local_path: &str,
 ) {
-    let Ok(client) = deps.http_client.default_client() else {
+    let Ok(client) = http_client.default_client() else {
         return;
     };
-    let api_key = load_cross_seed_api_key(&deps.db, &deps.secret_key)
+    let api_key = load_cross_seed_api_key(db, secret_key)
         .await
         .ok()
         .flatten();
@@ -1080,12 +1090,22 @@ async fn dispatch_cross_seed_webhook(
     if let Some(key) = api_key {
         req = req.header("X-Api-Key", key);
     }
-    if let Err(err) = req.send().await {
-        tracing::warn!(
-            info_hash,
-            error = %err.without_url(),
-            "cross-seed webhook delivery failed (non-fatal)"
-        );
+    match req.send().await {
+        Ok(res) if !res.status().is_success() => {
+            tracing::warn!(
+                info_hash,
+                status = %res.status(),
+                "cross-seed webhook returned non-success HTTP status (non-fatal)"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                info_hash,
+                error = %err.without_url(),
+                "cross-seed webhook delivery failed (non-fatal)"
+            );
+        }
+        Ok(_) => {}
     }
 }
 

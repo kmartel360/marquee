@@ -29,9 +29,12 @@ interface ApiKeyItem {
 
 interface AuditItem {
   id: string
+  user_id: string | null
   event_type: string
   provider: string | null
   ip_address: string | null
+  user_agent: string | null
+  details: Record<string, unknown> | null
   created_at: string
 }
 
@@ -41,17 +44,27 @@ const router = useRouter()
 const sessions = ref<SessionItem[]>([])
 const apiKeys = ref<ApiKeyItem[]>([])
 const auditLogs = ref<AuditItem[]>([])
+const auditError = ref<string | null>(null)
 const newKeyName = ref('')
 const createdRawKey = ref<string | null>(null)
 const error = ref<string | null>(null)
 
 async function load() {
   error.value = null
+  auditError.value = null
   try {
     const [s, k, a] = await Promise.all([
       apiFetch<SessionItem[]>('/api/v1/security/sessions'),
       apiFetch<ApiKeyItem[]>('/api/v1/security/api-keys'),
-      apiFetch<AuditItem[]>('/api/v1/security/audit-logs?limit=50').catch(() => [] as AuditItem[]),
+      apiFetch<AuditItem[]>('/api/v1/security/audit-logs?limit=50').catch((err) => {
+        auditError.value =
+          err instanceof ApiError && err.status === 403
+            ? 'Viewing the security audit log requires the system.audit permission.'
+            : err instanceof ApiError
+              ? err.displayMessage()
+              : 'Failed to load audit logs.'
+        return [] as AuditItem[]
+      }),
     ])
     sessions.value = s
     apiKeys.value = k
@@ -223,18 +236,35 @@ function copyText(text: string) {
         <CardTitle>Recent Security Audit Log</CardTitle>
       </CardHeader>
       <CardContent>
-        <div class="max-h-72 overflow-y-auto divide-y text-xs">
+        <p v-if="auditError" class="text-xs text-muted-foreground">
+          {{ auditError }}
+        </p>
+        <p v-else-if="auditLogs.length === 0" class="text-xs text-muted-foreground">
+          No audit events recorded yet.
+        </p>
+        <div v-else class="max-h-80 overflow-y-auto divide-y text-xs">
           <div
             v-for="a in auditLogs"
             :key="a.id"
-            class="flex items-center justify-between gap-4 py-2"
+            class="space-y-1 py-2.5"
           >
-            <div class="flex items-center gap-2">
-              <Badge variant="outline" class="font-mono text-[10px]">{{ a.event_type }}</Badge>
-              <span v-if="a.provider" class="text-muted-foreground">{{ a.provider }}</span>
-              <span v-if="a.ip_address" class="font-mono text-muted-foreground">{{ a.ip_address }}</span>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <Badge variant="outline" class="font-mono text-[10px]">{{ a.event_type }}</Badge>
+                <span v-if="a.provider" class="text-muted-foreground">{{ a.provider }}</span>
+                <span v-if="a.ip_address" class="font-mono text-muted-foreground">{{ a.ip_address }}</span>
+                <span v-if="a.user_id" class="font-mono text-[11px] text-muted-foreground" :title="a.user_id">
+                  user:{{ a.user_id.slice(0, 8) }}
+                </span>
+              </div>
+              <span class="shrink-0 text-muted-foreground">{{ new Date(a.created_at).toLocaleString() }}</span>
             </div>
-            <span class="text-muted-foreground">{{ new Date(a.created_at).toLocaleString() }}</span>
+            <div v-if="a.details" class="font-mono text-[11px] text-muted-foreground break-all">
+              {{ JSON.stringify(a.details) }}
+            </div>
+            <div v-if="a.user_agent" class="text-[11px] text-muted-foreground/80 truncate" :title="a.user_agent">
+              UA: {{ a.user_agent }}
+            </div>
           </div>
         </div>
       </CardContent>

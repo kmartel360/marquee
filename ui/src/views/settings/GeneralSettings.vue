@@ -96,6 +96,8 @@ const activePreset = computed(
   () => PROXY_PRESETS.find((p) => p.id === selectedPreset.value) ?? PROXY_PRESETS[PROXY_PRESETS.length - 1],
 )
 
+const PROXY_PRESET_STORAGE_KEY = 'marquee.proxy_preset'
+
 async function load() {
   error.value = null
   try {
@@ -108,9 +110,18 @@ async function load() {
     if (!res.public_url && res.trusted_proxies.length === 0) {
       selectedPreset.value = 'direct'
     } else {
-      const matched = PROXY_PRESETS.find(
-        (p) => p.cidrs && p.cidrs === trustedProxiesInput.value,
-      )
+      let savedPresetId: string | null = null
+      try {
+        savedPresetId = localStorage.getItem(PROXY_PRESET_STORAGE_KEY)
+      } catch {
+        // ignore storage errors
+      }
+      const savedPreset = savedPresetId
+        ? PROXY_PRESETS.find((p) => p.id === savedPresetId && p.cidrs === trustedProxiesInput.value)
+        : undefined
+      const matched =
+        savedPreset ??
+        PROXY_PRESETS.find((p) => p.cidrs && p.cidrs === trustedProxiesInput.value)
       selectedPreset.value = matched ? matched.id : 'custom'
     }
   } catch (err) {
@@ -122,6 +133,11 @@ onMounted(load)
 
 function onPresetChange() {
   const preset = activePreset.value
+  try {
+    localStorage.setItem(PROXY_PRESET_STORAGE_KEY, preset.id)
+  } catch {
+    // ignore storage errors
+  }
   if (preset.id === 'direct') {
     publicUrlInput.value = ''
     trustedProxiesInput.value = ''
@@ -272,10 +288,10 @@ async function saveGeneral() {
               id="public-url"
               v-model="publicUrlInput"
               placeholder="https://marquee.example.com"
-              class="font-mono text-xs"
+              class="font-mono text-base sm:text-xs"
             />
             <p class="text-xs text-muted-foreground">
-              The exact URL you open in your browser. Used for CSRF origin validation, OIDC/Plex callbacks, and HTTPS cookies.
+              The exact URL you open in your browser. Used for CSRF origin validation, OIDC/Plex callbacks, and subpath routing. HTTPS <code>Secure</code> cookies require <code>X-Forwarded-Proto: https</code> from a trusted proxy.
             </p>
           </div>
 
@@ -285,7 +301,7 @@ async function saveGeneral() {
               id="trusted-proxies"
               v-model="trustedProxiesInput"
               placeholder="127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
-              class="font-mono text-xs"
+              class="font-mono text-base sm:text-xs"
             />
             <p class="text-xs text-muted-foreground">
               Only connections from these IPs/subnets are allowed to set <code class="font-mono">X-Forwarded-*</code> and Forward-Auth headers.
@@ -337,6 +353,9 @@ async function saveGeneral() {
           <div class="mt-1 text-sm">
             {{ data.loaded_ca_certs.length > 0 ? data.loaded_ca_certs.join(', ') : 'System defaults' }}
           </div>
+          <p class="mt-1 text-[11px] text-muted-foreground">
+            Loaded from <code class="font-mono">certs/</code> at startup (restart required after changes).
+          </p>
         </div>
       </CardContent>
     </Card>

@@ -308,6 +308,12 @@ struct UpsertVirtualLibraryRequest {
     enabled: bool,
 }
 
+#[derive(Deserialize)]
+struct ListVirtualLibrariesQuery {
+    #[serde(default)]
+    enabled_only: bool,
+}
+
 fn default_any_media() -> String {
     "any".to_string()
 }
@@ -842,11 +848,29 @@ async fn add_root_folder(
         ));
     }
 
+    let existing_folders = root_folders::Entity::find()
+        .filter(root_folders::Column::LibraryId.eq(&library_id))
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let is_default = body.is_default || existing_folders.is_empty();
+    if is_default && !existing_folders.is_empty() {
+        root_folders::Entity::update_many()
+            .col_expr(
+                root_folders::Column::IsDefault,
+                sea_orm::sea_query::Expr::value(false),
+            )
+            .filter(root_folders::Column::LibraryId.eq(&library_id))
+            .exec(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+
     let rf = root_folders::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         library_id: Set(library_id),
         path: Set(path.clone()),
-        is_default: Set(body.is_default),
+        is_default: Set(is_default),
         created_at: Set(Utc::now().fixed_offset()),
     }
     .insert(&state.db)
@@ -873,15 +897,36 @@ async fn delete_root_folder(
     Path((library_id, rf_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
     auth.require_permission("system.settings")?;
-    let res = root_folders::Entity::delete_many()
+    let Some(existing) = root_folders::Entity::find_by_id(&rf_id)
+        .filter(root_folders::Column::LibraryId.eq(&library_id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    let was_default = existing.is_default;
+
+    root_folders::Entity::delete_many()
         .filter(root_folders::Column::Id.eq(&rf_id))
         .filter(root_folders::Column::LibraryId.eq(&library_id))
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    if res.rows_affected == 0 {
-        return Err(AppError::NotFound);
+
+    if was_default
+        && let Some(next_default) = root_folders::Entity::find()
+            .filter(root_folders::Column::LibraryId.eq(&library_id))
+            .order_by_asc(root_folders::Column::CreatedAt)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+    {
+        let mut active: root_folders::ActiveModel = next_default.into();
+        active.is_default = Set(true);
+        let _ = active.update(&state.db).await;
     }
+
     let _ = prune_orphaned_media_items(&state.db).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1158,8 +1203,16 @@ async fn test_tmdb_key(
     Json(body): Json<TestTmdbRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    let key = if !body.api_key.trim().is_empty() {
+        body.api_key.trim().to_string()
+    } else {
+        tmdb::load_api_key(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::BadRequest("TMDB API key is not configured".to_string()))?
+    };
     let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
-    tmdb::test_api_key(&state.http_client, &base, &body.api_key)
+    tmdb::test_api_key(&state.http_client, &base, &key)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -2980,9 +3033,14 @@ async fn fix_match_media_item(
 async fn list_virtual_libraries(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    Query(query): Query<ListVirtualLibrariesQuery>,
 ) -> Result<Json<Vec<VirtualLibraryView>>, AppError> {
     auth.require_permission("library.view")?;
-    let rows = virtual_libraries::Entity::find()
+    let mut finder = virtual_libraries::Entity::find();
+    if query.enabled_only {
+        finder = finder.filter(virtual_libraries::Column::Enabled.eq(true));
+    }
+    let rows = finder
         .order_by_asc(virtual_libraries::Column::Name)
         .all(&state.db)
         .await
@@ -3001,6 +3059,17 @@ async fn list_virtual_libraries(
     ))
 }
 
+fn normalize_id_list(ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 async fn create_virtual_library(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -3017,6 +3086,7 @@ async fn create_virtual_library(
     let media_type = normalize_virtual_media_type(&body.media_type)?;
     let mut rules = body.rules;
     rules.tags = normalize_tags(&rules.tags);
+    rules.library_ids = normalize_id_list(&rules.library_ids);
     let rules_json = serde_json::to_string(&rules).unwrap_or_else(|_| "{}".to_string());
     let now = Utc::now().fixed_offset();
 
@@ -3069,6 +3139,7 @@ async fn update_virtual_library(
     let media_type = normalize_virtual_media_type(&body.media_type)?;
     let mut rules = body.rules;
     rules.tags = normalize_tags(&rules.tags);
+    rules.library_ids = normalize_id_list(&rules.library_ids);
     let rules_json = serde_json::to_string(&rules).unwrap_or_else(|_| "{}".to_string());
 
     let mut active: virtual_libraries::ActiveModel = existing.into();
@@ -3293,6 +3364,9 @@ async fn list_media_items(
         else {
             return Err(AppError::NotFound);
         };
+        if !vl.enabled {
+            return Err(AppError::NotFound);
+        }
         let rules: VirtualLibraryRules = serde_json::from_str(&vl.rules_json).unwrap_or_default();
         Some((vl.media_type, rules))
     } else {

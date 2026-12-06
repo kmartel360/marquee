@@ -83,7 +83,7 @@ async fn settings_general_and_local_lockout_guardrail() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let updated = body_json(res).await;
-    assert_eq!(updated["public_url"], "https://marquee.kmartel.com/");
+    assert_eq!(updated["public_url"], "https://marquee.kmartel.com");
     assert_eq!(updated["frame_ancestors"], "'self'");
 
     // Immediately verify new Origin https://marquee.kmartel.com passes CSRF guard!

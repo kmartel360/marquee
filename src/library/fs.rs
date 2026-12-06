@@ -98,8 +98,20 @@ pub fn browse_directory(requested: Option<&str>) -> BrowseResponse {
     }
 }
 
+#[cfg(unix)]
 fn check_writable(dir: &Path) -> bool {
-    // Non-destructive check: inspect metadata readonly flag on all platforms.
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn check_writable(dir: &Path) -> bool {
+    // Non-destructive check: inspect metadata readonly flag on non-Unix platforms.
     std::fs::metadata(dir)
         .map(|m| !m.permissions().readonly())
         .unwrap_or(false)
