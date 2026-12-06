@@ -104,6 +104,7 @@ cargo test
 | `PUBLIC_URL` | *(optional)* | Canonical external URL (e.g. `https://marquee.example.com` or `https://example.com/marquee`) |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs/CIDRs allowed to supply `X-Forwarded-*` and Forward-Auth headers |
 | `MARQUEE_SECRET_KEY` | *(auto-generated)* | 32-byte key (base64 or 64-char hex) for ChaCha20-Poly1305 encryption of DB secrets; falls back to `$CONFIG_DIR/secret.key` |
+| `TMDB_API_KEY` | *(optional)* | Optional fallback TMDB v3 API key or v4 Read Access Token when not configured in the database |
 | `FRAME_ANCESTORS` | `'none'` | CSP `frame-ancestors` directive (e.g. allow framing in Homarr/Homepage) |
 | `RUST_LOG` | `marquee=info,tower_http=info` | Tracing log filter |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |

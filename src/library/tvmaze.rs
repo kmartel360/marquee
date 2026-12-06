@@ -1,14 +1,62 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 
 use crate::{
-    db::entities::{episodes, media_items},
+    crypto::SecretKey,
+    db::{
+        entities::{episodes, media_items, settings},
+        settings_store::{get_bool_setting, set_setting},
+    },
     http_client::HttpClientFactory,
 };
 
 pub const DEFAULT_TVMAZE_BASE_URL: &str = "https://api.tvmaze.com";
+pub const SETTING_TVMAZE_ENABLED: &str = "metadata.tvmaze.enabled";
+
+pub async fn load_enabled(db: &DatabaseConnection, secret_key: &SecretKey) -> bool {
+    get_bool_setting(db, secret_key, SETTING_TVMAZE_ENABLED, true)
+        .await
+        .unwrap_or(true)
+}
+
+pub async fn save_enabled(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    enabled: bool,
+) -> Result<()> {
+    set_setting(
+        db,
+        secret_key,
+        SETTING_TVMAZE_ENABLED,
+        if enabled { "true" } else { "false" },
+        false,
+    )
+    .await
+}
+
+/// Connectivity test against TVMaze API (`/shows/1`), returning round-trip latency in ms.
+pub async fn test_connection(
+    http: &HttpClientFactory,
+    base_url_override: Option<&str>,
+) -> Result<u64> {
+    let client = http.default_client()?;
+    let base = base_url_override
+        .unwrap_or(DEFAULT_TVMAZE_BASE_URL)
+        .trim_end_matches('/');
+    let start = std::time::Instant::now();
+    let res = client
+        .get(format!("{base}/shows/1"))
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Failed to connect to TVMaze")?;
+    if !res.status().is_success() {
+        anyhow::bail!("TVMaze returned HTTP {}", res.status());
+    }
+    Ok(start.elapsed().as_millis() as u64)
+}
 
 #[derive(Debug, Clone)]
 pub struct TvMazeShowMeta {
@@ -246,6 +294,17 @@ pub async fn enrich_tv_item_best_effort(
     base_url_override: Option<&str>,
 ) {
     if should_skip_live_tvmaze(tmdb_base, base_url_override) {
+        return;
+    }
+    // Honor `metadata.tvmaze.enabled` (default true).
+    if let Ok(Some(row)) = settings::Entity::find_by_id(SETTING_TVMAZE_ENABLED)
+        .one(db)
+        .await
+        && matches!(
+            row.value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    {
         return;
     }
     match enrich_tv_item(db, http, media_item_id, base_url_override).await {

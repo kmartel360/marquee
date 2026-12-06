@@ -828,3 +828,117 @@ async fn library_default_tags_root_folder_switch_and_stats_work() {
     assert_eq!(rf2_listed["is_default"], true);
     assert!(rf2_listed["health"]["free_bytes"].is_u64());
 }
+
+#[tokio::test]
+async fn metadata_settings_preferences_base_url_ssrf_and_clear_work() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock_tmdb = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/configuration"))
+        .and(wiremock::matchers::query_param("api_key", "tmdb-test-v3-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "images": {} })))
+        .expect(1)
+        .mount(&mock_tmdb)
+        .await;
+
+    // 1. SSRF rejection on custom TMDB base URL
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/metadata")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "tmdb_base_url": "http://169.254.169.254/latest" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Save key, language, region, adult flag, custom base URL, and tvmaze_enabled=false
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/metadata")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "tmdb_api_key": "tmdb-test-v3-key",
+                        "tmdb_language": "de-DE",
+                        "tmdb_region": "gb",
+                        "tmdb_include_adult": true,
+                        "tmdb_base_url": mock_tmdb.uri(),
+                        "tvmaze_enabled": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let saved = body_json(res).await;
+    assert_eq!(saved["tmdb_configured"], true);
+    assert_eq!(saved["tmdb_key_source"], "database");
+    assert_eq!(saved["tmdb_language"], "de-DE");
+    assert_eq!(saved["tmdb_region"], "GB");
+    assert_eq!(saved["tmdb_include_adult"], true);
+    assert_eq!(saved["tmdb_base_url"], mock_tmdb.uri());
+    assert_eq!(saved["tvmaze_enabled"], false);
+
+    // 3. Test saved key returns token_type and latency_ms
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/settings/metadata/tmdb/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "api_key": "" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let test_out = body_json(res).await;
+    assert_eq!(test_out["ok"], true);
+    assert_eq!(test_out["token_type"], "v3_api_key");
+    assert!(test_out["latency_ms"].is_u64());
+
+    // 4. Clearing key with "" removes the DB row
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/metadata")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "tmdb_api_key": "" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cleared = body_json(res).await;
+    assert_eq!(cleared["tmdb_configured"], false);
+    assert!(cleared["tmdb_key_source"].is_null());
+}

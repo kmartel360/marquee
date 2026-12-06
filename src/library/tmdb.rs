@@ -4,15 +4,44 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     crypto::SecretKey,
-    db::settings_store::{get_setting, set_setting},
-    http_client::HttpClientFactory,
+    db::settings_store::{delete_setting, get_bool_setting, get_setting, set_setting},
+    http_client::{HttpClientFactory, reject_cloud_metadata_url},
 };
 
 pub const SETTING_TMDB_API_KEY: &str = "metadata.tmdb.api_key";
 pub const SETTING_TMDB_BASE_URL: &str = "metadata.tmdb.base_url";
-const DEFAULT_TMDB_BASE: &str = "https://api.themoviedb.org/3";
+pub const SETTING_TMDB_LANGUAGE: &str = "metadata.tmdb.language";
+pub const SETTING_TMDB_REGION: &str = "metadata.tmdb.region";
+pub const SETTING_TMDB_INCLUDE_ADULT: &str = "metadata.tmdb.include_adult";
+pub const DEFAULT_TMDB_BASE: &str = "https://api.themoviedb.org/3";
+pub const DEFAULT_TMDB_LANGUAGE: &str = "en-US";
+pub const DEFAULT_TMDB_REGION: &str = "US";
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p/w500";
 const TMDB_BACKDROP_BASE: &str = "https://image.tmdb.org/t/p/w1280";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbPreferences {
+    pub language: String,
+    pub region: String,
+    pub include_adult: bool,
+}
+
+impl Default for TmdbPreferences {
+    fn default() -> Self {
+        Self {
+            language: DEFAULT_TMDB_LANGUAGE.to_string(),
+            region: DEFAULT_TMDB_REGION.to_string(),
+            include_adult: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TmdbTestOutcome {
+    pub ok: bool,
+    pub token_type: &'static str,
+    pub latency_ms: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TmdbSearchResult {
@@ -266,14 +295,31 @@ struct TmdbEpisodeRaw {
     runtime: Option<i32>,
 }
 
+pub async fn load_api_key_with_source(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Result<(Option<String>, Option<&'static str>)> {
+    if let Some(db_key) = get_setting(db, secret_key, SETTING_TMDB_API_KEY)
+        .await?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((Some(db_key), Some("database")));
+    }
+    if let Ok(env_key) = std::env::var("TMDB_API_KEY") {
+        let trimmed = env_key.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok((Some(trimmed), Some("env")));
+        }
+    }
+    Ok((None, None))
+}
+
 pub async fn load_api_key(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
 ) -> Result<Option<String>> {
-    Ok(get_setting(db, secret_key, SETTING_TMDB_API_KEY)
-        .await?
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty()))
+    Ok(load_api_key_with_source(db, secret_key).await?.0)
 }
 
 pub async fn save_api_key(
@@ -281,26 +327,121 @@ pub async fn save_api_key(
     secret_key: &SecretKey,
     api_key: &str,
 ) -> Result<()> {
-    set_setting(db, secret_key, SETTING_TMDB_API_KEY, api_key.trim(), true).await
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        delete_setting(db, SETTING_TMDB_API_KEY).await
+    } else {
+        set_setting(db, secret_key, SETTING_TMDB_API_KEY, trimmed, true).await
+    }
 }
 
-pub async fn load_base_url(db: &DatabaseConnection, secret_key: &SecretKey) -> String {
+pub async fn load_custom_base_url(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Option<String> {
     get_setting(db, secret_key, SETTING_TMDB_BASE_URL)
         .await
         .ok()
         .flatten()
         .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(DEFAULT_TMDB_BASE))
+}
+
+pub async fn load_base_url(db: &DatabaseConnection, secret_key: &SecretKey) -> String {
+    load_custom_base_url(db, secret_key)
+        .await
         .unwrap_or_else(|| DEFAULT_TMDB_BASE.to_string())
+}
+
+pub async fn save_base_url(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    raw_url: &str,
+) -> Result<()> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_TMDB_BASE) {
+        delete_setting(db, SETTING_TMDB_BASE_URL).await
+    } else {
+        reject_cloud_metadata_url(trimmed)?;
+        set_setting(db, secret_key, SETTING_TMDB_BASE_URL, trimmed, false).await
+    }
+}
+
+pub async fn load_preferences(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Result<TmdbPreferences> {
+    let language = get_setting(db, secret_key, SETTING_TMDB_LANGUAGE)
+        .await?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_TMDB_LANGUAGE.to_string());
+    let region = get_setting(db, secret_key, SETTING_TMDB_REGION)
+        .await?
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .unwrap_or_else(|| DEFAULT_TMDB_REGION.to_string());
+    let include_adult =
+        get_bool_setting(db, secret_key, SETTING_TMDB_INCLUDE_ADULT, false).await?;
+    Ok(TmdbPreferences {
+        language,
+        region,
+        include_adult,
+    })
+}
+
+pub async fn save_preferences(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    language: Option<&str>,
+    region: Option<&str>,
+    include_adult: Option<bool>,
+) -> Result<()> {
+    if let Some(lang) = language {
+        let trimmed = lang.trim();
+        let value = if trimmed.is_empty() {
+            DEFAULT_TMDB_LANGUAGE
+        } else {
+            trimmed
+        };
+        set_setting(db, secret_key, SETTING_TMDB_LANGUAGE, value, false).await?;
+    }
+    if let Some(reg) = region {
+        let upper = reg.trim().to_ascii_uppercase();
+        let value = if upper.len() == 2 && upper.chars().all(|c| c.is_ascii_alphabetic()) {
+            upper
+        } else {
+            DEFAULT_TMDB_REGION.to_string()
+        };
+        set_setting(db, secret_key, SETTING_TMDB_REGION, &value, false).await?;
+    }
+    if let Some(adult) = include_adult {
+        set_setting(
+            db,
+            secret_key,
+            SETTING_TMDB_INCLUDE_ADULT,
+            if adult { "true" } else { "false" },
+            false,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn test_api_key(
     http: &HttpClientFactory,
     base_url: &str,
     api_key: &str,
-) -> Result<()> {
+) -> Result<TmdbTestOutcome> {
+    reject_cloud_metadata_url(base_url.trim())?;
     let client = http.default_client()?;
-    let url = format!("{}/configuration", base_url.trim_end_matches('/'));
+    let url = format!("{}/configuration", base_url.trim().trim_end_matches('/'));
+    let token_type = if api_key.trim().len() > 64 {
+        "v4_bearer"
+    } else {
+        "v3_api_key"
+    };
+    let start = std::time::Instant::now();
     let res = build_tmdb_get(&client, &url, api_key)
         .send()
         .await
@@ -310,7 +451,11 @@ pub async fn test_api_key(
     if !res.status().is_success() {
         bail!("TMDB rejected the API key (HTTP {})", res.status());
     }
-    Ok(())
+    Ok(TmdbTestOutcome {
+        ok: true,
+        token_type,
+        latency_ms: start.elapsed().as_millis() as u64,
+    })
 }
 
 pub async fn search_movie(
@@ -320,9 +465,36 @@ pub async fn search_movie(
     query: &str,
     year: Option<i32>,
 ) -> Result<Vec<TmdbSearchResult>> {
+    search_movie_with_prefs(
+        http,
+        base_url,
+        api_key,
+        query,
+        year,
+        &TmdbPreferences::default(),
+    )
+    .await
+}
+
+pub async fn search_movie_with_prefs(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    query: &str,
+    year: Option<i32>,
+    prefs: &TmdbPreferences,
+) -> Result<Vec<TmdbSearchResult>> {
     let client = http.default_client()?;
     let url = format!("{}/search/movie", base_url.trim_end_matches('/'));
-    let mut req = build_tmdb_get(&client, &url, api_key).query(&[("query", query)]);
+    let mut req = build_tmdb_get(&client, &url, api_key).query(&[
+        ("query", query),
+        ("language", prefs.language.as_str()),
+        ("region", prefs.region.as_str()),
+        (
+            "include_adult",
+            if prefs.include_adult { "true" } else { "false" },
+        ),
+    ]);
     if let Some(y) = year {
         req = req.query(&[("year", y.to_string())]);
     }
@@ -361,9 +533,35 @@ pub async fn search_tv(
     query: &str,
     year: Option<i32>,
 ) -> Result<Vec<TmdbSearchResult>> {
+    search_tv_with_prefs(
+        http,
+        base_url,
+        api_key,
+        query,
+        year,
+        &TmdbPreferences::default(),
+    )
+    .await
+}
+
+pub async fn search_tv_with_prefs(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    query: &str,
+    year: Option<i32>,
+    prefs: &TmdbPreferences,
+) -> Result<Vec<TmdbSearchResult>> {
     let client = http.default_client()?;
     let url = format!("{}/search/tv", base_url.trim_end_matches('/'));
-    let mut req = build_tmdb_get(&client, &url, api_key).query(&[("query", query)]);
+    let mut req = build_tmdb_get(&client, &url, api_key).query(&[
+        ("query", query),
+        ("language", prefs.language.as_str()),
+        (
+            "include_adult",
+            if prefs.include_adult { "true" } else { "false" },
+        ),
+    ]);
     if let Some(y) = year {
         req = req.query(&[("first_air_date_year", y.to_string())]);
     }
@@ -401,10 +599,27 @@ pub async fn search_multi(
     api_key: &str,
     query: &str,
 ) -> Result<Vec<TmdbMultiSearchResult>> {
+    search_multi_with_prefs(http, base_url, api_key, query, &TmdbPreferences::default()).await
+}
+
+pub async fn search_multi_with_prefs(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    query: &str,
+    prefs: &TmdbPreferences,
+) -> Result<Vec<TmdbMultiSearchResult>> {
     let client = http.default_client()?;
     let url = format!("{}/search/multi", base_url.trim_end_matches('/'));
     let res = build_tmdb_get(&client, &url, api_key)
-        .query(&[("query", query), ("include_adult", "false")])
+        .query(&[
+            ("query", query),
+            ("language", prefs.language.as_str()),
+            (
+                "include_adult",
+                if prefs.include_adult { "true" } else { "false" },
+            ),
+        ])
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -454,10 +669,23 @@ pub async fn movie_details(
     api_key: &str,
     tmdb_id: i32,
 ) -> Result<TmdbMovieDetails> {
+    movie_details_with_prefs(http, base_url, api_key, tmdb_id, &TmdbPreferences::default()).await
+}
+
+pub async fn movie_details_with_prefs(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tmdb_id: i32,
+    prefs: &TmdbPreferences,
+) -> Result<TmdbMovieDetails> {
     let client = http.default_client()?;
     let url = format!("{}/movie/{tmdb_id}", base_url.trim_end_matches('/'));
     let res = build_tmdb_get(&client, &url, api_key)
-        .query(&[("append_to_response", "external_ids,release_dates")])
+        .query(&[
+            ("append_to_response", "external_ids,release_dates"),
+            ("language", prefs.language.as_str()),
+        ])
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -484,8 +712,15 @@ pub async fn movie_details(
         .release_dates
         .results
         .iter()
-        .find(|c| c.iso_3166_1 == "US")
+        .find(|c| c.iso_3166_1.eq_ignore_ascii_case(&prefs.region))
         .and_then(extract_movie_cert)
+        .or_else(|| {
+            raw.release_dates
+                .results
+                .iter()
+                .find(|c| c.iso_3166_1 == "US")
+                .and_then(extract_movie_cert)
+        })
         .or_else(|| raw.release_dates.results.iter().find_map(extract_movie_cert));
 
     let imdb_id = raw
@@ -568,10 +803,23 @@ pub async fn tv_details(
     api_key: &str,
     tmdb_id: i32,
 ) -> Result<TmdbTvDetails> {
+    tv_details_with_prefs(http, base_url, api_key, tmdb_id, &TmdbPreferences::default()).await
+}
+
+pub async fn tv_details_with_prefs(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tmdb_id: i32,
+    prefs: &TmdbPreferences,
+) -> Result<TmdbTvDetails> {
     let client = http.default_client()?;
     let url = format!("{}/tv/{tmdb_id}", base_url.trim_end_matches('/'));
     let res = build_tmdb_get(&client, &url, api_key)
-        .query(&[("append_to_response", "external_ids,content_ratings")])
+        .query(&[
+            ("append_to_response", "external_ids,content_ratings"),
+            ("language", prefs.language.as_str()),
+        ])
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -590,11 +838,21 @@ pub async fn tv_details(
         .content_ratings
         .results
         .iter()
-        .find(|c| c.iso_3166_1 == "US")
+        .find(|c| c.iso_3166_1.eq_ignore_ascii_case(&prefs.region))
         .and_then(|c| c.rating.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| {
+            raw.content_ratings
+                .results
+                .iter()
+                .find(|c| c.iso_3166_1 == "US")
+                .and_then(|c| c.rating.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .or_else(|| {
             raw.content_ratings
                 .results

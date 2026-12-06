@@ -147,16 +147,36 @@ struct ScanQuery {
 #[derive(Serialize)]
 struct MetadataSettingsView {
     tmdb_configured: bool,
+    tmdb_key_source: Option<&'static str>,
+    tmdb_language: String,
+    tmdb_region: String,
+    tmdb_include_adult: bool,
+    tmdb_base_url: String,
+    tvmaze_enabled: bool,
 }
 
 #[derive(Deserialize)]
 struct SaveMetadataSettingsRequest {
-    tmdb_api_key: String,
+    #[serde(default)]
+    tmdb_api_key: Option<String>,
+    #[serde(default)]
+    tmdb_language: Option<String>,
+    #[serde(default)]
+    tmdb_region: Option<String>,
+    #[serde(default)]
+    tmdb_include_adult: Option<bool>,
+    #[serde(default)]
+    tmdb_base_url: Option<String>,
+    #[serde(default)]
+    tvmaze_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct TestTmdbRequest {
+    #[serde(default)]
     api_key: String,
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -506,6 +526,7 @@ pub fn metadata_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_metadata_settings).put(save_metadata_settings))
         .route("/tmdb/test", post(test_tmdb_key))
+        .route("/tvmaze/test", post(test_tvmaze))
 }
 
 async fn list_scan_jobs(
@@ -1312,17 +1333,35 @@ async fn scan_all_libraries(
     Ok((StatusCode::OK, Json(total)).into_response())
 }
 
+async fn build_metadata_settings_view(state: &AppState) -> Result<MetadataSettingsView, AppError> {
+    let (key, source) = tmdb::load_api_key_with_source(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let prefs = tmdb::load_preferences(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let custom_base = tmdb::load_custom_base_url(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let tvmaze_enabled = crate::library::tvmaze::load_enabled(&state.db, &state.secret_key).await;
+
+    Ok(MetadataSettingsView {
+        tmdb_configured: key.is_some(),
+        tmdb_key_source: source,
+        tmdb_language: prefs.language,
+        tmdb_region: prefs.region,
+        tmdb_include_adult: prefs.include_adult,
+        tmdb_base_url: custom_base,
+        tvmaze_enabled,
+    })
+}
+
 async fn get_metadata_settings(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<MetadataSettingsView>, AppError> {
     auth.require_permission("system.settings")?;
-    let key = tmdb::load_api_key(&state.db, &state.secret_key)
-        .await
-        .map_err(AppError::Internal)?;
-    Ok(Json(MetadataSettingsView {
-        tmdb_configured: key.is_some(),
-    }))
+    Ok(Json(build_metadata_settings_view(&state).await?))
 }
 
 async fn save_metadata_settings(
@@ -1331,19 +1370,52 @@ async fn save_metadata_settings(
     Json(body): Json<SaveMetadataSettingsRequest>,
 ) -> Result<Json<MetadataSettingsView>, AppError> {
     auth.require_permission("system.settings")?;
-    tmdb::save_api_key(&state.db, &state.secret_key, &body.tmdb_api_key)
-        .await
-        .map_err(AppError::Internal)?;
-    Ok(Json(MetadataSettingsView {
-        tmdb_configured: !body.tmdb_api_key.trim().is_empty(),
-    }))
+    if let Some(ref key) = body.tmdb_api_key {
+        tmdb::save_api_key(&state.db, &state.secret_key, key)
+            .await
+            .map_err(AppError::Internal)?;
+    }
+    if let Some(ref base_url) = body.tmdb_base_url {
+        tmdb::save_base_url(&state.db, &state.secret_key, base_url)
+            .await
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+    tmdb::save_preferences(
+        &state.db,
+        &state.secret_key,
+        body.tmdb_language.as_deref(),
+        body.tmdb_region.as_deref(),
+        body.tmdb_include_adult,
+    )
+    .await
+    .map_err(AppError::Internal)?;
+    if let Some(tvmaze_enabled) = body.tvmaze_enabled {
+        crate::library::tvmaze::save_enabled(&state.db, &state.secret_key, tvmaze_enabled)
+            .await
+            .map_err(AppError::Internal)?;
+    }
+
+    crate::auth::audit::record_audit(
+        &state.db,
+        crate::auth::audit::AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.metadata.updated",
+            provider: Some("metadata"),
+            ip_address: None,
+            user_agent: None,
+            details: None,
+        },
+    )
+    .await;
+
+    Ok(Json(build_metadata_settings_view(&state).await?))
 }
 
 async fn test_tmdb_key(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Json(body): Json<TestTmdbRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<tmdb::TmdbTestOutcome>, AppError> {
     auth.require_permission("system.settings")?;
     let key = if !body.api_key.trim().is_empty() {
         body.api_key.trim().to_string()
@@ -1353,11 +1425,33 @@ async fn test_tmdb_key(
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::BadRequest("TMDB API key is not configured".to_string()))?
     };
-    let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
-    tmdb::test_api_key(&state.http_client, &base, &key)
+    let base = match body
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => custom.to_string(),
+        None => tmdb::load_base_url(&state.db, &state.secret_key).await,
+    };
+    let outcome = tmdb::test_api_key(&state.http_client, &base, &key)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(outcome))
+}
+
+async fn test_tvmaze(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    let latency_ms = crate::library::tvmaze::test_connection(&state.http_client, None)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "latency_ms": latency_ms
+    })))
 }
 
 async fn search_tmdb(
@@ -1381,12 +1475,17 @@ async fn search_tmdb(
     }
 
     let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+    let prefs = tmdb::load_preferences(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
     let mt = MediaType::parse(&query.media_type).unwrap_or(MediaType::Movies);
     let results = match mt {
-        MediaType::Movies => tmdb::search_movie(&state.http_client, &base, &api_key, q, query.year)
-            .await
-            .map_err(|e| AppError::ServiceUnavailable(e.to_string()))?,
-        _ => tmdb::search_tv(&state.http_client, &base, &api_key, q, query.year)
+        MediaType::Movies => {
+            tmdb::search_movie_with_prefs(&state.http_client, &base, &api_key, q, query.year, &prefs)
+                .await
+                .map_err(|e| AppError::ServiceUnavailable(e.to_string()))?
+        }
+        _ => tmdb::search_tv_with_prefs(&state.http_client, &base, &api_key, q, query.year, &prefs)
             .await
             .map_err(|e| AppError::ServiceUnavailable(e.to_string()))?,
     };
@@ -1469,9 +1568,19 @@ async fn unified_search(
 
     if let Some(key) = api_key {
         let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+        let prefs = tmdb::load_preferences(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
         let tmdb_res: anyhow::Result<Vec<tmdb::TmdbMultiSearchResult>> =
             match media_filter.as_deref() {
-                Some("movies") => tmdb::search_movie(&state.http_client, &base, &key, &q, None)
+                Some("movies") => tmdb::search_movie_with_prefs(
+                    &state.http_client,
+                    &base,
+                    &key,
+                    &q,
+                    None,
+                    &prefs,
+                )
                     .await
                     .map(|list| {
                         list.into_iter()
@@ -1488,7 +1597,7 @@ async fn unified_search(
                             .collect()
                     }),
                 Some("tv") | Some("anime") => {
-                    tmdb::search_tv(&state.http_client, &base, &key, &q, None)
+                    tmdb::search_tv_with_prefs(&state.http_client, &base, &key, &q, None, &prefs)
                         .await
                         .map(|list| {
                             list.into_iter()
@@ -1505,7 +1614,9 @@ async fn unified_search(
                                 .collect()
                         })
                 }
-                _ => tmdb::search_multi(&state.http_client, &base, &key, &q).await,
+                _ => {
+                    tmdb::search_multi_with_prefs(&state.http_client, &base, &key, &q, &prefs).await
+                }
             };
 
         match tmdb_res {

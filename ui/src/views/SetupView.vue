@@ -1339,7 +1339,7 @@ async function completeWizard(triggerScan: boolean) {
                 <Button
                   variant="outline"
                   class="h-10 sm:h-9"
-                  :disabled="!tmdbKey.trim() || testingTmdb"
+                  :disabled="(!tmdbKey.trim() && !tmdbAlreadyConfigured) || testingTmdb"
                   @click="testTmdb"
                 >
                   {{ testingTmdb ? 'Testing…' : 'Test Key' }}
