@@ -104,7 +104,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 | `ui/src/stores/` | Pinia stores: `auth.ts`, `dashboard.ts`, `appearance.ts` (+ Vitest specs) |
 | `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
 | `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `LibraryScrubber.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
-| `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (12 settings panels under `SettingsLayout`) |
+| `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
 | `ui/vite.config.ts` | Custom Vite plugins (`lucideDirectImports`, `rekaDirectImports`) to avoid Rollup traversing unused barrel modules, plus dev proxy to `127.0.0.1:9898` |
 
 ### Integration Tests (`tests/`)

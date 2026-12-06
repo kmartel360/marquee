@@ -106,10 +106,9 @@ pub async fn fetch_queue(
 ) -> Result<Vec<QueueItem>> {
     let mut items = Vec::new();
 
-    // 1. Active queue via listgroups
-    if let Ok(groups_val) = rpc_call(http, conn, "listgroups", json!([0])).await
-        && let Some(groups) = groups_val.as_array()
-    {
+    // 1. Active queue via listgroups (propagate connectivity/auth errors)
+    let groups_val = rpc_call(http, conn, "listgroups", json!([0])).await?;
+    if let Some(groups) = groups_val.as_array() {
         for g in groups {
             let nzb_id = g
                 .get("NZBID")
@@ -242,13 +241,16 @@ pub async fn remove_download(
     let id_num: i64 = external_id
         .parse()
         .context("NZBGet external_id must be a numeric NZBID")?;
-    let _ = rpc_call(http, conn, "editqueue", json!(["GroupDelete", "", [id_num]])).await;
-    let _ = rpc_call(
+    let group_res = rpc_call(http, conn, "editqueue", json!(["GroupDelete", "", [id_num]])).await;
+    let hist_res = rpc_call(
         http,
         conn,
         "editqueue",
         json!(["HistoryDelete", "", [id_num]]),
     )
     .await;
+    if let (Err(e1), Err(_)) = (group_res, hist_res) {
+        return Err(e1);
+    }
     Ok(())
 }

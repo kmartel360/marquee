@@ -143,14 +143,24 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
         .map(|item| ((item.client_id.clone(), item.external_id.clone()), item))
         .collect();
 
-    // 1. Backfill missing external_id for recent grabs (within 30 minutes)
+    // 1. Backfill missing or replaced external_id (e.g. SABnzbd `mode=addurl` either returns
+    //    no nzo_id or returns a temporary URL-fetch nzo_id that is replaced once the NZB loads).
     let now = Utc::now();
     for tracked in &mut tracked_rows {
-        if tracked.external_id.is_some() {
+        let already_in_queue = tracked.external_id.as_ref().is_some_and(|ext| {
+            queue_by_key.contains_key(&(tracked.client_id.clone(), ext.clone()))
+        });
+        if already_in_queue {
+            continue;
+        }
+        if tracked.state == "imported_seeding" {
+            continue;
+        }
+        if !client_health.get(&tracked.client_id).copied().unwrap_or(false) {
             continue;
         }
         let age = now - tracked.grabbed_at.with_timezone(&Utc);
-        if age > Duration::minutes(30) {
+        if age > Duration::hours(24) {
             continue;
         }
         let target_norm = normalize_title(&tracked.release_title);
@@ -165,19 +175,22 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
             if claimed.contains(&(item.client_id.clone(), item.external_id.clone())) {
                 return false;
             }
-            let cat_ok = match (&tracked.category, &item.category) {
-                (Some(tc), Some(ic)) if !tc.is_empty() && !ic.is_empty() => {
-                    tc.eq_ignore_ascii_case(ic)
-                }
-                _ => true,
-            };
-            cat_ok && normalize_title(&item.title) == target_norm
+            category_matches(tracked.category.as_deref(), item.category.as_deref())
+                && normalize_title(&item.title) == target_norm
         }) {
+            let old_ext_id = tracked.external_id.clone();
             let ext_id = matched.external_id.clone();
             let mut active: tracked_downloads::ActiveModel = tracked.clone().into();
             active.external_id = Set(Some(ext_id.clone()));
             active.updated_at = Set(Utc::now().fixed_offset());
             if let Ok(updated) = active.update(&deps.db).await {
+                tracing::info!(
+                    tracked_id = %tracked.id,
+                    old_external_id = ?old_ext_id,
+                    new_external_id = %ext_id,
+                    title = %tracked.release_title,
+                    "re-linked tracked download to client queue item by title"
+                );
                 *tracked = updated;
                 claimed.insert((tracked.client_id.clone(), ext_id));
             }
@@ -191,6 +204,15 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
         };
 
         let Some(ext_id) = tracked.external_id.clone() else {
+            if client_health.get(&tracked.client_id).copied().unwrap_or(false) {
+                tracing::warn!(
+                    tracked_id = %tracked.id,
+                    client = %client_row.name,
+                    title = %tracked.release_title,
+                    category = ?tracked.category,
+                    "tracked download has no external_id and did not match any client queue/history item"
+                );
+            }
             continue;
         };
 
@@ -208,6 +230,41 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                 )
                 .await;
                 summary.seeding_cleaned += 1;
+            } else if client_health.get(&tracked.client_id).copied().unwrap_or(false) {
+                let age_secs = Utc::now()
+                    .signed_duration_since(tracked.grabbed_at.with_timezone(&Utc))
+                    .num_seconds();
+                if age_secs >= 300
+                    && matches!(
+                        tracked.state.as_str(),
+                        "queued" | "downloading" | "relocating" | "importing"
+                    )
+                {
+                    tracing::warn!(
+                        tracked_id = %tracked.id,
+                        client = %client_row.name,
+                        external_id = %ext_id,
+                        title = %tracked.release_title,
+                        "tracked download vanished from healthy client; marking removed to free slot"
+                    );
+                    let _ = update_tracked_state(
+                        &deps.db,
+                        &tracked,
+                        "removed",
+                        Some("Download no longer present in client queue or history".to_string()),
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(
+                        tracked_id = %tracked.id,
+                        client = %client_row.name,
+                        external_id = %ext_id,
+                        title = %tracked.release_title,
+                        category = ?tracked.category,
+                        state = %tracked.state,
+                        "tracked download external_id not found in client queue or history"
+                    );
+                }
             }
             continue;
         };
@@ -381,8 +438,10 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
         }
 
         // Case C: Ready to import (or relocate first if client.seed_relocate_path is configured)
+        let is_stale_importing = tracked.state == "importing"
+            && (Utc::now() - tracked.updated_at.with_timezone(&Utc)) > Duration::minutes(5);
         if is_ready_to_import(&tracked, q_item)
-            && (tracked.state == "queued" || tracked.state == "downloading")
+            && (tracked.state == "queued" || tracked.state == "downloading" || is_stale_importing)
         {
             if tracked.protocol == "torrent"
                 && let Some(reloc_path) = client_row
@@ -1403,10 +1462,27 @@ fn has_active_unpack_markers(path: &Path) -> bool {
     false
 }
 
+fn category_matches(tracked_cat: Option<&str>, item_cat: Option<&str>) -> bool {
+    fn norm(c: Option<&str>) -> Option<&str> {
+        c.map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*" && !s.eq_ignore_ascii_case("default"))
+    }
+    match (norm(tracked_cat), norm(item_cat)) {
+        (Some(tc), Some(ic)) => tc.eq_ignore_ascii_case(ic),
+        _ => true,
+    }
+}
+
 fn normalize_title(raw: &str) -> String {
-    raw.chars()
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix(".nzb")
+        .or_else(|| lower.strip_suffix(".torrent"))
+        .unwrap_or(&lower);
+    stripped
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
         .collect()
 }
 

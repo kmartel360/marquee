@@ -240,7 +240,11 @@ pub async fn remove_download(
     if let Some(c) = &cookie {
         req = req.header(COOKIE, c);
     }
-    let res = req.send().await.context("qBittorrent delete failed")?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("qBittorrent delete failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent delete returned HTTP {}", res.status());
     }

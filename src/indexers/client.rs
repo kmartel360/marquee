@@ -11,6 +11,7 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "apikey",
     "api_key",
     "passkey",
+    "torrent_pass",
     "authkey",
     "rsskey",
     "token",
@@ -121,7 +122,21 @@ pub async fn search_indexer(
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         params.push(("apikey", key.to_string()));
     }
-    if let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+
+    let has_imdb = query.imdb_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_tmdb = query.tmdb_id.is_some();
+    let has_tvdb = query.tvdb_id.is_some();
+    let has_media_id = match search_type {
+        "movie" => has_imdb || has_tmdb,
+        "tvsearch" => has_tvdb || has_imdb || has_tmdb,
+        _ => false,
+    };
+
+    // Only send free-text `q` when no structured external ID is available for the search type,
+    // because many Newznab/Torznab indexers treat `q` as an extra strict filter alongside IDs.
+    if !has_media_id
+        && let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
         params.push(("q", q.to_string()));
     }
     if let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -130,7 +145,9 @@ pub async fn search_indexer(
     if let Some(tmdb) = query.tmdb_id {
         params.push(("tmdbid", tmdb.to_string()));
     }
-    if let Some(tvdb) = query.tvdb_id {
+    if search_type != "movie"
+        && let Some(tvdb) = query.tvdb_id
+    {
         params.push(("tvdbid", tvdb.to_string()));
     }
     if let Some(season) = query.season {
@@ -143,7 +160,26 @@ pub async fn search_indexer(
     let cats = if !query.categories.is_empty() {
         query.categories.clone()
     } else {
-        serde_json::from_str::<Vec<i32>>(&indexer.categories_json).unwrap_or_default()
+        let configured =
+            serde_json::from_str::<Vec<i32>>(&indexer.categories_json).unwrap_or_default();
+        let filtered: Vec<i32> = match search_type {
+            "movie" => configured
+                .iter()
+                .copied()
+                .filter(|c| (2000..3000).contains(c))
+                .collect(),
+            "tvsearch" => configured
+                .iter()
+                .copied()
+                .filter(|c| (5000..6000).contains(c))
+                .collect(),
+            _ => configured.clone(),
+        };
+        if filtered.is_empty() {
+            configured
+        } else {
+            filtered
+        }
     };
     if !cats.is_empty() {
         let joined = cats
@@ -367,8 +403,20 @@ pub fn parse_rss_xml(
                     && let Ok(text) = std::str::from_utf8(e.as_ref())
                 {
                     let trimmed = text.trim();
-                    if !trimmed.is_empty() && current_tag == "title" {
-                        title = trimmed.to_string();
+                    if !trimmed.is_empty() {
+                        match current_tag.as_str() {
+                            "title" => title = trimmed.to_string(),
+                            "guid" => guid = trimmed.to_string(),
+                            "link" => link = trimmed.to_string(),
+                            "comments" => info_url = Some(trimmed.to_string()),
+                            "pubdate" => publish_date = Some(trimmed.to_string()),
+                            "size" => {
+                                if let Ok(s) = trimmed.parse::<u64>() {
+                                    size_bytes = Some(s);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }

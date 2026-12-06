@@ -274,7 +274,12 @@ async fn prowlarr_get_json<T: serde::de::DeserializeOwned>(
         .send()
         .await
         .map_err(|e| e.without_url())
-        .with_context(|| format!("Failed to reach Prowlarr at {base_url}{path}"))?;
+        .with_context(|| {
+            format!(
+                "Failed to reach Prowlarr at {}",
+                crate::indexers::client::redact_url_secrets(&url)
+            )
+        })?;
 
     if !res.status().is_success() {
         bail!("Prowlarr returned HTTP {} for {path}", res.status());
@@ -440,8 +445,16 @@ pub async fn sync_from_prowlarr(
                 active.minimum_seeders = Set(min_seeders);
                 active.tags_json = Set(serde_json::to_string(&tags)?);
                 active.updated_at = Set(now_fixed);
-                active.update(db).await?;
-                indexers_updated += 1;
+                match active.update(db).await {
+                    Ok(_) => indexers_updated += 1,
+                    Err(err) => {
+                        indexers_skipped += 1;
+                        warnings.push(format!(
+                            "Skipped updating indexer '{}': {err}",
+                            remote.name
+                        ));
+                    }
+                }
             } else {
                 indexers::ActiveModel {
                     id: Set(Uuid::new_v4().to_string()),
@@ -506,6 +519,14 @@ pub async fn sync_from_prowlarr(
                 ));
                 continue;
             };
+            if let Err(err) = crate::http_client::reject_cloud_metadata_url(&client_url) {
+                clients_skipped += 1;
+                warnings.push(format!(
+                    "Skipped download client '{}': {err}",
+                    remote.name
+                ));
+                continue;
+            }
 
             let username = field_str(&remote.fields, "username");
             let raw_secret = field_str(&remote.fields, "apiKey")

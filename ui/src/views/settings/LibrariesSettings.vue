@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import {
+  ArrowRight,
   CircleCheck,
+  Database,
   Folder,
-  KeyRound,
   Layers,
   Library,
   Pencil,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import FolderBrowser from '@/components/FolderBrowser.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -84,8 +86,7 @@ const LANGUAGE_OPTIONS = [
 const libraries = ref<LibraryItem[]>([])
 const virtualLibraries = ref<VirtualLibraryItem[]>([])
 const profiles = ref<QualityProfileOption[]>([])
-const tmdbConfigured = ref(false)
-const tmdbKey = ref('')
+const tmdbConfigured = ref(true)
 
 // Unified Add / Edit Virtual Library modal state
 const vlModalMode = ref<'create' | 'edit' | null>(null)
@@ -287,36 +288,6 @@ async function deleteVirtualLibrary(vl: VirtualLibraryItem) {
 }
 
 onMounted(load)
-
-async function saveTmdb() {
-  error.value = null
-  notice.value = null
-  try {
-    await apiFetch('/api/v1/settings/metadata', {
-      method: 'PUT',
-      body: JSON.stringify({ tmdb_api_key: tmdbKey.value }),
-    })
-    tmdbKey.value = ''
-    notice.value = 'TMDB API key saved (encrypted at rest)'
-    await load()
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save TMDB key'
-  }
-}
-
-async function testTmdb() {
-  error.value = null
-  notice.value = null
-  try {
-    await apiFetch('/api/v1/settings/metadata/tmdb/test', {
-      method: 'POST',
-      body: JSON.stringify({ api_key: tmdbKey.value }),
-    })
-    notice.value = 'TMDB API key verified!'
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'TMDB test failed'
-  }
-}
 
 function openCreateModal() {
   modalMode.value = 'create'
@@ -520,31 +491,25 @@ async function scanLibrary(lib: LibraryItem) {
       {{ error }}
     </div>
 
-    <!-- TMDB Metadata -->
-    <Card>
-      <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <KeyRound class="size-4" />
-          Metadata (TMDB)
-          <Badge v-if="tmdbConfigured" variant="success" class="text-[10px]">Configured</Badge>
-        </CardTitle>
-        <CardDescription>
-          Used to fetch posters, overviews, and unify multi-version titles across libraries.
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="flex flex-wrap gap-2">
-        <Input
-          v-model="tmdbKey"
-          type="password"
-          placeholder="Paste TMDB v3 API key or v4 Read Access Token"
-          class="max-w-md"
-        />
-        <Button size="sm" variant="outline" :disabled="!tmdbKey.trim()" @click="testTmdb">
-          Test Key
-        </Button>
-        <Button size="sm" :disabled="!tmdbKey.trim()" @click="saveTmdb">Save Key</Button>
-      </CardContent>
-    </Card>
+    <!-- TMDB Callout (when not yet configured) -->
+    <div
+      v-if="!tmdbConfigured"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm"
+    >
+      <div class="flex min-w-0 items-center gap-2.5">
+        <Database class="size-4 shrink-0 text-amber-300" />
+        <p class="text-xs text-amber-200">
+          <span class="font-medium">TMDB API key not configured.</span>
+          Add a TMDB key under <span class="font-medium">Integrations → Metadata Providers</span> to fetch posters, overviews, and unify multi-version titles.
+        </p>
+      </div>
+      <Button as-child size="sm" variant="outline" class="shrink-0">
+        <RouterLink to="/settings/metadata">
+          Configure Metadata
+          <ArrowRight class="size-3.5" />
+        </RouterLink>
+      </Button>
+    </div>
 
     <!-- Configured Libraries -->
     <Card>

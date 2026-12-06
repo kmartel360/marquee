@@ -173,7 +173,7 @@ pub fn apply_remote_path_mappings(
 
     let norm_remote = normalize_slashes(remote_path);
 
-    let mut best: Option<(&remote_path_mappings::Model, usize)> = None;
+    let mut best: Option<(&remote_path_mappings::Model, usize, bool)> = None;
     for m in mappings {
         let host_matches = m.host == "*"
             || m.host.eq_ignore_ascii_case(&client_host)
@@ -196,13 +196,16 @@ pub fn apply_remote_path_mappings(
 
         if matches_prefix {
             let len = prefix_trimmed.len();
-            if best.is_none_or(|(_, best_len)| len > best_len) {
-                best = Some((m, len));
+            let is_specific = m.host != "*";
+            if best.is_none_or(|(_, best_len, best_specific)| {
+                len > best_len || (len == best_len && is_specific && !best_specific)
+            }) {
+                best = Some((m, len, is_specific));
             }
         }
     }
 
-    if let Some((mapping, prefix_len)) = best {
+    if let Some((mapping, prefix_len, _)) = best {
         let local_prefix = normalize_slashes(&mapping.local_path);
         let local_trimmed = local_prefix.trim_end_matches('/');
         let remainder = &norm_remote[prefix_len..];

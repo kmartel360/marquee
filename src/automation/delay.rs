@@ -329,10 +329,21 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         .all(&deps.db)
         .await?;
 
-    let mut active_slots: HashSet<(String, String)> = active_tracked
-        .into_iter()
-        .filter_map(|t| t.version_target_id.map(|vt| (vt, t.episode_ids_json)))
-        .collect();
+    // Track active slots per individual episode_id (or "" for movies/whole-target) so an active
+    // season pack ["ep1","ep2"] properly suppresses a due single-episode delayed grab ["ep1"].
+    let mut active_slots: HashSet<(String, String)> = HashSet::new();
+    for t in active_tracked {
+        if let Some(vt) = t.version_target_id {
+            let eps: Vec<String> = serde_json::from_str(&t.episode_ids_json).unwrap_or_default();
+            if eps.is_empty() {
+                active_slots.insert((vt, String::new()));
+            } else {
+                for ep in eps {
+                    active_slots.insert((vt.clone(), ep));
+                }
+            }
+        }
+    }
 
     let media_types: HashMap<String, String> = media_items::Entity::find()
         .all(&deps.db)
@@ -344,10 +355,15 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
     let mut grabbed_count = 0usize;
 
     for row in due {
-        let slot_key = (row.version_target_id.clone(), row.episode_ids_json.clone());
-        if blocklisted.contains(&row.release_title.trim().to_ascii_lowercase())
-            || active_slots.contains(&slot_key)
-        {
+        let row_eps: Vec<String> = serde_json::from_str(&row.episode_ids_json).unwrap_or_default();
+        let slot_busy = if row_eps.is_empty() {
+            active_slots.contains(&(row.version_target_id.clone(), String::new()))
+        } else {
+            row_eps
+                .iter()
+                .any(|ep| active_slots.contains(&(row.version_target_id.clone(), ep.clone())))
+        };
+        if blocklisted.contains(&row.release_title.trim().to_ascii_lowercase()) || slot_busy {
             let mut active: pending_delayed_grabs::ActiveModel = row.into();
             active.state = Set("cancelled".to_string());
             active.updated_at = Set(Utc::now().fixed_offset());
@@ -399,19 +415,30 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         .await
         {
             Ok(_) => {
+                let vt_id = row.version_target_id.clone();
                 let mut active: pending_delayed_grabs::ActiveModel = row.into();
                 active.state = Set("grabbed".to_string());
                 active.updated_at = Set(Utc::now().fixed_offset());
                 let _ = active.update(&deps.db).await;
-                active_slots.insert(slot_key);
+                if row_eps.is_empty() {
+                    active_slots.insert((vt_id, String::new()));
+                } else {
+                    for ep in row_eps {
+                        active_slots.insert((vt_id.clone(), ep));
+                    }
+                }
                 grabbed_count += 1;
             }
             Err(err) => {
                 tracing::warn!(
                     delayed_id = %row.id,
                     error = %err,
-                    "failed to grab due delayed release"
+                    "failed to grab due delayed release; marking failed to avoid infinite retry loop"
                 );
+                let mut active: pending_delayed_grabs::ActiveModel = row.into();
+                active.state = Set("failed".to_string());
+                active.updated_at = Set(Utc::now().fixed_offset());
+                let _ = active.update(&deps.db).await;
             }
         }
     }

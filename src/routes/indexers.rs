@@ -302,35 +302,48 @@ async fn test_indexer_connection(
 ) -> Result<Json<IndexerCapabilities>, AppError> {
     auth.require_permission("system.settings")?;
 
-    let (base_url, api_key) = if let Some(id) = body.id.as_deref().filter(|s| !s.is_empty()) {
-        let Some(existing) = indexers::Entity::find_by_id(id)
-            .one(&state.db)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?
-        else {
-            return Err(AppError::NotFound);
+    let (existing_model, base_url, api_key) =
+        if let Some(id) = body.id.as_deref().filter(|s| !s.is_empty()) {
+            let Some(existing) = indexers::Entity::find_by_id(id)
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+            else {
+                return Err(AppError::NotFound);
+            };
+            let decrypted = existing.api_key_enc.as_deref().and_then(|enc| {
+                match state.secret_key.decrypt(enc) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        tracing::warn!(indexer_id = %existing.id, error = ?err, "failed to decrypt indexer api_key");
+                        None
+                    }
+                }
+            });
+            let url = existing.base_url.clone();
+            (Some(existing), url, decrypted)
+        } else {
+            let url = body
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::BadRequest("Indexer URL is required".to_string()))?;
+            (None, url.to_string(), body.api_key)
         };
-        let decrypted = existing
-            .api_key_enc
-            .as_deref()
-            .and_then(|enc| state.secret_key.decrypt(enc).ok());
-        (existing.base_url, decrypted)
-    } else {
-        let url = body
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| AppError::BadRequest("Indexer URL is required".to_string()))?;
-        (url.to_string(), body.api_key)
-    };
 
     crate::http_client::reject_cloud_metadata_url(&base_url)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
+    let started = std::time::Instant::now();
     let caps = client::test_indexer(&state.http_client, &base_url, api_key.as_deref())
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    if let Some(model) = existing_model {
+        let elapsed_ms = started.elapsed().as_millis() as i32;
+        let _ = crate::indexers::record_success(&state.db, &model.id, elapsed_ms).await;
+    }
 
     Ok(Json(caps))
 }
@@ -434,5 +447,18 @@ fn validate_indexer_input(body: &UpsertIndexerRequest) -> Result<(), AppError> {
     let url = body.base_url.trim();
     crate::http_client::reject_cloud_metadata_url(url)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if let Ok(parsed) = url::Url::parse(url) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(AppError::BadRequest(
+                "Indexer base URL must not embed username/password credentials".to_string(),
+            ));
+        }
+        if parsed.query().is_some() {
+            return Err(AppError::BadRequest(
+                "Indexer base URL must not contain query parameters; put API keys in the API Key field"
+                    .to_string(),
+            ));
+        }
+    }
     Ok(())
 }

@@ -1,12 +1,14 @@
 import {
   Activity,
   Bell,
+  Database,
   Download,
   FileCode2,
   FolderKanban,
   Globe,
   KeyRound,
   Lock,
+  Plug,
   Radio,
   SlidersHorizontal,
   Tv,
@@ -36,9 +38,9 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
       {
         to: '/settings/libraries',
         label: 'Libraries & Folders',
-        description: 'Root folders, media types, TMDB API key, and default quality tiers.',
+        description: 'Root folders, virtual libraries, media types, and default quality tiers.',
         icon: FolderKanban,
-        keywords: ['tmdb', 'root', 'folders', 'movies', 'tv', 'anime', 'scan'],
+        keywords: ['root', 'folders', 'movies', 'tv', 'anime', 'scan', 'virtual'],
       },
       {
         to: '/settings/media-management',
@@ -54,13 +56,6 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         icon: SlidersHorizontal,
         keywords: ['trash', 'profiles', 'custom formats', '4k', '1080p', 'hdr', 'remux'],
       },
-      {
-        to: '/settings/media-servers',
-        label: 'Media Servers',
-        description: 'Connect Plex, Jellyfin, and Emby for automatic library refreshes on import and upgrade.',
-        icon: Tv,
-        keywords: ['plex', 'jellyfin', 'emby', 'refresh', 'sync', 'connections', 'library'],
-      },
     ],
   },
   {
@@ -70,9 +65,9 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
       {
         to: '/settings/indexers',
         label: 'Indexers',
-        description: 'Torznab, Newznab, and indexer search configuration.',
+        description: 'Torznab, Newznab, tracker rules, and interactive test search.',
         icon: Radio,
-        keywords: ['torznab', 'newznab', 'prowlarr', 'jackett', 'rss', 'torrent', 'usenet'],
+        keywords: ['torznab', 'newznab', 'jackett', 'rss', 'torrent', 'usenet', 'tracker'],
       },
       {
         to: '/settings/downloads',
@@ -80,6 +75,40 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         description: 'qBittorrent, Transmission, Deluge, SABnzbd, NZBGet, live queue, and remote path mappings.',
         icon: Download,
         keywords: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget', 'queue', 'blocklist', 'mappings'],
+      },
+    ],
+  },
+  {
+    id: 'integrations',
+    label: 'Integrations',
+    items: [
+      {
+        to: '/settings/media-servers',
+        label: 'Media Servers',
+        description: 'Connect Plex, Jellyfin, and Emby for automatic library refreshes on import and upgrade.',
+        icon: Tv,
+        keywords: ['plex', 'jellyfin', 'emby', 'refresh', 'sync', 'connections', 'library'],
+      },
+      {
+        to: '/settings/integrations',
+        label: 'Prowlarr & External Apps',
+        description: 'Prowlarr indexer/client sync and Radarr/Sonarr v3 compatibility for Recyclarr, Profilarr, and Seerr.',
+        icon: Plug,
+        keywords: ['prowlarr', 'recyclarr', 'profilarr', 'seerr', 'overseerr', 'radarr', 'sonarr', 'sync', 'apps'],
+      },
+      {
+        to: '/settings/metadata',
+        label: 'Metadata Providers',
+        description: 'Configure TMDB API keys and external metadata enrichment providers.',
+        icon: Database,
+        keywords: ['tmdb', 'metadata', 'posters', 'artwork', 'enrichment', 'providers'],
+      },
+      {
+        to: '/settings/notifications',
+        label: 'Notifications & Webhooks',
+        description: 'Discord, ntfy, Gotify, Pushover, Telegram, and signed outbound webhooks.',
+        icon: Bell,
+        keywords: ['discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts', 'hmac'],
       },
     ],
   },
@@ -121,13 +150,6 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
     id: 'system',
     label: 'System',
     items: [
-      {
-        to: '/settings/notifications',
-        label: 'Notifications & Webhooks',
-        description: 'Discord, ntfy, Gotify, Pushover, Telegram, and signed outbound webhooks.',
-        icon: Bell,
-        keywords: ['discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts', 'hmac'],
-      },
       {
         to: '/settings/system',
         label: 'System & Diagnostics',

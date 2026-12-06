@@ -55,15 +55,15 @@ struct UpsertClientRequest {
     #[serde(default = "default_cat_anime")]
     category_anime: String,
     #[serde(default)]
-    tags: Vec<String>,
+    tags: Option<Vec<String>>,
     #[serde(default = "default_priority")]
     priority: i32,
     #[serde(default = "default_true")]
     enabled: bool,
-    #[serde(default = "default_true")]
-    remove_completed: bool,
-    #[serde(default = "default_true")]
-    remove_failed: bool,
+    #[serde(default)]
+    remove_completed: Option<bool>,
+    #[serde(default)]
+    remove_failed: Option<bool>,
     #[serde(default)]
     add_paused: bool,
     #[serde(default)]
@@ -197,12 +197,13 @@ async fn create_client(
         category_tv: Set(body.category_tv.trim().to_string()),
         category_anime: Set(body.category_anime.trim().to_string()),
         tags_json: Set(
-            serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?
+            serde_json::to_string(body.tags.as_deref().unwrap_or(&[]))
+                .map_err(|e| AppError::Internal(e.into()))?,
         ),
         priority: Set(body.priority.clamp(1, 50)),
         enabled: Set(body.enabled),
-        remove_completed: Set(body.remove_completed),
-        remove_failed: Set(body.remove_failed),
+        remove_completed: Set(body.remove_completed.unwrap_or(true)),
+        remove_failed: Set(body.remove_failed.unwrap_or(true)),
         add_paused: Set(body.add_paused),
         ignore_tls_errors: Set(body.ignore_tls_errors),
         seed_relocate_path: Set(body
@@ -262,12 +263,18 @@ async fn update_client(
     active.category_movies = Set(body.category_movies.trim().to_string());
     active.category_tv = Set(body.category_tv.trim().to_string());
     active.category_anime = Set(body.category_anime.trim().to_string());
-    active.tags_json =
-        Set(serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?);
+    if let Some(tags) = &body.tags {
+        active.tags_json =
+            Set(serde_json::to_string(tags).map_err(|e| AppError::Internal(e.into()))?);
+    }
     active.priority = Set(body.priority.clamp(1, 50));
     active.enabled = Set(body.enabled);
-    active.remove_completed = Set(body.remove_completed);
-    active.remove_failed = Set(body.remove_failed);
+    if let Some(rc) = body.remove_completed {
+        active.remove_completed = Set(rc);
+    }
+    if let Some(rf) = body.remove_failed {
+        active.remove_failed = Set(rf);
+    }
     active.add_paused = Set(body.add_paused);
     active.ignore_tls_errors = Set(body.ignore_tls_errors);
     active.seed_relocate_path = Set(body
@@ -317,7 +324,24 @@ async fn test_client(
         else {
             return Err(AppError::NotFound);
         };
-        connection_from_model(&row, &state.secret_key).map_err(AppError::Internal)?
+        let mut saved = connection_from_model(&row, &state.secret_key).map_err(AppError::Internal)?;
+        // Allow testing edited form fields while still falling back to the saved encrypted secret.
+        if let Some(ct) = body.client_type.as_deref().and_then(ClientType::parse) {
+            saved.client_type = ct;
+        }
+        if let Some(url) = body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            saved.base_url = url.to_string();
+        }
+        if body.username.is_some() {
+            saved.username = body.username;
+        }
+        if let Some(sec) = body.secret.as_deref().filter(|s| !s.is_empty()) {
+            saved.secret = Some(sec.to_string());
+        }
+        if body.base_url.is_some() || body.client_type.is_some() {
+            saved.ignore_tls_errors = body.ignore_tls_errors;
+        }
+        saved
     } else {
         let ct = body
             .client_type

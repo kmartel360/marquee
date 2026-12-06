@@ -19,6 +19,11 @@ function makeRouter() {
           { path: 'media-management', component: { template: '<div />' } },
           { path: 'quality', component: { template: '<div />' } },
           { path: 'indexers', component: { template: '<div />' } },
+          { path: 'downloads', component: { template: '<div />' } },
+          { path: 'media-servers', component: { template: '<div />' } },
+          { path: 'integrations', component: { template: '<div />' } },
+          { path: 'metadata', component: { template: '<div />' } },
+          { path: 'notifications', component: { template: '<div />' } },
           { path: 'auth', component: { template: '<div>Auth Content</div>' } },
           { path: 'iam', component: { template: '<div />' } },
           { path: 'security', component: { template: '<div />' } },
@@ -62,18 +67,33 @@ describe('SettingsLayout', () => {
     expect(wrapper.text()).toContain('Back to Marquee')
     expect(wrapper.text()).toContain('Media & Libraries')
     expect(wrapper.text()).toContain('Acquisition')
+    expect(wrapper.text()).toContain('Integrations')
     expect(wrapper.text()).toContain('Access & Identity')
     expect(wrapper.text()).toContain('System')
     expect(wrapper.text()).toContain('Settings / Access & Identity')
     expect(wrapper.text()).toContain('Auth Content')
 
-    // Keyword filter: "plex" should narrow the sidebar nav to Authentication
+    // Keyword filter: "plex" should match Authentication and Media Servers
     const filterInput = wrapper.find('input[aria-label="Filter settings"]')
     await filterInput.setValue('plex')
 
     const navText = wrapper.find('aside nav').text()
     expect(navText).toContain('Authentication')
+    expect(navText).toContain('Media Servers')
     expect(navText).not.toContain('Indexers')
     expect(navText).not.toContain('Quality & Formats')
+
+    // Keyword filter: "prowlarr" should match Prowlarr & External Apps under Integrations
+    await filterInput.setValue('prowlarr')
+    const prowlarrNav = wrapper.find('aside nav').text()
+    expect(prowlarrNav).toContain('Integrations')
+    expect(prowlarrNav).toContain('Prowlarr & External Apps')
+    expect(prowlarrNav).not.toContain('Indexers')
+
+    // Keyword filter: "tmdb" should match Metadata Providers under Integrations
+    await filterInput.setValue('tmdb')
+    const tmdbNav = wrapper.find('aside nav').text()
+    expect(tmdbNav).toContain('Metadata Providers')
+    expect(tmdbNav).not.toContain('Libraries & Folders')
   })
 })

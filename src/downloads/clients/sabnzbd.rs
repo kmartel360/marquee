@@ -229,7 +229,7 @@ pub async fn remove_download(
     delete_files: bool,
 ) -> Result<()> {
     let del_files = if delete_files { "1" } else { "0" };
-    let _ = sab_get(
+    let queue_res = sab_get(
         http,
         conn,
         &[
@@ -240,7 +240,7 @@ pub async fn remove_download(
         ],
     )
     .await;
-    let _ = sab_get(
+    let hist_res = sab_get(
         http,
         conn,
         &[
@@ -251,6 +251,9 @@ pub async fn remove_download(
         ],
     )
     .await;
+    if let (Err(e1), Err(_)) = (queue_res, hist_res) {
+        return Err(e1);
+    }
     Ok(())
 }
 

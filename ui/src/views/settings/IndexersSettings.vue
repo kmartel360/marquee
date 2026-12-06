@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { Check, Download, Plus, Radio, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import { ArrowRight, Check, Download, Plug, Plus, Radio, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -16,9 +17,14 @@ interface IndexerItem {
   has_api_key: boolean
   categories: number[]
   enabled: boolean
+  enable_rss?: boolean
+  enable_interactive_search?: boolean
+  enable_automatic_search?: boolean
   priority: number
   rate_limit_per_min: number
   minimum_seeders: number
+  use_proxy?: boolean
+  tags?: string[]
   seed_ratio_limit: number | null
   seed_time_limit_mins: number | null
   season_pack_seed_time_mins: number | null
@@ -73,44 +79,10 @@ interface SearchResponse {
   releases: ScoredRelease[]
 }
 
-interface ProwlarrConfig {
-  base_url: string
-  has_api_key: boolean
-  sync_indexers: boolean
-  sync_download_clients: boolean
-  last_sync_at: string | null
-  last_sync_summary: string | null
-}
-
-interface ProwlarrSyncResult {
-  indexers_created: number
-  indexers_updated: number
-  indexers_skipped: number
-  clients_created: number
-  clients_updated: number
-  clients_skipped: number
-  warnings: string[]
-  summary: string
-  synced_at: string
-}
-
 const indexers = ref<IndexerItem[]>([])
 const profiles = ref<QualityProfileLite[]>([])
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
-
-// Prowlarr Sync
-const prowlarrUrl = ref('')
-const prowlarrApiKey = ref('')
-const prowlarrHasKey = ref(false)
-const prowlarrSyncIndexers = ref(true)
-const prowlarrSyncClients = ref(true)
-const prowlarrLastSyncAt = ref<string | null>(null)
-const prowlarrLastSummary = ref<string | null>(null)
-const prowlarrWarnings = ref<string[]>([])
-const testingProwlarr = ref(false)
-const savingProwlarr = ref(false)
-const syncingProwlarr = ref(false)
 
 // Add Indexer Form
 const showAdd = ref(false)
@@ -139,107 +111,17 @@ const searchResult = ref<SearchResponse | null>(null)
 async function load() {
   error.value = null
   try {
-    const [idx, prof, pw] = await Promise.all([
+    const [idx, prof] = await Promise.all([
       apiFetch<IndexerItem[]>('/api/v1/indexers'),
       apiFetch<QualityProfileLite[]>('/api/v1/quality/profiles'),
-      apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr').catch(() => null),
     ])
     indexers.value = idx
     profiles.value = prof
     if (!searchProfileId.value && prof.length > 0) {
       searchProfileId.value = prof[0].id
     }
-    if (pw) {
-      prowlarrUrl.value = pw.base_url
-      prowlarrHasKey.value = pw.has_api_key
-      prowlarrSyncIndexers.value = pw.sync_indexers
-      prowlarrSyncClients.value = pw.sync_download_clients
-      prowlarrLastSyncAt.value = pw.last_sync_at
-      prowlarrLastSummary.value = pw.last_sync_summary
-    }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load indexers'
-  }
-}
-
-async function saveProwlarr() {
-  savingProwlarr.value = true
-  error.value = null
-  notice.value = null
-  try {
-    const saved = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr', {
-      method: 'PUT',
-      body: JSON.stringify({
-        base_url: prowlarrUrl.value.trim(),
-        api_key: prowlarrApiKey.value.trim() || null,
-        sync_indexers: prowlarrSyncIndexers.value,
-        sync_download_clients: prowlarrSyncClients.value,
-      }),
-    })
-    prowlarrUrl.value = saved.base_url
-    prowlarrHasKey.value = saved.has_api_key
-    prowlarrApiKey.value = ''
-    notice.value = 'Prowlarr settings saved (API key encrypted at rest).'
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Prowlarr settings'
-  } finally {
-    savingProwlarr.value = false
-  }
-}
-
-async function testProwlarr() {
-  testingProwlarr.value = true
-  error.value = null
-  notice.value = null
-  try {
-    const res = await apiFetch<{ message: string }>('/api/v1/indexers/prowlarr/test', {
-      method: 'POST',
-      body: JSON.stringify({
-        base_url: prowlarrUrl.value.trim() || null,
-        api_key: prowlarrApiKey.value.trim() || null,
-      }),
-    })
-    notice.value = res.message
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr connection test failed'
-  } finally {
-    testingProwlarr.value = false
-  }
-}
-
-async function syncProwlarrNow() {
-  syncingProwlarr.value = true
-  error.value = null
-  notice.value = null
-  prowlarrWarnings.value = []
-  try {
-    // Save any pending form edits before syncing
-    if (prowlarrUrl.value.trim()) {
-      await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr', {
-        method: 'PUT',
-        body: JSON.stringify({
-          base_url: prowlarrUrl.value.trim(),
-          api_key: prowlarrApiKey.value.trim() || null,
-          sync_indexers: prowlarrSyncIndexers.value,
-          sync_download_clients: prowlarrSyncClients.value,
-        }),
-      })
-      prowlarrApiKey.value = ''
-    }
-    const res = await apiFetch<ProwlarrSyncResult>('/api/v1/indexers/prowlarr/sync', {
-      method: 'POST',
-      body: JSON.stringify({
-        sync_indexers: prowlarrSyncIndexers.value,
-        sync_download_clients: prowlarrSyncClients.value,
-      }),
-    })
-    prowlarrWarnings.value = res.warnings
-    notice.value = `Prowlarr sync complete — ${res.summary}`
-    await load()
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr sync failed'
-  } finally {
-    syncingProwlarr.value = false
   }
 }
 
@@ -333,8 +215,41 @@ async function testExisting(id: string) {
       },
     )
     notice.value = `Test passed (${caps.categories.length} categories reported).`
+    await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Indexer test failed'
+  }
+}
+
+async function toggleIndexerEnabled(idx: IndexerItem) {
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/indexers/${idx.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: idx.name,
+        protocol: idx.protocol,
+        base_url: idx.base_url,
+        categories: idx.categories,
+        enabled: !idx.enabled,
+        enable_rss: idx.enable_rss,
+        enable_interactive_search: idx.enable_interactive_search,
+        enable_automatic_search: idx.enable_automatic_search,
+        priority: idx.priority,
+        rate_limit_per_min: idx.rate_limit_per_min,
+        minimum_seeders: idx.minimum_seeders,
+        use_proxy: idx.use_proxy,
+        tags: idx.tags,
+        seed_ratio_limit: idx.seed_ratio_limit,
+        seed_time_limit_mins: idx.seed_time_limit_mins,
+        season_pack_seed_time_mins: idx.season_pack_seed_time_mins,
+        freeleech_mode: idx.freeleech_mode,
+        skip_stalled_strikes: idx.skip_stalled_strikes,
+      }),
+    })
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update indexer'
   }
 }
 
@@ -439,89 +354,22 @@ async function grabRelease(row: ScoredRelease) {
       {{ notice }}
     </div>
 
-    <!-- Prowlarr Sync Card -->
-    <Card>
-      <CardHeader class="pb-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle class="text-base">Prowlarr Sync (Indexers &amp; Download Clients)</CardTitle>
-            <CardDescription>
-              Pull all configured Newznab/Torznab indexers and supported download clients directly from an existing Prowlarr instance.
-            </CardDescription>
-          </div>
-          <Badge v-if="prowlarrHasKey && prowlarrUrl" variant="secondary" class="text-[10px]">
-            Connected
-          </Badge>
-        </div>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <div class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label>Prowlarr URL</Label>
-            <Input v-model="prowlarrUrl" placeholder="http://prowlarr:9696" />
-          </div>
-          <div class="space-y-1.5">
-            <Label>Prowlarr API Key</Label>
-            <Input
-              v-model="prowlarrApiKey"
-              type="password"
-              :placeholder="prowlarrHasKey ? 'Saved (leave blank to keep)' : 'Encrypted at rest'"
-            />
-          </div>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-5 text-xs">
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input v-model="prowlarrSyncIndexers" type="checkbox" class="accent-primary" />
-            Sync Indexers
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input v-model="prowlarrSyncClients" type="checkbox" class="accent-primary" />
-            Sync Download Clients (qBittorrent, Transmission, Deluge, SABnzbd, NZBGet)
-          </label>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            :disabled="testingProwlarr || !prowlarrUrl.trim()"
-            @click="testProwlarr"
-          >
-            <Radio class="mr-1.5 size-3.5" />
-            {{ testingProwlarr ? 'Testing…' : 'Test Prowlarr' }}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            :disabled="savingProwlarr || !prowlarrUrl.trim()"
-            @click="saveProwlarr"
-          >
-            {{ savingProwlarr ? 'Saving…' : 'Save Settings' }}
-          </Button>
-          <Button
-            size="sm"
-            :disabled="syncingProwlarr || !prowlarrUrl.trim() || (!prowlarrHasKey && !prowlarrApiKey.trim())"
-            @click="syncProwlarrNow"
-          >
-            <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
-            {{ syncingProwlarr ? 'Syncing…' : 'Sync Now' }}
-          </Button>
-        </div>
-
-        <div v-if="prowlarrLastSummary" class="text-xs text-muted-foreground">
-          Last sync: <span class="font-medium text-foreground">{{ prowlarrLastSummary }}</span>
-          <span v-if="prowlarrLastSyncAt"> ({{ new Date(prowlarrLastSyncAt).toLocaleString() }})</span>
-        </div>
-
-        <div
-          v-if="prowlarrWarnings.length > 0"
-          class="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
-        >
-          <p v-for="(w, idx) in prowlarrWarnings" :key="idx">• {{ w }}</p>
-        </div>
-      </CardContent>
-    </Card>
+    <!-- Prowlarr Shortcut Banner -->
+    <div class="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/20 px-4 py-3 text-sm">
+      <div class="flex min-w-0 items-center gap-2.5">
+        <Plug class="size-4 shrink-0 text-muted-foreground" />
+        <p class="text-xs text-muted-foreground">
+          Using <span class="font-medium text-foreground">Prowlarr</span>? Sync your indexers and download clients automatically under
+          <span class="font-medium text-foreground">Integrations</span>.
+        </p>
+      </div>
+      <Button as-child size="sm" variant="outline" class="shrink-0">
+        <RouterLink to="/settings/integrations">
+          Open Prowlarr Sync
+          <ArrowRight class="size-3.5" />
+        </RouterLink>
+      </Button>
+    </div>
 
     <!-- Add Indexer Form -->
     <Card v-if="showAdd">
@@ -539,7 +387,7 @@ async function grabRelease(row: ScoredRelease) {
             <Label>Protocol</Label>
             <select
               v-model="protocol"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
             >
               <option value="newznab">Newznab (Usenet)</option>
               <option value="torznab">Torznab (Torrent / Prowlarr / Jackett)</option>
@@ -583,7 +431,7 @@ async function grabRelease(row: ScoredRelease) {
             <Label>Freeleech Mode</Label>
             <select
               v-model="freeleechMode"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
             >
               <option value="none">None (all releases)</option>
               <option value="prefer">Prefer Freeleech</option>
@@ -616,16 +464,17 @@ async function grabRelease(row: ScoredRelease) {
     <div v-else class="space-y-3">
       <Card v-for="idx in indexers" :key="idx.id">
         <CardContent class="flex flex-wrap items-center justify-between gap-3 py-4">
-          <div class="space-y-1">
+          <div class="min-w-0 flex-1 space-y-1">
             <div class="flex flex-wrap items-center gap-2 font-medium">
-              {{ idx.name }}
+              <span class="truncate">{{ idx.name }}</span>
               <Badge variant="outline" class="uppercase text-[10px]">{{ idx.protocol }}</Badge>
+              <Badge v-if="!idx.enabled" variant="secondary" class="text-[10px]">Disabled</Badge>
               <Badge :variant="idx.healthy ? 'secondary' : 'destructive'" class="text-[10px]">
                 {{ idx.healthy ? 'Healthy' : 'Backoff' }}
               </Badge>
               <span class="text-xs text-muted-foreground">Priority {{ idx.priority }}</span>
             </div>
-            <div class="font-mono text-xs text-muted-foreground">{{ idx.base_url }}</div>
+            <div class="font-mono text-xs text-muted-foreground break-all">{{ idx.base_url }}</div>
             <div class="text-xs text-muted-foreground">
               Queries: {{ idx.total_queries }} · Failures: {{ idx.total_failures }} · Avg:
               {{ idx.avg_response_ms }}ms
@@ -634,16 +483,19 @@ async function grabRelease(row: ScoredRelease) {
               <span v-if="idx.season_pack_seed_time_mins != null"> · Pack {{ idx.season_pack_seed_time_mins }}m</span>
               <span v-if="idx.freeleech_mode && idx.freeleech_mode !== 'none'"> · FL: {{ idx.freeleech_mode }}</span>
               <span v-if="idx.skip_stalled_strikes"> · Stalled-Protected</span>
-              <span v-if="idx.last_error" class="text-destructive"> — {{ idx.last_error }}</span>
+              <span v-if="idx.last_error" class="block break-all text-destructive">Error: {{ idx.last_error }}</span>
             </div>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex shrink-0 items-center gap-2">
+            <Button size="sm" variant="outline" @click="toggleIndexerEnabled(idx)">
+              {{ idx.enabled ? 'Disable' : 'Enable' }}
+            </Button>
             <Button size="sm" variant="outline" @click="testExisting(idx.id)">Test</Button>
             <Button v-if="!idx.healthy" size="sm" variant="outline" @click="resetHealth(idx.id)">
               <RefreshCw class="mr-1 size-3.5" />
               Reset
             </Button>
-            <Button size="icon" variant="ghost" @click="removeIndexer(idx.id)">
+            <Button size="icon" variant="ghost" aria-label="Delete indexer" @click="removeIndexer(idx.id)">
               <Trash2 class="size-4 text-muted-foreground" />
             </Button>
           </div>
@@ -669,7 +521,7 @@ async function grabRelease(row: ScoredRelease) {
           />
           <select
             v-model="searchType"
-            class="h-9 rounded-md border border-input bg-background px-3 text-sm"
+            class="h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
             <option value="movie">Movies</option>
             <option value="tvsearch">TV Shows</option>
@@ -677,7 +529,7 @@ async function grabRelease(row: ScoredRelease) {
           </select>
           <select
             v-model="searchProfileId"
-            class="h-9 rounded-md border border-input bg-background px-3 text-sm"
+            class="h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
             <option value="">No Quality Profile</option>
             <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
@@ -696,7 +548,11 @@ async function grabRelease(row: ScoredRelease) {
               :key="st.indexer_name"
               :variant="st.status === 'ok' ? 'secondary' : 'destructive'"
             >
-              {{ st.indexer_name }}: {{ st.status === 'ok' ? `${st.results_count} results (${st.elapsed_ms}ms)` : st.status }}
+              {{
+                st.status === 'ok'
+                  ? `${st.indexer_name}: ${st.results_count} results (${st.elapsed_ms}ms)`
+                  : `${st.indexer_name}: ${st.error ? `${st.status} — ${st.error}` : st.status}`
+              }}
             </Badge>
           </div>
 

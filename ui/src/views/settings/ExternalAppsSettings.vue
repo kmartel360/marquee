@@ -1,0 +1,334 @@
+<script setup lang="ts">
+import { ArrowRight, Check, Copy, KeyRound, Plug, Radio, RefreshCw } from 'lucide-vue-next'
+import { computed, onMounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+
+interface ProwlarrConfig {
+  base_url: string
+  has_api_key: boolean
+  sync_indexers: boolean
+  sync_download_clients: boolean
+  last_sync_at: string | null
+  last_sync_summary: string | null
+}
+
+interface ProwlarrSyncResult {
+  indexers_created: number
+  indexers_updated: number
+  indexers_skipped: number
+  clients_created: number
+  clients_updated: number
+  clients_skipped: number
+  warnings: string[]
+  summary: string
+  synced_at: string
+}
+
+const error = ref<string | null>(null)
+const notice = ref<string | null>(null)
+
+// Prowlarr Sync
+const prowlarrUrl = ref('')
+const prowlarrApiKey = ref('')
+const prowlarrHasKey = ref(false)
+const prowlarrSyncIndexers = ref(true)
+const prowlarrSyncClients = ref(true)
+const prowlarrLastSyncAt = ref<string | null>(null)
+const prowlarrLastSummary = ref<string | null>(null)
+const prowlarrWarnings = ref<string[]>([])
+const testingProwlarr = ref(false)
+const savingProwlarr = ref(false)
+const syncingProwlarr = ref(false)
+
+// Copy feedback for Arr v3 URLs
+const copiedKey = ref<string | null>(null)
+
+const appOrigin = computed(() => {
+  if (typeof window === 'undefined') return ''
+  return `${window.location.origin}${getBasePath()}`
+})
+
+const arrEndpoints = computed(() => [
+  {
+    id: 'radarr',
+    label: 'Radarr v3 Base URL',
+    description: 'For Recyclarr, Profilarr, Seerr / Overseerr (Movies)',
+    url: `${appOrigin.value}/radarr`,
+  },
+  {
+    id: 'sonarr',
+    label: 'Sonarr v3 Base URL',
+    description: 'For Recyclarr, Profilarr, Seerr / Overseerr (TV & Anime)',
+    url: `${appOrigin.value}/sonarr`,
+  },
+])
+
+async function load() {
+  error.value = null
+  try {
+    const pw = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr').catch(() => null)
+    if (pw) {
+      prowlarrUrl.value = pw.base_url
+      prowlarrHasKey.value = pw.has_api_key
+      prowlarrSyncIndexers.value = pw.sync_indexers
+      prowlarrSyncClients.value = pw.sync_download_clients
+      prowlarrLastSyncAt.value = pw.last_sync_at
+      prowlarrLastSummary.value = pw.last_sync_summary
+    }
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load integration settings'
+  }
+}
+
+async function saveProwlarr() {
+  savingProwlarr.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const saved = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr', {
+      method: 'PUT',
+      body: JSON.stringify({
+        base_url: prowlarrUrl.value.trim(),
+        api_key: prowlarrApiKey.value.trim() || null,
+        sync_indexers: prowlarrSyncIndexers.value,
+        sync_download_clients: prowlarrSyncClients.value,
+      }),
+    })
+    prowlarrUrl.value = saved.base_url
+    prowlarrHasKey.value = saved.has_api_key
+    prowlarrApiKey.value = ''
+    notice.value = 'Prowlarr settings saved (API key encrypted at rest).'
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Prowlarr settings'
+  } finally {
+    savingProwlarr.value = false
+  }
+}
+
+async function testProwlarr() {
+  testingProwlarr.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<{ message: string }>('/api/v1/indexers/prowlarr/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        base_url: prowlarrUrl.value.trim() || null,
+        api_key: prowlarrApiKey.value.trim() || null,
+      }),
+    })
+    notice.value = res.message
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr connection test failed'
+  } finally {
+    testingProwlarr.value = false
+  }
+}
+
+async function syncProwlarrNow() {
+  syncingProwlarr.value = true
+  error.value = null
+  notice.value = null
+  prowlarrWarnings.value = []
+  try {
+    if (prowlarrUrl.value.trim()) {
+      await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr', {
+        method: 'PUT',
+        body: JSON.stringify({
+          base_url: prowlarrUrl.value.trim(),
+          api_key: prowlarrApiKey.value.trim() || null,
+          sync_indexers: prowlarrSyncIndexers.value,
+          sync_download_clients: prowlarrSyncClients.value,
+        }),
+      })
+      prowlarrApiKey.value = ''
+    }
+    const res = await apiFetch<ProwlarrSyncResult>('/api/v1/indexers/prowlarr/sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        sync_indexers: prowlarrSyncIndexers.value,
+        sync_download_clients: prowlarrSyncClients.value,
+      }),
+    })
+    prowlarrWarnings.value = res.warnings
+    notice.value = `Prowlarr sync complete — ${res.summary}`
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr sync failed'
+  } finally {
+    syncingProwlarr.value = false
+  }
+}
+
+async function copyUrl(id: string, url: string) {
+  try {
+    await navigator.clipboard.writeText(url)
+    copiedKey.value = id
+    setTimeout(() => {
+      if (copiedKey.value === id) copiedKey.value = null
+    }, 2000)
+  } catch {
+    error.value = 'Unable to copy to clipboard.'
+  }
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <div class="space-y-6">
+    <div
+      v-if="error"
+      class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive"
+    >
+      {{ error }}
+    </div>
+    <div
+      v-if="notice"
+      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-300"
+    >
+      {{ notice }}
+    </div>
+
+    <!-- Prowlarr Sync Card -->
+    <Card>
+      <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+            <Plug class="size-4" />
+            Prowlarr Sync
+            <Badge v-if="prowlarrHasKey && prowlarrUrl" variant="success">Connected</Badge>
+          </CardTitle>
+          <CardDescription>
+            Pull configured Newznab/Torznab indexers and supported download clients directly from an existing Prowlarr instance.
+          </CardDescription>
+        </div>
+      </CardHeader>
+      <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <Label for="prowlarr-url">Prowlarr URL</Label>
+            <Input
+              id="prowlarr-url"
+              v-model="prowlarrUrl"
+              class="text-base sm:text-sm"
+              placeholder="http://prowlarr:9696"
+            />
+          </div>
+          <div class="space-y-1.5">
+            <Label for="prowlarr-api-key">Prowlarr API Key</Label>
+            <Input
+              id="prowlarr-api-key"
+              v-model="prowlarrApiKey"
+              type="password"
+              class="text-base sm:text-sm"
+              :placeholder="prowlarrHasKey ? 'Saved (leave blank to keep)' : 'Encrypted at rest'"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-5 text-sm sm:text-xs">
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="prowlarrSyncIndexers" type="checkbox" class="accent-primary" />
+            <span>Sync Indexers</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="prowlarrSyncClients" type="checkbox" class="accent-primary" />
+            <span>Sync Download Clients (qBittorrent, Transmission, Deluge, SABnzbd, NZBGet)</span>
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            :disabled="testingProwlarr || !prowlarrUrl.trim()"
+            @click="testProwlarr"
+          >
+            <Radio class="size-3.5" />
+            {{ testingProwlarr ? 'Testing…' : 'Test Prowlarr' }}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            :disabled="savingProwlarr || !prowlarrUrl.trim()"
+            @click="saveProwlarr"
+          >
+            {{ savingProwlarr ? 'Saving…' : 'Save Settings' }}
+          </Button>
+          <Button
+            size="sm"
+            :disabled="syncingProwlarr || !prowlarrUrl.trim() || (!prowlarrHasKey && !prowlarrApiKey.trim())"
+            @click="syncProwlarrNow"
+          >
+            <RefreshCw class="size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
+            {{ syncingProwlarr ? 'Syncing…' : 'Sync Now' }}
+          </Button>
+        </div>
+
+        <div v-if="prowlarrLastSummary" class="text-xs text-muted-foreground">
+          Last sync: <span class="font-medium text-foreground">{{ prowlarrLastSummary }}</span>
+          <span v-if="prowlarrLastSyncAt"> ({{ new Date(prowlarrLastSyncAt).toLocaleString() }})</span>
+        </div>
+
+        <div
+          v-if="prowlarrWarnings.length > 0"
+          class="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
+        >
+          <p v-for="(w, idx) in prowlarrWarnings" :key="idx">• {{ w }}</p>
+        </div>
+      </CardContent>
+    </Card>
+
+    <!-- Arr v3 Compatibility Layer -->
+    <Card>
+      <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+            <KeyRound class="size-4" />
+            Radarr &amp; Sonarr v3 Compatibility API
+          </CardTitle>
+          <CardDescription>
+            Connect external sync tools like Recyclarr, Profilarr, or request apps using Marquee's built-in Arr v3 compatibility endpoints and an API key.
+          </CardDescription>
+        </div>
+        <Button as-child size="sm" variant="outline" class="shrink-0">
+          <RouterLink to="/settings/security">
+            Manage API Keys
+            <ArrowRight class="size-3.5" />
+          </RouterLink>
+        </Button>
+      </CardHeader>
+      <CardContent class="space-y-3 p-4 pt-0 sm:p-6 sm:pt-0">
+        <div
+          v-for="ep in arrEndpoints"
+          :key="ep.id"
+          class="flex items-start justify-between gap-3 rounded-md border bg-muted/20 p-3"
+        >
+          <div class="min-w-0 flex-1 space-y-1">
+            <p class="text-sm font-medium">{{ ep.label }}</p>
+            <p class="text-xs text-muted-foreground">{{ ep.description }}</p>
+            <code class="block break-all font-mono text-xs text-foreground">{{ ep.url }}</code>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            class="shrink-0"
+            :aria-label="`Copy ${ep.label}`"
+            @click="copyUrl(ep.id, ep.url)"
+          >
+            <Check v-if="copiedKey === ep.id" class="size-3.5 text-emerald-400" />
+            <Copy v-else class="size-3.5" />
+            {{ copiedKey === ep.id ? 'Copied' : 'Copy' }}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  </div>
+</template>

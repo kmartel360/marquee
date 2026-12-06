@@ -240,7 +240,7 @@ pub async fn grab_release(
         indexer_name: Set(indexer_name.clone()),
         media_item_id: Set(req.media_item_id.clone()),
         version_target_id: Set(req.version_target_id.clone()),
-        episode_ids_json: Set(episode_ids_json),
+        episode_ids_json: Set(episode_ids_json.clone()),
         quality: Set(req.quality.clone()),
         custom_format_score: Set(req.custom_format_score),
         size_bytes: Set(req.size_bytes),
@@ -272,7 +272,7 @@ pub async fn grab_release(
         id: Set(Uuid::new_v4().to_string()),
         event_type: Set("grabbed".to_string()),
         media_item_id: Set(req.media_item_id),
-        version_target_id: Set(req.version_target_id),
+        version_target_id: Set(req.version_target_id.clone()),
         episode_id: Set(first_episode_id),
         tracked_download_id: Set(Some(tracked_id.clone())),
         source_title: Set(clean_title.clone()),
@@ -286,6 +286,12 @@ pub async fn grab_release(
     }
     .insert(db)
     .await?;
+
+    // Cancel any stale pending delayed grabs for the same slot so they won't double-grab later.
+    if let Some(vt_id) = req.version_target_id.as_deref().filter(|s| !s.is_empty()) {
+        let _ = crate::automation::delay::supersede_pending_for_slot(db, vt_id, &episode_ids_json)
+            .await;
+    }
 
     let payload = NotificationPayload::new(
         NotificationEvent::Grab,
@@ -460,6 +466,32 @@ pub async fn remove_queue_item(
         ClientType::Nzbget => {
             clients::nzbget::remove_download(&http, &conn, external_id, delete_files).await?
         }
+    }
+
+    // Mark any matching active tracked_downloads row as failed/removed so it stops
+    // consuming max_active_downloads and no longer blocks automated re-grabs.
+    let active_rows = tracked_downloads::Entity::find()
+        .filter(tracked_downloads::Column::ClientId.eq(client_id))
+        .filter(tracked_downloads::Column::ExternalId.eq(external_id))
+        .filter(tracked_downloads::Column::State.is_in([
+            "queued",
+            "downloading",
+            "relocating",
+            "importing",
+        ]))
+        .all(db)
+        .await?;
+    let now_fixed = Utc::now().fixed_offset();
+    for row in active_rows {
+        let mut active: tracked_downloads::ActiveModel = row.into();
+        active.state = Set("removed".to_string());
+        active.status_message = Set(Some(
+            reason
+                .clone()
+                .unwrap_or_else(|| "Removed from download client".to_string()),
+        ));
+        active.updated_at = Set(now_fixed);
+        let _ = active.update(db).await;
     }
 
     if blocklist {

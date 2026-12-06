@@ -298,6 +298,9 @@ async function deleteDelayProfile(p: DelayProfileItem) {
   notice.value = null
   try {
     await apiFetch(`/api/v1/settings/delay-profiles/${encodeURIComponent(p.id)}`, { method: 'DELETE' })
+    if (editingDelayId.value === p.id) {
+      editingDelayId.value = null
+    }
     notice.value = `Deleted delay profile "${p.name}".`
     await loadAll()
   } catch (err) {
@@ -512,16 +515,14 @@ async function testFormClient() {
   modalError.value = null
   modalNotice.value = null
   try {
-    const payload =
-      editingClientId.value && !secret.value
-        ? { id: editingClientId.value }
-        : {
-            client_type: clientType.value,
-            base_url: baseUrl.value,
-            username: username.value || null,
-            secret: secret.value || null,
-            ignore_tls_errors: ignoreTls.value,
-          }
+    const payload = {
+      ...(editingClientId.value ? { id: editingClientId.value } : {}),
+      client_type: clientType.value,
+      base_url: baseUrl.value,
+      username: username.value || null,
+      secret: secret.value || null,
+      ignore_tls_errors: ignoreTls.value,
+    }
     const res = await apiFetch<{ message: string }>('/api/v1/downloads/clients/test', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -619,8 +620,13 @@ async function addMapping() {
 }
 
 async function removeMapping(id: string) {
-  await apiFetch(`/api/v1/downloads/mappings/${id}`, { method: 'DELETE' })
-  await loadAll()
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/downloads/mappings/${id}`, { method: 'DELETE' })
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove mapping'
+  }
 }
 
 async function removeQueue(item: QueueItem, blocklistItem: boolean) {
@@ -644,8 +650,13 @@ async function removeQueue(item: QueueItem, blocklistItem: boolean) {
 }
 
 async function removeBlocklistEntry(id: string) {
-  await apiFetch(`/api/v1/downloads/blocklist/${id}`, { method: 'DELETE' })
-  await loadAll()
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/downloads/blocklist/${id}`, { method: 'DELETE' })
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove blocklist entry'
+  }
 }
 
 function addBlockedExtension() {

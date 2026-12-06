@@ -677,6 +677,132 @@ async fn usenet_happy_path_move_import_and_cleanup() {
 }
 
 #[tokio::test]
+async fn usenet_relinks_replaced_sabnzbd_nzo_id_and_wildcard_category() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(
+        &app,
+        "The Lord of the Rings: The Fellowship of the Ring",
+        2001,
+    )
+    .await;
+
+    let dl_dir = fixture.root_path.join("_sab_complete_relink");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let release_title = "The.Lord.of.the.Rings.The.Fellowship.of.the.Ring.2001.Extended.1080p.BluRay.10Bit.X265.DD.5.1-Chivaman";
+    let src_file = dl_dir.join(format!("{release_title}.mkv"));
+    std::fs::write(&src_file, b"fake-usenet-mkv").unwrap();
+
+    let client_id = insert_sab_client(&app, &format!("{}/sab", mock.uri())).await;
+
+    // SABnzbd `mode=addurl` returns a temporary URL-fetch nzo_id that gets replaced
+    // with a different nzo_id once the NZB finishes loading, and falls back to `*` category
+    // when the configured category doesn't exist in SABnzbd.
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "addurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_urlfetch_tmp"]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "queue"))
+        .and(query_param("name", "delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": true })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "history"))
+        .and(query_param("name", "delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": true })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "queue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "queue": { "kbpersec": "0", "slots": [] }
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "history": {
+                "slots": [{
+                    "nzo_id": "SABnzbd_nzo_actual_999",
+                    "name": release_title,
+                    "category": "*",
+                    "status": "Completed",
+                    "bytes": 2048,
+                    "storage": src_file.to_string_lossy().to_string()
+                }]
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let grab_res = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "usenet".to_string(),
+            release_token: None,
+            download_url: "https://nzb.example/lotr.nzb".to_string(),
+            title: release_title.to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            indexer_id: None,
+            indexer_name: Some("NZBGeek".to_string()),
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: Some(2048),
+        },
+    )
+    .await
+    .expect("grab usenet");
+
+    assert_eq!(grab_res.external_id.as_deref(), Some("SABnzbd_nzo_urlfetch_tmp"));
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH");
+
+    let tracked = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.external_id.as_deref(), Some("SABnzbd_nzo_actual_999"));
+    assert_eq!(tracked.state, "imported");
+
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&fixture.version_target_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(!src_file.exists());
+}
+
+#[tokio::test]
 async fn failed_download_blocklist_and_single_fallback_no_loop() {
     let mock = MockServer::start().await;
     let app = TestApp::new().await;
