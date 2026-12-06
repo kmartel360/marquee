@@ -461,6 +461,13 @@ async fn torrent_happy_path_seed_limits_hardlink_import_and_post_seed_cleanup() 
     .expect("grab release");
 
     assert!(grab_res.external_id.is_none());
+    // Grab notification is dispatched asynchronously in the background; wait briefly for delivery.
+    for _ in 0..50 {
+        if webhook_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(webhook_calls.load(Ordering::SeqCst), 1); // Grab notification fired
 
     // 2. Run CDH while torrent is actively seeding at 100%

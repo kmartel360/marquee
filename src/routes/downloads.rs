@@ -841,7 +841,16 @@ async fn manual_import_tracked(
             "transfer_method": result.transfer_method,
         })),
     );
-    dispatch_notification(&state.db, &state.secret_key, &state.http_client, payload).await;
+    let notif_state = state.clone();
+    tokio::spawn(async move {
+        dispatch_notification(
+            &notif_state.db,
+            &notif_state.secret_key,
+            &notif_state.http_client,
+            payload,
+        )
+        .await;
+    });
 
     state.events.publish(AppEvent::MediaUpdated {
         media_item_id: target.media_item_id.clone(),

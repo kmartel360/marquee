@@ -124,28 +124,44 @@ function openEdit(ch: NotificationChannel) {
 }
 
 function buildPayload() {
+  const ct = form.value.channel_type
   const prioNum = form.value.priority.trim() === '' ? undefined : Number(form.value.priority)
+  const config: NotificationChannel['config'] = {}
+  const secrets: Record<string, string | undefined> = {}
+
+  if (ct === 'discord') {
+    config.username = form.value.username.trim() || undefined
+    secrets.webhook_url = form.value.webhook_url.trim() || undefined
+  } else if (ct === 'ntfy') {
+    config.url = form.value.url.trim() || undefined
+    config.priority = Number.isFinite(prioNum) ? prioNum : undefined
+    secrets.token = form.value.token.trim() || undefined
+  } else if (ct === 'gotify') {
+    config.url = form.value.url.trim() || undefined
+    config.priority = Number.isFinite(prioNum) ? prioNum : undefined
+    secrets.token = form.value.token.trim() || undefined
+  } else if (ct === 'pushover') {
+    secrets.token = form.value.token.trim() || undefined
+    secrets.user_key = form.value.user_key.trim() || undefined
+  } else if (ct === 'telegram') {
+    config.chat_id = form.value.chat_id.trim() || undefined
+    secrets.token = form.value.token.trim() || undefined
+  } else if (ct === 'webhook') {
+    config.url = form.value.url.trim() || undefined
+    secrets.signing_secret = form.value.signing_secret.trim() || undefined
+  }
+
   return {
     name: form.value.name,
-    channel_type: form.value.channel_type,
+    channel_type: ct,
     enabled: form.value.enabled,
     allow_insecure_tls: form.value.allow_insecure_tls,
     on_grab: form.value.on_grab,
     on_import: form.value.on_import,
     on_upgrade: form.value.on_upgrade,
     on_health_issue: form.value.on_health_issue,
-    config: {
-      url: form.value.url.trim() || undefined,
-      username: form.value.username.trim() || undefined,
-      chat_id: form.value.chat_id.trim() || undefined,
-      priority: Number.isFinite(prioNum) ? prioNum : undefined,
-    },
-    secrets: {
-      webhook_url: form.value.webhook_url.trim() || undefined,
-      token: form.value.token.trim() || undefined,
-      user_key: form.value.user_key.trim() || undefined,
-      signing_secret: form.value.signing_secret.trim() || undefined,
-    },
+    config,
+    secrets,
   }
 }
 
@@ -298,7 +314,7 @@ onMounted(load)
             <select
               id="nf-type"
               v-model="form.channel_type"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <option value="discord">Discord Webhook</option>
               <option value="ntfy">ntfy</option>

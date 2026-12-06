@@ -95,6 +95,9 @@ struct DatabaseHealth {
     status: &'static str,
 }
 
+#[derive(Clone)]
+struct MountedBasePath(String);
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_v1_timed = Router::new()
         .route("/health", get(healthz))
@@ -151,17 +154,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .fallback(static_or_spa_fallback);
 
-    let root = if state.config.base_path.is_empty() {
+    let mounted_base = state.proxy_config.snapshot().base_path;
+    let root = if mounted_base.is_empty() {
         core_app
     } else {
-        let base_slash = format!("{}/", state.config.base_path);
+        let base_slash = format!("{mounted_base}/");
         Router::new()
             .route("/healthz", get(healthz))
             .route(&base_slash, get(static_or_spa_fallback))
-            .nest(&state.config.base_path, core_app)
+            .nest(&mounted_base, core_app)
     };
 
     let outer_layers = ServiceBuilder::new()
+        .layer(axum::Extension(MountedBasePath(mounted_base)))
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
@@ -202,7 +207,10 @@ async fn api_not_found() -> AppError {
     AppError::NotFound
 }
 
-async fn static_or_spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+async fn static_or_spa_fallback(
+    axum::Extension(MountedBasePath(mounted_base)): axum::Extension<MountedBasePath>,
+    uri: Uri,
+) -> Response {
     let path = uri.path().trim_start_matches('/');
 
     if path == "api" || path.starts_with("api/") {
@@ -223,8 +231,7 @@ async fn static_or_spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) ->
     match UiAssets::get("index.html") {
         Some(index) => {
             let html = String::from_utf8_lossy(&index.data);
-            let live_base = state.proxy_config.snapshot().base_path;
-            let escaped_base = live_base
+            let escaped_base = mounted_base
                 .replace('&', "&amp;")
                 .replace('"', "&quot;")
                 .replace('<', "&lt;")

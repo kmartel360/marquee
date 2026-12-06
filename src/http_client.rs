@@ -18,6 +18,8 @@ pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
     let host = parsed
         .host_str()
         .context("URL is missing a host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
 
@@ -27,17 +29,21 @@ pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
             | "169.254.170.2"
             | "metadata.google.internal"
             | "metadata.goog"
-            | "[fd00:ec2::254]"
             | "fd00:ec2::254"
     ) {
         bail!("Requests to cloud metadata endpoints are blocked");
     }
 
-    if let Ok(IpAddr::V4(v4)) = host.parse::<IpAddr>()
-        && v4.octets()[0] == 169
-        && v4.octets()[1] == 254
-    {
-        bail!("Requests to link-local metadata addresses (169.254.0.0/16) are blocked");
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) if v4.octets()[0] == 169 && v4.octets()[1] == 254 => {
+                bail!("Requests to link-local metadata addresses (169.254.0.0/16) are blocked");
+            }
+            IpAddr::V6(v6) if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) => {
+                bail!("Requests to cloud metadata endpoints are blocked");
+            }
+            _ => {}
+        }
     }
 
     Ok(())
@@ -84,7 +90,16 @@ impl HttpClientFactory {
         let mut builder = Client::builder()
             .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10));
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("Too many redirects");
+                }
+                if let Err(err) = reject_cloud_metadata_url(attempt.url().as_str()) {
+                    return attempt.error(err);
+                }
+                attempt.follow()
+            }));
 
         for cert in &self.custom_certs {
             builder = builder.add_root_certificate(cert.clone());

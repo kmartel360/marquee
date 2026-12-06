@@ -156,12 +156,18 @@ async fn update_channel(
         return Err(AppError::NotFound);
     };
 
-    let mut merged_secrets: ChannelSecretConfig = existing
-        .secret_config_enc
-        .as_deref()
-        .and_then(|enc| state.secret_key.decrypt(enc).ok())
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    // Only carry forward existing secrets when keeping the same provider type;
+    // switching providers starts fresh so unrelated credentials cannot leak across types.
+    let mut merged_secrets: ChannelSecretConfig = if existing.channel_type == ct.as_str() {
+        existing
+            .secret_config_enc
+            .as_deref()
+            .and_then(|enc| state.secret_key.decrypt(enc).ok())
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        ChannelSecretConfig::default()
+    };
     merged_secrets.merge_from(&body.secrets);
 
     let secret_config_enc = if merged_secrets.is_empty() {

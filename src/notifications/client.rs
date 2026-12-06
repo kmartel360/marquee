@@ -86,23 +86,57 @@ async fn send_ntfy(
     sec_cfg: &ChannelSecretConfig,
     payload: &NotificationPayload,
 ) -> Result<()> {
-    let url = pub_cfg
+    let raw_url = pub_cfg
         .url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("ntfy topic URL is required")?;
-    reject_cloud_metadata_url(url)?;
+    reject_cloud_metadata_url(raw_url)?;
 
-    let mut req = client
-        .post(url)
-        .header("Title", payload.title.replace(['\r', '\n'], " "))
-        .header("Tags", format!("marquee,{}", payload.event.as_str()))
-        .body(payload.message.clone());
+    let parsed = url::Url::parse(raw_url).context("Invalid ntfy topic URL")?;
+    let topic = parsed
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    if let Some(prio) = pub_cfg.priority {
-        req = req.header("Priority", prio.clamp(1, 5).to_string());
-    }
+    let mut req = if let Some(topic_name) = topic {
+        // Use ntfy's JSON publish endpoint so non-ASCII UTF-8 / emoji titles work reliably
+        // without violating HTTP header ASCII restrictions.
+        let mut root = parsed.clone();
+        root.set_path("/");
+        root.set_query(None);
+        root.set_fragment(None);
+        let mut body = serde_json::json!({
+            "topic": topic_name,
+            "title": payload.title.replace(['\r', '\n'], " "),
+            "message": payload.message,
+            "tags": ["marquee", payload.event.as_str()],
+        });
+        if let Some(prio) = pub_cfg.priority {
+            body["priority"] = serde_json::json!(prio.clamp(1, 5));
+        }
+        client.post(root.as_str()).json(&body)
+    } else {
+        // Fallback if a bare root URL was supplied: strip non-ASCII for header safety.
+        let safe_title: String = payload
+            .title
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .filter(|c| c.is_ascii())
+            .collect();
+        let mut r = client
+            .post(raw_url)
+            .header("Title", safe_title)
+            .header("Tags", format!("marquee,{}", payload.event.as_str()))
+            .body(payload.message.clone());
+        if let Some(prio) = pub_cfg.priority {
+            r = r.header("Priority", prio.clamp(1, 5).to_string());
+        }
+        r
+    };
+
     if let Some(token) = sec_cfg
         .token
         .as_deref()

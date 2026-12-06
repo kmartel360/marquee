@@ -254,3 +254,64 @@ async fn discord_and_signed_webhook_channels_test_dispatch_and_ssrf_guardrail() 
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn ntfy_delivers_non_ascii_utf8_titles_via_json_publish() {
+    let app = TestApp::new().await;
+    let mock = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "ntfy-1" })))
+        .mount(&mock)
+        .await;
+
+    let cookie = setup_admin(&app).await;
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Homelab ntfy",
+                        "channel_type": "ntfy",
+                        "enabled": true,
+                        "on_import": true,
+                        "config": { "url": format!("{}/marquee-alerts", mock.uri()), "priority": 4 },
+                        "secrets": {}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let payload = NotificationPayload::new(
+        NotificationEvent::Import,
+        "Imported: Amélie — 千と千尋の神隠し 🎬",
+        "Saved to library",
+        None,
+    );
+    dispatch_notification(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        payload,
+    )
+    .await;
+
+    let received = mock.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["topic"], "marquee-alerts");
+    assert_eq!(body["title"], "Imported: Amélie — 千と千尋の神隠し 🎬");
+    assert_eq!(body["priority"], 4);
+}

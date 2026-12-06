@@ -298,7 +298,12 @@ pub async fn grab_release(
             "tracked_download_id": tracked_id,
         })),
     );
-    dispatch_notification(db, secret_key, http_factory, payload).await;
+    let notif_db = db.clone();
+    let notif_key = secret_key.clone();
+    let notif_http = http_factory.clone();
+    tokio::spawn(async move {
+        dispatch_notification(&notif_db, &notif_key, &notif_http, payload).await;
+    });
 
     if let Some(bus) = events {
         bus.publish(AppEvent::QueueUpdated);

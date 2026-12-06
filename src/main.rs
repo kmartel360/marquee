@@ -113,6 +113,19 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
         events: events.clone(),
         release_tokens: release_tokens.clone(),
     });
+    if let Ok(auto_cfg) =
+        marquee::automation::config::load_automation_config(&db, &secret_key).await
+    {
+        tasks
+            .set_interval("completed_download_handling", auto_cfg.cdh_interval_secs)
+            .await;
+        tasks
+            .set_interval("rss_sync", auto_cfg.rss_interval_secs)
+            .await;
+        tasks
+            .set_interval("missing_upgrade_sweep", auto_cfg.sweep_interval_secs)
+            .await;
+    }
     tasks.clone().spawn_scheduler();
 
     let auth_rate_limiter = new_auth_rate_limiter(20, 10);

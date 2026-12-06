@@ -83,9 +83,10 @@ pub fn build_diagnostics(
         || !detected.is_empty();
 
     if saw_forwarded && !ctx.is_trusted_proxy {
+        let cidr_suffix = if ctx.peer_ip.is_ipv6() { 128 } else { 32 };
         suggestions.push(format!(
-            "Forwarded headers were detected from peer IP {}, which is not in TRUSTED_PROXIES. Add {}/32 (or your proxy subnet CIDR) to TRUSTED_PROXIES.",
-            ctx.peer_ip, ctx.peer_ip
+            "Forwarded headers were detected from peer IP {}, which is not in TRUSTED_PROXIES. Add {}/{} (or your proxy subnet CIDR) to TRUSTED_PROXIES.",
+            ctx.peer_ip, ctx.peer_ip, cidr_suffix
         ));
     }
     if proxy.public_url.is_none() {

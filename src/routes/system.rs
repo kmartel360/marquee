@@ -11,7 +11,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -57,7 +57,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/backups/{filename}/restore", post(restore_backup))
         .route("/logs", get(tail_logs))
         .route("/logs/download", get(download_logs))
-        .route("/logs/level", put(set_log_level))
+        .route("/logs/level", get(get_log_level).put(set_log_level))
         .route("/diagnostics", get(get_diagnostics))
         .route("/fs/browse", get(browse_fs))
 }
@@ -182,9 +182,35 @@ async fn restore_backup(
     auth.require_permission("system.settings")?;
     let path = tasks::safe_backup_path(&state.config, &filename)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
-    let count = tasks::restore_backup(&state.db, &path)
+    let count = tasks::restore_backup(&state.db, &state.secret_key, &path)
         .await
-        .map_err(AppError::Internal)?;
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    // Reload in-memory proxy config and automation task intervals so restored settings apply immediately.
+    if let Err(err) = state
+        .proxy_config
+        .load_overrides(&state.db, &state.secret_key)
+        .await
+    {
+        tracing::warn!(error = ?err, "failed to reload proxy_config after backup restore");
+    }
+    if let Ok(auto_cfg) =
+        crate::automation::config::load_automation_config(&state.db, &state.secret_key).await
+    {
+        state
+            .tasks
+            .set_interval("completed_download_handling", auto_cfg.cdh_interval_secs)
+            .await;
+        state
+            .tasks
+            .set_interval("rss_sync", auto_cfg.rss_interval_secs)
+            .await;
+        state
+            .tasks
+            .set_interval("missing_upgrade_sweep", auto_cfg.sweep_interval_secs)
+            .await;
+    }
+
     Ok(Json(serde_json::json!({ "restored_settings": count })))
 }
 
@@ -195,26 +221,54 @@ async fn tail_logs(
 ) -> Result<Json<LogsTailResponse>, AppError> {
     auth.require_permission("system.audit")?;
     let max_lines = query.lines.unwrap_or(200).min(1000);
+    let logs_dir = state.log_reload.logs_dir().to_path_buf();
 
-    let Some(latest) = latest_log_file(state.log_reload.logs_dir()) else {
-        return Ok(Json(LogsTailResponse {
-            filename: None,
-            lines: Vec::new(),
-        }));
+    let resp = tokio::task::spawn_blocking(move || -> LogsTailResponse {
+        let Some(latest) = latest_log_file(&logs_dir) else {
+            return LogsTailResponse {
+                filename: None,
+                lines: Vec::new(),
+            };
+        };
+        let filename = latest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let lines = read_tail_lines(&latest, max_lines, 256 * 1024);
+        LogsTailResponse { filename, lines }
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Log tail task failed: {e}")))?;
+
+    Ok(Json(resp))
+}
+
+fn read_tail_lines(path: &std::path::Path, max_lines: usize, max_bytes: u64) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
     };
-
-    let content = std::fs::read_to_string(&latest).unwrap_or_default();
-    let all: Vec<String> = content.lines().map(str::to_string).collect();
-    let start = all.len().saturating_sub(max_lines);
-    let filename = latest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string);
-
-    Ok(Json(LogsTailResponse {
-        filename,
-        lines: all[start..].to_vec(),
-    }))
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    let start_offset = len.saturating_sub(max_bytes);
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    // If we seeked into the middle of the file, drop the partial first line.
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if start_offset > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].to_vec()
 }
 
 async fn download_logs(
@@ -222,14 +276,21 @@ async fn download_logs(
     auth: AuthUser,
 ) -> Result<Response, AppError> {
     auth.require_permission("system.audit")?;
-    let Some(latest) = latest_log_file(state.log_reload.logs_dir()) else {
-        return Err(AppError::NotFound);
-    };
-    let bytes = std::fs::read(&latest).map_err(|e| AppError::Internal(e.into()))?;
-    let filename = latest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("marquee.log");
+    let logs_dir = state.log_reload.logs_dir().to_path_buf();
+    let (filename, bytes) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>), AppError> {
+        let Some(latest) = latest_log_file(&logs_dir) else {
+            return Err(AppError::NotFound);
+        };
+        let bytes = std::fs::read(&latest).map_err(|e| AppError::Internal(e.into()))?;
+        let filename = latest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("marquee.log")
+            .to_string();
+        Ok((filename, bytes))
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Log download task failed: {e}")))??;
 
     let mut res = (StatusCode::OK, bytes).into_response();
     res.headers_mut().insert(
@@ -240,6 +301,16 @@ async fn download_logs(
         res.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
     }
     Ok(res)
+}
+
+async fn get_log_level(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("system.audit")?;
+    Ok(Json(serde_json::json!({
+        "level": state.log_reload.current_level()
+    })))
 }
 
 async fn set_log_level(

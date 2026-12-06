@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -15,6 +15,7 @@ type ReloadFn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 pub struct LogReloadHandle {
     reload_fn: Option<ReloadFn>,
     logs_dir: PathBuf,
+    current_level: Arc<RwLock<String>>,
 }
 
 impl std::fmt::Debug for LogReloadHandle {
@@ -31,6 +32,7 @@ impl LogReloadHandle {
         Self {
             reload_fn: None,
             logs_dir: config_dir.join("logs"),
+            current_level: Arc::new(RwLock::new("info".to_string())),
         }
     }
 
@@ -38,15 +40,24 @@ impl LogReloadHandle {
         &self.logs_dir
     }
 
+    pub fn current_level(&self) -> String {
+        self.current_level
+            .read()
+            .expect("log level lock poisoned")
+            .clone()
+    }
+
     pub fn set_level(&self, directive: &str) -> Result<()> {
         if let Some(f) = &self.reload_fn {
-            f(directive)
+            f(directive)?;
         } else {
             // Validate directive syntax even in test/noop mode.
             let _ = EnvFilter::try_new(directive)
                 .with_context(|| format!("Invalid log filter directive: {directive}"))?;
-            Ok(())
         }
+        let parsed_level = extract_level_name(directive);
+        *self.current_level.write().expect("log level lock poisoned") = parsed_level;
+        Ok(())
     }
 }
 
@@ -58,9 +69,18 @@ pub fn init_logging(config_dir: &Path, format: LogFormat) -> Result<(WorkerGuard
     std::fs::create_dir_all(&logs_dir)
         .with_context(|| format!("Failed to create logs directory at {}", logs_dir.display()))?;
 
-    let file_appender = tracing_appender::rolling::daily(&logs_dir, "marquee.log");
+    let file_appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("marquee.log")
+        .max_log_files(14)
+        .build(&logs_dir)
+        .with_context(|| format!("Failed to initialize rolling log file in {}", logs_dir.display()))?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
+    let initial_level_name = std::env::var("RUST_LOG")
+        .ok()
+        .map(|v| extract_level_name(&v))
+        .unwrap_or_else(|| "info".to_string());
     let initial_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("marquee=info,tower_http=info"));
 
@@ -99,8 +119,19 @@ pub fn init_logging(config_dir: &Path, format: LogFormat) -> Result<(WorkerGuard
             Ok(())
         })),
         logs_dir: logs_dir.clone(),
+        current_level: Arc::new(RwLock::new(initial_level_name)),
     };
 
     tracing::info!(logs_dir = %logs_dir.display(), "logging initialized");
     Ok((guard, handle))
+}
+
+fn extract_level_name(directive: &str) -> String {
+    let lower = directive.to_ascii_lowercase();
+    for lvl in ["trace", "debug", "info", "warn", "error"] {
+        if lower == lvl || lower.contains(&format!("marquee={lvl}")) {
+            return lvl.to_string();
+        }
+    }
+    "info".to_string()
 }

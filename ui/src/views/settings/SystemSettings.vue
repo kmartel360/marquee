@@ -87,18 +87,20 @@ let eventSource: EventSource | null = null
 async function loadAll() {
   error.value = null
   try {
-    const [t, b, l, d, auto] = await Promise.all([
+    const [t, b, l, d, auto, lvl] = await Promise.all([
       apiFetch<TaskItem[]>('/api/v1/system/tasks'),
       apiFetch<BackupItem[]>('/api/v1/system/backups'),
       apiFetch<{ lines: string[] }>('/api/v1/system/logs?lines=100'),
       apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
       apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
+      apiFetch<{ level: string }>('/api/v1/system/logs/level').catch(() => null),
     ])
     tasks.value = t
     backups.value = b
     logLines.value = l.lines
     diag.value = d
     if (auto) automation.value = auto
+    if (lvl?.level) logLevel.value = lvl.level
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load system data'
   }

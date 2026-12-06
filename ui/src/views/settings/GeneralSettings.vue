@@ -158,11 +158,15 @@ async function saveGeneral() {
         frame_ancestors: frameAncestorsInput.value.trim() || "'none'",
       }),
     })
+    const prevBase = data.value?.base_path ?? ''
     data.value = res
     publicUrlInput.value = res.public_url ?? ''
     trustedProxiesInput.value = res.trusted_proxies.join(',')
     frameAncestorsInput.value = res.frame_ancestors
-    notice.value = 'Proxy & URL settings saved and applied immediately (no restart needed).'
+    notice.value =
+      res.base_path !== prevBase
+        ? 'Proxy & URL settings saved. Restart Marquee for the new URL subpath to take effect.'
+        : 'Proxy & URL settings saved and applied immediately (no restart needed).'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save settings'
   } finally {
@@ -212,7 +216,7 @@ async function saveGeneral() {
               Reverse Proxy &amp; URL Configuration
             </CardTitle>
             <CardDescription>
-              Pick how you access Marquee to auto-fill recommended proxy settings. Changes apply immediately with no container restart.
+              Pick how you access Marquee to auto-fill recommended proxy settings. Origin, trusted proxies, and framing rules apply immediately; changing the URL subpath requires a restart.
             </CardDescription>
           </div>
           <div class="flex items-center gap-2 rounded-md border bg-background/60 px-2.5 py-1.5 text-xs">

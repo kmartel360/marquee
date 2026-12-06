@@ -187,58 +187,78 @@ impl TaskRegistry {
             task.status = TaskStatus::Running;
         }
 
-        let outcome: Result<String> = match task_id {
-            "session_cleanup" => self
-                .deps
-                .sessions
-                .cleanup_expired(&self.deps.db)
-                .await
-                .map(|removed| format!("Removed {removed} expired session(s)")),
-            "config_backup" => create_backup(&self.deps.db, &self.deps.config)
-                .await
-                .map(|b| format!("Created backup {} ({} bytes)", b.filename, b.size_bytes)),
-            "completed_download_handling" => {
-                crate::automation::cdh::run_completed_download_handling(&self.deps)
-                    .await
-                    .map(|summary| summary.to_message())
-            }
-            "rss_sync" => crate::automation::rss::run_rss_sync(&self.deps)
-                .await
-                .map(|summary| summary.to_message()),
-            "missing_upgrade_sweep" => {
-                crate::automation::sweep::run_missing_upgrade_sweep(&self.deps)
-                    .await
-                    .map(|summary| summary.to_message())
-            }
-            _ => bail!("Unknown task id: {task_id}"),
-        };
+        // Spawn the task body on its own Tokio task so that if an HTTP caller times out
+        // (e.g. 30s TimeoutLayer) or the task panics, the task still finishes and NEVER
+        // stays permanently wedged in TaskStatus::Running.
+        let registry = self.clone();
+        let id = task_id.to_string();
+        let handle = tokio::spawn(async move {
+            let deps = registry.deps.clone();
+            let id_inner = id.clone();
+            let exec_handle = tokio::spawn(async move {
+                match id_inner.as_str() {
+                    "session_cleanup" => deps
+                        .sessions
+                        .cleanup_expired(&deps.db)
+                        .await
+                        .map(|removed| format!("Removed {removed} expired session(s)")),
+                    "config_backup" => create_backup(&deps.db, &deps.config)
+                        .await
+                        .map(|b| format!("Created backup {} ({} bytes)", b.filename, b.size_bytes)),
+                    "completed_download_handling" => {
+                        crate::automation::cdh::run_completed_download_handling(&deps)
+                            .await
+                            .map(|summary| summary.to_message())
+                    }
+                    "rss_sync" => crate::automation::rss::run_rss_sync(&deps)
+                        .await
+                        .map(|summary| summary.to_message()),
+                    "missing_upgrade_sweep" => {
+                        crate::automation::sweep::run_missing_upgrade_sweep(&deps)
+                            .await
+                            .map(|summary| summary.to_message())
+                    }
+                    _ => bail!("Unknown task id: {id_inner}"),
+                }
+            });
 
-        let now = Utc::now();
-        let mut guard = self.tasks.write().await;
-        let task = guard
-            .get_mut(task_id)
-            .context("Task disappeared during execution")?;
-        task.last_run_at = Some(now);
-        task.next_run_at = now + Duration::seconds(task.interval_secs as i64);
+            let outcome: Result<String> = match exec_handle.await {
+                Ok(res) => res,
+                Err(join_err) => Err(anyhow::anyhow!("Task panicked: {join_err}")),
+            };
 
-        match outcome {
-            Ok(msg) => {
-                task.status = TaskStatus::Ok;
-                task.last_message = Some(msg);
-            }
-            Err(err) => {
-                task.status = TaskStatus::Error;
-                task.last_message = Some(err.to_string());
-                tracing::error!(task_id, error = ?err, "background task failed");
-            }
-        }
+            let now = Utc::now();
+            let mut guard = registry.tasks.write().await;
+            let task = guard
+                .get_mut(&id)
+                .context("Task disappeared during execution")?;
+            task.last_run_at = Some(now);
+            task.next_run_at = now + Duration::seconds(task.interval_secs as i64);
 
-        Ok(task.clone())
+            match outcome {
+                Ok(msg) => {
+                    task.status = TaskStatus::Ok;
+                    task.last_message = Some(msg);
+                }
+                Err(err) => {
+                    task.status = TaskStatus::Error;
+                    task.last_message = Some(err.to_string());
+                    tracing::error!(task_id = %id, error = ?err, "background task failed");
+                }
+            }
+
+            Ok(task.clone())
+        });
+
+        handle
+            .await
+            .map_err(|e| anyhow::anyhow!("Task supervisor join error: {e}"))?
     }
 
     pub fn spawn_scheduler(self) {
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
                 let now = Utc::now();
@@ -251,7 +271,10 @@ impl TaskRegistry {
                         .collect()
                 };
                 for id in due {
-                    let _ = self.run_now(&id).await;
+                    let registry = self.clone();
+                    tokio::spawn(async move {
+                        let _ = registry.run_now(&id).await;
+                    });
                 }
             }
         });
@@ -288,12 +311,18 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
 
     let filename = format!(
         "marquee-backup-{}.json",
-        Utc::now().format("%Y%m%d-%H%M%S")
+        Utc::now().format("%Y%m%d-%H%M%S-%3f")
     );
     let path = dir.join(&filename);
     let payload = serde_json::to_vec_pretty(&bundle)?;
     write_private_file(&path, &payload)
         .with_context(|| format!("Failed to write backup file {}", path.display()))?;
+
+    // Prune older backups, keeping the newest 20.
+    let existing = list_backups(config);
+    for stale in existing.into_iter().skip(20) {
+        let _ = std::fs::remove_file(dir.join(stale.filename));
+    }
 
     Ok(BackupFileInfo {
         filename,
@@ -372,32 +401,58 @@ pub fn safe_backup_path(config: &Config, filename: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub async fn restore_backup(db: &DatabaseConnection, path: &Path) -> Result<usize> {
+pub async fn restore_backup(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    path: &Path,
+) -> Result<usize> {
     let raw = std::fs::read(path)
         .with_context(|| format!("Failed to read backup file {}", path.display()))?;
     let bundle: ConfigBackupBundle =
         serde_json::from_slice(&raw).context("Invalid backup JSON format")?;
 
-    let now = Utc::now().fixed_offset();
-    let count = bundle.settings.len();
-    for row in bundle.settings {
-        use sea_orm::{ActiveModelTrait, Set};
-        if let Some(existing) = settings::Entity::find_by_id(&row.key).one(db).await? {
-            let mut active: settings::ActiveModel = existing.into();
-            active.value = Set(row.value);
-            active.encrypted = Set(row.encrypted);
-            active.updated_at = Set(now);
-            active.update(db).await?;
-        } else {
-            settings::ActiveModel {
-                key: Set(row.key),
-                value: Set(row.value),
-                encrypted: Set(row.encrypted),
-                updated_at: Set(now),
-            }
-            .insert(db)
-            .await?;
+    // Verify every encrypted row decrypts with the active secret key BEFORE mutating the DB.
+    for row in &bundle.settings {
+        if row.encrypted {
+            secret_key.decrypt(&row.value).with_context(|| {
+                format!(
+                    "Cannot restore backup: encrypted setting '{}' cannot be decrypted with the current MARQUEE_SECRET_KEY",
+                    row.key
+                )
+            })?;
         }
     }
+
+    let now = Utc::now().fixed_offset();
+    let count = bundle.settings.len();
+    let rows = bundle.settings;
+
+    use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
+    db.transaction::<_, (), sea_orm::DbErr>(|txn| {
+        Box::pin(async move {
+            for row in rows {
+                if let Some(existing) = settings::Entity::find_by_id(&row.key).one(txn).await? {
+                    let mut active: settings::ActiveModel = existing.into();
+                    active.value = Set(row.value);
+                    active.encrypted = Set(row.encrypted);
+                    active.updated_at = Set(now);
+                    active.update(txn).await?;
+                } else {
+                    settings::ActiveModel {
+                        key: Set(row.key),
+                        value: Set(row.value),
+                        encrypted: Set(row.encrypted),
+                        updated_at: Set(now),
+                    }
+                    .insert(txn)
+                    .await?;
+                }
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Backup restore transaction failed: {e}"))?;
+
     Ok(count)
 }
