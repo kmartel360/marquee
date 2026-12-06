@@ -22,8 +22,12 @@ import {
   unifiedSearch,
 } from '@/lib/search'
 
+import { useAuthStore } from '@/stores/auth'
+
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canManageLibrary = computed(() => auth.hasPermission('library.manage'))
 
 const containerRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
@@ -86,7 +90,8 @@ function iconForMediaType(mediaType: string) {
 
 async function runSearch(q: string) {
   abortController?.abort()
-  abortController = new AbortController()
+  const controller = new AbortController()
+  abortController = controller
   loading.value = true
   error.value = null
   tmdbError.value = null
@@ -94,21 +99,22 @@ async function runSearch(q: string) {
   try {
     const res = await unifiedSearch(q, {
       limit: 8,
-      signal: abortController.signal,
+      signal: controller.signal,
     })
-    // Ignore if query changed while in-flight
-    if (trimmedQuery.value !== q) return
+    // Ignore if query changed or this request was superseded while in-flight
+    if (controller.signal.aborted || trimmedQuery.value !== q) return
     libraryResults.value = res.library
     discoverResults.value = res.discover
     tmdbConfigured.value = res.tmdb_configured
     tmdbError.value = res.tmdb_error
     activeIndex.value = -1
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') return
-    if (err instanceof ApiError && err.status === 0 && abortController.signal.aborted) return
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return
+    }
     error.value = err instanceof ApiError ? err.displayMessage() : 'Search failed'
   } finally {
-    if (trimmedQuery.value === q) {
+    if (!controller.signal.aborted && trimmedQuery.value === q) {
       loading.value = false
     }
   }
@@ -288,7 +294,7 @@ onBeforeUnmount(() => {
         :aria-expanded="showDropdown"
         aria-autocomplete="list"
         placeholder="Search movies, TV shows…"
-        class="h-9 w-full rounded-md border border-input bg-background/80 pl-9 pr-14 text-sm text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 [&::-webkit-search-cancel-button]:hidden"
+        class="h-10 sm:h-9 w-full rounded-md border border-input bg-background/80 pl-9 pr-14 text-base sm:text-sm text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 [&::-webkit-search-cancel-button]:hidden"
         @focus="isOpen = true"
         @keydown="onKeydown"
       />
@@ -297,7 +303,7 @@ onBeforeUnmount(() => {
         v-if="query.length > 0"
         type="button"
         aria-label="Clear search"
-        class="absolute right-2.5 flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+        class="absolute right-1.5 flex size-8 sm:size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
         @click="clearSearch"
       >
         <X class="size-3.5" />
@@ -314,7 +320,7 @@ onBeforeUnmount(() => {
     <div
       v-if="showDropdown"
       role="listbox"
-      class="absolute left-0 right-0 top-[calc(100%+0.5rem)] z-50 max-h-[75vh] overflow-y-auto rounded-lg border bg-popover text-popover-foreground shadow-xl"
+      class="fixed inset-x-3 top-14 z-50 max-h-[75dvh] overflow-y-auto rounded-lg border bg-popover text-popover-foreground shadow-xl sm:absolute sm:inset-x-0 sm:top-[calc(100%+0.5rem)]"
     >
       <div v-if="error" class="p-3 text-xs text-destructive">
         {{ error }}
@@ -457,7 +463,7 @@ onBeforeUnmount(() => {
                 In Library
               </Badge>
               <span
-                v-else
+                v-else-if="canManageLibrary"
                 class="inline-flex items-center gap-0.5 rounded-md border bg-background px-2 py-1 text-[11px] font-medium text-foreground"
               >
                 <Plus class="size-3" />
@@ -482,11 +488,11 @@ onBeforeUnmount(() => {
         >
           Configure a TMDB API key in
           <RouterLink
-            to="/settings/libraries"
+            to="/settings/metadata"
             class="font-medium text-foreground underline underline-offset-2"
             @click="closeDropdown"
           >
-            Settings → Libraries
+            Settings → Metadata Providers
           </RouterLink>
           to search all movies &amp; TV shows.
         </div>

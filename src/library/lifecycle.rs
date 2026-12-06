@@ -241,7 +241,12 @@ pub async fn render_target_folder_path(
     };
 
     let root = root_path.trim_end_matches(['/', '\\']);
-    format!("{root}/{folder_name}")
+    let sep = if root.contains('\\') && !root.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    format!("{root}{sep}{folder_name}")
 }
 
 /// Initialize or re-apply a TV/Anime `monitor_preset` to `version_target_episodes`.

@@ -55,6 +55,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       credentials: 'same-origin',
     })
   } catch (err) {
+    if ((err instanceof DOMException && err.name === 'AbortError') || init.signal?.aborted) {
+      throw err
+    }
     const message = err instanceof Error ? err.message : 'Network error'
     if (normalizedPath !== '/api/v1/logs/client') {
       reportClientLog({

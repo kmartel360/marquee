@@ -380,7 +380,12 @@ async function submitModal() {
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
     @click.self="closeModal"
   >
-    <Card class="flex max-h-[90dvh] w-full max-w-2xl flex-col shadow-2xl">
+    <Card
+      role="dialog"
+      aria-modal="true"
+      :aria-label="mode === 'create' ? 'Add Library' : 'Edit Library'"
+      class="flex max-h-[90dvh] w-full max-w-2xl flex-col shadow-2xl"
+    >
       <CardHeader class="flex-row items-start justify-between gap-3 shrink-0 border-b p-4 sm:p-6">
         <div class="min-w-0">
           <CardTitle class="flex flex-wrap items-center gap-2 text-base">

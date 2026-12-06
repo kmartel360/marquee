@@ -123,7 +123,7 @@ const defaultLibrary = computed(() =>
 const showAnimeSearchOption = computed(
   () =>
     props.defaultMediaType === 'anime' ||
-    effectiveLibraries.value.some((l) => l.media_type === 'anime'),
+    effectiveLibraries.value.some((l) => l.enabled !== false && l.media_type === 'anime'),
 )
 
 const searchTypeOptions = computed(() => {
@@ -153,8 +153,17 @@ const searchPlaceholder = computed(() => {
 })
 
 const matchingLibraries = computed(() =>
-  effectiveLibraries.value.filter((l) => l.media_type === addAsMediaType.value),
+  effectiveLibraries.value.filter(
+    (l) => l.enabled !== false && l.media_type === addAsMediaType.value,
+  ),
 )
+
+const hasMonitoredTarget = computed(() => targets.value.some((t) => t.monitored))
+watch(hasMonitoredTarget, (hasMon) => {
+  if (!hasMon && searchOnAdd.value) {
+    searchOnAdd.value = false
+  }
+})
 
 const compatibleProfiles = computed(() =>
   profiles.value.filter(
@@ -240,6 +249,8 @@ function initFromTarget() {
   resetTargetsForCurrentType()
 }
 
+let lastDefaultTagsStr = ''
+
 function resetTargetsForCurrentType() {
   const matching = matchingLibraries.value
   if (matching.length > 0) {
@@ -248,8 +259,12 @@ function resetTargetsForCurrentType() {
       matching[0]
     minimumAvailability.value = preferred.default_minimum_availability || 'released'
     useSeasonFolders.value = preferred.default_use_season_folders ?? true
+    lastDefaultTagsStr = (preferred.default_tags ?? []).join(', ')
+    tagsInput.value = lastDefaultTagsStr
     targets.value = [makeDraftForLibrary(preferred)]
   } else {
+    lastDefaultTagsStr = ''
+    tagsInput.value = ''
     targets.value = []
   }
 }
@@ -266,10 +281,16 @@ function onLibraryChange(draft: DraftTarget) {
   const rfs = lib.root_folders ?? []
   const defaultRf = rfs.find((r) => r.is_default) ?? rfs[0]
   draft.root_folder_id = defaultRf?.id ?? ''
-  if (lib.default_quality_profile_id) {
-    draft.quality_profile_id = lib.default_quality_profile_id
-  }
+  draft.quality_profile_id = defaultProfileFor(lib)
   draft.monitor_preset = lib.default_monitor_preset || 'all'
+  if (targets.value[0]?.key === draft.key) {
+    minimumAvailability.value = lib.default_minimum_availability || 'released'
+    useSeasonFolders.value = lib.default_use_season_folders ?? true
+    if (tagsInput.value.trim() === lastDefaultTagsStr.trim()) {
+      lastDefaultTagsStr = (lib.default_tags ?? []).join(', ')
+      tagsInput.value = lastDefaultTagsStr
+    }
+  }
 }
 
 function addAnotherTarget() {
@@ -303,30 +324,44 @@ const sameFolderCollisionWarning = computed(() => {
   return false
 })
 
+let searchSeq = 0
+
 async function runSearch(q: string) {
   abortController?.abort()
-  abortController = new AbortController()
+  const controller = new AbortController()
+  abortController = controller
+  const reqId = ++searchSeq
+  const reqMediaType = searchMediaType.value
   searching.value = true
   searchError.value = null
   tmdbError.value = null
 
   try {
     const res = await unifiedSearch(q, {
-      mediaType: searchMediaType.value,
+      mediaType: reqMediaType,
       limit: 12,
-      signal: abortController.signal,
+      signal: controller.signal,
     })
-    if (searchQuery.value.trim() !== q) return
+    if (
+      controller.signal.aborted ||
+      reqId !== searchSeq ||
+      searchQuery.value.trim() !== q ||
+      searchMediaType.value !== reqMediaType
+    ) {
+      return
+    }
     searchResults.value = res.discover
     tmdbConfigured.value = res.tmdb_configured
     tmdbError.value = res.tmdb_error
     hasSearched.value = true
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') return
-    if (err instanceof ApiError && err.status === 0 && abortController.signal.aborted) return
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return
+    }
+    if (reqId !== searchSeq) return
     searchError.value = err instanceof ApiError ? err.displayMessage() : 'TMDB search failed'
   } finally {
-    if (searchQuery.value.trim() === q) {
+    if (!controller.signal.aborted && reqId === searchSeq) {
       searching.value = false
     }
   }
@@ -488,9 +523,14 @@ async function confirmAdd() {
   }
 }
 
+function requestClose() {
+  if (adding.value) return
+  emit('close')
+}
+
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && isVisible.value) {
-    emit('close')
+    requestClose()
   }
 }
 
@@ -579,11 +619,14 @@ onBeforeUnmount(() => {
   <div
     v-if="isVisible"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-xs"
-    @click.self="emit('close')"
+    @click.self="requestClose"
   >
     <!-- STAGE 1: SEARCH TMDB -->
     <Card
       v-if="!activeTarget"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="searchModalTitle"
       class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden shadow-2xl"
     >
       <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
@@ -683,11 +726,11 @@ onBeforeUnmount(() => {
           <p class="mt-1">
             Add your TMDB API key in
             <RouterLink
-              to="/settings/libraries"
+              to="/settings/metadata"
               class="font-medium text-foreground underline underline-offset-2"
-              @click="emit('close')"
+              @click="requestClose"
             >
-              Settings → Libraries
+              Settings → Metadata Providers
             </RouterLink>
             to search and add new titles.
           </p>
@@ -801,6 +844,9 @@ onBeforeUnmount(() => {
     <!-- STAGE 2: CONFIGURE & ADD TO LIBRARY -->
     <Card
       v-else
+      role="dialog"
+      aria-modal="true"
+      :aria-label="`Add ${activeTarget.title}`"
       class="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden shadow-2xl"
     >
       <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
@@ -838,7 +884,8 @@ onBeforeUnmount(() => {
           variant="ghost"
           class="size-10 shrink-0 sm:size-8"
           aria-label="Close modal"
-          @click="emit('close')"
+          :disabled="adding"
+          @click="requestClose"
         >
           <X class="size-4" />
         </Button>
@@ -1094,9 +1141,21 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <label v-if="canSearchOnAdd" class="flex cursor-pointer items-center gap-2 text-xs">
-          <input v-model="searchOnAdd" type="checkbox" class="accent-primary" />
-          Search for missing media after adding
+        <label
+          v-if="canSearchOnAdd"
+          class="flex items-center gap-2 text-xs"
+          :class="hasMonitoredTarget ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'"
+        >
+          <input
+            v-model="searchOnAdd"
+            type="checkbox"
+            class="accent-primary"
+            :disabled="!hasMonitoredTarget"
+          />
+          <span>
+            Search for missing media after adding
+            <span v-if="!hasMonitoredTarget" class="text-muted-foreground">(requires at least one monitored version)</span>
+          </span>
         </label>
 
         <div
@@ -1109,7 +1168,7 @@ onBeforeUnmount(() => {
 
       <!-- Pinned Footer -->
       <div class="flex shrink-0 items-center justify-end gap-2 border-t bg-card p-4 sm:px-6">
-        <Button variant="ghost" size="sm" class="h-10 sm:h-8" @click="emit('close')">Cancel</Button>
+        <Button variant="ghost" size="sm" class="h-10 sm:h-8" :disabled="adding" @click="requestClose">Cancel</Button>
         <Button
           size="sm"
           class="h-10 sm:h-8"

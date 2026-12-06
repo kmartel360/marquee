@@ -9,7 +9,7 @@ import {
   Star,
   Tv,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import { Badge } from '@/components/ui/badge'
@@ -106,11 +106,12 @@ function closeAddModal() {
 }
 
 function onMediaAdded(created: SearchLibraryItem) {
-  if (addTarget.value) {
-    const targetId = addTarget.value.tmdb_id
-    const targetType = addTarget.value.media_type
+  const matchedTmdbId = created.tmdb_id ?? addTarget.value?.tmdb_id ?? null
+  if (matchedTmdbId !== null) {
+    const targetType =
+      created.media_type === 'anime' ? 'tv' : (created.media_type || addTarget.value?.media_type)
     discoverResults.value = discoverResults.value.map((d) =>
-      d.tmdb_id === targetId && d.media_type === targetType
+      d.tmdb_id === matchedTmdbId && (!targetType || d.media_type === targetType)
         ? { ...d, library_item_id: created.id }
         : d,
     )
@@ -123,46 +124,67 @@ function onMediaAdded(created: SearchLibraryItem) {
   closeAddModal()
 }
 
+let searchAbortController: AbortController | null = null
+let searchSeq = 0
+
 async function runSearch() {
+  searchAbortController?.abort()
+  const reqId = ++searchSeq
   const q = searchQuery.value
   if (!q) {
     libraryResults.value = []
     discoverResults.value = []
     error.value = null
     tmdbError.value = null
+    loading.value = false
     return
   }
 
+  const controller = new AbortController()
+  searchAbortController = controller
   loading.value = true
   error.value = null
   tmdbError.value = null
 
   try {
-    const res = await unifiedSearch(q, { limit: 24 })
+    const res = await unifiedSearch(q, { limit: 24, signal: controller.signal })
+    if (controller.signal.aborted || reqId !== searchSeq) return
     libraryResults.value = res.library
     discoverResults.value = res.discover
     tmdbConfigured.value = res.tmdb_configured
     tmdbError.value = res.tmdb_error
 
     // If navigated with ?add=movies:123 from the topbar dropdown, open the add modal.
-    if (typeof route.query.add === 'string' && canManageLibrary.value) {
-      const [mt, idStr] = route.query.add.split(':')
-      const tmdbId = Number(idStr)
-      const match = res.discover.find(
-        (d) => d.media_type === mt && d.tmdb_id === tmdbId && !d.library_item_id,
-      )
-      if (match) {
-        openAddModal(match)
+    if (typeof route.query.add === 'string') {
+      if (canManageLibrary.value) {
+        const [mt, idStr] = route.query.add.split(':')
+        const tmdbId = Number(idStr)
+        const match = res.discover.find(
+          (d) => d.media_type === mt && d.tmdb_id === tmdbId && !d.library_item_id,
+        )
+        if (match) {
+          openAddModal(match)
+        }
       }
-      // Clean ?add from URL so refresh doesn't re-open
+      // Always clean ?add from URL so refresh doesn't re-open
       router.replace({ name: 'search', query: { q } })
     }
   } catch (err) {
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return
+    }
+    if (reqId !== searchSeq) return
     error.value = err instanceof ApiError ? err.displayMessage() : 'Search failed'
   } finally {
-    loading.value = false
+    if (!controller.signal.aborted && reqId === searchSeq) {
+      loading.value = false
+    }
   }
 }
+
+onBeforeUnmount(() => {
+  searchAbortController?.abort()
+})
 
 onMounted(async () => {
   await loadLibraries()
@@ -222,7 +244,7 @@ watch(
             ] as const)"
             :key="tab.key"
             type="button"
-            class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+            class="min-h-10 sm:min-h-8 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
             :class="
               activeTab === tab.key
                 ? 'border-primary bg-primary text-primary-foreground'
@@ -249,10 +271,10 @@ watch(
       >
         TMDB API key is not configured — showing local library matches only.
         <RouterLink
-          to="/settings/libraries"
+          to="/settings/metadata"
           class="ml-1 font-medium text-foreground underline underline-offset-2"
         >
-          Configure TMDB in Settings → Libraries
+          Configure TMDB in Settings → Metadata Providers
         </RouterLink>
       </div>
 
@@ -266,7 +288,7 @@ watch(
       <!-- Empty query prompt -->
       <div
         v-if="!searchQuery"
-        class="flex min-h-[45vh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
+        class="flex min-h-[45dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
       >
         <Search class="size-10 text-muted-foreground/60" />
         <h2 class="mt-3 text-base font-medium">Search across Marquee</h2>
@@ -278,7 +300,7 @@ watch(
       <!-- Loading -->
       <div
         v-else-if="loading"
-        class="flex min-h-[40vh] items-center justify-center gap-2 text-sm text-muted-foreground"
+        class="flex min-h-[40dvh] items-center justify-center gap-2 text-sm text-muted-foreground"
       >
         <LoaderCircle class="size-4 animate-spin" />
         Searching…
@@ -287,7 +309,7 @@ watch(
       <!-- No results -->
       <div
         v-else-if="!hasAnyVisibleResults"
-        class="flex min-h-[40vh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
+        class="flex min-h-[40dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
       >
         <Film class="size-10 text-muted-foreground/60" />
         <h2 class="mt-3 text-base font-medium">No matches found</h2>

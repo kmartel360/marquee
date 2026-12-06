@@ -53,6 +53,8 @@ export interface SearchLibraryOption {
   default_monitor_preset?: string
   default_minimum_availability?: string
   default_use_season_folders?: boolean
+  default_tags?: string[]
+  enabled?: boolean
   root_folders?: LibraryRootFolderOption[]
 }
 

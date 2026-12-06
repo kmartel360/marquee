@@ -1223,7 +1223,15 @@ watch(activeVersionId, () => {
 
           <div class="relative z-10 p-5 sm:p-6">
             <div class="mb-5 flex items-center justify-between gap-3">
-              <RouterLink to="/">
+              <RouterLink
+                :to="
+                  activeVersion?.library_id
+                    ? `/library/${activeVersion.library_id}`
+                    : item.versions[0]?.library_id
+                      ? `/library/${item.versions[0].library_id}`
+                      : '/'
+                "
+              >
                 <Button size="sm" variant="ghost" class="bg-background/50 backdrop-blur-xs hover:bg-background/80">
                   <ArrowLeft class="size-4" />
                   Back to Library

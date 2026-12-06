@@ -263,12 +263,14 @@ async function pollScanStatus() {
     // Check tracked jobs for terminal failure or completion even if the scan finished
     // before the first poll tick returned.
     let trackedFinished = false
+    let trackedFailed = false
     for (const jobId of Array.from(trackedScanJobIds.value)) {
       const job = jobs.find((j) => j.job_id === jobId)
       if (!job) continue
       if (job.status === 'failed') {
         trackedScanJobIds.value.delete(jobId)
         trackedFinished = true
+        trackedFailed = true
         notice.value = null
         error.value = job.error ? `Scan failed: ${job.error}` : `Scan failed for '${job.library_name}'.`
       } else if (job.status === 'completed') {
@@ -281,6 +283,9 @@ async function pollScanStatus() {
     if (!stillRunning) {
       stopScanPolling()
       if (hadRunning || trackedFinished) {
+        if (!trackedFailed && notice.value?.startsWith('Background scan started')) {
+          notice.value = 'Library scan completed.'
+        }
         await load()
       }
     }

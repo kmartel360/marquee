@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import GlobalSearch from './GlobalSearch.vue'
@@ -11,6 +12,7 @@ function makeRouter() {
       { path: '/search', name: 'search', component: { template: '<div />' } },
       { path: '/media/:id', name: 'media-detail', component: { template: '<div />' } },
       { path: '/settings/libraries', name: 'settings-libraries', component: { template: '<div />' } },
+      { path: '/settings/metadata', name: 'settings-metadata', component: { template: '<div />' } },
     ],
   })
 }
@@ -83,7 +85,7 @@ describe('GlobalSearch', () => {
     await router.isReady()
 
     const wrapper = mount(GlobalSearch, {
-      global: { plugins: [router] },
+      global: { plugins: [createPinia(), router] },
     })
 
     const input = wrapper.find('input[type="search"]')
@@ -113,7 +115,7 @@ describe('GlobalSearch', () => {
     await router.isReady()
 
     const wrapper = mount(GlobalSearch, {
-      global: { plugins: [router] },
+      global: { plugins: [createPinia(), router] },
     })
 
     const input = wrapper.find('input[type="search"]')
