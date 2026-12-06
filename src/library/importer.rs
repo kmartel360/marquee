@@ -1083,6 +1083,11 @@ fn merge_parsed_release(primary: ParsedRelease, fallback: ParsedRelease) -> Pars
         year: primary.year.or(fallback.year),
         season: primary.season.or(fallback.season),
         episode: primary.episode.or(fallback.episode),
+        episodes: if !primary.episodes.is_empty() {
+            primary.episodes
+        } else {
+            fallback.episodes
+        },
         absolute_episode: primary.absolute_episode.or(fallback.absolute_episode),
         resolution: primary.resolution.or(fallback.resolution),
         quality_source: primary.quality_source.or(fallback.quality_source),

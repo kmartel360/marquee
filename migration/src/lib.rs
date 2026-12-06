@@ -18,6 +18,7 @@ mod m20260115_000001_indexer_parity;
 mod m20260116_000001_library_default_tags;
 mod m20260117_000001_media_server_triggers;
 mod m20260118_000001_notification_events;
+mod m20260119_000001_media_unique_indexes;
 
 pub struct Migrator;
 
@@ -43,6 +44,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260116_000001_library_default_tags::Migration),
             Box::new(m20260117_000001_media_server_triggers::Migration),
             Box::new(m20260118_000001_notification_events::Migration),
+            Box::new(m20260119_000001_media_unique_indexes::Migration),
         ]
     }
 }

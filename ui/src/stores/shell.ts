@@ -6,6 +6,7 @@ export interface SidebarLibrary {
   id: string
   name: string
   media_type: string
+  enabled?: boolean
 }
 
 export interface SidebarVirtualLibrary {
@@ -61,7 +62,7 @@ export const useShellStore = defineStore('shell', () => {
         apiFetch<SidebarLibrary[]>('/api/v1/libraries'),
         apiFetch<SidebarVirtualLibrary[]>('/api/v1/libraries/virtual?enabled_only=true').catch(() => []),
       ])
-      libraries.value = libs
+      libraries.value = libs.filter((l) => l.enabled !== false)
       virtualLibraries.value = vlibs.filter((v) => v.enabled)
       librariesLoaded.value = true
     } catch {

@@ -445,9 +445,61 @@ async function runTaskNow(task: TaskSummary) {
   }
 }
 
+async function syncScanStatus() {
+  try {
+    const jobs = await apiFetch<
+      {
+        job_id: string
+        library_id: string | null
+        library_name: string
+        status: string
+        processed: number
+        total: number
+        current_title?: string | null
+      }[]
+    >('/api/v1/libraries/scan/status')
+    const running = jobs.find((j) => j.status === 'running' || j.status === 'queued')
+    if (running) {
+      scanning.value = true
+      scanProgress.value = {
+        library_name: running.library_name,
+        processed: running.processed,
+        total: running.total,
+        current_title: running.current_title ?? '',
+      }
+    } else {
+      const wasScanning = scanning.value
+      scanning.value = false
+      scanProgress.value = null
+      if (wasScanning) {
+        await loadDashboard()
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
 function connectEvents() {
   eventSource?.close()
   eventSource = new EventSource(`${getBasePath()}/api/v1/events`)
+  eventSource.addEventListener('connected', () => {
+    void syncScanStatus()
+  })
+  eventSource.addEventListener('scan_started', (ev) => {
+    try {
+      const payload = JSON.parse((ev as MessageEvent).data)
+      scanning.value = true
+      scanProgress.value = {
+        library_name: payload.library_name,
+        processed: 0,
+        total: 0,
+        current_title: '',
+      }
+    } catch {
+      // ignore
+    }
+  })
   eventSource.addEventListener('scan_progress', (ev) => {
     try {
       const payload = JSON.parse((ev as MessageEvent).data)
@@ -467,9 +519,15 @@ function connectEvents() {
     scanProgress.value = null
     await loadDashboard()
   })
-  eventSource.addEventListener('scan_failed', () => {
+  eventSource.addEventListener('scan_failed', (ev) => {
     scanning.value = false
     scanProgress.value = null
+    try {
+      const payload = JSON.parse((ev as MessageEvent).data)
+      error.value = payload.error ? `Scan failed: ${payload.error}` : 'Background library scan failed'
+    } catch {
+      error.value = 'Background library scan failed'
+    }
   })
 }
 
@@ -529,6 +587,7 @@ onMounted(() => {
   dashboard.init()
   loadDashboard()
   loadOnboardingChecklist()
+  void syncScanStatus()
   connectEvents()
 })
 

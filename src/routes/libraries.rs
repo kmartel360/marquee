@@ -27,7 +27,7 @@ use crate::{
     indexers::search::{InteractiveSearchRequest, run_automatic_search},
     library::{
         MediaType,
-        fs::{PathHealth, inspect_path},
+        fs::{PathHealth, inspect_path_async, normalize_root_path},
         importer::recycle_or_remove,
         lifecycle::{
             VirtualLibraryRules, apply_monitor_preset_to_target, compute_target_cutoff_met,
@@ -600,6 +600,17 @@ async fn list_libraries(
         let total_size_bytes = lib_sizes.get(&lib.id).copied().unwrap_or(0);
         let default_tags = parse_tags_json(&lib.default_tags_json);
 
+        let mut rf_views = Vec::with_capacity(rfs.len());
+        for rf in rfs {
+            let health = inspect_path_async(rf.path.clone()).await;
+            rf_views.push(RootFolderView {
+                id: rf.id,
+                path: rf.path,
+                is_default: rf.is_default,
+                health,
+            });
+        }
+
         views.push(LibraryView {
             id: lib.id,
             name: lib.name,
@@ -615,18 +626,7 @@ async fn list_libraries(
             enabled: lib.enabled,
             item_count,
             total_size_bytes,
-            root_folders: rfs
-                .into_iter()
-                .map(|rf| {
-                    let health = inspect_path(&rf.path);
-                    RootFolderView {
-                        id: rf.id,
-                        path: rf.path,
-                        is_default: rf.is_default,
-                        health,
-                    }
-                })
-                .collect(),
+            root_folders: rf_views,
         });
     }
 
@@ -721,23 +721,24 @@ async fn create_library(
     .map_err(|e| AppError::Internal(e.into()))?;
 
     let mut rf_views = Vec::new();
-    for (idx, raw_path) in body.root_paths.iter().enumerate() {
-        let p = raw_path.trim().to_string();
-        if p.is_empty() {
+    let mut seen_paths = HashSet::new();
+    for raw_path in &body.root_paths {
+        let p = normalize_root_path(raw_path);
+        if p.is_empty() || !seen_paths.insert(p.clone()) {
             continue;
         }
         let rf = root_folders::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
             library_id: Set(lib_id.clone()),
             path: Set(p.clone()),
-            is_default: Set(idx == 0),
+            is_default: Set(rf_views.is_empty()),
             created_at: Set(now),
         }
         .insert(&txn)
         .await
         .map_err(|e| AppError::Conflict(format!("Root folder '{p}' could not be added: {e}")))?;
 
-        let health = inspect_path(&rf.path);
+        let health = inspect_path_async(rf.path.clone()).await;
         rf_views.push(RootFolderView {
             id: rf.id,
             path: rf.path,
@@ -872,19 +873,30 @@ async fn update_library(
         .collect::<HashSet<_>>()
         .len();
     let target_ids: Vec<String> = lib_targets.iter().map(|t| t.id.clone()).collect();
-    let total_size_bytes = if target_ids.is_empty() {
-        0
-    } else {
-        media_files::Entity::find()
-            .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+    let mut total_size_bytes: i64 = 0;
+    for chunk in target_ids.chunks(500) {
+        let batch_sum: i64 = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
             .all(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?
             .iter()
             .map(|f| f.size_bytes)
-            .sum()
-    };
+            .sum();
+        total_size_bytes += batch_sum;
+    }
     let default_tags = parse_tags_json(&updated.default_tags_json);
+
+    let mut rf_views = Vec::with_capacity(rfs.len());
+    for rf in rfs {
+        let health = inspect_path_async(rf.path.clone()).await;
+        rf_views.push(RootFolderView {
+            id: rf.id,
+            path: rf.path,
+            is_default: rf.is_default,
+            health,
+        });
+    }
 
     Ok(Json(LibraryView {
         id: updated.id,
@@ -901,18 +913,7 @@ async fn update_library(
         enabled: updated.enabled,
         item_count,
         total_size_bytes,
-        root_folders: rfs
-            .into_iter()
-            .map(|rf| {
-                let health = inspect_path(&rf.path);
-                RootFolderView {
-                    id: rf.id,
-                    path: rf.path,
-                    is_default: rf.is_default,
-                    health,
-                }
-            })
-            .collect(),
+        root_folders: rf_views,
     }))
 }
 
@@ -929,6 +930,7 @@ async fn delete_library(
     if res.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    scanner::remove_library_scan_lock(&id);
     let _ = prune_orphaned_media_items(&state.db).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -950,16 +952,22 @@ async fn add_root_folder(
         return Err(AppError::NotFound);
     }
 
-    let path = body.path.trim().to_string();
+    let path = normalize_root_path(&body.path);
     if path.is_empty() {
         return Err(AppError::BadRequest(
             "Root folder path is required".to_string(),
         ));
     }
 
+    let txn = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
     let existing_folders = root_folders::Entity::find()
         .filter(root_folders::Column::LibraryId.eq(&library_id))
-        .all(&state.db)
+        .all(&txn)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
     let is_default = body.is_default || existing_folders.is_empty();
@@ -970,7 +978,7 @@ async fn add_root_folder(
                 sea_orm::sea_query::Expr::value(false),
             )
             .filter(root_folders::Column::LibraryId.eq(&library_id))
-            .exec(&state.db)
+            .exec(&txn)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
     }
@@ -982,13 +990,17 @@ async fn add_root_folder(
         is_default: Set(is_default),
         created_at: Set(Utc::now().fixed_offset()),
     }
-    .insert(&state.db)
+    .insert(&txn)
     .await
     .map_err(|e| {
         AppError::Conflict(format!("Root folder '{path}' already exists or failed: {e}"))
     })?;
 
-    let health = inspect_path(&rf.path);
+    txn.commit()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let health = inspect_path_async(rf.path.clone()).await;
     Ok((
         StatusCode::CREATED,
         Json(RootFolderView {
@@ -1045,7 +1057,7 @@ async fn update_root_folder(
         existing
     };
 
-    let health = inspect_path(&updated.path);
+    let health = inspect_path_async(updated.path.clone()).await;
     Ok(Json(RootFolderView {
         id: updated.id,
         path: updated.path,
@@ -1109,6 +1121,20 @@ async fn scan_single_library(
         return Err(AppError::NotFound);
     };
 
+    if query.background
+        && let Some(existing_job_id) = state.scan_jobs.active_job_for_library(&lib.id).await
+    {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "job_id": existing_job_id,
+                "status": "running",
+                "deduplicated": true
+            })),
+        )
+            .into_response());
+    }
+
     let job_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     state
         .scan_jobs
@@ -1131,7 +1157,9 @@ async fn scan_single_library(
     if query.background {
         let state_bg = state.clone();
         let job_bg = job_id.clone();
-        tokio::spawn(async move {
+        let lib_id_guard = lib.id.clone();
+        let lib_name_guard = lib.name.clone();
+        let handle = tokio::spawn(async move {
             match scanner::scan_library(
                 &state_bg.db,
                 &state_bg.secret_key,
@@ -1161,6 +1189,20 @@ async fn scan_single_library(
                         error: msg,
                     });
                 }
+            }
+        });
+        let state_mon = state.clone();
+        let job_mon = job_id.clone();
+        tokio::spawn(async move {
+            if let Err(join_err) = handle.await {
+                let msg = format!("Background scan task terminated unexpectedly: {join_err}");
+                state_mon.scan_jobs.fail(&job_mon, msg.clone()).await;
+                state_mon.events.publish(AppEvent::ScanFailed {
+                    job_id: job_mon,
+                    library_id: Some(lib_id_guard),
+                    library_name: lib_name_guard,
+                    error: msg,
+                });
             }
         });
 
@@ -1218,6 +1260,20 @@ async fn scan_all_libraries(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    if query.background
+        && let Some(existing_job_id) = state.scan_jobs.active_job_for_all().await
+    {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "job_id": existing_job_id,
+                "status": "running",
+                "deduplicated": true
+            })),
+        )
+            .into_response());
+    }
+
     let job_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     state
         .scan_jobs
@@ -1239,8 +1295,9 @@ async fn scan_all_libraries(
         let state_bg = state.clone();
         let job_bg = job_id.clone();
         let monitor_override = query.monitor_new;
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut total = ScanSummary::default();
+            let mut errors: Vec<String> = Vec::new();
             for lib in libs {
                 let monitor_new = monitor_override.unwrap_or(lib.monitor_on_scan);
                 match scanner::scan_library(
@@ -1261,25 +1318,43 @@ async fn scan_all_libraries(
                         total.tmdb_enriched += s.tmdb_enriched;
                     }
                     Err(err) => {
-                        let msg = err.to_string();
-                        state_bg.scan_jobs.fail(&job_bg, msg.clone()).await;
-                        state_bg.events.publish(AppEvent::ScanFailed {
-                            job_id: job_bg,
-                            library_id: Some(lib.id),
-                            library_name: lib.name,
-                            error: msg,
-                        });
-                        return;
+                        tracing::error!(library = %lib.name, error = %err, "library scan failed during scan-all");
+                        errors.push(format!("{}: {err}", lib.name));
                     }
                 }
             }
-            state_bg.scan_jobs.complete(&job_bg, total.clone()).await;
-            state_bg.events.publish(AppEvent::ScanCompleted {
-                job_id: job_bg,
-                library_id: None,
-                library_name: "All Libraries".to_string(),
-                summary: total,
-            });
+            if errors.is_empty() {
+                state_bg.scan_jobs.complete(&job_bg, total.clone()).await;
+                state_bg.events.publish(AppEvent::ScanCompleted {
+                    job_id: job_bg,
+                    library_id: None,
+                    library_name: "All Libraries".to_string(),
+                    summary: total,
+                });
+            } else {
+                let msg = errors.join("; ");
+                state_bg.scan_jobs.fail(&job_bg, msg.clone()).await;
+                state_bg.events.publish(AppEvent::ScanFailed {
+                    job_id: job_bg,
+                    library_id: None,
+                    library_name: "All Libraries".to_string(),
+                    error: msg,
+                });
+            }
+        });
+        let state_mon = state.clone();
+        let job_mon = job_id.clone();
+        tokio::spawn(async move {
+            if let Err(join_err) = handle.await {
+                let msg = format!("Background scan-all task terminated unexpectedly: {join_err}");
+                state_mon.scan_jobs.fail(&job_mon, msg.clone()).await;
+                state_mon.events.publish(AppEvent::ScanFailed {
+                    job_id: job_mon,
+                    library_id: None,
+                    library_name: "All Libraries".to_string(),
+                    error: msg,
+                });
+            }
         });
 
         return Ok((
@@ -1290,9 +1365,10 @@ async fn scan_all_libraries(
     }
 
     let mut total = ScanSummary::default();
+    let mut errors: Vec<String> = Vec::new();
     for lib in libs {
         let monitor_new = query.monitor_new.unwrap_or(lib.monitor_on_scan);
-        let s = match scanner::scan_library(
+        match scanner::scan_library(
             &state.db,
             &state.secret_key,
             &state.http_client,
@@ -1302,24 +1378,30 @@ async fn scan_all_libraries(
         )
         .await
         {
-            Ok(s) => s,
-            Err(err) => {
-                let msg = err.to_string();
-                state.scan_jobs.fail(&job_id, msg.clone()).await;
-                state.events.publish(AppEvent::ScanFailed {
-                    job_id,
-                    library_id: Some(lib.id),
-                    library_name: lib.name,
-                    error: msg,
-                });
-                return Err(AppError::Internal(err));
+            Ok(s) => {
+                total.libraries_scanned += s.libraries_scanned;
+                total.items_discovered += s.items_discovered;
+                total.files_indexed += s.files_indexed;
+                total.files_pruned += s.files_pruned;
+                total.tmdb_enriched += s.tmdb_enriched;
             }
-        };
-        total.libraries_scanned += s.libraries_scanned;
-        total.items_discovered += s.items_discovered;
-        total.files_indexed += s.files_indexed;
-        total.files_pruned += s.files_pruned;
-        total.tmdb_enriched += s.tmdb_enriched;
+            Err(err) => {
+                tracing::error!(library = %lib.name, error = %err, "library scan failed during scan-all");
+                errors.push(format!("{}: {err}", lib.name));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        let msg = errors.join("; ");
+        state.scan_jobs.fail(&job_id, msg.clone()).await;
+        state.events.publish(AppEvent::ScanFailed {
+            job_id,
+            library_id: None,
+            library_name: "All Libraries".to_string(),
+            error: msg.clone(),
+        });
+        return Err(AppError::Internal(anyhow::anyhow!(msg)));
     }
 
     state.scan_jobs.complete(&job_id, total.clone()).await;
@@ -3784,20 +3866,205 @@ async fn list_media_items(
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
 
-    let mut out = Vec::new();
-    for item in items {
-        if let Some(q) = &search
-            && !item.title.to_lowercase().contains(q)
+    let filtered_items: Vec<media_items::Model> = items
+        .into_iter()
+        .filter(|item| {
+            search
+                .as_ref()
+                .is_none_or(|q| item.title.to_lowercase().contains(q))
+        })
+        .collect();
+
+    if filtered_items.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+
+    // Batch-load quality profiles, version targets, media files, and episode summaries
+    // once for the entire listing instead of issuing N+1 queries per media item.
+    let profiles = quality_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let profile_map: HashMap<String, quality_profiles::Model> =
+        profiles.into_iter().map(|p| (p.id.clone(), p)).collect();
+
+    let item_ids: Vec<String> = filtered_items.iter().map(|i| i.id.clone()).collect();
+    let mut targets_by_item: HashMap<String, Vec<version_targets::Model>> = HashMap::new();
+    let mut all_target_ids: Vec<String> = Vec::new();
+    for chunk in item_ids.chunks(500) {
+        let rows = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.is_in(chunk.to_vec()))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        for t in rows {
+            all_target_ids.push(t.id.clone());
+            targets_by_item
+                .entry(t.media_item_id.clone())
+                .or_default()
+                .push(t);
+        }
+    }
+
+    let mut files_by_target: HashMap<String, Vec<media_files::Model>> = HashMap::new();
+    for chunk in all_target_ids.chunks(500) {
+        let rows = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        for f in rows {
+            files_by_target
+                .entry(f.version_target_id.clone())
+                .or_default()
+                .push(f);
+        }
+    }
+
+    let non_movie_ids: Vec<String> = filtered_items
+        .iter()
+        .filter(|i| i.media_type != "movies")
+        .map(|i| i.id.clone())
+        .collect();
+    let mut episodes_by_item: HashMap<String, Vec<(String, i32)>> = HashMap::new();
+    for chunk in non_movie_ids.chunks(500) {
+        let rows = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.is_in(chunk.to_vec()))
+            .filter(episodes::Column::SeasonNumber.gt(0))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        for e in rows {
+            episodes_by_item
+                .entry(e.media_item_id)
+                .or_default()
+                .push((e.id, e.season_number));
+        }
+    }
+
+    let mut out = Vec::with_capacity(filtered_items.len());
+    for item in filtered_items {
+        let targets = targets_by_item.remove(&item.id).unwrap_or_default();
+        if let Some(lib_id) = query.library_id.as_deref().filter(|s| !s.is_empty())
+            && !targets.iter().any(|t| t.library_id == lib_id)
         {
             continue;
         }
 
-        let view = build_media_item_view(&state, item, false).await?;
-        if let Some(lib_id) = query.library_id.as_deref().filter(|s| !s.is_empty())
-            && !view.versions.iter().any(|v| v.library_id == lib_id)
-        {
-            continue;
+        let mut versions = Vec::with_capacity(targets.len());
+        let mut owned_episode_ids: HashSet<String> = HashSet::new();
+        for t in targets {
+            let files = files_by_target.remove(&t.id).unwrap_or_default();
+            let profile_ref = t
+                .quality_profile_id
+                .as_ref()
+                .and_then(|pid| profile_map.get(pid));
+            let cutoff_met = compute_target_cutoff_met(profile_ref, &files);
+            let total_size_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
+
+            let mut file_views = Vec::with_capacity(files.len());
+            for f in files {
+                if let Some(ep_id) = &f.episode_id {
+                    owned_episode_ids.insert(ep_id.clone());
+                }
+                file_views.push(MediaFileView {
+                    id: f.id,
+                    episode_id: f.episode_id,
+                    relative_path: f.relative_path,
+                    size_bytes: f.size_bytes,
+                    resolution: f.resolution,
+                    video_codec: f.video_codec,
+                    hdr_format: f.hdr_format,
+                    audio_codec: f.audio_codec,
+                    audio_channels: f.audio_channels,
+                    release_group: f.release_group,
+                    quality_source: f.quality_source,
+                    quality_tier: f.quality_tier,
+                    custom_format_score: f.custom_format_score,
+                    edition: f.edition,
+                    original_filename: f.original_filename,
+                    audio_languages: extract_audio_languages(f.media_info_json.as_deref()),
+                });
+            }
+
+            versions.push(VersionTargetView {
+                id: t.id,
+                library_id: t.library_id,
+                root_folder_id: t.root_folder_id,
+                label: t.label,
+                folder_path: t.folder_path,
+                quality_profile_id: t.quality_profile_id,
+                quality_profile_name: profile_ref.map(|p| p.name.clone()),
+                monitored: t.monitored,
+                monitor_preset: t.monitor_preset,
+                edition: t.edition,
+                minimum_availability: t.minimum_availability,
+                tags: parse_tags_json(&t.tags_json),
+                cutoff_met,
+                total_size_bytes,
+                files: file_views,
+            });
         }
+
+        let mut season_count: usize = 0;
+        let mut episode_count: usize = 0;
+        let mut available_episode_count: usize = 0;
+        if let Some(ep_rows) = episodes_by_item.remove(&item.id) {
+            let mut distinct_seasons: HashSet<i32> = HashSet::new();
+            for (ep_id, s_num) in &ep_rows {
+                distinct_seasons.insert(*s_num);
+                if owned_episode_ids.contains(ep_id) {
+                    available_episode_count += 1;
+                }
+            }
+            season_count = distinct_seasons.len();
+            episode_count = ep_rows.len();
+        }
+
+        let genres: Vec<String> = item
+            .genres
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        let view = MediaItemView {
+            id: item.id,
+            media_type: item.media_type,
+            tmdb_id: item.tmdb_id,
+            tvdb_id: item.tvdb_id,
+            imdb_id: item.imdb_id,
+            title: item.title,
+            sort_title: item.sort_title,
+            year: item.year,
+            overview: item.overview,
+            poster_url: item.poster_url,
+            backdrop_url: item.backdrop_url,
+            runtime_mins: item.runtime_mins,
+            genres,
+            content_rating: item.content_rating,
+            original_language: item.original_language,
+            status: item.status,
+            in_cinemas_date: item.in_cinemas_date,
+            digital_release_date: item.digital_release_date,
+            physical_release_date: item.physical_release_date,
+            minimum_availability: item.minimum_availability,
+            collection_tmdb_id: item.collection_tmdb_id,
+            collection_name: item.collection_name,
+            series_type: item.series_type,
+            use_season_folders: item.use_season_folders,
+            broadcast_type: item.broadcast_type,
+            network_name: item.network_name,
+            tvmaze_id: item.tvmaze_id,
+            tags: parse_tags_json(&item.tags_json),
+            last_metadata_sync_at: item.last_metadata_sync_at.map(|d| d.to_rfc3339()),
+            created_at: item.created_at.to_rfc3339(),
+            season_count,
+            episode_count,
+            available_episode_count,
+            versions,
+            seasons: Vec::new(),
+        };
+
         if let Some((ref vl_mt, ref vl_rules)) = virtual_lib
             && !view_matches_virtual_library(&view, vl_mt, vl_rules)
         {

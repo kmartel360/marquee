@@ -81,6 +81,8 @@ struct TvMazeChannel {
 #[derive(Debug, Deserialize)]
 struct TvMazeShowResponse {
     id: i64,
+    #[serde(default)]
+    name: Option<String>,
     network: Option<TvMazeChannel>,
     #[serde(rename = "webChannel")]
     web_channel: Option<TvMazeChannel>,
@@ -92,6 +94,33 @@ struct TvMazeEpisodeResponse {
     number: Option<i32>,
     airstamp: Option<String>,
     runtime: Option<i32>,
+}
+
+async fn send_tvmaze_with_retry<F>(make_req: F) -> Result<reqwest::Response>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..3 {
+        let res = make_req().send().await.map_err(|e| e.without_url())?;
+        if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
+            let wait_secs = res
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 5);
+            tracing::warn!(
+                attempt = attempt + 1,
+                wait_secs,
+                "TVMaze rate-limited (HTTP 429); backing off"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+            continue;
+        }
+        return Ok(res);
+    }
+    unreachable!()
 }
 
 /// Fetch TVMaze show classification (`broadcast` vs `streaming`) and per-episode exact `airstamp`.
@@ -110,7 +139,7 @@ pub async fn fetch_show_and_episodes(
     // 1. Lookup by IMDb ID
     if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
         let url = format!("{base}/lookup/shows");
-        if let Ok(res) = client.get(&url).query(&[("imdb", imdb)]).send().await
+        if let Ok(res) = send_tvmaze_with_retry(|| client.get(&url).query(&[("imdb", imdb)])).await
             && res.status().is_success()
             && let Ok(parsed) = res.json::<TvMazeShowResponse>().await
         {
@@ -123,11 +152,10 @@ pub async fn fetch_show_and_episodes(
         && let Some(tvdb) = tvdb_id
     {
         let url = format!("{base}/lookup/shows");
-        if let Ok(res) = client
-            .get(&url)
-            .query(&[("thetvdb", tvdb.to_string())])
-            .send()
-            .await
+        let tvdb_str = tvdb.to_string();
+        if let Ok(res) =
+            send_tvmaze_with_retry(|| client.get(&url).query(&[("thetvdb", tvdb_str.as_str())]))
+                .await
             && res.status().is_success()
             && let Ok(parsed) = res.json::<TvMazeShowResponse>().await
         {
@@ -135,18 +163,33 @@ pub async fn fetch_show_and_episodes(
         }
     }
 
-    // 3. Fallback: singlesearch by title
+    // 3. Fallback: singlesearch by title (verify title similarity to avoid fuzzy mismatches)
     if show.is_none() && !title.trim().is_empty() {
         let url = format!("{base}/singlesearch/shows");
-        if let Ok(res) = client
-            .get(&url)
-            .query(&[("q", title.trim())])
-            .send()
-            .await
+        let q = title.trim();
+        if let Ok(res) = send_tvmaze_with_retry(|| client.get(&url).query(&[("q", q)])).await
             && res.status().is_success()
             && let Ok(parsed) = res.json::<TvMazeShowResponse>().await
         {
-            show = Some(parsed);
+            let expected = crate::library::parser::make_sort_title(q);
+            let actual = parsed
+                .name
+                .as_deref()
+                .map(crate::library::parser::make_sort_title)
+                .unwrap_or_default();
+            if actual.is_empty()
+                || actual == expected
+                || actual.starts_with(&expected)
+                || expected.starts_with(&actual)
+            {
+                show = Some(parsed);
+            } else {
+                tracing::debug!(
+                    expected_title = %q,
+                    returned_title = ?parsed.name,
+                    "ignoring dissimilar TVMaze singlesearch fallback"
+                );
+            }
         }
     }
 

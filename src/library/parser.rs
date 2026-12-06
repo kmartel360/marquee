@@ -12,6 +12,8 @@ pub struct ParsedRelease {
     pub year: Option<i32>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<i32>,
     pub absolute_episode: Option<i32>,
     pub resolution: Option<String>,
     pub quality_source: Option<String>,
@@ -35,13 +37,22 @@ pub fn is_video_file(path: &Path) -> bool {
         return false;
     }
 
-    // Ignore sample / trailer files.
+    // Ignore sample / trailer files using whole-token matching so titles like
+    // "Free Samples (2012).mkv" are not skipped.
     let lower = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    !(lower.contains("sample") || lower.ends_with("-trailer") || lower.contains(".trailer"))
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_sample = lower == "sample"
+        || tokens.first() == Some(&"sample")
+        || tokens.last() == Some(&"sample");
+    let is_trailer = lower.ends_with("-trailer") || lower.contains(".trailer");
+    !(is_sample || is_trailer)
 }
 
 /// Strip a leading path and trailing media/archive extension if present, without truncating
@@ -165,7 +176,8 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
 
     let edition = extract_edition(stem);
     let languages = extract_languages(&upper);
-    let (season, episode) = extract_season_episode(&upper);
+    let (season, episodes) = extract_season_episodes(&upper);
+    let episode = episodes.first().copied();
     let year = extract_year(stem);
     let release_group = extract_release_group(stem);
     let absolute_episode = if season.is_none() {
@@ -180,6 +192,7 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
         year,
         season,
         episode,
+        episodes,
         absolute_episode,
         resolution,
         quality_source,
@@ -360,17 +373,79 @@ fn extract_edition(stem: &str) -> Option<String> {
     None
 }
 
-fn extract_season_episode(upper: &str) -> (Option<i32>, Option<i32>) {
-    if let Some((_, s, e)) = find_sxxexx(upper) {
-        return (Some(s), Some(e));
+fn extract_season_episodes(upper: &str) -> (Option<i32>, Vec<i32>) {
+    if let Some((_, s, eps)) = find_sxxexx(upper) {
+        return (Some(s), eps);
     }
     if let Some((_, s, e)) = find_nxnn(upper) {
-        return (Some(s), Some(e));
+        return (Some(s), vec![e]);
     }
     if let Some((_, s)) = find_season_pack(upper) {
-        return (Some(s), None);
+        return (Some(s), Vec::new());
     }
-    (None, None)
+    (None, Vec::new())
+}
+
+/// Extract a season number from a parent folder name such as `Season 01`, `S02`, or `Specials`.
+pub fn extract_season_from_folder(folder_name: &str) -> Option<i32> {
+    let trimmed = folder_name.trim();
+    if trimmed.eq_ignore_ascii_case("specials") || trimmed.eq_ignore_ascii_case("special") {
+        return Some(0);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    find_season_pack(&upper).map(|(_, s)| s)
+}
+
+/// Extract a bare episode number from a filename inside a season folder when no `SxxExx`
+/// marker is present (e.g. `01 - Pilot.mkv`, `Ep 02 - Title.mkv`, `E03.mkv`, `04. Title.mkv`).
+pub fn extract_bare_episode_number(raw_name: &str) -> Option<i32> {
+    let stem = strip_known_extension(raw_name).trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let upper = stem.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+
+    // Form 1: Leading `E01` / `EP01` / `EP 01` / `EPISODE 01`
+    for prefix in ["EPISODE", "EP", "E"] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            let trimmed = rest.trim_start_matches([' ', '.', '_', '-']);
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if (1..=3).contains(&digits.len())
+                && let Ok(ep) = digits.parse::<i32>()
+                && (0..=999).contains(&ep)
+            {
+                let after_idx = digits.len();
+                if after_idx == trimmed.len()
+                    || !trimmed.as_bytes()[after_idx].is_ascii_alphanumeric()
+                {
+                    return Some(ep);
+                }
+            }
+        }
+    }
+
+    // Form 2: Leading 1-3 digit number followed by separator (`01 - Pilot`, `01. Pilot`, `01_Pilot`)
+    if bytes[0].is_ascii_digit() {
+        let mut j = 0;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if (1..=3).contains(&j)
+            && (j == bytes.len() || matches!(bytes[j], b' ' | b'.' | b'_' | b'-'))
+            && let Ok(ep) = upper[..j].parse::<i32>()
+            && (0..=999).contains(&ep)
+        {
+            return Some(ep);
+        }
+    }
+
+    // Form 3: ` - 01` or `OVA 01` / `Part 01`
+    if let Some(num) = extract_anime_episode(stem) {
+        return Some(num);
+    }
+
+    None
 }
 
 /// Matches season-only pack markers like `S01`, `S1`, `Season.1`, or `Season 01`
@@ -419,7 +494,7 @@ fn find_season_pack(upper: &str) -> Option<(usize, i32)> {
     None
 }
 
-fn find_sxxexx(upper: &str) -> Option<(usize, i32, i32)> {
+fn find_sxxexx(upper: &str) -> Option<(usize, i32, Vec<i32>)> {
     let bytes = upper.as_bytes();
     for i in 0..bytes.len() {
         if bytes[i] == b'S'
@@ -440,8 +515,46 @@ fn find_sxxexx(upper: &str) -> Option<(usize, i32, i32)> {
                 while k < bytes.len() && bytes[k].is_ascii_digit() {
                     k += 1;
                 }
-                if let (Ok(s), Ok(e)) = (upper[i + 1..j].parse::<i32>(), upper[j + 1..k].parse::<i32>()) {
-                    return Some((i, s, e));
+                if let (Ok(s), Ok(first_ep)) =
+                    (upper[i + 1..j].parse::<i32>(), upper[j + 1..k].parse::<i32>())
+                {
+                    let mut eps = vec![first_ep];
+                    let mut pos = k;
+                    // Consume chained multi-episode markers: E01E02, E01-E02, E01.E02, E01-E03
+                    while pos < bytes.len() {
+                        let is_range = bytes[pos] == b'-';
+                        let next_pos = if matches!(bytes[pos], b'-' | b'.' | b'_') {
+                            pos + 1
+                        } else {
+                            pos
+                        };
+                        if next_pos < bytes.len()
+                            && bytes[next_pos] == b'E'
+                            && next_pos + 1 < bytes.len()
+                            && bytes[next_pos + 1].is_ascii_digit()
+                        {
+                            let mut m = next_pos + 1;
+                            while m < bytes.len() && bytes[m].is_ascii_digit() {
+                                m += 1;
+                            }
+                            if let Ok(next_ep) = upper[next_pos + 1..m].parse::<i32>() {
+                                let prev = *eps.last().unwrap_or(&first_ep);
+                                if is_range && next_ep > prev && (next_ep - prev) <= 10 {
+                                    for ep in (prev + 1)..=next_ep {
+                                        if !eps.contains(&ep) {
+                                            eps.push(ep);
+                                        }
+                                    }
+                                } else if !eps.contains(&next_ep) {
+                                    eps.push(next_ep);
+                                }
+                                pos = m;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    return Some((i, s, eps));
                 }
             }
         }
@@ -511,14 +624,51 @@ fn extract_anime_episode(stem: &str) -> Option<i32> {
 }
 
 fn extract_year(stem: &str) -> Option<i32> {
-    // Prefer parenthesized year `(2024)` first.
+    let bytes = stem.as_bytes();
+
+    // Pass 1: Prefer parenthesized year `(2024)` (taking the last one in case title has a year).
+    let mut paren_year = None;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'(' && i + 5 < bytes.len() && bytes[i + 5] == b')' {
+            let slice = &stem[i + 1..i + 5];
+            if slice.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(y) = slice.parse::<i32>()
+                && (1920..=2035).contains(&y)
+            {
+                paren_year = Some(y);
+            }
+        }
+    }
+    if paren_year.is_some() {
+        return paren_year;
+    }
+
+    // Pass 2: Standalone 4-digit year, excluding resolution tokens like `1920x1080` or `2160p`.
     let mut found = None;
-    for token in stem.split(|c: char| !c.is_ascii_digit()) {
-        if token.len() == 4
-            && let Ok(y) = token.parse::<i32>()
-            && (1920..=2035).contains(&y)
-        {
-            found = Some(y);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start == 4 {
+                let prev_is_x = start > 0 && matches!(bytes[start - 1], b'x' | b'X');
+                let next_is_res = i < bytes.len()
+                    && (matches!(bytes[i], b'p' | b'P' | b'i' | b'I')
+                        || (matches!(bytes[i], b'x' | b'X')
+                            && i + 1 < bytes.len()
+                            && bytes[i + 1].is_ascii_digit()));
+                if !prev_is_x
+                    && !next_is_res
+                    && let Ok(y) = stem[start..i].parse::<i32>()
+                    && (1920..=2035).contains(&y)
+                {
+                    found = Some(y);
+                }
+            }
+        } else {
+            i += 1;
         }
     }
     found
@@ -600,6 +750,14 @@ fn extract_clean_title(stem: &str, year: Option<i32>, is_tv: bool) -> String {
         }
     }
 
+    // Truncate at the first technical quality/codec/source token when present
+    // (critical for movies without a year like `Inception.1080p.BluRay.x264-GROUP.mkv`).
+    if let Some(idx) = find_first_technical_token(&working)
+        && idx > 1
+    {
+        working = working[..idx].to_string();
+    }
+
     working
         .replace(['.', '_'], " ")
         .split_whitespace()
@@ -608,6 +766,47 @@ fn extract_clean_title(stem: &str, year: Option<i32>, is_tv: bool) -> String {
         .trim_end_matches(['-', '(', ' '])
         .trim()
         .to_string()
+}
+
+fn find_first_technical_token(s: &str) -> Option<usize> {
+    const TECH_TOKENS: &[&str] = &[
+        "2160P", "1080P", "720P", "480P", "576P", "4K", "UHD", "BLURAY", "BDRIP", "REMUX",
+        "WEBDL", "WEBRIP", "HDTV", "DVDRIP", "X264", "X265", "H264", "H265", "HEVC", "AV1",
+        "XVID", "HDR10", "DOVI", "ATMOS", "TRUEHD", "PROPER", "REPACK",
+    ];
+    let upper = s.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let tok = &upper[start..i];
+            if TECH_TOKENS.contains(&tok) {
+                return Some(start);
+            }
+            // Handle hyphenated WEB-DL / WEB-RIP / BLU-RAY
+            if (tok == "WEB" || tok == "BLU")
+                && i < bytes.len()
+                && bytes[i] == b'-'
+                && i + 1 < bytes.len()
+            {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                let combined = &upper[start..end];
+                if matches!(combined, "WEB-DL" | "WEB-RIP" | "BLU-RAY") {
+                    return Some(start);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn find_season_marker(upper: &str) -> Option<usize> {
@@ -696,6 +895,42 @@ mod tests {
         let single_ep = parse_release_name("1883.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP");
         assert_eq!(single_ep.season, Some(1));
         assert_eq!(single_ep.episode, Some(1));
+        assert_eq!(single_ep.episodes, vec![1]);
         assert_eq!(single_ep.title, "1883");
+    }
+
+    #[test]
+    fn handles_sample_tokens_resolution_years_and_yearless_titles() {
+        assert!(is_video_file(Path::new("Free Samples (2012).mkv")));
+        assert!(!is_video_file(Path::new("Inception.2010-sample.mkv")));
+        assert!(!is_video_file(Path::new("sample.mkv")));
+
+        let res_year = parse_release_name("Movie (2020) [1920x1080].mkv");
+        assert_eq!(res_year.year, Some(2020));
+        assert_eq!(res_year.title, "Movie");
+
+        let no_paren_res = parse_release_name("Movie.2020.1920x1080.x264.mkv");
+        assert_eq!(no_paren_res.year, Some(2020));
+
+        let yearless = parse_release_name("Inception.1080p.BluRay.x264-GROUP.mkv");
+        assert_eq!(yearless.year, None);
+        assert_eq!(yearless.title, "Inception");
+    }
+
+    #[test]
+    fn parses_multi_episodes_and_season_folder_fallbacks() {
+        let multi = parse_release_name("Show.S01E01E02.1080p.WEB-DL.mkv");
+        assert_eq!(multi.season, Some(1));
+        assert_eq!(multi.episode, Some(1));
+        assert_eq!(multi.episodes, vec![1, 2]);
+
+        let ranged = parse_release_name("Show.S02E03-E05.720p.mkv");
+        assert_eq!(ranged.season, Some(2));
+        assert_eq!(ranged.episodes, vec![3, 4, 5]);
+
+        assert_eq!(extract_season_from_folder("Season 01"), Some(1));
+        assert_eq!(extract_season_from_folder("Specials"), Some(0));
+        assert_eq!(extract_bare_episode_number("01 - Pilot.mkv"), Some(1));
+        assert_eq!(extract_bare_episode_number("Ep 04 - Finale.mkv"), Some(4));
     }
 }

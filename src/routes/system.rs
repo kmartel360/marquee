@@ -494,9 +494,9 @@ async fn browse_fs(
     Query(query): Query<FsBrowseQuery>,
 ) -> Result<Json<crate::library::fs::BrowseResponse>, AppError> {
     auth.require_permission("system.settings")?;
-    Ok(Json(crate::library::fs::browse_directory(
-        query.path.as_deref(),
-    )))
+    Ok(Json(
+        crate::library::fs::browse_directory_async(query.path).await,
+    ))
 }
 
 fn latest_log_file(logs_dir: &std::path::Path) -> Option<PathBuf> {

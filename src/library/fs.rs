@@ -1,6 +1,70 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
+
+/// Normalize a root folder path: trim whitespace, resolve lexical `.` / `..` segments,
+/// and strip trailing slashes while preserving `/` and Windows drive roots like `C:\`.
+pub fn normalize_root_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = normalize_lexical_path(Path::new(trimmed));
+    let s = normalized.to_string_lossy().to_string();
+    if s == "/" || s == "\\" {
+        return s;
+    }
+    // Preserve Windows drive root like `C:\`
+    if s.len() == 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && matches!(s.as_bytes()[2], b'\\' | b'/')
+    {
+        return s;
+    }
+    s.trim_end_matches(['/', '\\']).to_string()
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+pub async fn inspect_path_async(raw: String) -> PathHealth {
+    tokio::task::spawn_blocking(move || inspect_path(&raw))
+        .await
+        .unwrap_or_else(|_| PathHealth {
+            path: String::new(),
+            exists: false,
+            is_dir: false,
+            readable: false,
+            writable: false,
+            free_bytes: None,
+            total_bytes: None,
+            device_id: None,
+        })
+}
+
+pub async fn browse_directory_async(requested: Option<String>) -> BrowseResponse {
+    tokio::task::spawn_blocking(move || browse_directory(requested.as_deref()))
+        .await
+        .unwrap_or_else(|_| browse_directory(None))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FsEntry {
@@ -55,11 +119,40 @@ pub fn inspect_path(raw: &str) -> PathHealth {
 }
 
 pub fn browse_directory(requested: Option<&str>) -> BrowseResponse {
-    let raw = requested
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/");
-    let path = PathBuf::from(raw);
+    let requested_trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+
+    #[cfg(windows)]
+    if requested_trimmed.is_none() {
+        let mut drives = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if Path::new(&root).is_dir() {
+                drives.push(FsEntry {
+                    name: root.clone(),
+                    path: root,
+                    is_dir: true,
+                });
+            }
+        }
+        return BrowseResponse {
+            current_path: String::new(),
+            parent_path: None,
+            health: PathHealth {
+                path: String::new(),
+                exists: true,
+                is_dir: true,
+                readable: true,
+                writable: false,
+                free_bytes: None,
+                total_bytes: None,
+                device_id: None,
+            },
+            directories: drives,
+        };
+    }
+
+    let raw = requested_trimmed.unwrap_or("/");
+    let path = normalize_lexical_path(Path::new(raw));
     let current_path = path.to_string_lossy().to_string();
     let parent_path = path
         .parent()
@@ -227,5 +320,13 @@ mod tests {
         assert!(health.free_bytes.is_none());
         assert!(health.total_bytes.is_none());
         assert!(health.device_id.is_none());
+    }
+
+    #[test]
+    fn normalize_root_path_trims_trailing_slashes_and_dotdot() {
+        assert_eq!(normalize_root_path("/media/movies/"), "/media/movies");
+        assert_eq!(normalize_root_path("/media/movies///"), "/media/movies");
+        assert_eq!(normalize_root_path("/"), "/");
+        assert_eq!(normalize_root_path("/media/movies/../tv/"), "/media/tv");
     }
 }

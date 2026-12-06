@@ -58,6 +58,7 @@ pub struct HttpClientFactory {
     certs_dir: PathBuf,
     custom_certs: Vec<Certificate>,
     loaded_cert_files: Vec<String>,
+    cached_default: Option<Client>,
 }
 
 impl HttpClientFactory {
@@ -71,11 +72,14 @@ impl HttpClientFactory {
                 "loaded custom CA certificates"
             );
         }
-        Self {
+        let mut factory = Self {
             certs_dir,
             custom_certs,
             loaded_cert_files,
-        }
+            cached_default: None,
+        };
+        factory.cached_default = factory.build(false, None).ok();
+        factory
     }
 
     pub fn certs_dir(&self) -> &Path {
@@ -147,6 +151,9 @@ impl HttpClientFactory {
     }
 
     pub fn default_client(&self) -> Result<Client> {
+        if let Some(client) = &self.cached_default {
+            return Ok(client.clone());
+        }
         self.build(false, None)
     }
 }

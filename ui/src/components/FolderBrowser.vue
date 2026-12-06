@@ -90,6 +90,7 @@ onMounted(() => load(currentPath.value))
         size="sm"
         variant="outline"
         title="Parent directory"
+        aria-label="Parent directory"
         @click="load(data.parent_path)"
       >
         <ArrowUp class="size-3.5" />
@@ -124,7 +125,7 @@ onMounted(() => load(currentPath.value))
         v-for="dir in data?.directories ?? []"
         :key="dir.path"
         type="button"
-        class="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-accent transition-colors cursor-pointer"
+        class="flex min-h-10 sm:min-h-8 w-full items-center gap-2 px-3 py-2 text-left hover:bg-accent transition-colors cursor-pointer"
         @click="load(dir.path)"
       >
         <Folder class="size-3.5 shrink-0 text-muted-foreground" />
@@ -135,7 +136,10 @@ onMounted(() => load(currentPath.value))
         class="flex items-center justify-center gap-2 py-6 text-muted-foreground"
       >
         <FolderOpen class="size-4" />
-        No subdirectories
+        <span v-if="!data.health.exists">Directory does not exist</span>
+        <span v-else-if="!data.health.is_dir">Path is not a directory</span>
+        <span v-else-if="!data.health.readable">Directory is not readable</span>
+        <span v-else>No subdirectories</span>
       </div>
     </div>
 
@@ -143,7 +147,7 @@ onMounted(() => load(currentPath.value))
       <Button size="sm" variant="ghost" @click="emit('cancel')">Cancel</Button>
       <Button
         size="sm"
-        :disabled="!data?.health.exists || !data?.health.is_dir"
+        :disabled="!data?.health.exists || !data?.health.is_dir || !data?.health.readable"
         @click="emit('select', currentPath)"
       >
         <Check class="size-3.5" />

@@ -113,6 +113,23 @@ const compatibleProfiles = computed(() =>
   ),
 )
 
+// Reset selected quality profile if switching media type makes it incompatible.
+watch(activeMediaType, () => {
+  if (
+    formProfileId.value &&
+    !compatibleProfiles.value.some((p) => p.id === formProfileId.value)
+  ) {
+    formProfileId.value = ''
+  }
+})
+
+function normalizeFolderPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '/' || trimmed === '\\') return trimmed
+  if (/^[a-zA-Z]:[\\/]$/.test(trimmed)) return trimmed
+  return trimmed.replace(/[\\/]+$/, '')
+}
+
 const parsedFormTags = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
@@ -236,14 +253,16 @@ function closeModal() {
 }
 
 async function handleAddFolder(pathOverride?: string) {
-  const path = (pathOverride ?? formFolderInput.value).trim()
+  const path = normalizeFolderPath(pathOverride ?? formFolderInput.value)
   if (!path) return
   modalError.value = null
 
   if (props.mode === 'create') {
-    if (!stagedFolders.value.includes(path)) {
-      stagedFolders.value = [...stagedFolders.value, path]
+    if (stagedFolders.value.some((p) => normalizeFolderPath(p) === path)) {
+      modalError.value = `Folder '${path}' is already staged.`
+      return
     }
+    stagedFolders.value = [...stagedFolders.value, path]
     formFolderInput.value = ''
     showFolderBrowser.value = false
     return
@@ -287,9 +306,9 @@ async function submitModal() {
 
   try {
     if (props.mode === 'create') {
-      const pending = formFolderInput.value.trim()
+      const pending = normalizeFolderPath(formFolderInput.value)
       const rootPaths =
-        pending && !stagedFolders.value.includes(pending)
+        pending && !stagedFolders.value.some((p) => normalizeFolderPath(p) === pending)
           ? [...stagedFolders.value, pending]
           : [...stagedFolders.value]
 
@@ -313,7 +332,7 @@ async function submitModal() {
       })
       emit('close')
     } else if (props.mode === 'edit' && props.library) {
-      const pendingPath = formFolderInput.value.trim()
+      const pendingPath = normalizeFolderPath(formFolderInput.value)
       if (pendingPath) {
         await apiFetch(`/api/v1/libraries/${props.library.id}/root-folders`, {
           method: 'POST',
@@ -322,6 +341,10 @@ async function submitModal() {
             is_default: props.library.root_folders.length === 0,
           }),
         })
+        // Clear pending input and notify parent immediately so a retry on PATCH failure
+        // won't re-POST the same folder and trigger 409 Conflict.
+        formFolderInput.value = ''
+        emit('folders-changed')
       }
 
       const updated = await apiFetch<LibraryModalItem>(`/api/v1/libraries/${props.library.id}`, {

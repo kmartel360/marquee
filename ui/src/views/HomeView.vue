@@ -307,7 +307,7 @@ async function bulkSetMonitored(monitored: boolean) {
     for (const item of selectedItems) {
       for (const v of item.versions) {
         if (v.monitored !== monitored) {
-          await apiFetch(`/api/v1/library/versions/${v.id}`, {
+          await apiFetch(`/api/v1/library/items/${item.id}/versions/${v.id}`, {
             method: 'PATCH',
             body: JSON.stringify({ monitored }),
           })
@@ -373,12 +373,75 @@ async function loadLibraries() {
   }
 }
 
+async function syncScanStatus() {
+  try {
+    const jobs = await apiFetch<
+      {
+        job_id: string
+        library_id: string | null
+        library_name: string
+        status: string
+        processed: number
+        total: number
+        current_title?: string | null
+      }[]
+    >('/api/v1/libraries/scan/status')
+    const relevant = jobs.find(
+      (j) =>
+        (j.status === 'running' || j.status === 'queued') &&
+        (!activeLibraryId.value || j.library_id === null || j.library_id === activeLibraryId.value),
+    )
+    if (relevant) {
+      scanning.value = true
+      scanProgress.value = {
+        library_name: relevant.library_name,
+        processed: relevant.processed,
+        total: relevant.total,
+        current_title: relevant.current_title ?? '',
+      }
+    } else {
+      const wasScanning = scanning.value
+      scanning.value = false
+      scanProgress.value = null
+      if (wasScanning) {
+        await loadItems()
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function isRelevantScanEvent(payload: { library_id?: string | null }): boolean {
+  if (!activeLibraryId.value) return true
+  return !payload.library_id || payload.library_id === activeLibraryId.value
+}
+
 function connectEvents() {
   eventSource?.close()
   eventSource = new EventSource(`${getBasePath()}/api/v1/events`)
+  eventSource.addEventListener('connected', () => {
+    void syncScanStatus()
+  })
+  eventSource.addEventListener('scan_started', (ev) => {
+    try {
+      const payload = JSON.parse((ev as MessageEvent).data)
+      if (!isRelevantScanEvent(payload)) return
+      scanning.value = true
+      scanProgress.value = {
+        library_name: payload.library_name,
+        processed: 0,
+        total: 0,
+        current_title: '',
+      }
+    } catch {
+      // ignore
+    }
+  })
   eventSource.addEventListener('scan_progress', (ev) => {
     try {
       const payload = JSON.parse((ev as MessageEvent).data)
+      if (!isRelevantScanEvent(payload)) return
       scanning.value = true
       scanProgress.value = {
         library_name: payload.library_name,
@@ -390,18 +453,27 @@ function connectEvents() {
       // ignore malformed event
     }
   })
-  eventSource.addEventListener('scan_completed', async () => {
+  eventSource.addEventListener('scan_completed', async (ev) => {
+    try {
+      const payload = JSON.parse((ev as MessageEvent).data)
+      if (!isRelevantScanEvent(payload)) return
+    } catch {
+      // proceed
+    }
     scanning.value = false
     scanProgress.value = null
     await loadItems()
   })
   eventSource.addEventListener('scan_failed', (ev) => {
-    scanning.value = false
-    scanProgress.value = null
     try {
       const payload = JSON.parse((ev as MessageEvent).data)
-      error.value = `Scan failed: ${payload.error}`
+      if (!isRelevantScanEvent(payload)) return
+      scanning.value = false
+      scanProgress.value = null
+      error.value = payload.error ? `Scan failed: ${payload.error}` : 'Background library scan failed'
     } catch {
+      scanning.value = false
+      scanProgress.value = null
       error.value = 'Background library scan failed'
     }
   })
@@ -438,6 +510,7 @@ onMounted(() => {
   loadPrefs()
   loadItems()
   loadLibraries()
+  void syncScanStatus()
   connectEvents()
   document.addEventListener('click', onDocumentClick)
 })

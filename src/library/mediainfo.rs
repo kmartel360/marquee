@@ -1,8 +1,17 @@
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_FFPROBE: usize = 4;
+
+fn ffprobe_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FFPROBE)))
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbedMediaInfo {
@@ -27,11 +36,17 @@ pub async fn ffprobe_available() -> bool {
 }
 
 /// Run `ffprobe` on a media file and extract real technical metadata.
-/// Returns `Ok(None)` if `ffprobe` is not installed or fails cleanly.
+/// Returns `None` if `ffprobe` is not installed, times out, or fails cleanly.
 pub async fn probe_file(path: &Path) -> Option<ProbedMediaInfo> {
-    if !path.is_file() {
+    let is_file = tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !is_file {
         return None;
     }
+
+    let _permit = ffprobe_semaphore().acquire().await.ok()?;
 
     let mut cmd = Command::new("ffprobe");
     cmd.args([
@@ -46,16 +61,34 @@ pub async fn probe_file(path: &Path) -> Option<ProbedMediaInfo> {
     .arg(path)
     .kill_on_drop(true);
 
-    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let output = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %path.display(), error = %err, "ffprobe execution failed");
+            }
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(path = %path.display(), "ffprobe timed out after 15s");
+            return None;
+        }
+    };
 
     if !output.status.success() {
+        tracing::warn!(
+            path = %path.display(),
+            status = ?output.status.code(),
+            "ffprobe exited with non-zero status"
+        );
         return None;
     }
 
-    parse_ffprobe_json(&output.stdout)
+    let parsed = parse_ffprobe_json(&output.stdout);
+    if parsed.is_none() {
+        tracing::debug!(path = %path.display(), "failed to parse ffprobe JSON output");
+    }
+    parsed
 }
 
 #[derive(Deserialize)]
@@ -72,6 +105,12 @@ struct FfprobeFormat {
 }
 
 #[derive(Deserialize)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: Option<i32>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
@@ -82,6 +121,8 @@ struct FfprobeStream {
     channel_layout: Option<String>,
     color_transfer: Option<String>,
     color_primaries: Option<String>,
+    #[serde(default)]
+    disposition: Option<FfprobeDisposition>,
     #[serde(default)]
     side_data_list: Vec<serde_json::Value>,
     #[serde(default)]
@@ -96,6 +137,7 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
         .format
         .and_then(|f| f.duration)
         .and_then(|d| d.parse::<f64>().ok())
+        && dur.is_finite()
         && dur > 0.0
     {
         info.runtime_secs = Some(dur.round() as u64);
@@ -104,8 +146,14 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
     for stream in &parsed.streams {
         match stream.codec_type.as_deref() {
             Some("video") if info.video_codec.is_none() => {
-                // Skip attached cover art streams (mjpeg/png)
-                if matches!(stream.codec_name.as_deref(), Some("mjpeg" | "png")) {
+                // Skip attached cover art streams (disposition.attached_pic or mjpeg/png)
+                if stream
+                    .disposition
+                    .as_ref()
+                    .and_then(|d| d.attached_pic)
+                    == Some(1)
+                    || matches!(stream.codec_name.as_deref(), Some("mjpeg" | "png"))
+                {
                     continue;
                 }
                 info.resolution = classify_resolution(stream.width, stream.height);

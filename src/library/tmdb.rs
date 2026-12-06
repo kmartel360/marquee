@@ -436,16 +436,14 @@ pub async fn test_api_key(
     reject_cloud_metadata_url(base_url.trim())?;
     let client = http.default_client()?;
     let url = format!("{}/configuration", base_url.trim().trim_end_matches('/'));
-    let token_type = if api_key.trim().len() > 64 {
+    let token_type = if is_v4_bearer_token(api_key) {
         "v4_bearer"
     } else {
         "v3_api_key"
     };
     let start = std::time::Instant::now();
-    let res = build_tmdb_get(&client, &url, api_key)
-        .send()
+    let res = send_tmdb_with_retry(|| build_tmdb_get(&client, &url, api_key))
         .await
-        .map_err(|e| e.without_url())
         .context("Failed to connect to TMDB")?;
 
     if !res.status().is_success() {
@@ -486,23 +484,23 @@ pub async fn search_movie_with_prefs(
 ) -> Result<Vec<TmdbSearchResult>> {
     let client = http.default_client()?;
     let url = format!("{}/search/movie", base_url.trim_end_matches('/'));
-    let mut req = build_tmdb_get(&client, &url, api_key).query(&[
-        ("query", query),
-        ("language", prefs.language.as_str()),
-        ("region", prefs.region.as_str()),
-        (
-            "include_adult",
-            if prefs.include_adult { "true" } else { "false" },
-        ),
-    ]);
-    if let Some(y) = year {
-        req = req.query(&[("year", y.to_string())]);
-    }
-    let res = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("TMDB movie search failed")?;
+    let res = send_tmdb_with_retry(|| {
+        let mut req = build_tmdb_get(&client, &url, api_key).query(&[
+            ("query", query),
+            ("language", prefs.language.as_str()),
+            ("region", prefs.region.as_str()),
+            (
+                "include_adult",
+                if prefs.include_adult { "true" } else { "false" },
+            ),
+        ]);
+        if let Some(y) = year {
+            req = req.query(&[("year", y.to_string())]);
+        }
+        req
+    })
+    .await
+    .context("TMDB movie search failed")?;
     if !res.status().is_success() {
         bail!("TMDB search/movie returned HTTP {}", res.status());
     }
@@ -554,22 +552,22 @@ pub async fn search_tv_with_prefs(
 ) -> Result<Vec<TmdbSearchResult>> {
     let client = http.default_client()?;
     let url = format!("{}/search/tv", base_url.trim_end_matches('/'));
-    let mut req = build_tmdb_get(&client, &url, api_key).query(&[
-        ("query", query),
-        ("language", prefs.language.as_str()),
-        (
-            "include_adult",
-            if prefs.include_adult { "true" } else { "false" },
-        ),
-    ]);
-    if let Some(y) = year {
-        req = req.query(&[("first_air_date_year", y.to_string())]);
-    }
-    let res = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("TMDB TV search failed")?;
+    let res = send_tmdb_with_retry(|| {
+        let mut req = build_tmdb_get(&client, &url, api_key).query(&[
+            ("query", query),
+            ("language", prefs.language.as_str()),
+            (
+                "include_adult",
+                if prefs.include_adult { "true" } else { "false" },
+            ),
+        ]);
+        if let Some(y) = year {
+            req = req.query(&[("first_air_date_year", y.to_string())]);
+        }
+        req
+    })
+    .await
+    .context("TMDB TV search failed")?;
     if !res.status().is_success() {
         bail!("TMDB search/tv returned HTTP {}", res.status());
     }
@@ -611,8 +609,8 @@ pub async fn search_multi_with_prefs(
 ) -> Result<Vec<TmdbMultiSearchResult>> {
     let client = http.default_client()?;
     let url = format!("{}/search/multi", base_url.trim_end_matches('/'));
-    let res = build_tmdb_get(&client, &url, api_key)
-        .query(&[
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[
             ("query", query),
             ("language", prefs.language.as_str()),
             (
@@ -620,10 +618,9 @@ pub async fn search_multi_with_prefs(
                 if prefs.include_adult { "true" } else { "false" },
             ),
         ])
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("TMDB multi search failed")?;
+    })
+    .await
+    .context("TMDB multi search failed")?;
     if !res.status().is_success() {
         bail!("TMDB search/multi returned HTTP {}", res.status());
     }
@@ -681,15 +678,14 @@ pub async fn movie_details_with_prefs(
 ) -> Result<TmdbMovieDetails> {
     let client = http.default_client()?;
     let url = format!("{}/movie/{tmdb_id}", base_url.trim_end_matches('/'));
-    let res = build_tmdb_get(&client, &url, api_key)
-        .query(&[
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[
             ("append_to_response", "external_ids,release_dates"),
             ("language", prefs.language.as_str()),
         ])
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("TMDB movie details failed")?;
+    })
+    .await
+    .context("TMDB movie details failed")?;
 
     if !res.status().is_success() {
         bail!("TMDB movie/{tmdb_id} returned HTTP {}", res.status());
@@ -815,15 +811,14 @@ pub async fn tv_details_with_prefs(
 ) -> Result<TmdbTvDetails> {
     let client = http.default_client()?;
     let url = format!("{}/tv/{tmdb_id}", base_url.trim_end_matches('/'));
-    let res = build_tmdb_get(&client, &url, api_key)
-        .query(&[
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[
             ("append_to_response", "external_ids,content_ratings"),
             ("language", prefs.language.as_str()),
         ])
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("TMDB TV details failed")?;
+    })
+    .await
+    .context("TMDB TV details failed")?;
 
     if !res.status().is_success() {
         bail!("TMDB tv/{tmdb_id} returned HTTP {}", res.status());
@@ -901,16 +896,35 @@ pub async fn tv_season_episodes(
     tmdb_id: i32,
     season_number: i32,
 ) -> Result<Vec<TmdbEpisodeSummary>> {
+    tv_season_episodes_with_prefs(
+        http,
+        base_url,
+        api_key,
+        tmdb_id,
+        season_number,
+        &TmdbPreferences::default(),
+    )
+    .await
+}
+
+pub async fn tv_season_episodes_with_prefs(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tmdb_id: i32,
+    season_number: i32,
+    prefs: &TmdbPreferences,
+) -> Result<Vec<TmdbEpisodeSummary>> {
     let client = http.default_client()?;
     let url = format!(
         "{}/tv/{tmdb_id}/season/{season_number}",
         base_url.trim_end_matches('/')
     );
-    let res = build_tmdb_get(&client, &url, api_key)
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("TMDB season episodes failed")?;
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[("language", prefs.language.as_str())])
+    })
+    .await
+    .context("TMDB season episodes failed")?;
 
     if !res.status().is_success() {
         bail!(
@@ -938,14 +952,50 @@ pub async fn tv_season_episodes(
         .collect())
 }
 
+fn is_v4_bearer_token(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed.len() > 60 && trimmed.contains('.')
+}
+
 /// Supports both TMDB v3 API keys (query param) and v4 Read Access Tokens (Bearer JWT).
 fn build_tmdb_get(client: &reqwest::Client, url: &str, key: &str) -> reqwest::RequestBuilder {
     let trimmed = key.trim();
-    if trimmed.len() > 60 && trimmed.contains('.') {
+    if is_v4_bearer_token(trimmed) {
         client.get(url).bearer_auth(trimmed)
     } else {
         client.get(url).query(&[("api_key", trimmed)])
     }
+}
+
+/// Sends a TMDB GET request with automatic HTTP 429 (`Retry-After`) backoff (up to 2 retries).
+async fn send_tmdb_with_retry<F>(make_req: F) -> Result<reqwest::Response>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..3 {
+        let res = make_req()
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
+            let wait_secs = res
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 5);
+            tracing::warn!(
+                attempt = attempt + 1,
+                wait_secs,
+                "TMDB rate-limited (HTTP 429); backing off"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+            continue;
+        }
+        return Ok(res);
+    }
+    unreachable!()
 }
 
 fn parse_year(date: Option<&str>) -> Option<i32> {

@@ -70,13 +70,28 @@ impl ScanProgressCtx {
     }
 }
 
+/// Remove a deleted library's lock entry so the map doesn't grow unboundedly.
+pub fn remove_library_scan_lock(library_id: &str) {
+    // Only remove if no one else holds a strong reference (best-effort cleanup).
+    if let Some(map) = LIBRARY_SCAN_LOCKS.get()
+        && let Ok(mut guard) = map.lock()
+        && let Some(arc) = guard.get(library_id)
+        && std::sync::Arc::strong_count(arc) == 1
+    {
+        guard.remove(library_id);
+    }
+}
+
+static LIBRARY_SCAN_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
 /// Per-library mutex table preventing overlapping scans from racing on SELECT-then-INSERT.
 fn library_scan_lock(library_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex};
 
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = LIBRARY_SCAN_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().expect("scan lock map poisoned");
     guard
         .entry(library_id.to_string())
@@ -118,6 +133,13 @@ pub async fn scan_library(
     let probe_enabled = is_probe_enabled(db, secret_key).await;
     let tmdb_key = tmdb::load_api_key(db, secret_key).await.ok().flatten();
     let tmdb_base = tmdb::load_base_url(db, secret_key).await;
+    let tmdb_prefs = tmdb::load_preferences(db, secret_key)
+        .await
+        .unwrap_or_default();
+    let unmonitor_deleted = crate::library::media_management::load_config(db, secret_key)
+        .await
+        .map(|c| c.unmonitor_deleted_media)
+        .unwrap_or(false);
     let excluded_tmdb_ids: HashSet<i32> = import_exclusions::Entity::find()
         .filter(import_exclusions::Column::MediaType.eq(media_type.as_str()))
         .all(db)
@@ -129,7 +151,7 @@ pub async fn scan_library(
 
     for rf in roots {
         let root_path = Path::new(&rf.path);
-        let folder_health = crate::library::fs::inspect_path(&rf.path);
+        let folder_health = crate::library::fs::inspect_path_async(rf.path.clone()).await;
         let folder_issue_key = format!("root_folder:{}", rf.id);
         if !folder_health.exists || !folder_health.readable {
             tracing::warn!(path = %rf.path, "root folder missing or unreadable during scan");
@@ -168,12 +190,10 @@ pub async fn scan_library(
 
         // Reconcile previously indexed files that no longer exist on disk before scanning,
         // so moved/renamed folders can be reused cleanly without leaving ghost file records.
-        let unmonitor_deleted = crate::library::media_management::load_config(db, secret_key)
-            .await
-            .map(|c| c.unmonitor_deleted_media)
-            .unwrap_or(false);
-        summary.files_pruned +=
-            prune_missing_files_for_root(db, &rf.id, root_path, unmonitor_deleted).await?;
+        // Defer `unmonitor_deleted_media` until *after* scanning so renamed/moved files don't
+        // get permanently unmonitored.
+        let pruned_info = prune_missing_files_for_root(db, &rf.id, root_path).await?;
+        summary.files_pruned += pruned_info.pruned_count;
 
         match media_type {
             MediaType::Movies => {
@@ -188,6 +208,7 @@ pub async fn scan_library(
                     probe_enabled,
                     tmdb_key.as_deref(),
                     &tmdb_base,
+                    &tmdb_prefs,
                     &excluded_tmdb_ids,
                     progress,
                     &mut summary,
@@ -207,6 +228,7 @@ pub async fn scan_library(
                     probe_enabled,
                     tmdb_key.as_deref(),
                     &tmdb_base,
+                    &tmdb_prefs,
                     &excluded_tmdb_ids,
                     progress,
                     &mut summary,
@@ -214,6 +236,10 @@ pub async fn scan_library(
                 .await?;
             }
             _ => {}
+        }
+
+        if unmonitor_deleted {
+            apply_deferred_unmonitor(db, &pruned_info).await?;
         }
 
         // Clean up any stale duplicate empty version targets whose old folders no longer exist.
@@ -267,7 +293,17 @@ pub async fn rescan_media_item(
     let all_profiles = quality_profiles::Entity::find().all(db).await?;
     let probe_enabled = is_probe_enabled(db, secret_key).await;
 
-    let lib_ids: Vec<String> = targets.iter().map(|t| t.library_id.clone()).collect();
+    let mut lib_ids: Vec<String> = targets.iter().map(|t| t.library_id.clone()).collect();
+    lib_ids.sort();
+    lib_ids.dedup();
+    // Acquire per-library scan locks in deterministic sorted order to prevent racing with `scan_library`.
+    let lock_arcs: Vec<std::sync::Arc<tokio::sync::Mutex<()>>> =
+        lib_ids.iter().map(|id| library_scan_lock(id)).collect();
+    let mut _scan_guards = Vec::with_capacity(lock_arcs.len());
+    for arc in &lock_arcs {
+        _scan_guards.push(arc.lock().await);
+    }
+
     let rf_ids: Vec<String> = targets.iter().map(|t| t.root_folder_id.clone()).collect();
 
     let libs_map: std::collections::HashMap<String, libraries::Model> =
@@ -346,12 +382,16 @@ pub async fn rescan_media_item(
 
         match media_type {
             MediaType::Movies => {
-                let mut movie_files = Vec::new();
-                if folder.is_dir() {
-                    collect_video_files(&folder, 0, 2, &mut movie_files);
+                let movie_files = if folder.is_dir() {
+                    let f = folder.clone();
+                    tokio::task::spawn_blocking(move || collect_video_files_root(&f, 2))
+                        .await
+                        .unwrap_or_default()
                 } else if folder.is_file() && is_video_file(&folder) {
-                    movie_files.push(folder.clone());
-                }
+                    vec![folder.clone()]
+                } else {
+                    Vec::new()
+                };
                 if movie_files.is_empty() {
                     continue;
                 }
@@ -455,6 +495,7 @@ pub async fn rescan_media_item(
                         profile_id.as_deref(),
                         &label,
                         target.monitored,
+                        !multi_bucket,
                     )
                     .await?;
 
@@ -477,31 +518,14 @@ pub async fn rescan_media_item(
                 if !folder.is_dir() {
                     continue;
                 }
-                let mut episode_files = Vec::new();
-                collect_video_files(&folder, 0, 3, &mut episode_files);
+                let f = folder.clone();
+                let episode_files =
+                    tokio::task::spawn_blocking(move || collect_video_files_root(&f, 3))
+                        .await
+                        .unwrap_or_default();
                 for ep_file in episode_files {
-                    let fname = ep_file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-                    let ep_parsed = parse_release_name(fname);
-                    let episode_id = match (
-                        ep_parsed.season,
-                        ep_parsed.episode,
-                        ep_parsed.absolute_episode,
-                    ) {
-                        (Some(s_num), Some(e_num), _) => {
-                            ensure_season_and_episode(db, &item.id, s_num, e_num, None)
-                                .await
-                                .ok()
-                        }
-                        (None, None, Some(abs)) => {
-                            ensure_season_and_episode(db, &item.id, 1, abs, Some(abs))
-                                .await
-                                .ok()
-                        }
-                        _ => None,
-                    };
+                    let episode_id =
+                        resolve_episode_id_for_file(db, &item.id, &folder, &ep_file).await;
 
                     upsert_media_file(
                         db,
@@ -548,25 +572,41 @@ async fn scan_movies_root(
     probe_enabled: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
+    tmdb_prefs: &tmdb::TmdbPreferences,
     excluded_tmdb_ids: &HashSet<i32>,
     progress: Option<&ScanProgressCtx>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
-    let mut files = Vec::new();
-    collect_video_files(root_path, 0, 3, &mut files);
+    let rp = root_path.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || collect_video_files_root(&rp, 3))
+        .await
+        .unwrap_or_default();
 
+    // Group movie files by their top-level directory directly under `root_path`
+    // (or the file itself if sitting directly in `root_path`), so nested subdirectories
+    // don't turn into separate bogus movie entries.
     let mut grouped: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for f in files {
-        let folder = f
-            .parent()
-            .filter(|p| *p != root_path)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| f.clone());
+        let folder = match f.strip_prefix(root_path) {
+            Ok(rel) => {
+                let mut comps = rel.components();
+                match (comps.next(), comps.next()) {
+                    (Some(first), Some(_)) => root_path.join(first.as_os_str()),
+                    _ => f.clone(),
+                }
+            }
+            Err(_) => f
+                .parent()
+                .filter(|p| *p != root_path)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| f.clone()),
+        };
         grouped.entry(folder).or_default().push(f);
     }
 
     let total = grouped.len();
-    for (idx, (folder, movie_files)) in grouped.into_iter().enumerate() {
+    for (idx, (folder, mut movie_files)) in grouped.into_iter().enumerate() {
+        movie_files.sort();
         let hint_name = folder
             .file_name()
             .and_then(|n| n.to_str())
@@ -583,8 +623,9 @@ async fn scan_movies_root(
                 .await;
         }
 
-        // If this folder is already linked to an existing version_target (e.g. from a prior scan
-        // or manual Fix Match), reuse its media_item_id instead of re-searching TMDB by folder name.
+        // If this folder is already linked to an existing version_target with a matched TMDB ID
+        // (e.g. from a prior scan or manual Fix Match), reuse its media_item_id.
+        // If the linked item still has `tmdb_id = None` and we now have a TMDB key, retry matching.
         let folder_str = folder.to_string_lossy().to_string();
         let existing_target_item = version_targets::Entity::find()
             .filter(version_targets::Column::RootFolderId.eq(&rf.id))
@@ -593,14 +634,33 @@ async fn scan_movies_root(
             .await?
             .map(|vt| vt.media_item_id);
 
-        let (item_id, enriched) = if let Some(existing_id) = existing_target_item {
+        let existing_has_tmdb = if let Some(ref existing_id) = existing_target_item {
+            media_items::Entity::find_by_id(existing_id)
+                .one(db)
+                .await?
+                .and_then(|m| m.tmdb_id)
+                .is_some()
+        } else {
+            false
+        };
+
+        let (item_id, enriched) = if let Some(existing_id) = existing_target_item
+            && (existing_has_tmdb || tmdb_key.is_none())
+        {
             (existing_id, false)
         } else {
             let tmdb_hit = match tmdb_key {
-                Some(key) => tmdb::search_movie(http, tmdb_base, key, &fallback_title, parsed.year)
+                Some(key) => {
+                    search_tmdb_movie_with_fallback(
+                        http,
+                        tmdb_base,
+                        key,
+                        &fallback_title,
+                        parsed.year,
+                        tmdb_prefs,
+                    )
                     .await
-                    .ok()
-                    .and_then(|mut list| list.drain(..).next()),
+                }
                 None => None,
             };
 
@@ -626,8 +686,17 @@ async fn scan_movies_root(
             )
             .await?;
 
-            if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
-                let _ = enrich_movie_details(db, http, tmdb_base, key, &id, hit.tmdb_id).await;
+            if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit)
+                && let Err(err) =
+                    enrich_movie_details_with_prefs(db, http, tmdb_base, key, &id, hit.tmdb_id, tmdb_prefs)
+                        .await
+            {
+                tracing::warn!(
+                    title = %hit.title,
+                    tmdb_id = hit.tmdb_id,
+                    error = %err,
+                    "failed to enrich movie details from TMDB"
+                );
             }
             (id, was_enriched)
         };
@@ -730,6 +799,7 @@ async fn scan_movies_root(
                 profile_id.as_deref(),
                 &label,
                 monitor_new_items,
+                !multi_bucket,
             )
             .await?;
 
@@ -765,27 +835,38 @@ async fn scan_series_root(
     probe_enabled: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
+    tmdb_prefs: &tmdb::TmdbPreferences,
     excluded_tmdb_ids: &HashSet<i32>,
     progress: Option<&ScanProgressCtx>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(root_path) else {
-        return Ok(());
-    };
-
-    let show_dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
+    let rp = root_path.to_path_buf();
+    let show_dirs: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir(&rp) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && !should_skip_entry(p))
+            .collect();
+        dirs.sort();
+        dirs
+    })
+    .await
+    .unwrap_or_default();
 
     let total = show_dirs.len();
     for (idx, show_dir) in show_dirs.into_iter().enumerate() {
-        let mut episode_files = Vec::new();
-        collect_video_files(&show_dir, 0, 3, &mut episode_files);
+        let sd = show_dir.clone();
+        let mut episode_files =
+            tokio::task::spawn_blocking(move || collect_video_files_root(&sd, 3))
+                .await
+                .unwrap_or_default();
         if episode_files.is_empty() {
             continue;
         }
+        episode_files.sort();
 
         let folder_name = show_dir
             .file_name()
@@ -803,7 +884,8 @@ async fn scan_series_root(
                 .await;
         }
 
-        // Reuse existing media_item_id if this show folder is already linked (preserves Fix Match).
+        // Reuse existing media_item_id if this show folder is already linked with a TMDB ID
+        // (preserves Fix Match). If it has no TMDB ID yet and a key is configured, retry matching.
         let show_folder_str = show_dir.to_string_lossy().to_string();
         let existing_target_item = version_targets::Entity::find()
             .filter(version_targets::Column::RootFolderId.eq(&rf.id))
@@ -812,14 +894,33 @@ async fn scan_series_root(
             .await?
             .map(|vt| vt.media_item_id);
 
-        let (item_id, enriched) = if let Some(existing_id) = existing_target_item {
+        let existing_has_tmdb = if let Some(ref existing_id) = existing_target_item {
+            media_items::Entity::find_by_id(existing_id)
+                .one(db)
+                .await?
+                .and_then(|m| m.tmdb_id)
+                .is_some()
+        } else {
+            false
+        };
+
+        let (item_id, enriched) = if let Some(existing_id) = existing_target_item
+            && (existing_has_tmdb || tmdb_key.is_none())
+        {
             (existing_id, false)
         } else {
             let tmdb_hit = match tmdb_key {
-                Some(key) => tmdb::search_tv(http, tmdb_base, key, &fallback_title, parsed.year)
+                Some(key) => {
+                    search_tmdb_tv_with_fallback(
+                        http,
+                        tmdb_base,
+                        key,
+                        &fallback_title,
+                        parsed.year,
+                        tmdb_prefs,
+                    )
                     .await
-                    .ok()
-                    .and_then(|mut list| list.drain(..).next()),
+                }
                 None => None,
             };
 
@@ -845,9 +946,24 @@ async fn scan_series_root(
             )
             .await?;
 
-            if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit) {
-                let _ = enrich_tv_details_and_seasons(db, http, tmdb_base, key, &id, hit.tmdb_id)
-                    .await;
+            if let (Some(key), Some(hit)) = (tmdb_key, tmdb_hit)
+                && let Err(err) = enrich_tv_details_and_seasons_with_prefs(
+                    db,
+                    http,
+                    tmdb_base,
+                    key,
+                    &id,
+                    hit.tmdb_id,
+                    tmdb_prefs,
+                )
+                .await
+            {
+                tracing::warn!(
+                    title = %hit.title,
+                    tmdb_id = hit.tmdb_id,
+                    error = %err,
+                    "failed to enrich TV details from TMDB"
+                );
             }
             (id, was_enriched)
         };
@@ -893,24 +1009,13 @@ async fn scan_series_root(
             matched_profile.map(|p| p.id.as_str()),
             &label,
             monitor_new_items,
+            true,
         )
         .await?;
 
         for ep_file in episode_files {
-            let fname = ep_file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
-            let ep_parsed = parse_release_name(fname);
-            let episode_id = match (ep_parsed.season, ep_parsed.episode, ep_parsed.absolute_episode) {
-                (Some(s_num), Some(e_num), _) => {
-                    ensure_season_and_episode(db, &item_id, s_num, e_num, None).await.ok()
-                }
-                (None, None, Some(abs)) => {
-                    ensure_season_and_episode(db, &item_id, 1, abs, Some(abs)).await.ok()
-                }
-                _ => None,
-            };
+            let episode_id =
+                resolve_episode_id_for_file(db, &item_id, &show_dir, &ep_file).await;
 
             upsert_media_file(
                 db,
@@ -948,7 +1053,28 @@ pub async fn enrich_movie_details(
     media_item_id: &str,
     tmdb_id: i32,
 ) -> Result<()> {
-    let details = tmdb::movie_details(http, tmdb_base, tmdb_key, tmdb_id).await?;
+    enrich_movie_details_with_prefs(
+        db,
+        http,
+        tmdb_base,
+        tmdb_key,
+        media_item_id,
+        tmdb_id,
+        &tmdb::TmdbPreferences::default(),
+    )
+    .await
+}
+
+pub async fn enrich_movie_details_with_prefs(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+    prefs: &tmdb::TmdbPreferences,
+) -> Result<()> {
+    let details = tmdb::movie_details_with_prefs(http, tmdb_base, tmdb_key, tmdb_id, prefs).await?;
     let Some(existing) = media_items::Entity::find_by_id(media_item_id)
         .one(db)
         .await?
@@ -992,7 +1118,28 @@ pub async fn enrich_tv_details_summary(
     media_item_id: &str,
     tmdb_id: i32,
 ) -> Result<Vec<(String, i32)>> {
-    let details = tmdb::tv_details(http, tmdb_base, tmdb_key, tmdb_id).await?;
+    enrich_tv_details_summary_with_prefs(
+        db,
+        http,
+        tmdb_base,
+        tmdb_key,
+        media_item_id,
+        tmdb_id,
+        &tmdb::TmdbPreferences::default(),
+    )
+    .await
+}
+
+pub async fn enrich_tv_details_summary_with_prefs(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+    prefs: &tmdb::TmdbPreferences,
+) -> Result<Vec<(String, i32)>> {
+    let details = tmdb::tv_details_with_prefs(http, tmdb_base, tmdb_key, tmdb_id, prefs).await?;
     let Some(existing) = media_items::Entity::find_by_id(media_item_id)
         .one(db)
         .await?
@@ -1038,18 +1185,53 @@ pub async fn enrich_tv_episodes_for_seasons(
     tmdb_id: i32,
     seasons_list: &[(String, i32)],
 ) -> Result<()> {
+    enrich_tv_episodes_for_seasons_with_prefs(
+        db,
+        http,
+        tmdb_base,
+        tmdb_key,
+        media_item_id,
+        tmdb_id,
+        seasons_list,
+        &tmdb::TmdbPreferences::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn enrich_tv_episodes_for_seasons_with_prefs(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+    seasons_list: &[(String, i32)],
+    prefs: &tmdb::TmdbPreferences,
+) -> Result<()> {
     for (season_id, season_number) in seasons_list {
-        if let Ok(eps) = tmdb::tv_season_episodes(
+        match tmdb::tv_season_episodes_with_prefs(
             http,
             tmdb_base,
             tmdb_key,
             tmdb_id,
             *season_number,
+            prefs,
         )
         .await
         {
-            for ep in eps {
-                upsert_episode(db, media_item_id, season_id, &ep).await?;
+            Ok(eps) => {
+                for ep in eps {
+                    upsert_episode(db, media_item_id, season_id, &ep).await?;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    tmdb_id,
+                    season_number,
+                    error = %err,
+                    "failed to fetch TMDB season episodes"
+                );
             }
         }
     }
@@ -1067,16 +1249,38 @@ pub async fn enrich_tv_details_and_seasons(
     media_item_id: &str,
     tmdb_id: i32,
 ) -> Result<()> {
-    let seasons_list = enrich_tv_details_summary(
+    enrich_tv_details_and_seasons_with_prefs(
         db,
         http,
         tmdb_base,
         tmdb_key,
         media_item_id,
         tmdb_id,
+        &tmdb::TmdbPreferences::default(),
+    )
+    .await
+}
+
+pub async fn enrich_tv_details_and_seasons_with_prefs(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    tmdb_key: &str,
+    media_item_id: &str,
+    tmdb_id: i32,
+    prefs: &tmdb::TmdbPreferences,
+) -> Result<()> {
+    let seasons_list = enrich_tv_details_summary_with_prefs(
+        db,
+        http,
+        tmdb_base,
+        tmdb_key,
+        media_item_id,
+        tmdb_id,
+        prefs,
     )
     .await?;
-    enrich_tv_episodes_for_seasons(
+    enrich_tv_episodes_for_seasons_with_prefs(
         db,
         http,
         tmdb_base,
@@ -1084,6 +1288,7 @@ pub async fn enrich_tv_details_and_seasons(
         media_item_id,
         tmdb_id,
         &seasons_list,
+        prefs,
     )
     .await
 }
@@ -1259,15 +1464,32 @@ async fn upsert_media_item(
     let year = tmdb_hit.as_ref().and_then(|h| h.year).or(fallback_year);
     let sort_title = make_sort_title(&title);
 
-    let existing_by_name = media_items::Entity::find()
+    let candidates = media_items::Entity::find()
         .filter(media_items::Column::MediaType.eq(type_str))
         .filter(media_items::Column::SortTitle.eq(&sort_title))
-        .one(db)
+        .all(db)
         .await?;
 
-    if let Some(existing) = existing_by_name
-        && (existing.year == year || existing.year.is_none() || year.is_none())
-    {
+    let new_tmdb_id = tmdb_hit.as_ref().map(|h| h.tmdb_id);
+    let tmdb_compatible = |existing: &media_items::Model| -> bool {
+        match (existing.tmdb_id, new_tmdb_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    };
+
+    // Prefer exact year match first; fall back to missing-year match only when TMDB IDs don't conflict.
+    let matched_existing = candidates
+        .iter()
+        .find(|e| tmdb_compatible(e) && year.is_some() && e.year == year)
+        .or_else(|| {
+            candidates.iter().find(|e| {
+                tmdb_compatible(e) && (e.year == year || e.year.is_none() || year.is_none())
+            })
+        })
+        .cloned();
+
+    if let Some(existing) = matched_existing {
         if existing.tmdb_id.is_none()
             && let Some(hit) = tmdb_hit
         {
@@ -1346,6 +1568,7 @@ async fn upsert_version_target(
     quality_profile_id: Option<&str>,
     label: &str,
     monitored: bool,
+    single_target_folder: bool,
 ) -> Result<(String, bool)> {
     let existing_list = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(media_item_id))
@@ -1367,18 +1590,42 @@ async fn upsert_version_target(
         return Ok((existing.id.clone(), false));
     }
 
+    // 1b. For single-target folders (series, or single-bucket movie folders), match by folder_path
+    // so user edits to `label`, `quality_profile_id`, or `edition` don't spawn duplicate targets.
+    if single_target_folder
+        && let Some(existing) = existing_list.iter().find(|t| t.folder_path == folder_path)
+    {
+        return Ok((existing.id.clone(), false));
+    }
+
+    // 1c. For multi-bucket same-folder movies, match by folder + edition + (profile OR label).
+    if !single_target_folder
+        && let Some(existing) = existing_list.iter().find(|t| {
+            t.folder_path == folder_path
+                && t.edition.as_deref().unwrap_or("").trim().to_ascii_lowercase() == ed_key
+                && (t.quality_profile_id.as_deref() == quality_profile_id
+                    || t.label.trim().to_ascii_lowercase() == label_key)
+        })
+    {
+        return Ok((existing.id.clone(), false));
+    }
+
     // 2. If the folder was moved/renamed externally on disk, reuse an existing matching target
     // whose old folder no longer exists and which has no remaining indexed files.
     for candidate in &existing_list {
-        let same_identity = candidate
-            .edition
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            == ed_key
-            && candidate.quality_profile_id.as_deref() == quality_profile_id
-            && candidate.label.trim().to_ascii_lowercase() == label_key;
+        let same_identity = if single_target_folder {
+            true
+        } else {
+            candidate
+                .edition
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                == ed_key
+                && (candidate.quality_profile_id.as_deref() == quality_profile_id
+                    || candidate.label.trim().to_ascii_lowercase() == label_key)
+        };
         if !same_identity || Path::new(&candidate.folder_path).exists() {
             continue;
         }
@@ -1420,76 +1667,112 @@ async fn upsert_version_target(
     Ok((id, true))
 }
 
+struct PrunedRootInfo {
+    pruned_count: usize,
+    pruned_movie_targets: HashSet<String>,
+    pruned_episode_targets: HashSet<(String, String)>,
+}
+
 /// Remove `media_files` rows under a root folder whose paths no longer exist on disk.
+/// Returns the set of affected targets/episodes so `unmonitor_deleted_media` can be applied
+/// *after* the scan completes (avoiding unmonitoring renamed/moved files).
 async fn prune_missing_files_for_root(
     db: &DatabaseConnection,
     root_folder_id: &str,
     root_path: &Path,
-    unmonitor_deleted: bool,
-) -> Result<usize> {
+) -> Result<PrunedRootInfo> {
     let targets = version_targets::Entity::find()
         .filter(version_targets::Column::RootFolderId.eq(root_folder_id))
         .all(db)
         .await?;
     if targets.is_empty() {
-        return Ok(0);
+        return Ok(PrunedRootInfo {
+            pruned_count: 0,
+            pruned_movie_targets: HashSet::new(),
+            pruned_episode_targets: HashSet::new(),
+        });
     }
 
     let target_ids: Vec<String> = targets.into_iter().map(|t| t.id).collect();
-    let files = media_files::Entity::find()
-        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
-        .all(db)
-        .await?;
+    let mut files = Vec::new();
+    for chunk in target_ids.chunks(500) {
+        let batch = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+            .all(db)
+            .await?;
+        files.extend(batch);
+    }
 
-    let mut pruned = 0;
-    let mut pruned_movie_targets: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut pruned_count = 0;
+    let mut pruned_movie_targets: HashSet<String> = HashSet::new();
+    let mut pruned_episode_targets: HashSet<(String, String)> = HashSet::new();
     for f in files {
         let full = root_path.join(&f.relative_path);
-        if !full.is_file() {
+        let exists = tokio::fs::metadata(&full)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !exists {
             media_files::Entity::delete_by_id(&f.id).exec(db).await?;
-            pruned += 1;
-            if unmonitor_deleted {
-                if let Some(ep_id) = f.episode_id.as_deref() {
-                    let _ = crate::db::entities::version_target_episodes::Entity::update_many()
-                        .col_expr(
-                            crate::db::entities::version_target_episodes::Column::Monitored,
-                            sea_orm::sea_query::Expr::value(false),
-                        )
-                        .filter(
-                            crate::db::entities::version_target_episodes::Column::VersionTargetId
-                                .eq(&f.version_target_id),
-                        )
-                        .filter(
-                            crate::db::entities::version_target_episodes::Column::EpisodeId
-                                .eq(ep_id),
-                        )
-                        .exec(db)
-                        .await;
-                } else {
-                    pruned_movie_targets.insert(f.version_target_id);
-                }
+            pruned_count += 1;
+            if let Some(ep_id) = f.episode_id {
+                pruned_episode_targets.insert((f.version_target_id, ep_id));
+            } else {
+                pruned_movie_targets.insert(f.version_target_id);
             }
         }
     }
 
-    if unmonitor_deleted {
-        for vt_id in pruned_movie_targets {
-            let remaining = media_files::Entity::find()
-                .filter(media_files::Column::VersionTargetId.eq(&vt_id))
-                .all(db)
-                .await?;
-            if remaining.is_empty()
-                && let Some(vt) = version_targets::Entity::find_by_id(&vt_id).one(db).await?
-            {
-                let mut active: version_targets::ActiveModel = vt.into();
-                active.monitored = Set(false);
-                active.updated_at = Set(Utc::now().fixed_offset());
-                let _ = active.update(db).await;
-            }
+    Ok(PrunedRootInfo {
+        pruned_count,
+        pruned_movie_targets,
+        pruned_episode_targets,
+    })
+}
+
+/// Apply `unmonitor_deleted_media` after scanning completes, only for targets/episodes that
+/// *still* have zero indexed files.
+async fn apply_deferred_unmonitor(
+    db: &DatabaseConnection,
+    pruned: &PrunedRootInfo,
+) -> Result<()> {
+    for (vt_id, ep_id) in &pruned.pruned_episode_targets {
+        let still_has_file = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.eq(vt_id))
+            .filter(media_files::Column::EpisodeId.eq(ep_id))
+            .one(db)
+            .await?
+            .is_some();
+        if !still_has_file {
+            let _ = crate::db::entities::version_target_episodes::Entity::update_many()
+                .col_expr(
+                    crate::db::entities::version_target_episodes::Column::Monitored,
+                    sea_orm::sea_query::Expr::value(false),
+                )
+                .filter(
+                    crate::db::entities::version_target_episodes::Column::VersionTargetId.eq(vt_id),
+                )
+                .filter(crate::db::entities::version_target_episodes::Column::EpisodeId.eq(ep_id))
+                .exec(db)
+                .await;
         }
     }
-    Ok(pruned)
+
+    for vt_id in &pruned.pruned_movie_targets {
+        let remaining = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.eq(vt_id))
+            .one(db)
+            .await?;
+        if remaining.is_none()
+            && let Some(vt) = version_targets::Entity::find_by_id(vt_id).one(db).await?
+        {
+            let mut active: version_targets::ActiveModel = vt.into();
+            active.monitored = Set(false);
+            active.updated_at = Set(Utc::now().fixed_offset());
+            let _ = active.update(db).await;
+        }
+    }
+    Ok(())
 }
 
 /// Remove stale empty duplicate `version_targets` whose old folders no longer exist on disk
@@ -1508,10 +1791,14 @@ async fn cleanup_stale_duplicate_targets_for_root(
     }
 
     let target_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
-    let files = media_files::Entity::find()
-        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
-        .all(db)
-        .await?;
+    let mut files = Vec::new();
+    for chunk in target_ids.chunks(500) {
+        let batch = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+            .all(db)
+            .await?;
+        files.extend(batch);
+    }
 
     let mut file_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1573,13 +1860,18 @@ async fn upsert_media_file(
     probe_enabled: bool,
     pre_probed: Option<ProbedMediaInfo>,
 ) -> Result<()> {
-    let rel = file_path
-        .strip_prefix(root_path)
-        .unwrap_or(file_path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let stripped = file_path.strip_prefix(root_path).unwrap_or(file_path);
+    let Some(rel_str) = stripped.to_str() else {
+        tracing::warn!(
+            path = %file_path.display(),
+            "skipping file with non-UTF-8 path during scan"
+        );
+        return Ok(());
+    };
+    let rel = rel_str.replace('\\', "/");
 
-    let size_bytes = std::fs::metadata(file_path)
+    let size_bytes = tokio::fs::metadata(file_path)
+        .await
         .map(|m| m.len() as i64)
         .unwrap_or(0);
 
@@ -1620,13 +1912,13 @@ async fn upsert_media_file(
                     Some(p) => Some(p),
                     None => mediainfo::probe_file(file_path).await,
                 };
+                active.size_bytes = Set(size_bytes);
                 if let Some(p) = probed {
                     let res = p.resolution.clone().or(existing.resolution.clone());
                     let tier = derive_quality_tier(
                         res.as_deref(),
                         existing.quality_source.as_deref(),
                     );
-                    active.size_bytes = Set(size_bytes);
                     active.resolution = Set(res);
                     active.video_codec = Set(p.video_codec.clone().or(existing.video_codec));
                     active.hdr_format = Set(p.hdr_format.clone().or(existing.hdr_format));
@@ -1635,6 +1927,10 @@ async fn upsert_media_file(
                         Set(p.audio_channels.clone().or(existing.audio_channels));
                     active.quality_tier = Set(tier.or(existing.quality_tier));
                     active.media_info_json = Set(serde_json::to_string(&p).ok());
+                } else {
+                    // Store a failure sentinel so corrupted/unreadable files aren't re-probed
+                    // on every future scan until `size_bytes` changes.
+                    active.media_info_json = Set(Some(r#"{"probe_failed":true}"#.to_string()));
                 }
             }
             active.update(db).await?;
@@ -1675,9 +1971,11 @@ async fn upsert_media_file(
         .as_ref()
         .and_then(|p| p.audio_channels.clone())
         .or(parsed.audio_channels);
-    let media_info_json = probed
-        .as_ref()
-        .and_then(|p| serde_json::to_string(p).ok());
+    let media_info_json = match probed.as_ref() {
+        Some(p) => serde_json::to_string(p).ok(),
+        None if probe_enabled => Some(r#"{"probe_failed":true}"#.to_string()),
+        None => None,
+    };
 
     let quality_tier = derive_quality_tier(
         resolution.as_deref(),
@@ -1717,7 +2015,191 @@ async fn upsert_media_file(
     Ok(())
 }
 
-fn collect_video_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+async fn search_tmdb_movie_with_fallback(
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    key: &str,
+    title: &str,
+    year: Option<i32>,
+    prefs: &tmdb::TmdbPreferences,
+) -> Option<tmdb::TmdbSearchResult> {
+    let mut hits = match tmdb::search_movie_with_prefs(http, tmdb_base, key, title, year, prefs)
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(title, year, error = %err, "TMDB movie search failed");
+            return None;
+        }
+    };
+    if let Some(first) = hits.drain(..).next() {
+        return Some(first);
+    }
+    // Retry without year filter to handle ±1 year release-date discrepancies.
+    if let Some(target_year) = year {
+        let fallback =
+            match tmdb::search_movie_with_prefs(http, tmdb_base, key, title, None, prefs).await {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(title, error = %err, "TMDB movie fallback search failed");
+                    return None;
+                }
+            };
+        let norm_title = make_sort_title(title);
+        return fallback
+            .into_iter()
+            .find(|r| {
+                r.year.is_some_and(|y| (y - target_year).abs() <= 1)
+                    || make_sort_title(&r.title) == norm_title
+            });
+    }
+    None
+}
+
+async fn search_tmdb_tv_with_fallback(
+    http: &HttpClientFactory,
+    tmdb_base: &str,
+    key: &str,
+    title: &str,
+    year: Option<i32>,
+    prefs: &tmdb::TmdbPreferences,
+) -> Option<tmdb::TmdbSearchResult> {
+    let mut hits =
+        match tmdb::search_tv_with_prefs(http, tmdb_base, key, title, year, prefs).await {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(title, year, error = %err, "TMDB TV search failed");
+                return None;
+            }
+        };
+    if let Some(first) = hits.drain(..).next() {
+        return Some(first);
+    }
+    if let Some(target_year) = year {
+        let fallback =
+            match tmdb::search_tv_with_prefs(http, tmdb_base, key, title, None, prefs).await {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(title, error = %err, "TMDB TV fallback search failed");
+                    return None;
+                }
+            };
+        let norm_title = make_sort_title(title);
+        return fallback.into_iter().find(|r| {
+            r.year.is_some_and(|y| (y - target_year).abs() <= 1)
+                || make_sort_title(&r.title) == norm_title
+        });
+    }
+    None
+}
+
+/// Resolve an episode ID for a series file, supporting:
+/// 1. Standard `SxxExx` and multi-episode `SxxE01E02` (ensures all episodes exist, returns primary).
+/// 2. Parent season folder (`Season 01/`, `Specials/`) + bare episode filename (`01 - Pilot.mkv`).
+/// 3. Absolute anime numbering (`- 025`), preferring existing DB `absolute_number` rows before
+///    falling back to Season 1.
+async fn resolve_episode_id_for_file(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    show_dir: &Path,
+    ep_file: &Path,
+) -> Option<String> {
+    let fname = ep_file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let ep_parsed = parse_release_name(fname);
+
+    if let Some(s_num) = ep_parsed.season
+        && !ep_parsed.episodes.is_empty()
+    {
+        let mut primary_id = None;
+        for &e_num in &ep_parsed.episodes {
+            if let Ok(id) = ensure_season_and_episode(db, media_item_id, s_num, e_num, None).await
+                && primary_id.is_none()
+            {
+                primary_id = Some(id);
+            }
+        }
+        return primary_id;
+    }
+
+    // Fallback: inspect parent directory inside `show_dir` for `Season XX` / `Specials`.
+    if let Some(parent) = ep_file.parent()
+        && parent != show_dir
+        && let Some(parent_name) = parent.file_name().and_then(|n| n.to_str())
+        && let Some(folder_season) = crate::library::parser::extract_season_from_folder(parent_name)
+        && let Some(bare_ep) = crate::library::parser::extract_bare_episode_number(fname)
+    {
+        return ensure_season_and_episode(db, media_item_id, folder_season, bare_ep, None)
+            .await
+            .ok();
+    }
+
+    // Fallback: absolute anime episode number.
+    if let Some(abs) = ep_parsed.absolute_episode {
+        if let Ok(Some(existing)) = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(media_item_id))
+            .filter(episodes::Column::AbsoluteNumber.eq(abs))
+            .one(db)
+            .await
+        {
+            return Some(existing.id);
+        }
+        return ensure_season_and_episode(db, media_item_id, 1, abs, Some(abs))
+            .await
+            .ok();
+    }
+
+    None
+}
+
+/// Skip hidden files/dirs (`.Trash`, `._*.mkv`), NAS system dirs (`@eaDir`, `#recycle`),
+/// and movie/show extras/metadata folders (`Extras/`, `Featurettes/`, `BDMV/`, etc.).
+fn should_skip_entry(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "@eadir"
+            | "#recycle"
+            | "$recycle.bin"
+            | "system volume information"
+            | "extras"
+            | "extra"
+            | "featurettes"
+            | "deleted scenes"
+            | "behind the scenes"
+            | "interviews"
+            | "trailers"
+            | "samples"
+            | "sample"
+            | "bdmv"
+            | "certificate"
+            | "plex versions"
+    )
+}
+
+fn collect_video_files_root(dir: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        visited_dirs.insert(canon);
+    }
+    collect_video_files(dir, 0, max_depth, &mut visited_dirs, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_video_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
     if depth > max_depth {
         return;
     }
@@ -1726,8 +2208,16 @@ fn collect_video_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        if should_skip_entry(&p) {
+            continue;
+        }
         if p.is_dir() {
-            collect_video_files(&p, depth + 1, max_depth, out);
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && !visited_dirs.insert(canon)
+            {
+                continue;
+            }
+            collect_video_files(&p, depth + 1, max_depth, visited_dirs, out);
         } else if is_video_file(&p) {
             out.push(p);
         }

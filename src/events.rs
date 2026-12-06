@@ -176,4 +176,28 @@ impl ScanJobStore {
     pub async fn list(&self) -> Vec<ScanJobStatus> {
         self.jobs.read().await.iter().cloned().collect()
     }
+
+    /// Returns the active `job_id` if a scan for this specific library (or an all-libraries scan)
+    /// is currently running.
+    pub async fn active_job_for_library(&self, library_id: &str) -> Option<String> {
+        self.jobs
+            .read()
+            .await
+            .iter()
+            .find(|j| {
+                j.status == "running"
+                    && (j.library_id.is_none() || j.library_id.as_deref() == Some(library_id))
+            })
+            .map(|j| j.job_id.clone())
+    }
+
+    /// Returns the active `job_id` if an all-libraries scan is currently running.
+    pub async fn active_job_for_all(&self) -> Option<String> {
+        self.jobs
+            .read()
+            .await
+            .iter()
+            .find(|j| j.status == "running" && j.library_id.is_none())
+            .map(|j| j.job_id.clone())
+    }
 }

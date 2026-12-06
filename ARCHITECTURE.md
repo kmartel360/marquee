@@ -98,6 +98,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 16. `m20260116_000001_library_default_tags` — `libraries` (`default_tags_json`)
 17. `m20260117_000001_media_server_triggers` — `media_servers` (`notify_on_rename`, `notify_on_delete`)
 18. `m20260118_000001_notification_events` — `notification_channels` (`on_rename`, `on_delete`, `on_download_failed`)
+19. `m20260119_000001_media_unique_indexes` — unique indexes on `seasons(media_item_id, season_number)`, `episodes(media_item_id, season_number, episode_number)`, and `media_files(version_target_id, relative_path)`
 
 ### Frontend (`ui/src/`)
 

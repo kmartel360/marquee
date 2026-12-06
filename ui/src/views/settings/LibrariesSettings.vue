@@ -86,8 +86,10 @@ interface ScanJobStatus {
   library_id: string | null
   library_name: string
   status: string
-  files_seen?: number
-  files_total?: number | null
+  processed: number
+  total: number
+  current_title?: string | null
+  error?: string | null
 }
 
 type ConfirmDeleteTarget =
@@ -115,6 +117,7 @@ const virtualLibraries = ref<VirtualLibraryItem[]>([])
 const profiles = ref<QualityProfileOption[]>([])
 const tmdbConfigured = ref(true)
 const activeScanJobs = ref<ScanJobStatus[]>([])
+const trackedScanJobIds = ref<Set<string>>(new Set())
 let scanPollTimer: ReturnType<typeof setInterval> | null = null
 
 // Unified Add / Edit Virtual Library modal state
@@ -162,7 +165,13 @@ const editingLibrary = computed(
 const vlSourcesSummary = computed(() =>
   vlLibraryIds.value.length === 0
     ? 'All physical libraries'
-    : `${vlLibraryIds.value.length} library selected`,
+    : `${vlLibraryIds.value.length} ${vlLibraryIds.value.length === 1 ? 'library' : 'libraries'} selected`,
+)
+
+const compatibleVlProfiles = computed(() =>
+  profiles.value.filter(
+    (p) => vlMediaType.value === 'any' || p.media_type === 'any' || p.media_type === vlMediaType.value,
+  ),
 )
 
 const vlQualitySummary = computed(() => {
@@ -250,10 +259,30 @@ async function pollScanStatus() {
     const jobs = await apiFetch<ScanJobStatus[]>('/api/v1/libraries/scan/status')
     const hadRunning = runningScans.value.length > 0
     activeScanJobs.value = jobs
+
+    // Check tracked jobs for terminal failure or completion even if the scan finished
+    // before the first poll tick returned.
+    let trackedFinished = false
+    for (const jobId of Array.from(trackedScanJobIds.value)) {
+      const job = jobs.find((j) => j.job_id === jobId)
+      if (!job) continue
+      if (job.status === 'failed') {
+        trackedScanJobIds.value.delete(jobId)
+        trackedFinished = true
+        notice.value = null
+        error.value = job.error ? `Scan failed: ${job.error}` : `Scan failed for '${job.library_name}'.`
+      } else if (job.status === 'completed') {
+        trackedScanJobIds.value.delete(jobId)
+        trackedFinished = true
+      }
+    }
+
     const stillRunning = jobs.some((j) => j.status === 'running' || j.status === 'queued')
-    if (hadRunning && !stillRunning) {
+    if (!stillRunning) {
       stopScanPolling()
-      await load()
+      if (hadRunning || trackedFinished) {
+        await load()
+      }
     }
   } catch {
     // Non-fatal background poll
@@ -591,10 +620,11 @@ async function scanLibrary(lib: LibraryItem) {
   notice.value = null
   scanningId.value = lib.id
   try {
-    await apiFetch<{ job_id: string; status: string }>(
+    const res = await apiFetch<{ job_id: string; status: string }>(
       `/api/v1/libraries/${lib.id}/scan?background=true`,
       { method: 'POST' },
     )
+    if (res?.job_id) trackedScanJobIds.value.add(res.job_id)
     notice.value = `Background scan started for '${lib.name}'.`
     startScanPolling()
   } catch (err) {
@@ -609,7 +639,11 @@ async function scanAllLibraries() {
   notice.value = null
   scanningAll.value = true
   try {
-    await apiFetch('/api/v1/libraries/scan-all?background=true', { method: 'POST' })
+    const res = await apiFetch<{ job_id: string; status: string }>(
+      '/api/v1/libraries/scan-all?background=true',
+      { method: 'POST' },
+    )
+    if (res?.job_id) trackedScanJobIds.value.add(res.job_id)
     notice.value = 'Background scan started for all enabled libraries.'
     startScanPolling()
   } catch (err) {
@@ -646,15 +680,17 @@ async function scanAllLibraries() {
         :key="job.job_id"
         class="flex flex-wrap items-center justify-between gap-2"
       >
-        <div class="flex items-center gap-2 font-medium">
-          <span class="inline-block size-2 rounded-full bg-sky-400 animate-pulse" />
-          <span>Scanning {{ job.library_name }}…</span>
+        <div class="flex min-w-0 items-center gap-2 font-medium">
+          <span class="inline-block size-2 shrink-0 rounded-full bg-sky-400 animate-pulse" />
+          <span class="truncate">
+            Scanning {{ job.library_name }}<span v-if="job.current_title"> — {{ job.current_title }}</span>…
+          </span>
         </div>
-        <span class="font-mono text-sky-300">
+        <span class="shrink-0 font-mono text-sky-300">
           {{
-            job.files_total
-              ? `${job.files_seen ?? 0} / ${job.files_total} files`
-              : `${job.files_seen ?? 0} files indexed`
+            job.total > 0
+              ? `${job.processed} / ${job.total} items`
+              : `${job.processed} items scanned`
           }}
         </span>
       </div>
@@ -1100,7 +1136,7 @@ async function scanAllLibraries() {
                   class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-sm"
                 >
                   <option value="">Any Profile</option>
-                  <option v-for="p in profiles" :key="p.id" :value="p.id">
+                  <option v-for="p in compatibleVlProfiles" :key="p.id" :value="p.id">
                     {{ p.name }}
                   </option>
                 </select>

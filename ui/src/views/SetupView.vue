@@ -611,8 +611,8 @@ async function completeWizard(triggerScan: boolean) {
     })
     auth.setOnboardingCompleted(true)
     if (triggerScan && libraries.value.length > 0) {
-      // Fire-and-forget read-only scan; live SSE progress renders on the Dashboard.
-      void apiFetch('/api/v1/libraries/scan-all', { method: 'POST' }).catch(() => {})
+      // Fire-and-forget read-only background scan; live SSE progress renders on the Dashboard.
+      void apiFetch('/api/v1/libraries/scan-all?background=true', { method: 'POST' }).catch(() => {})
     }
     await router.replace({ name: 'home' })
   } catch (err) {
