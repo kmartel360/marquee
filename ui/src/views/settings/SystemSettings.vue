@@ -2,6 +2,8 @@
 import {
   Activity,
   Archive,
+  Check,
+  CircleCheck,
   Copy,
   Download,
   FileText,
@@ -9,17 +11,22 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Search,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-vue-next'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+
+type SystemTabId = 'tasks' | 'backups' | 'logs' | 'diagnostics'
 
 interface TaskItem {
   id: string
@@ -76,51 +83,130 @@ interface DiagnosticsPayload {
   suggestions: string[]
 }
 
+const activeTab = ref<SystemTabId>('tasks')
+const loading = ref(true)
+const loadedOnce = ref(false)
 const tasks = ref<TaskItem[]>([])
+const runningTaskId = ref<string | null>(null)
 const automation = ref<AutomationConfig | null>(null)
 const savingAutomation = ref(false)
 const backups = ref<BackupItem[]>([])
+const creatingBackup = ref(false)
+const confirmRestoreFilename = ref<string | null>(null)
+const confirmDeleteBackup = ref<string | null>(null)
+const pendingUploadFile = ref<File | null>(null)
+const restoringBackup = ref(false)
+const uploadInputEl = ref<HTMLInputElement | null>(null)
+
 const logLines = ref<string[]>([])
 const logsError = ref<string | null>(null)
 const logLevel = ref('info')
+const logLineCount = ref(100)
+const logFilter = ref('')
+const refreshingLogs = ref(false)
+
 const diag = ref<DiagnosticsPayload | null>(null)
+const refreshingDiag = ref(false)
 const sseStatus = ref<'idle' | 'connected' | 'error'>('idle')
-const confirmRestoreFilename = ref<string | null>(null)
-const restoringBackup = ref(false)
-const uploadInputEl = ref<HTMLInputElement | null>(null)
+const copiedKey = ref<string | null>(null)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
 let eventSource: EventSource | null = null
 
-async function loadAll() {
+const tabs = computed<PageTabItem<SystemTabId>[]>(() => [
+  { id: 'tasks', label: 'Tasks & Automation', icon: SlidersHorizontal, count: tasks.value.length },
+  { id: 'backups', label: 'Backups & Setup', icon: Archive, count: backups.value.length },
+  { id: 'logs', label: 'Logs', icon: FileText },
+  { id: 'diagnostics', label: 'Diagnostics', icon: Activity },
+])
+
+const filteredLogLines = computed(() => {
+  const q = logFilter.value.trim().toLowerCase()
+  if (!q) return logLines.value
+  return logLines.value.filter((line) => line.toLowerCase().includes(q))
+})
+
+function formatInterval(secs: number): string {
+  if (secs >= 86400 && secs % 86400 === 0) return `${secs / 86400}d`
+  if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}h`
+  if (secs >= 60 && secs % 60 === 0) return `${secs / 60}m`
+  return `${secs}s`
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function flash(msg: string) {
+  notice.value = msg
   error.value = null
+  setTimeout(() => {
+    if (notice.value === msg) notice.value = null
+  }, 4500)
+}
+
+async function fetchLogs() {
   logsError.value = null
   try {
-    const [t, b, l, d, auto, lvl] = await Promise.all([
+    const res = await apiFetch<{ lines: string[] }>(`/api/v1/system/logs?lines=${logLineCount.value}`)
+    logLines.value = res.lines ?? []
+  } catch (err) {
+    logsError.value =
+      err instanceof ApiError && err.status === 403
+        ? 'Viewing application logs requires the system.audit permission.'
+        : err instanceof ApiError
+          ? err.displayMessage()
+          : 'Failed to load application logs.'
+    logLines.value = []
+  }
+}
+
+async function refreshLogs() {
+  refreshingLogs.value = true
+  try {
+    await fetchLogs()
+  } finally {
+    refreshingLogs.value = false
+  }
+}
+
+async function refreshDiagnostics() {
+  refreshingDiag.value = true
+  error.value = null
+  try {
+    diag.value = await apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics')
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh diagnostics'
+  } finally {
+    refreshingDiag.value = false
+  }
+}
+
+async function loadAll() {
+  loading.value = true
+  error.value = null
+  try {
+    const [t, b, d, auto, lvl] = await Promise.all([
       apiFetch<TaskItem[]>('/api/v1/system/tasks'),
       apiFetch<BackupItem[]>('/api/v1/system/backups'),
-      apiFetch<{ lines: string[] }>('/api/v1/system/logs?lines=100').catch((err) => {
-        logsError.value =
-          err instanceof ApiError && err.status === 403
-            ? 'Viewing application logs requires the system.audit permission.'
-            : err instanceof ApiError
-              ? err.displayMessage()
-              : 'Failed to load application logs.'
-        return null
-      }),
       apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
       apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
       apiFetch<{ level: string }>('/api/v1/system/logs/level').catch(() => null),
+      fetchLogs(),
     ])
     tasks.value = t
     backups.value = b
-    logLines.value = l?.lines ?? []
     diag.value = d
     if (auto) automation.value = auto
     if (lvl?.level) logLevel.value = lvl.level
+    loadedOnce.value = true
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load system data'
+  } finally {
+    loading.value = false
   }
 }
 
@@ -140,10 +226,11 @@ async function saveAutomation() {
       method: 'PUT',
       body: JSON.stringify(automation.value),
     })
-    notice.value = 'Automation settings saved and scheduler intervals updated.'
+    flash('Automation settings saved and scheduler intervals updated.')
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save automation settings'
+    error.value =
+      err instanceof ApiError ? err.displayMessage() : 'Failed to save automation settings'
   } finally {
     savingAutomation.value = false
   }
@@ -151,23 +238,31 @@ async function saveAutomation() {
 
 async function runTask(id: string) {
   notice.value = null
+  error.value = null
+  runningTaskId.value = id
   try {
     const updated = await apiFetch<TaskItem>(`/api/v1/system/tasks/${id}/run`, { method: 'POST' })
-    notice.value = `${updated.name}: ${updated.last_message ?? updated.status}`
+    flash(`${updated.name}: ${updated.last_message ?? updated.status}`)
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Task execution failed'
+  } finally {
+    runningTaskId.value = null
   }
 }
 
 async function createBackup() {
   notice.value = null
+  error.value = null
+  creatingBackup.value = true
   try {
     const created = await apiFetch<BackupItem>('/api/v1/system/backups', { method: 'POST' })
-    notice.value = `Backup created: ${created.filename}`
+    flash(`Backup created: ${created.filename}`)
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Backup creation failed'
+  } finally {
+    creatingBackup.value = false
   }
 }
 
@@ -182,7 +277,7 @@ async function restoreBackup(filename: string) {
     )
     confirmRestoreFilename.value = null
     const total = res.total_records ?? res.restored_settings
-    notice.value = `Restored ${total} record(s) (${res.restored_settings} settings) from ${filename}.`
+    flash(`Restored ${total} record(s) (${res.restored_settings} settings) from ${filename}.`)
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Backup restore failed'
@@ -191,9 +286,29 @@ async function restoreBackup(filename: string) {
   }
 }
 
-async function onUploadBackupFile(ev: Event) {
+async function deleteBackup(filename: string) {
+  notice.value = null
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/system/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' })
+    confirmDeleteBackup.value = null
+    flash(`Deleted backup ${filename}.`)
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete backup'
+  }
+}
+
+function onSelectUploadBackup(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
+  if (!file) return
+  pendingUploadFile.value = file
+  input.value = ''
+}
+
+async function confirmUploadRestore() {
+  const file = pendingUploadFile.value
   if (!file) return
   notice.value = null
   error.value = null
@@ -204,24 +319,25 @@ async function onUploadBackupFile(ev: Event) {
       '/api/v1/system/backups/restore',
       { method: 'POST', body: text },
     )
+    pendingUploadFile.value = null
     const total = res.total_records ?? res.restored_settings
-    notice.value = `Restored ${total} record(s) (${res.restored_settings} settings) from ${file.name}.`
+    flash(`Restored ${total} record(s) (${res.restored_settings} settings) from ${file.name}.`)
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Backup upload restore failed'
   } finally {
     restoringBackup.value = false
-    input.value = ''
   }
 }
 
 async function updateLogLevel() {
+  error.value = null
   try {
     await apiFetch('/api/v1/system/logs/level', {
       method: 'PUT',
       body: JSON.stringify({ level: logLevel.value }),
     })
-    notice.value = `Runtime log level set to ${logLevel.value.toUpperCase()} (resets on restart).`
+    flash(`Runtime log level set to ${logLevel.value.toUpperCase()} (resets on restart).`)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update log level'
   }
@@ -245,372 +361,645 @@ function testSse() {
   }
 }
 
-function copyText(text: string) {
-  navigator.clipboard?.writeText(text)
+async function copyText(key: string, text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = null
+    }, 2000)
+  } catch {
+    error.value = 'Could not copy to clipboard.'
+  }
 }
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="space-y-4">
+    <!-- Loading / initial error states -->
     <div
-      v-if="notice"
-      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
+      v-if="loading && !loadedOnce"
+      class="flex items-center gap-2 rounded-lg border bg-card p-6 text-sm text-muted-foreground"
     >
-      {{ notice }}
-    </div>
-    <div
-      v-if="error"
-      class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
-    >
-      {{ error }}
+      <RefreshCw class="size-4 animate-spin" />
+      Loading system &amp; diagnostics data…
     </div>
 
-    <!-- Proxy & Auth Diagnostics -->
-    <Card v-if="diag">
-      <CardHeader class="flex-row items-center justify-between">
-        <div>
-          <CardTitle class="flex items-center gap-2">
-            <Activity class="size-4" />
-            Proxy &amp; Auth Diagnostics
-          </CardTitle>
-          <CardDescription>Live inspection of how Marquee sees your current request.</CardDescription>
-        </div>
-        <div class="flex gap-2">
-          <Button size="sm" variant="outline" @click="testSse">
-            <Radio class="size-3.5" />
-            Test SSE
-            <Badge v-if="sseStatus === 'connected'" variant="success" class="ml-1 text-[10px]">OK</Badge>
-            <Badge v-else-if="sseStatus === 'error'" variant="destructive" class="ml-1 text-[10px]">Err</Badge>
-          </Button>
-          <Button size="sm" variant="outline" @click="loadAll">
-            <RefreshCw class="size-3.5" />
-            Refresh
-          </Button>
-        </div>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <div
-          v-for="(s, idx) in diag.suggestions"
-          :key="idx"
-          class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
-        >
-          {{ s }}
-        </div>
+    <div
+      v-else-if="!loadedOnce && error"
+      class="flex flex-col gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive sm:flex-row sm:items-center sm:justify-between"
+    >
+      <span>{{ error }}</span>
+      <Button size="sm" variant="outline" class="h-10 shrink-0 sm:h-8" @click="loadAll">
+        <RefreshCw class="size-3.5" />
+        Retry
+      </Button>
+    </div>
 
-        <div class="grid gap-3 sm:grid-cols-3 text-xs">
-          <div class="rounded-lg border bg-background/50 p-3">
-            <div class="text-muted-foreground">TCP Peer IP</div>
-            <div class="mt-1 flex flex-wrap items-center gap-2 font-mono">
-              {{ diag.observed_peer_ip }}
-              <Badge :variant="diag.matched_trusted_proxy ? 'success' : 'secondary'" class="text-[10px]">
-                {{ diag.matched_trusted_proxy ? 'Trusted Proxy' : 'Direct / Untrusted' }}
-              </Badge>
-            </div>
-          </div>
-          <div class="rounded-lg border bg-background/50 p-3">
-            <div class="text-muted-foreground">Resolved Client IP</div>
-            <div class="mt-1 font-mono">{{ diag.resolved_client_ip }}</div>
-          </div>
-          <div class="rounded-lg border bg-background/50 p-3">
-            <div class="text-muted-foreground">Effective Origin ({{ diag.effective_scheme }})</div>
-            <div class="mt-1 font-mono break-all">{{ diag.effective_origin || '(unknown)' }}</div>
-          </div>
-        </div>
+    <template v-if="loadedOnce">
+      <PageTabs v-model="activeTab" :tabs="tabs" aria-label="System and diagnostics sections" />
 
-        <div class="rounded-lg border bg-background/50 p-3 text-xs space-y-1.5">
-          <div class="font-medium text-muted-foreground">Observed Proxy &amp; Forward-Auth Headers</div>
-          <div class="grid gap-x-4 gap-y-1 sm:grid-cols-2 font-mono text-[11px]">
-            <div><span class="text-muted-foreground">Host:</span> {{ diag.observed_host || '—' }}</div>
-            <div><span class="text-muted-foreground">X-Forwarded-Host:</span> {{ diag.observed_x_forwarded_host || '—' }}</div>
-            <div><span class="text-muted-foreground">X-Forwarded-Proto:</span> {{ diag.observed_x_forwarded_proto || '—' }}</div>
-            <div><span class="text-muted-foreground">X-Forwarded-For:</span> {{ diag.observed_x_forwarded_for || '—' }}</div>
-            <div><span class="text-muted-foreground">CF-Connecting-IP:</span> {{ diag.observed_cf_connecting_ip || '—' }}</div>
-            <div>
-              <span class="text-muted-foreground">Forward-Auth Headers:</span>
-              {{
-                Object.keys(diag.detected_forward_auth_headers || {}).length > 0
-                  ? Object.keys(diag.detected_forward_auth_headers).join(', ')
-                  : 'none'
-              }}
-            </div>
-          </div>
-        </div>
+      <div
+        v-if="notice"
+        class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-700 dark:text-emerald-300"
+      >
+        <CircleCheck class="size-4 shrink-0" />
+        {{ notice }}
+      </div>
+      <div
+        v-if="error"
+        class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+      >
+        {{ error }}
+      </div>
 
-        <div class="space-y-2 text-xs">
-          <div class="flex items-center justify-between rounded-md border bg-background/50 px-3 py-2">
-            <div>
-              <span class="text-muted-foreground">OIDC Callback URL: </span>
-              <code class="font-mono">{{ diag.oidc_callback_url }}</code>
+      <!-- TAB 1: Tasks & Automation -->
+      <div v-if="activeTab === 'tasks'" class="space-y-4">
+        <Card v-if="automation">
+          <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+            <div class="min-w-0 space-y-1">
+              <CardTitle class="flex items-center gap-2 text-base">
+                <SlidersHorizontal class="size-4 text-muted-foreground" />
+                Automation &amp; Backpressure
+              </CardTitle>
+              <CardDescription>
+                Control Completed Download Handling, RSS Sync, and bounded Missing/Upgrade Sweeps.
+              </CardDescription>
             </div>
-            <Button size="sm" variant="ghost" @click="copyText(diag.oidc_callback_url)">
-              <Copy class="size-3.5" />
+            <Button
+              size="sm"
+              class="h-10 shrink-0 sm:h-8"
+              :disabled="savingAutomation"
+              @click="saveAutomation"
+            >
+              {{ savingAutomation ? 'Saving…' : 'Save Automation' }}
             </Button>
-          </div>
-          <div class="flex items-center justify-between rounded-md border bg-background/50 px-3 py-2">
-            <div>
-              <span class="text-muted-foreground">Plex Forward URL: </span>
-              <code class="font-mono">{{ diag.plex_callback_url }}</code>
-            </div>
-            <Button size="sm" variant="ghost" @click="copyText(diag.plex_callback_url)">
-              <Copy class="size-3.5" />
-            </Button>
-          </div>
-        </div>
-      </CardContent>
-    </Card>
+          </CardHeader>
+          <CardContent class="space-y-4 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div class="space-y-2.5 rounded-lg border bg-background/50 p-3">
+                <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium sm:min-h-0">
+                  <input v-model="automation.cdh_enabled" type="checkbox" class="size-4 accent-primary" />
+                  Completed Download Handling
+                </label>
+                <div class="grid grid-cols-2 gap-2">
+                  <div class="space-y-1">
+                    <Label class="text-[11px]">Poll Interval (sec)</Label>
+                    <Input
+                      v-model.number="automation.cdh_interval_secs"
+                      type="number"
+                      min="15"
+                      max="3600"
+                      class="h-10 text-base sm:h-8 sm:text-sm"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-[11px]">Max Import Retries</Label>
+                    <Input
+                      v-model.number="automation.max_import_retries"
+                      type="number"
+                      min="1"
+                      max="20"
+                      class="h-10 text-base sm:h-8 sm:text-sm"
+                    />
+                  </div>
+                </div>
+                <label class="flex min-h-9 cursor-pointer items-center gap-2 text-muted-foreground sm:min-h-0">
+                  <input v-model="automation.auto_fallback_on_failure" type="checkbox" class="size-4 accent-primary" />
+                  1× fallback search on failure
+                </label>
+              </div>
 
-    <!-- Automation Settings -->
-    <Card v-if="automation">
-      <CardHeader class="flex-row items-center justify-between">
-        <div>
-          <CardTitle class="flex items-center gap-2">
-            <SlidersHorizontal class="size-4" />
-            Automation &amp; Backpressure
-          </CardTitle>
-          <CardDescription>
-            Control Completed Download Handling, RSS Sync, and bounded Missing/Upgrade Sweeps.
-          </CardDescription>
-        </div>
-        <Button size="sm" :disabled="savingAutomation" @click="saveAutomation">
-          {{ savingAutomation ? 'Saving…' : 'Save Automation' }}
-        </Button>
-      </CardHeader>
-      <CardContent class="space-y-4 text-xs">
-        <div class="grid gap-4 sm:grid-cols-3">
-          <div class="space-y-2 rounded-lg border bg-background/50 p-3">
-            <label class="flex cursor-pointer items-center gap-2 font-medium">
-              <input v-model="automation.cdh_enabled" type="checkbox" class="accent-primary" />
-              Completed Download Handling
-            </label>
-            <div class="grid grid-cols-2 gap-2">
-              <div class="space-y-1">
-                <Label class="text-[11px]">Poll Interval (sec)</Label>
-                <Input v-model.number="automation.cdh_interval_secs" type="number" min="15" max="3600" class="h-8 text-base sm:text-sm" />
+              <div class="space-y-2.5 rounded-lg border bg-background/50 p-3">
+                <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium sm:min-h-0">
+                  <input v-model="automation.rss_enabled" type="checkbox" class="size-4 accent-primary" />
+                  RSS Sync
+                </label>
+                <div class="space-y-1">
+                  <Label class="text-[11px]">Poll Interval (sec)</Label>
+                  <Input
+                    v-model.number="automation.rss_interval_secs"
+                    type="number"
+                    min="60"
+                    max="86400"
+                    class="h-10 text-base sm:h-8 sm:text-sm"
+                  />
+                </div>
               </div>
-              <div class="space-y-1">
-                <Label class="text-[11px]">Max Import Retries</Label>
-                <Input v-model.number="automation.max_import_retries" type="number" min="1" max="20" class="h-8 text-base sm:text-sm" />
-              </div>
-            </div>
-            <label class="flex cursor-pointer items-center gap-2 text-muted-foreground">
-              <input v-model="automation.auto_fallback_on_failure" type="checkbox" class="accent-primary" />
-              1× fallback search on failure
-            </label>
-          </div>
 
-          <div class="space-y-2 rounded-lg border bg-background/50 p-3">
-            <label class="flex cursor-pointer items-center gap-2 font-medium">
-              <input v-model="automation.rss_enabled" type="checkbox" class="accent-primary" />
-              RSS Sync
-            </label>
-            <div class="space-y-1">
-              <Label class="text-[11px]">Poll Interval (sec)</Label>
-              <Input v-model.number="automation.rss_interval_secs" type="number" min="60" max="86400" class="h-8 text-base sm:text-sm" />
+              <div class="space-y-2.5 rounded-lg border bg-background/50 p-3 sm:col-span-2 lg:col-span-1">
+                <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium sm:min-h-0">
+                  <input v-model="automation.sweep_enabled" type="checkbox" class="size-4 accent-primary" />
+                  Missing Sweep
+                </label>
+                <label class="flex min-h-9 cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:min-h-0">
+                  <input v-model="automation.upgrade_sweep_enabled" type="checkbox" class="size-4 shrink-0 accent-primary" />
+                  Upgrade Sweep (Opt-in — hunts higher-quality replacements)
+                </label>
+                <div class="grid grid-cols-2 gap-2">
+                  <div class="space-y-1">
+                    <Label class="text-[11px]">Interval (sec)</Label>
+                    <Input
+                      v-model.number="automation.sweep_interval_secs"
+                      type="number"
+                      min="300"
+                      max="604800"
+                      class="h-10 text-base sm:h-8 sm:text-sm"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-[11px]">Batch Size</Label>
+                    <Input
+                      v-model.number="automation.sweep_batch_size"
+                      type="number"
+                      min="1"
+                      max="100"
+                      class="h-10 text-base sm:h-8 sm:text-sm"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-[11px]">Cooldown (hrs)</Label>
+                    <Input
+                      v-model.number="automation.sweep_cooldown_hours"
+                      type="number"
+                      min="0"
+                      max="168"
+                      class="h-10 text-base sm:h-8 sm:text-sm"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-[11px]">Max Active Queue</Label>
+                    <Input
+                      v-model.number="automation.max_active_downloads"
+                      type="number"
+                      min="1"
+                      max="500"
+                      class="h-10 text-base sm:h-8 sm:text-sm"
+                    />
+                  </div>
+                  <div class="col-span-2 space-y-1 sm:col-span-1">
+                    <Label class="text-[11px]">Max Grabs / Hour</Label>
+                    <Input
+                      v-model.number="automation.max_auto_grabs_per_hour"
+                      type="number"
+                      min="1"
+                      max="500"
+                      class="h-10 text-base sm:h-8 sm:text-sm"
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
+          </CardContent>
+        </Card>
 
-          <div class="space-y-2 rounded-lg border bg-background/50 p-3">
-            <label class="flex cursor-pointer items-center gap-2 font-medium">
-              <input v-model="automation.sweep_enabled" type="checkbox" class="accent-primary" />
-              Missing Sweep
-            </label>
-            <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-              <input v-model="automation.upgrade_sweep_enabled" type="checkbox" class="accent-primary" />
-              Upgrade Sweep (Opt-in — hunts higher-quality replacements for existing files)
-            </label>
-            <div class="grid grid-cols-2 gap-2">
-              <div class="space-y-1">
-                <Label class="text-[11px]">Interval (sec)</Label>
-                <Input v-model.number="automation.sweep_interval_secs" type="number" min="300" max="604800" class="h-8 text-base sm:text-sm" />
+        <Card>
+          <CardHeader class="p-4 sm:p-6">
+            <CardTitle class="text-base">Scheduled Tasks</CardTitle>
+            <CardDescription>
+              Background jobs managed by Marquee's built-in scheduler.
+            </CardDescription>
+          </CardHeader>
+          <CardContent class="divide-y p-4 pt-0 text-sm sm:p-6 sm:pt-0">
+            <div
+              v-for="t in tasks"
+              :key="t.id"
+              class="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+            >
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="flex flex-wrap items-center gap-2 font-medium">
+                  <span>{{ t.name }}</span>
+                  <Badge variant="outline" class="text-[10px] uppercase">{{ t.status }}</Badge>
+                  <span class="font-mono text-[11px] font-normal text-muted-foreground">
+                    every {{ formatInterval(t.interval_secs) }}
+                  </span>
+                </div>
+                <p class="text-xs text-muted-foreground">{{ t.description }}</p>
+                <p v-if="t.last_message" class="break-all font-mono text-xs text-muted-foreground">
+                  {{ t.last_message }}
+                </p>
               </div>
-              <div class="space-y-1">
-                <Label class="text-[11px]">Batch Size</Label>
-                <Input v-model.number="automation.sweep_batch_size" type="number" min="1" max="100" class="h-8 text-base sm:text-sm" />
-              </div>
-              <div class="space-y-1">
-                <Label class="text-[11px]">Cooldown (hrs)</Label>
-                <Input v-model.number="automation.sweep_cooldown_hours" type="number" min="0" max="168" class="h-8 text-base sm:text-sm" />
-              </div>
-              <div class="space-y-1">
-                <Label class="text-[11px]">Max Active Queue</Label>
-                <Input v-model.number="automation.max_active_downloads" type="number" min="1" max="500" class="h-8 text-base sm:text-sm" />
-              </div>
-              <div class="space-y-1 col-span-2 sm:col-span-1">
-                <Label class="text-[11px]">Max Grabs / Hour</Label>
-                <Input v-model.number="automation.max_auto_grabs_per_hour" type="number" min="1" max="500" class="h-8 text-base sm:text-sm" />
-              </div>
-            </div>
-          </div>
-        </div>
-      </CardContent>
-    </Card>
-
-    <!-- Scheduled Tasks -->
-    <Card>
-      <CardHeader>
-        <CardTitle>Scheduled Tasks</CardTitle>
-      </CardHeader>
-      <CardContent class="divide-y text-sm">
-        <div v-for="t in tasks" :key="t.id" class="flex items-center justify-between gap-4 py-3">
-          <div>
-            <div class="flex items-center gap-2 font-medium">
-              {{ t.name }}
-              <Badge variant="outline" class="text-[10px] uppercase">{{ t.status }}</Badge>
-              <span class="font-mono text-[11px] font-normal text-muted-foreground">every {{ t.interval_secs }}s</span>
-            </div>
-            <p class="text-xs text-muted-foreground">{{ t.description }}</p>
-            <p v-if="t.last_message" class="mt-0.5 font-mono text-xs text-muted-foreground">
-              {{ t.last_message }}
-            </p>
-          </div>
-          <Button size="sm" variant="outline" @click="runTask(t.id)">
-            <Play class="size-3.5" />
-            Run Now
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
-
-    <!-- Backups -->
-    <Card>
-      <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
-        <div class="min-w-0 space-y-1">
-          <CardTitle class="flex items-center gap-2">
-            <Archive class="size-4" />
-            Full Config Backups
-          </CardTitle>
-          <CardDescription>
-            Full JSON snapshots (settings, users, roles, libraries, download clients, indexers, media servers, notifications, and quality profiles) stored in <code>$CONFIG_DIR/backups/</code>.
-          </CardDescription>
-        </div>
-        <div class="flex shrink-0 flex-wrap gap-2">
-          <input
-            ref="uploadInputEl"
-            type="file"
-            accept=".json,application/json"
-            class="hidden"
-            @change="onUploadBackupFile"
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            :disabled="restoringBackup"
-            @click="uploadInputEl?.click()"
-          >
-            <Upload class="size-3.5" />
-            Upload &amp; Restore
-          </Button>
-          <Button size="sm" @click="createBackup">Create Backup</Button>
-        </div>
-      </CardHeader>
-      <CardContent class="divide-y text-sm">
-        <div v-for="b in backups" :key="b.filename" class="space-y-2 py-2.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div class="font-mono text-xs break-all">{{ b.filename }}</div>
-              <div class="text-xs text-muted-foreground">
-                {{ b.size_bytes }} bytes · {{ new Date(b.created_at).toLocaleString() }}
-              </div>
-            </div>
-            <div class="flex gap-2">
               <Button
-                as="a"
-                :href="`${getBasePath()}/api/v1/system/backups/${encodeURIComponent(b.filename)}/download`"
                 size="sm"
                 variant="outline"
+                class="h-10 shrink-0 sm:h-8"
+                :disabled="runningTaskId === t.id"
+                @click="runTask(t.id)"
               >
-                <Download class="size-3.5" />
-                Download
+                <RefreshCw v-if="runningTaskId === t.id" class="size-3.5 animate-spin" />
+                <Play v-else class="size-3.5" />
+                {{ runningTaskId === t.id ? 'Running…' : 'Run Now' }}
               </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <!-- TAB 2: Backups & Setup -->
+      <div v-else-if="activeTab === 'backups'" class="space-y-4">
+        <Card>
+          <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+            <div class="min-w-0 space-y-1">
+              <CardTitle class="flex items-center gap-2 text-base">
+                <Archive class="size-4 text-muted-foreground" />
+                Full Config Backups
+              </CardTitle>
+              <CardDescription>
+                Full JSON snapshots (settings, users, roles, libraries, download clients, indexers, media servers, notifications, and quality profiles) stored in <code class="font-mono">$CONFIG_DIR/backups/</code>.
+              </CardDescription>
+            </div>
+            <div class="flex shrink-0 flex-wrap gap-2">
+              <input
+                ref="uploadInputEl"
+                type="file"
+                accept=".json,application/json"
+                class="hidden"
+                @change="onSelectUploadBackup"
+              />
               <Button
                 size="sm"
                 variant="outline"
+                class="h-10 sm:h-8"
                 :disabled="restoringBackup"
-                @click="confirmRestoreFilename = b.filename"
+                @click="uploadInputEl?.click()"
               >
-                <RotateCcw class="size-3.5" />
-                Restore
+                <Upload class="size-3.5" />
+                Upload &amp; Restore
+              </Button>
+              <Button
+                size="sm"
+                class="h-10 sm:h-8"
+                :disabled="creatingBackup"
+                @click="createBackup"
+              >
+                {{ creatingBackup ? 'Creating…' : 'Create Backup' }}
               </Button>
             </div>
+          </CardHeader>
+
+          <CardContent class="space-y-3 p-4 pt-0 text-sm sm:p-6 sm:pt-0">
+            <!-- Pending Upload Confirmation -->
+            <div
+              v-if="pendingUploadFile"
+              class="flex flex-col gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <span class="break-all">
+                Restore configuration from uploaded file <code class="font-mono">{{ pendingUploadFile.name }}</code>
+                ({{ formatBytes(pendingUploadFile.size) }})? Existing records present in this snapshot will be overwritten.
+              </span>
+              <div class="flex shrink-0 gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  class="h-9 sm:h-8"
+                  :disabled="restoringBackup"
+                  @click="pendingUploadFile = null"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  class="h-9 sm:h-8"
+                  :disabled="restoringBackup"
+                  @click="confirmUploadRestore"
+                >
+                  {{ restoringBackup ? 'Restoring…' : 'Confirm Upload & Restore' }}
+                </Button>
+              </div>
+            </div>
+
+            <div class="divide-y">
+              <div v-for="b in backups" :key="b.filename" class="space-y-2 py-3">
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div class="min-w-0 flex-1">
+                    <div class="break-all font-mono text-xs">{{ b.filename }}</div>
+                    <div class="text-xs text-muted-foreground">
+                      {{ formatBytes(b.size_bytes) }} · {{ new Date(b.created_at).toLocaleString() }}
+                    </div>
+                  </div>
+                  <div v-if="confirmDeleteBackup === b.filename" class="flex shrink-0 items-center gap-2">
+                    <span class="text-xs font-medium text-destructive">Delete?</span>
+                    <Button size="sm" variant="ghost" class="h-9 sm:h-8" @click="confirmDeleteBackup = null">
+                      Cancel
+                    </Button>
+                    <Button size="sm" variant="destructive" class="h-9 sm:h-8" @click="deleteBackup(b.filename)">
+                      Confirm
+                    </Button>
+                  </div>
+                  <div v-else class="flex shrink-0 flex-wrap gap-2">
+                    <Button
+                      as="a"
+                      :href="`${getBasePath()}/api/v1/system/backups/${encodeURIComponent(b.filename)}/download`"
+                      size="sm"
+                      variant="outline"
+                      class="h-10 sm:h-8"
+                    >
+                      <Download class="size-3.5" />
+                      Download
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      class="h-10 sm:h-8"
+                      :disabled="restoringBackup"
+                      @click="confirmRestoreFilename = b.filename; confirmDeleteBackup = null"
+                    >
+                      <RotateCcw class="size-3.5" />
+                      Restore
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      class="size-10 sm:size-8"
+                      :aria-label="`Delete backup ${b.filename}`"
+                      @click="confirmDeleteBackup = b.filename; confirmRestoreFilename = null"
+                    >
+                      <Trash2 class="size-4 text-destructive" />
+                    </Button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="confirmRestoreFilename === b.filename"
+                  class="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <span class="break-all">
+                    Restore configuration from <code class="font-mono">{{ b.filename }}</code>? Existing records present in this snapshot will be overwritten.
+                  </span>
+                  <div class="flex shrink-0 gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      class="h-9 sm:h-8"
+                      :disabled="restoringBackup"
+                      @click="confirmRestoreFilename = null"
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      class="h-9 sm:h-8"
+                      :disabled="restoringBackup"
+                      @click="restoreBackup(b.filename)"
+                    >
+                      {{ restoringBackup ? 'Restoring…' : 'Confirm Restore' }}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <p v-if="backups.length === 0" class="py-6 text-center text-xs text-muted-foreground">
+                No backups yet. Click "Create Backup" to generate one.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+
+        <!-- Setup Wizard Re-launch -->
+        <Card>
+          <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+            <div class="min-w-0 space-y-1">
+              <CardTitle class="flex items-center gap-2 text-base">
+                <Sparkles class="size-4 text-muted-foreground" />
+                First-Run Setup Wizard
+              </CardTitle>
+              <CardDescription>
+                Re-open the guided Quick or Full setup wizard anytime to configure TMDB, libraries, download clients, indexers, or media servers.
+              </CardDescription>
+            </div>
+            <RouterLink to="/setup" class="shrink-0">
+              <Button size="sm" variant="outline" class="h-10 sm:h-8">Launch Setup Wizard</Button>
+            </RouterLink>
+          </CardHeader>
+        </Card>
+      </div>
+
+      <!-- TAB 3: Logs -->
+      <Card v-else-if="activeTab === 'logs'">
+        <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="flex items-center gap-2 text-base">
+              <FileText class="size-4 text-muted-foreground" />
+              Application &amp; UI Logs
+            </CardTitle>
+            <CardDescription>
+              Unified backend + browser error stream from marquee.log. Runtime log level changes reset on restart.
+            </CardDescription>
           </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <select
+              v-model="logLevel"
+              aria-label="Runtime log level"
+              class="h-10 rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
+              @change="updateLogLevel"
+            >
+              <option value="error">ERROR</option>
+              <option value="warn">WARN</option>
+              <option value="info">INFO</option>
+              <option value="debug">DEBUG</option>
+              <option value="trace">TRACE</option>
+            </select>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              class="h-10 sm:h-8"
+              :disabled="refreshingLogs"
+              @click="refreshLogs"
+            >
+              <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingLogs }" />
+              Refresh
+            </Button>
+            <Button
+              as="a"
+              :href="`${getBasePath()}/api/v1/system/logs/download`"
+              size="sm"
+              variant="outline"
+              class="h-10 sm:h-8"
+            >
+              <Download class="size-3.5" />
+              Download
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent class="space-y-3 p-4 pt-0 sm:p-6 sm:pt-0">
+          <p v-if="logsError" class="text-xs text-muted-foreground">
+            {{ logsError }}
+          </p>
+          <template v-else>
+            <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div class="relative min-w-0 flex-1 sm:max-w-xs">
+                <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  v-model="logFilter"
+                  placeholder="Filter log lines…"
+                  class="h-10 pl-8 text-base sm:h-8 sm:text-xs"
+                />
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  v-model.number="logLineCount"
+                  aria-label="Number of log lines"
+                  class="h-10 rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
+                  @change="refreshLogs"
+                >
+                  <option :value="100">Last 100 lines</option>
+                  <option :value="250">Last 250 lines</option>
+                  <option :value="500">Last 500 lines</option>
+                </select>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-8"
+                  :disabled="filteredLogLines.length === 0"
+                  @click="copyText('logs', filteredLogLines.join('\n'))"
+                >
+                  <Check v-if="copiedKey === 'logs'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <Copy v-else class="size-3.5" />
+                  {{ copiedKey === 'logs' ? 'Copied' : 'Copy' }}
+                </Button>
+              </div>
+            </div>
+
+            <pre
+              class="max-h-[28rem] overflow-auto rounded-md border bg-background p-3 font-mono text-[11px] leading-relaxed text-muted-foreground"
+            >{{ filteredLogLines.length > 0 ? filteredLogLines.join('\n') : 'No matching log lines.' }}</pre>
+          </template>
+        </CardContent>
+      </Card>
+
+      <!-- TAB 4: Diagnostics -->
+      <Card v-else-if="activeTab === 'diagnostics' && diag">
+        <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="flex items-center gap-2 text-base">
+              <Activity class="size-4 text-muted-foreground" />
+              Proxy &amp; Auth Diagnostics
+            </CardTitle>
+            <CardDescription>Live inspection of how Marquee sees your current request.</CardDescription>
+          </div>
+          <div class="flex shrink-0 flex-wrap gap-2">
+            <Button size="sm" variant="outline" class="h-10 sm:h-8" @click="testSse">
+              <Radio class="size-3.5" />
+              Test SSE
+              <Badge
+                v-if="sseStatus === 'connected'"
+                variant="secondary"
+                class="ml-1 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400"
+              >
+                OK
+              </Badge>
+              <Badge v-else-if="sseStatus === 'error'" variant="destructive" class="ml-1 text-[10px]">
+                Err
+              </Badge>
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-10 sm:h-8"
+              :disabled="refreshingDiag"
+              @click="refreshDiagnostics"
+            >
+              <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingDiag }" />
+              Refresh
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
           <div
-            v-if="confirmRestoreFilename === b.filename"
-            class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-300"
+            v-for="(s, idx) in diag.suggestions"
+            :key="idx"
+            class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
           >
-            <span>Restore configuration from <code>{{ b.filename }}</code>? Existing records present in this snapshot will be overwritten.</span>
-            <div class="flex shrink-0 gap-2">
-              <Button size="sm" variant="ghost" :disabled="restoringBackup" @click="confirmRestoreFilename = null">
-                Cancel
+            {{ s }}
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="text-muted-foreground">TCP Peer IP</div>
+              <div class="mt-1 flex flex-wrap items-center gap-2 font-mono">
+                <span class="break-all">{{ diag.observed_peer_ip }}</span>
+                <Badge
+                  :variant="diag.matched_trusted_proxy ? 'secondary' : 'outline'"
+                  class="text-[10px]"
+                  :class="
+                    diag.matched_trusted_proxy
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                      : 'text-muted-foreground'
+                  "
+                >
+                  {{ diag.matched_trusted_proxy ? 'Trusted Proxy' : 'Direct / Untrusted' }}
+                </Badge>
+              </div>
+            </div>
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="text-muted-foreground">Resolved Client IP</div>
+              <div class="mt-1 break-all font-mono">{{ diag.resolved_client_ip }}</div>
+            </div>
+            <div class="rounded-lg border bg-background/50 p-3 sm:col-span-2 lg:col-span-1">
+              <div class="text-muted-foreground">Effective Origin ({{ diag.effective_scheme }})</div>
+              <div class="mt-1 break-all font-mono">{{ diag.effective_origin || '(unknown)' }}</div>
+            </div>
+          </div>
+
+          <div class="space-y-1.5 rounded-lg border bg-background/50 p-3 text-xs">
+            <div class="font-medium text-muted-foreground">Observed Proxy &amp; Forward-Auth Headers</div>
+            <div class="grid grid-cols-1 gap-x-4 gap-y-1 font-mono text-[11px] sm:grid-cols-2">
+              <div class="break-all"><span class="text-muted-foreground">Host:</span> {{ diag.observed_host || '—' }}</div>
+              <div class="break-all"><span class="text-muted-foreground">X-Forwarded-Host:</span> {{ diag.observed_x_forwarded_host || '—' }}</div>
+              <div class="break-all"><span class="text-muted-foreground">X-Forwarded-Proto:</span> {{ diag.observed_x_forwarded_proto || '—' }}</div>
+              <div class="break-all"><span class="text-muted-foreground">X-Forwarded-For:</span> {{ diag.observed_x_forwarded_for || '—' }}</div>
+              <div class="break-all"><span class="text-muted-foreground">CF-Connecting-IP:</span> {{ diag.observed_cf_connecting_ip || '—' }}</div>
+              <div class="break-all">
+                <span class="text-muted-foreground">Forward-Auth Headers:</span>
+                {{
+                  Object.keys(diag.detected_forward_auth_headers || {}).length > 0
+                    ? Object.keys(diag.detected_forward_auth_headers).join(', ')
+                    : 'none'
+                }}
+              </div>
+            </div>
+          </div>
+
+          <div class="space-y-2 text-xs">
+            <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
+              <div class="min-w-0 flex-1">
+                <span class="text-muted-foreground">OIDC Callback URL: </span>
+                <code class="break-all font-mono">{{ diag.oidc_callback_url }}</code>
+              </div>
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-10 shrink-0 sm:size-8"
+                aria-label="Copy OIDC callback URL"
+                @click="copyText('oidc', diag.oidc_callback_url)"
+              >
+                <Check v-if="copiedKey === 'oidc'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                <Copy v-else class="size-3.5" />
               </Button>
-              <Button size="sm" variant="destructive" :disabled="restoringBackup" @click="restoreBackup(b.filename)">
-                {{ restoringBackup ? 'Restoring…' : 'Confirm Restore' }}
+            </div>
+            <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
+              <div class="min-w-0 flex-1">
+                <span class="text-muted-foreground">Plex Forward URL: </span>
+                <code class="break-all font-mono">{{ diag.plex_callback_url }}</code>
+              </div>
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-10 shrink-0 sm:size-8"
+                aria-label="Copy Plex forward URL"
+                @click="copyText('plex', diag.plex_callback_url)"
+              >
+                <Check v-if="copiedKey === 'plex'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                <Copy v-else class="size-3.5" />
               </Button>
             </div>
           </div>
-        </div>
-        <p v-if="backups.length === 0" class="py-4 text-center text-xs text-muted-foreground">
-          No backups yet. Click "Create Backup" to generate one.
-        </p>
-      </CardContent>
-    </Card>
-
-    <!-- Setup Wizard Re-launch -->
-    <Card>
-      <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
-        <div class="min-w-0 space-y-1">
-          <CardTitle class="flex items-center gap-2">
-            <Sparkles class="size-4" />
-            First-Run Setup Wizard
-          </CardTitle>
-          <CardDescription>
-            Re-open the guided Quick or Full setup wizard anytime to configure TMDB, libraries, download clients, indexers, or media servers.
-          </CardDescription>
-        </div>
-        <RouterLink to="/setup" class="shrink-0">
-          <Button size="sm" variant="outline">Launch Setup Wizard</Button>
-        </RouterLink>
-      </CardHeader>
-    </Card>
-
-    <!-- Live Logs -->
-    <Card>
-      <CardHeader class="flex-row items-center justify-between">
-        <div>
-          <CardTitle class="flex items-center gap-2">
-            <FileText class="size-4" />
-            Application &amp; UI Logs
-          </CardTitle>
-          <CardDescription>
-            Unified backend + browser error stream from marquee.log. Runtime log level changes reset on restart.
-          </CardDescription>
-        </div>
-        <div class="flex items-center gap-2">
-          <select
-            v-model="logLevel"
-            class="h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
-            @change="updateLogLevel"
-          >
-            <option value="error">ERROR</option>
-            <option value="warn">WARN</option>
-            <option value="info">INFO</option>
-            <option value="debug">DEBUG</option>
-            <option value="trace">TRACE</option>
-          </select>
-          <Button as="a" :href="`${getBasePath()}/api/v1/system/logs/download`" size="sm" variant="outline">
-            <Download class="size-3.5" />
-            Download
-          </Button>
-        </div>
-      </CardHeader>
-      <CardContent>
-        <p v-if="logsError" class="text-xs text-muted-foreground">
-          {{ logsError }}
-        </p>
-        <pre
-          v-else
-          class="max-h-72 overflow-auto rounded-md border bg-background p-3 font-mono text-[11px] leading-relaxed text-muted-foreground"
-        >{{ logLines.length > 0 ? logLines.join('\n') : 'No log lines recorded yet.' }}</pre>
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+    </template>
   </div>
 </template>

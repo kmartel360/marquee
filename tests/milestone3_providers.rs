@@ -139,6 +139,7 @@ async fn oidc_pkce_flow_group_mapping_and_anti_takeover_rule() {
         .await
         .unwrap();
     assert_eq!(start_res.status(), StatusCode::TEMPORARY_REDIRECT);
+    let oidc_state_cookie = extract_cookie_pair(&start_res);
     let loc = start_res
         .headers()
         .get(header::LOCATION)
@@ -181,7 +182,7 @@ async fn oidc_pkce_flow_group_mapping_and_anti_takeover_rule() {
         .mount(&mock_idp)
         .await;
 
-    // Complete callback
+    // Complete callback (forwarding the HttpOnly OIDC state cookie set on /oidc/login)
     let cb_res = app
         .router
         .clone()
@@ -190,13 +191,22 @@ async fn oidc_pkce_flow_group_mapping_and_anti_takeover_rule() {
                 .uri(format!(
                     "/api/v1/auth/oidc/callback?code=auth-code-1&state={state_param}"
                 ))
+                .header(header::COOKIE, &oidc_state_cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(cb_res.status(), StatusCode::TEMPORARY_REDIRECT);
-    let oidc_cookie = extract_cookie_pair(&cb_res);
+    let oidc_cookie = cb_res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .find(|pair| pair.starts_with("marquee_session="))
+        .expect("marquee_session cookie")
+        .to_string();
 
     // Check /me: must be `alice_oidc` with Moderator role (NOT alice_local Admin!)
     let me_res = app
@@ -259,6 +269,7 @@ async fn plex_pin_oauth_and_pms_server_verification() {
         .await
         .unwrap();
     assert_eq!(pin_res.status(), StatusCode::OK);
+    let plex_pin_cookie = extract_cookie_pair(&pin_res);
     let pin = body_json(pin_res).await;
     assert_eq!(pin["pin_id"], 4242);
     assert!(pin["auth_url"].as_str().unwrap().contains("code=ABCD"));
@@ -284,6 +295,7 @@ async fn plex_pin_oauth_and_pms_server_verification() {
                 .uri("/api/v1/auth/plex/callback")
                 .header("content-type", "application/json")
                 .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &plex_pin_cookie)
                 .body(Body::from(json!({ "pin_id": 4242 }).to_string()))
                 .unwrap(),
         )
@@ -332,6 +344,7 @@ async fn plex_pin_oauth_and_pms_server_verification() {
                 .uri("/api/v1/auth/plex/callback")
                 .header("content-type", "application/json")
                 .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &plex_pin_cookie)
                 .body(Body::from(json!({ "pin_id": 4242 }).to_string()))
                 .unwrap(),
         )
@@ -527,6 +540,7 @@ async fn forward_auth_guardrail_authelia_tailscale_and_cloudflare_jwks() {
         "cf-1",
         cf_secret,
         &json!({
+            "iss": mock_cf.uri(),
             "aud": ["cf-app-aud-tag"],
             "email": "cfuser@example.com",
             "exp": exp

@@ -140,7 +140,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         label: 'Users & Roles',
         description: 'User accounts, built-in and custom roles, and permission overrides.',
         icon: Users,
-        keywords: ['permissions', 'rbac', 'admin', 'roles', 'accounts', 'quotas'],
+        keywords: ['permissions', 'rbac', 'admin', 'roles', 'accounts'],
         permission: 'system.users',
       },
       {

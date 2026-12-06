@@ -1,0 +1,142 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import SystemSettings from './SystemSettings.vue'
+
+function makeRouter() {
+  return createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/settings/system', component: SystemSettings },
+      { path: '/setup', component: { template: '<div />' } },
+    ],
+  })
+}
+
+function mockSystemResponses() {
+  const tasks = [
+    {
+      id: 'rss_sync',
+      name: 'RSS Sync',
+      description: 'Polls enabled indexers for new releases.',
+      interval_secs: 900,
+      status: 'idle',
+      last_run_at: null,
+      next_run_at: '2026-01-01T12:15:00Z',
+      last_message: 'Checked 2 indexers',
+    },
+  ]
+  const backups = [
+    {
+      filename: 'marquee-backup-20260101.json',
+      size_bytes: 2048,
+      created_at: '2026-01-01T12:00:00Z',
+    },
+  ]
+  const diagnostics = {
+    configured_public_url: 'https://marquee.example.com',
+    configured_trusted_proxies: ['172.16.0.0/12'],
+    observed_peer_ip: '172.18.0.2',
+    resolved_client_ip: '203.0.113.9',
+    matched_trusted_proxy: true,
+    observed_host: 'marquee.example.com',
+    observed_x_forwarded_host: 'marquee.example.com',
+    observed_x_forwarded_proto: 'https',
+    observed_x_forwarded_for: '203.0.113.9',
+    observed_cf_connecting_ip: null,
+    effective_scheme: 'https',
+    effective_origin: 'https://marquee.example.com',
+    detected_forward_auth_headers: {},
+    oidc_callback_url: 'https://marquee.example.com/api/v1/auth/oidc/callback',
+    plex_callback_url: 'https://marquee.example.com/login',
+    suggestions: [],
+  }
+  const automation = {
+    cdh_enabled: true,
+    cdh_interval_secs: 60,
+    auto_fallback_on_failure: true,
+    max_import_retries: 3,
+    rss_enabled: true,
+    rss_interval_secs: 900,
+    sweep_enabled: false,
+    upgrade_sweep_enabled: false,
+    sweep_interval_secs: 3600,
+    sweep_batch_size: 10,
+    sweep_cooldown_hours: 24,
+    max_active_downloads: 10,
+    max_auto_grabs_per_hour: 20,
+    default_seed_ratio_limit: null,
+    default_seed_time_limit_mins: null,
+    warn_on_copy_fallback: true,
+  }
+  const logLevel = { level: 'info' }
+  const logs = {
+    lines: ['2026-01-01 INFO server started', '2026-01-01 WARN slow indexer response'],
+  }
+
+  return [tasks, backups, diagnostics, automation, logLevel, logs].map(
+    (payload) =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  )
+}
+
+describe('SystemSettings', () => {
+  const fetchMock = vi.fn()
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchMock)
+    window.__MARQUEE_BASE__ = ''
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    fetchMock.mockReset()
+  })
+
+  it('switches tabs, formats task intervals & backup sizes, requires delete confirmation, and filters logs', async () => {
+    for (const res of mockSystemResponses()) {
+      fetchMock.mockResolvedValueOnce(res)
+    }
+
+    const router = makeRouter()
+    await router.push('/settings/system')
+    await router.isReady()
+
+    const wrapper = mount(SystemSettings, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    // Tasks & Automation tab is active by default
+    expect(wrapper.text()).toContain('RSS Sync')
+    expect(wrapper.text()).toContain('every 15m')
+
+    // Switch to Backups & Setup tab
+    const backupsTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Backups'))
+    await backupsTab!.trigger('click')
+    expect(wrapper.text()).toContain('marquee-backup-20260101.json')
+    expect(wrapper.text()).toContain('2.0 KB')
+
+    const delBtn = wrapper.find('button[aria-label="Delete backup marquee-backup-20260101.json"]')
+    await delBtn.trigger('click')
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+    expect(wrapper.text()).toContain('Delete?')
+
+    // Switch to Logs tab and filter lines
+    const logsTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Logs'))
+    await logsTab!.trigger('click')
+    const filterInput = wrapper.find('input[placeholder*="Filter log lines"]')
+    await filterInput.setValue('slow indexer')
+    expect(wrapper.text()).toContain('slow indexer response')
+    expect(wrapper.text()).not.toContain('server started')
+
+    // Switch to Diagnostics tab
+    const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Diagnostics'))
+    await diagTab!.trigger('click')
+    expect(wrapper.text()).toContain('Proxy & Auth Diagnostics')
+    expect(wrapper.text()).toContain('https://marquee.example.com/api/v1/auth/oidc/callback')
+  })
+})

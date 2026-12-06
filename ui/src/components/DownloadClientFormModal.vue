@@ -1,0 +1,765 @@
+<script setup lang="ts">
+import { ChevronDown, ChevronRight, X } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ApiError, apiFetch } from '@/lib/api'
+
+export type DownloadClientKind =
+  | 'qbittorrent'
+  | 'transmission'
+  | 'deluge'
+  | 'rtorrent'
+  | 'torrent_blackhole'
+  | 'sabnzbd'
+  | 'nzbget'
+  | 'usenet_blackhole'
+
+export interface DownloadClientModalItem {
+  id: string
+  name: string
+  client_type: string
+  base_url: string
+  username: string | null
+  has_secret: boolean
+  category_movies: string
+  category_tv: string
+  category_anime: string
+  tags?: string[]
+  priority: number
+  enabled: boolean
+  remove_completed?: boolean
+  remove_failed?: boolean
+  add_paused: boolean
+  ignore_tls_errors: boolean
+  seed_relocate_path?: string | null
+}
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    client?: DownloadClientModalItem | null
+    initialKind?: DownloadClientKind
+  }>(),
+  {
+    client: null,
+    initialKind: 'qbittorrent',
+  },
+)
+
+const emit = defineEmits<{
+  close: []
+  saved: [message: string]
+}>()
+
+interface ClientPresetInfo {
+  label: string
+  protocol: 'torrent' | 'usenet'
+  defaultUrl: string
+  needsUser: boolean
+  needsSecret: boolean
+  defaultUser: string
+  secretLabel: string
+  isBlackhole?: boolean
+  supportsRelocate?: boolean
+}
+
+const presets: Record<DownloadClientKind, ClientPresetInfo> = {
+  qbittorrent: {
+    label: 'qBittorrent',
+    protocol: 'torrent',
+    defaultUrl: 'http://qbittorrent:8080',
+    needsUser: true,
+    needsSecret: true,
+    defaultUser: 'admin',
+    secretLabel: 'Password',
+    supportsRelocate: true,
+  },
+  transmission: {
+    label: 'Transmission',
+    protocol: 'torrent',
+    defaultUrl: 'http://transmission:9091',
+    needsUser: true,
+    needsSecret: true,
+    defaultUser: 'admin',
+    secretLabel: 'Password',
+    supportsRelocate: true,
+  },
+  deluge: {
+    label: 'Deluge Web',
+    protocol: 'torrent',
+    defaultUrl: 'http://deluge:8112',
+    needsUser: false,
+    needsSecret: true,
+    defaultUser: '',
+    secretLabel: 'Web UI Password',
+    supportsRelocate: true,
+  },
+  rtorrent: {
+    label: 'rTorrent / ruTorrent',
+    protocol: 'torrent',
+    defaultUrl: 'http://rtorrent:8080/RPC2',
+    needsUser: true,
+    needsSecret: true,
+    defaultUser: '',
+    secretLabel: 'HTTP Password (Optional)',
+    supportsRelocate: true,
+  },
+  torrent_blackhole: {
+    label: 'Torrent Blackhole',
+    protocol: 'torrent',
+    defaultUrl: '/downloads/blackhole/torrents',
+    needsUser: false,
+    needsSecret: false,
+    defaultUser: '',
+    secretLabel: '',
+    isBlackhole: true,
+  },
+  sabnzbd: {
+    label: 'SABnzbd',
+    protocol: 'usenet',
+    defaultUrl: 'http://sabnzbd:8080',
+    needsUser: false,
+    needsSecret: true,
+    defaultUser: '',
+    secretLabel: 'API Key',
+  },
+  nzbget: {
+    label: 'NZBGet',
+    protocol: 'usenet',
+    defaultUrl: 'http://nzbget:6789',
+    needsUser: true,
+    needsSecret: true,
+    defaultUser: 'nzbget',
+    secretLabel: 'Control Password',
+  },
+  usenet_blackhole: {
+    label: 'Usenet Blackhole',
+    protocol: 'usenet',
+    defaultUrl: '/downloads/blackhole/nzb',
+    needsUser: false,
+    needsSecret: false,
+    defaultUser: '',
+    secretLabel: '',
+    isBlackhole: true,
+  },
+}
+
+const torrentClientKinds: DownloadClientKind[] = [
+  'qbittorrent',
+  'transmission',
+  'deluge',
+  'rtorrent',
+  'torrent_blackhole',
+]
+const usenetClientKinds: DownloadClientKind[] = ['sabnzbd', 'nzbget', 'usenet_blackhole']
+
+const clientType = ref<DownloadClientKind>('qbittorrent')
+const qbitAuthMode = ref<'api_key' | 'login'>('api_key')
+const categoriesExpanded = ref(false)
+const advancedExpanded = ref(false)
+const name = ref('qBittorrent')
+const baseUrl = ref('http://qbittorrent:8080')
+const username = ref('')
+const secret = ref('')
+const catMovies = ref('marquee-movies')
+const catTv = ref('marquee-tv')
+const catAnime = ref('marquee-anime')
+const tagsText = ref('')
+const priority = ref(1)
+const enabled = ref(true)
+const removeCompleted = ref(true)
+const removeFailed = ref(true)
+const addPaused = ref(false)
+const ignoreTls = ref(false)
+const seedRelocatePath = ref('')
+const clearSecret = ref(false)
+const testing = ref(false)
+const saving = ref(false)
+const modalError = ref<string | null>(null)
+const modalNotice = ref<string | null>(null)
+
+const editingClientId = computed(() => props.client?.id ?? null)
+const editingHasSecret = computed(() => Boolean(props.client?.has_secret))
+
+const activePreset = computed(() => presets[clientType.value])
+const isBlackholeClient = computed(() => Boolean(activePreset.value.isBlackhole))
+const showUsernameField = computed(() => {
+  if (isBlackholeClient.value) return false
+  if (clientType.value === 'qbittorrent') return qbitAuthMode.value === 'login'
+  return activePreset.value.needsUser
+})
+const activeSecretLabel = computed(() => {
+  if (clientType.value === 'qbittorrent' && qbitAuthMode.value === 'api_key') {
+    return 'API Key'
+  }
+  return activePreset.value.secretLabel
+})
+const parsedTagsCount = computed(
+  () =>
+    tagsText.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean).length,
+)
+const categoriesSummary = computed(() => {
+  const m = catMovies.value.trim() || '—'
+  const t = catTv.value.trim() || '—'
+  const a = catAnime.value.trim() || '—'
+  return `${m} · ${t} · ${a}`
+})
+const advancedSummary = computed(() => {
+  const parts: string[] = []
+  if (removeCompleted.value && removeFailed.value) {
+    parts.push('Auto-remove completed & failed')
+  } else if (removeCompleted.value) {
+    parts.push('Auto-remove completed')
+  } else if (removeFailed.value) {
+    parts.push('Auto-remove failed')
+  }
+  if (!isBlackholeClient.value && addPaused.value) parts.push('Add paused')
+  if (!isBlackholeClient.value && ignoreTls.value) parts.push('Self-signed TLS')
+  if (activePreset.value.supportsRelocate && seedRelocatePath.value.trim()) {
+    parts.push('Seed relocation')
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Default behavior'
+})
+
+function setQbitAuthMode(mode: 'api_key' | 'login') {
+  qbitAuthMode.value = mode
+  if (mode === 'api_key') {
+    username.value = ''
+  } else if (!username.value.trim()) {
+    username.value = 'admin'
+  }
+}
+
+function selectPreset(kind: DownloadClientKind) {
+  if (editingClientId.value) return
+  clientType.value = kind
+  const info = presets[kind]
+  name.value = info.label
+  baseUrl.value = info.defaultUrl
+  if (kind === 'qbittorrent') {
+    qbitAuthMode.value = 'api_key'
+    username.value = ''
+  } else {
+    username.value = info.defaultUser
+  }
+  secret.value = ''
+  clearSecret.value = false
+  if (info.isBlackhole) {
+    seedRelocatePath.value =
+      kind === 'torrent_blackhole'
+        ? '/downloads/completed/torrents'
+        : '/downloads/completed/usenet'
+  } else {
+    seedRelocatePath.value = ''
+  }
+}
+
+function initForm() {
+  clearSecret.value = false
+  categoriesExpanded.value = false
+  advancedExpanded.value = false
+  modalError.value = null
+  modalNotice.value = null
+
+  if (props.client) {
+    const c = props.client
+    const validKind = (Object.keys(presets) as DownloadClientKind[]).includes(
+      c.client_type as DownloadClientKind,
+    )
+      ? (c.client_type as DownloadClientKind)
+      : 'qbittorrent'
+    clientType.value = validKind
+    name.value = c.name
+    baseUrl.value = c.base_url
+    username.value = c.username ?? ''
+    if (validKind === 'qbittorrent') {
+      qbitAuthMode.value = !c.username && c.has_secret ? 'api_key' : 'login'
+    }
+    secret.value = ''
+    catMovies.value = c.category_movies
+    catTv.value = c.category_tv
+    catAnime.value = c.category_anime
+    tagsText.value = (c.tags ?? []).join(', ')
+    priority.value = c.priority
+    enabled.value = c.enabled
+    removeCompleted.value = c.remove_completed ?? true
+    removeFailed.value = c.remove_failed ?? true
+    addPaused.value = c.add_paused
+    ignoreTls.value = c.ignore_tls_errors
+    seedRelocatePath.value = c.seed_relocate_path ?? ''
+  } else {
+    selectPreset(props.initialKind ?? 'qbittorrent')
+    catMovies.value = 'marquee-movies'
+    catTv.value = 'marquee-tv'
+    catAnime.value = 'marquee-anime'
+    tagsText.value = ''
+    priority.value = 1
+    enabled.value = true
+    removeCompleted.value = true
+    removeFailed.value = true
+    addPaused.value = false
+    ignoreTls.value = false
+  }
+}
+
+watch(
+  () => [props.open, props.client?.id, props.initialKind],
+  () => {
+    if (props.open) initForm()
+  },
+  { immediate: true },
+)
+
+function closeModal() {
+  if (saving.value) return
+  modalError.value = null
+  modalNotice.value = null
+  emit('close')
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && props.open) {
+    closeModal()
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+
+async function testFormClient() {
+  testing.value = true
+  modalError.value = null
+  modalNotice.value = null
+  try {
+    const effectiveUsername = showUsernameField.value ? username.value.trim() : ''
+    const payload = {
+      ...(editingClientId.value ? { id: editingClientId.value } : {}),
+      client_type: clientType.value,
+      base_url: baseUrl.value,
+      username: effectiveUsername,
+      secret: isBlackholeClient.value ? null : clearSecret.value ? '' : secret.value || null,
+      ignore_tls_errors: ignoreTls.value,
+      seed_relocate_path: seedRelocatePath.value.trim() || null,
+    }
+    const res = await apiFetch<{ message: string }>('/api/v1/downloads/clients/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    modalNotice.value = res.message
+  } catch (err) {
+    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
+  } finally {
+    testing.value = false
+  }
+}
+
+async function saveClient() {
+  saving.value = true
+  modalError.value = null
+  modalNotice.value = null
+  try {
+    const isEdit = Boolean(editingClientId.value)
+    const url = isEdit
+      ? `/api/v1/downloads/clients/${encodeURIComponent(editingClientId.value!)}`
+      : '/api/v1/downloads/clients'
+    await apiFetch(url, {
+      method: isEdit ? 'PUT' : 'POST',
+      body: JSON.stringify({
+        name: name.value,
+        client_type: clientType.value,
+        base_url: baseUrl.value,
+        username: showUsernameField.value ? username.value.trim() || null : null,
+        secret: isBlackholeClient.value ? null : clearSecret.value ? '' : secret.value || null,
+        category_movies: catMovies.value,
+        category_tv: catTv.value,
+        category_anime: catAnime.value,
+        tags: tagsText.value
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        priority: Number(priority.value) || 1,
+        enabled: enabled.value,
+        remove_completed: removeCompleted.value,
+        remove_failed: removeFailed.value,
+        add_paused: addPaused.value,
+        ignore_tls_errors: ignoreTls.value,
+        seed_relocate_path: seedRelocatePath.value.trim() || null,
+      }),
+    })
+    secret.value = ''
+    emit(
+      'saved',
+      isEdit
+        ? 'Download client updated.'
+        : 'Download client saved (credentials encrypted at rest).',
+    )
+    emit('close')
+  } catch (err) {
+    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save client'
+  } finally {
+    saving.value = false
+  }
+}
+</script>
+
+<template>
+  <div
+    v-if="open"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+    @click.self="closeModal"
+  >
+    <Card class="max-h-[90dvh] w-full max-w-2xl overflow-y-auto shadow-2xl">
+      <CardHeader class="flex-row items-start justify-between gap-3 space-y-0">
+        <div>
+          <CardTitle class="text-base">
+            {{ editingClientId ? 'Edit Download Client' : 'Add Download Client' }}
+          </CardTitle>
+          <CardDescription>
+            {{
+              editingClientId
+                ? 'Update client connection, credentials, or priority.'
+                : 'Choose a Torrent or Usenet download client. Credentials are encrypted at rest.'
+            }}
+          </CardDescription>
+        </div>
+        <Button size="icon" variant="ghost" class="size-8" aria-label="Close modal" @click="closeModal">
+          <X class="size-4" />
+        </Button>
+      </CardHeader>
+      <CardContent class="space-y-4">
+        <div
+          v-if="modalError"
+          class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {{ modalError }}
+        </div>
+        <div
+          v-if="modalNotice"
+          class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+        >
+          {{ modalNotice }}
+        </div>
+
+        <!-- Grouped Client Type Picker (Add) / Locked Badge (Edit) -->
+        <div v-if="!editingClientId" class="space-y-3 rounded-lg border bg-muted/20 p-3">
+          <div class="space-y-1.5">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Torrents
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <Button
+                v-for="kind in torrentClientKinds"
+                :key="kind"
+                type="button"
+                size="sm"
+                :variant="clientType === kind ? 'default' : 'outline'"
+                @click="selectPreset(kind)"
+              >
+                {{ presets[kind].label }}
+              </Button>
+            </div>
+          </div>
+          <div class="space-y-1.5 border-t pt-2.5">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Usenet
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <Button
+                v-for="kind in usenetClientKinds"
+                :key="kind"
+                type="button"
+                size="sm"
+                :variant="clientType === kind ? 'default' : 'outline'"
+                @click="selectPreset(kind)"
+              >
+                {{ presets[kind].label }}
+              </Button>
+            </div>
+          </div>
+        </div>
+        <div v-else class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span>Client Type:</span>
+          <Badge variant="secondary" class="text-xs">
+            {{ activePreset.label }} · {{ activePreset.protocol }}
+          </Badge>
+          <span class="text-[11px]">(locked after creation)</span>
+        </div>
+
+        <!-- ALWAYS VISIBLE: Core Connection, Auth & Priority -->
+        <div class="space-y-4">
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label>Name</Label>
+              <Input v-model="name" class="text-base sm:text-sm" />
+            </div>
+            <div class="space-y-1.5">
+              <Label>{{ isBlackholeClient ? 'Watch Folder' : 'Base URL' }}</Label>
+              <Input
+                v-model="baseUrl"
+                class="font-mono text-base sm:text-sm"
+                :placeholder="activePreset.defaultUrl"
+              />
+            </div>
+          </div>
+
+          <!-- Blackhole Completed Folder -->
+          <div v-if="isBlackholeClient" class="space-y-1.5">
+            <Label>Completed Downloads Folder (Optional)</Label>
+            <Input
+              v-model="seedRelocatePath"
+              class="font-mono text-base sm:text-sm"
+              :placeholder="
+                clientType === 'torrent_blackhole'
+                  ? '/downloads/completed/torrents'
+                  : '/downloads/completed/usenet'
+              "
+            />
+            <p class="text-[11px] text-muted-foreground">
+              Marquee drops {{ clientType === 'torrent_blackhole' ? '.torrent / .magnet' : '.nzb' }} files into the Watch Folder and scans this folder for finished downloads to import.
+            </p>
+          </div>
+
+          <!-- qBittorrent Auth Mode Toggle -->
+          <div
+            v-if="clientType === 'qbittorrent'"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2.5"
+          >
+            <div class="min-w-0">
+              <div class="text-xs font-medium">Authentication Method</div>
+              <div class="text-[11px] text-muted-foreground">
+                {{
+                  qbitAuthMode === 'api_key'
+                    ? 'qBittorrent v5.2+ WebUI API key (stateless Bearer header — no login cookie).'
+                    : 'Classic qBittorrent WebUI username & password login.'
+                }}
+              </div>
+            </div>
+            <div class="inline-flex rounded-md border bg-background p-0.5 text-xs">
+              <button
+                type="button"
+                class="rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+                :class="
+                  qbitAuthMode === 'api_key'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="setQbitAuthMode('api_key')"
+              >
+                API Key
+              </button>
+              <button
+                type="button"
+                class="rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+                :class="
+                  qbitAuthMode === 'login'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="setQbitAuthMode('login')"
+              >
+                Username &amp; Password
+              </button>
+            </div>
+          </div>
+
+          <!-- Credentials Row -->
+          <div v-if="activePreset.needsSecret" class="grid gap-4 sm:grid-cols-2">
+            <div v-if="showUsernameField" class="space-y-1.5">
+              <Label>Username</Label>
+              <Input v-model="username" class="text-base sm:text-sm" />
+            </div>
+            <div class="space-y-1.5" :class="{ 'sm:col-span-2': !showUsernameField }">
+              <Label>{{ activeSecretLabel }}</Label>
+              <div class="flex items-center gap-2">
+                <Input
+                  v-model="secret"
+                  type="password"
+                  class="text-base sm:text-sm"
+                  :placeholder="
+                    clearSecret
+                      ? 'Will be cleared on save'
+                      : editingClientId && editingHasSecret
+                        ? 'Leave blank to keep existing secret'
+                        : clientType === 'qbittorrent' && qbitAuthMode === 'api_key'
+                          ? 'qbt_... (encrypted at rest)'
+                          : 'Encrypted at rest'
+                  "
+                  @input="clearSecret = false"
+                />
+                <Button
+                  v-if="editingClientId && editingHasSecret"
+                  type="button"
+                  size="sm"
+                  :variant="clearSecret ? 'destructive' : 'outline'"
+                  class="shrink-0"
+                  @click="
+                    clearSecret = !clearSecret;
+                    if (clearSecret) secret = ''
+                  "
+                >
+                  {{ clearSecret ? 'Undo Clear' : 'Clear' }}
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Priority + Enabled -->
+          <div class="grid gap-4 sm:grid-cols-2 items-end">
+            <div class="space-y-1.5">
+              <Label>Priority (1 = highest)</Label>
+              <Input v-model.number="priority" type="number" min="1" max="50" class="text-base sm:text-sm" />
+            </div>
+            <label class="flex cursor-pointer items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
+              <span class="font-medium text-xs">Client Enabled</span>
+              <input v-model="enabled" type="checkbox" class="size-4 accent-primary" />
+            </label>
+          </div>
+        </div>
+
+        <!-- EXPANDABLE BOX 1: Categories & Tags -->
+        <div class="rounded-lg border bg-muted/15 overflow-hidden">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-muted/40 transition-colors cursor-pointer"
+            @click="categoriesExpanded = !categoriesExpanded"
+          >
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-semibold">Categories &amp; Tags</span>
+                <Badge variant="outline" class="font-mono text-[10px] font-normal">
+                  {{ categoriesSummary }}
+                </Badge>
+                <Badge v-if="parsedTagsCount > 0" variant="secondary" class="text-[10px]">
+                  {{ parsedTagsCount }} {{ parsedTagsCount === 1 ? 'tag' : 'tags' }}
+                </Badge>
+              </div>
+              <p class="mt-0.5 text-[11px] text-muted-foreground">
+                Media-type categories and optional grab tags/labels.
+              </p>
+            </div>
+            <ChevronDown v-if="categoriesExpanded" class="size-4 shrink-0 text-muted-foreground" />
+            <ChevronRight v-else class="size-4 shrink-0 text-muted-foreground" />
+          </button>
+
+          <div v-if="categoriesExpanded" class="space-y-4 border-t p-3.5">
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div class="space-y-1.5">
+                <Label class="text-xs">Movies Category</Label>
+                <Input v-model="catMovies" class="font-mono text-base sm:text-xs" />
+              </div>
+              <div class="space-y-1.5">
+                <Label class="text-xs">TV Category</Label>
+                <Input v-model="catTv" class="font-mono text-base sm:text-xs" />
+              </div>
+              <div class="space-y-1.5">
+                <Label class="text-xs">Anime Category</Label>
+                <Input v-model="catAnime" class="font-mono text-base sm:text-xs" />
+              </div>
+            </div>
+
+            <div class="space-y-1.5 border-t pt-3">
+              <Label class="text-xs">Tags (Optional, comma-separated)</Label>
+              <Input
+                v-model="tagsText"
+                class="text-base sm:text-sm"
+                placeholder="e.g. marquee, 4k, private"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                <template v-if="clientType === 'qbittorrent'">
+                  Applied as qBittorrent torrent tags on every grab alongside the media category.
+                </template>
+                <template v-else-if="clientType === 'transmission'">
+                  Applied as Transmission torrent labels alongside the media category.
+                </template>
+                <template v-else>
+                  Stored for reference &amp; Prowlarr sync ({{ activePreset.label }} only supports a single category per download).
+                </template>
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- EXPANDABLE BOX 2: Behavior & Advanced -->
+        <div class="rounded-lg border bg-muted/15 overflow-hidden">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-muted/40 transition-colors cursor-pointer"
+            @click="advancedExpanded = !advancedExpanded"
+          >
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-semibold">Behavior &amp; Advanced</span>
+                <Badge variant="outline" class="text-[10px] font-normal">
+                  {{ advancedSummary }}
+                </Badge>
+              </div>
+              <p class="mt-0.5 text-[11px] text-muted-foreground">
+                Cleanup rules{{ isBlackholeClient ? '.' : ', paused grabs, self-signed TLS' }}{{ activePreset.supportsRelocate ? ', and seed relocation.' : isBlackholeClient ? '' : '.' }}
+              </p>
+            </div>
+            <ChevronDown v-if="advancedExpanded" class="size-4 shrink-0 text-muted-foreground" />
+            <ChevronRight v-else class="size-4 shrink-0 text-muted-foreground" />
+          </button>
+
+          <div v-if="advancedExpanded" class="space-y-4 border-t p-3.5">
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-sm">
+              <label class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2">
+                <input v-model="removeCompleted" type="checkbox" class="size-4 accent-primary" />
+                <span class="text-xs">Auto-remove completed (after import/seed)</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2">
+                <input v-model="removeFailed" type="checkbox" class="size-4 accent-primary" />
+                <span class="text-xs">Auto-remove failed downloads</span>
+              </label>
+              <label
+                v-if="!isBlackholeClient"
+                class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2"
+              >
+                <input v-model="addPaused" type="checkbox" class="size-4 accent-primary" />
+                <span class="text-xs">Add downloads paused</span>
+              </label>
+              <label
+                v-if="!isBlackholeClient"
+                class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2"
+              >
+                <input v-model="ignoreTls" type="checkbox" class="size-4 accent-primary" />
+                <span class="text-xs">Allow self-signed HTTPS certificate</span>
+              </label>
+            </div>
+
+            <div v-if="activePreset.supportsRelocate" class="space-y-1.5 border-t pt-3">
+              <Label class="text-xs">Seed Relocation Path (Optional — Cache → Array)</Label>
+              <Input
+                v-model="seedRelocatePath"
+                class="font-mono text-base sm:text-sm"
+                placeholder="e.g. /data/torrents-seed (leave empty to import in-place)"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                When set, Marquee asks the client to relocate completed torrents here before hardlinking into your library.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-4">
+          <Button size="sm" variant="outline" :disabled="testing" @click="testFormClient">
+            {{ testing ? 'Testing…' : 'Test Connection' }}
+          </Button>
+          <div class="flex items-center gap-2">
+            <Button size="sm" variant="ghost" @click="closeModal">Cancel</Button>
+            <Button size="sm" :disabled="saving" @click="saveClient">
+              {{ saving ? 'Saving…' : editingClientId ? 'Save Changes' : 'Save Client' }}
+            </Button>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  </div>
+</template>

@@ -24,7 +24,7 @@ use crate::{
             is_builtin_role, load_user_roles,
         },
     },
-    crypto::hash_password,
+    crypto::{MAX_PASSWORD_BYTES, hash_password},
     db::entities::{roles, user_roles, users},
     error::AppError,
     middleware::proxy::RequestContext,
@@ -69,6 +69,10 @@ struct CreateUserRequest {
 #[derive(Deserialize)]
 struct UpdateUserRequest {
     disabled: Option<bool>,
+    /// When `Some(s)`: sets email to trimmed lowercase `s`, or clears it if `s` is blank.
+    email: Option<String>,
+    /// When `Some(pw)` (non-empty): resets the user's local password and revokes their sessions.
+    new_password: Option<String>,
     role_names: Option<Vec<String>>,
     policy_overrides: Option<Option<UserPolicyOverrides>>,
 }
@@ -214,6 +218,11 @@ async fn create_user(
         return Err(AppError::BadRequest(
             "Password must be at least 8 characters".to_string(),
         ));
+    }
+    if body.password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Password must be at most {MAX_PASSWORD_BYTES} bytes"
+        )));
     }
 
     let email = body
@@ -370,6 +379,32 @@ async fn update_user(
         None
     };
 
+    // Validate optional admin password reset before mutating anything.
+    let new_password_hash = if let Some(ref raw_pw) = body.new_password {
+        if raw_pw.is_empty() {
+            None
+        } else {
+            if raw_pw.len() < 8 {
+                return Err(AppError::BadRequest(
+                    "New password must be at least 8 characters".to_string(),
+                ));
+            }
+            if raw_pw.len() > MAX_PASSWORD_BYTES {
+                return Err(AppError::BadRequest(format!(
+                    "New password must be at most {MAX_PASSWORD_BYTES} bytes"
+                )));
+            }
+            let pw = raw_pw.clone();
+            let hashed = tokio::task::spawn_blocking(move || hash_password(&pw))
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+                .map_err(AppError::Internal)?;
+            Some(hashed)
+        }
+    } else {
+        None
+    };
+
     // Enforce last-admin protection when disabling or removing Admin role.
     let removing_admin = matched_roles
         .as_ref()
@@ -387,8 +422,22 @@ async fn update_user(
         .map_err(|e| AppError::Internal(e.into()))?;
 
     let mut active: users::ActiveModel = user.into();
+    let mut changed_email = false;
+    let reset_password = new_password_hash.is_some();
     if let Some(disabled) = body.disabled {
         active.disabled = Set(disabled);
+    }
+    if let Some(ref raw_email) = body.email {
+        let normalized = raw_email.trim().to_lowercase();
+        active.email = Set(if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        });
+        changed_email = true;
+    }
+    if let Some(hash) = new_password_hash {
+        active.password_hash = Set(Some(hash));
     }
     if let Some(ov) = body.policy_overrides {
         let serialized = match ov {
@@ -402,7 +451,13 @@ async fn update_user(
     let updated = active
         .update(&txn)
         .await
-        .map_err(|e| AppError::Internal(e.into()))?;
+        .map_err(|e| {
+            if changed_email {
+                AppError::Conflict("Unable to update user (email may already be in use)".to_string())
+            } else {
+                AppError::Internal(e.into())
+            }
+        })?;
 
     if let Some(matched) = matched_roles {
         user_roles::Entity::delete_many()
@@ -427,7 +482,7 @@ async fn update_user(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    if body.disabled == Some(true) {
+    if body.disabled == Some(true) || reset_password {
         let _ = state.sessions.revoke_all_for_user(&state.db, &target_id).await;
     }
 
@@ -448,7 +503,11 @@ async fn update_user(
             provider: None,
             ip_address: Some(&ip),
             user_agent: ctx.user_agent.as_deref(),
-            details: Some(serde_json::json!({ "target_user_id": target_id })),
+            details: Some(serde_json::json!({
+                "target_user_id": target_id,
+                "changed_email": changed_email,
+                "reset_password": reset_password,
+            })),
         },
     )
     .await;

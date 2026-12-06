@@ -64,15 +64,23 @@ pub async fn resolve_or_provision_user(
             return Err(AppError::Unauthorized("Linked user account not found".to_string()));
         };
 
-        // Refresh identity metadata best-effort.
-        let mut active_link: user_identities::ActiveModel = link.into();
-        active_link.metadata = Set(identity.metadata.map(|v| v.to_string()));
-        active_link.updated_at = Set(now);
-        let _ = active_link.update(db).await;
+        if user.disabled {
+            return Err(AppError::Forbidden("User account is disabled".to_string()));
+        }
+
+        // Refresh identity metadata only when it actually changed (avoids per-request SQLite writes).
+        let next_metadata = identity.metadata.map(|v| v.to_string());
+        if link.metadata != next_metadata {
+            let mut active_link: user_identities::ActiveModel = link.into();
+            active_link.metadata = Set(next_metadata);
+            active_link.updated_at = Set(now);
+            let _ = active_link.update(db).await;
+        }
 
         user
     } else {
-        // 2. Anti-takeover rule: ONLY auto-link an existing user by email if `email_verified == true`.
+        // 2. Anti-takeover rule: ONLY auto-link an existing user by email if `email_verified == true`
+        // AND the target account is enabled and NOT a privileged Admin account.
         let matched_by_email = if identity.email_verified {
             if let Some(email) = &normalized_email {
                 users::Entity::find()
@@ -88,6 +96,28 @@ pub async fn resolve_or_provision_user(
         };
 
         if let Some(existing_user) = matched_by_email {
+            if existing_user.disabled {
+                return Err(AppError::Forbidden("User account is disabled".to_string()));
+            }
+            // Prevent silent Admin account takeover via email auto-linking.
+            let target_roles = user_roles::Entity::find()
+                .filter(user_roles::Column::UserId.eq(&existing_user.id))
+                .find_also_related(roles::Entity)
+                .all(db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            let is_privileged = target_roles.iter().any(|(_, r)| {
+                r.as_ref().is_some_and(|role| {
+                    role.name == crate::auth::permissions::ROLE_ADMIN
+                        || role.permissions.contains("system.users")
+                })
+            });
+            if is_privileged {
+                return Err(AppError::Forbidden(
+                    "Automatic email linking to an Admin account is disabled for security. Sign in with your existing Admin credentials first."
+                        .to_string(),
+                ));
+            }
             let link = user_identities::ActiveModel {
                 id: Set(Uuid::new_v4().to_string()),
                 user_id: Set(existing_user.id.clone()),

@@ -27,7 +27,7 @@ use crate::{
         settings_store::{SETTING_OIDC_ENABLED, get_bool_setting, get_setting, set_setting},
     },
     error::AppError,
-    http_client::HttpClientFactory,
+    http_client::{HttpClientFactory, reject_cloud_metadata_url},
 };
 
 pub const SETTING_OIDC_CONFIG: &str = "auth.oidc.config";
@@ -131,11 +131,7 @@ impl OidcFlowStore {
     }
 
     pub async fn take(&self, state: &str) -> Option<PendingOidcFlow> {
-        let flow = self.cache.get(state).await;
-        if flow.is_some() {
-            self.cache.invalidate(state).await;
-        }
-        flow
+        self.cache.remove(state).await
     }
 }
 
@@ -206,26 +202,53 @@ pub async fn discover(
     allow_insecure_tls: bool,
 ) -> Result<OidcDiscoveryDoc> {
     let trimmed = issuer_url.trim().trim_end_matches('/');
-    let url = if trimmed.ends_with("/.well-known/openid-configuration") {
-        trimmed.to_string()
+    let (expected_issuer, url) = if let Some(prefix) =
+        trimmed.strip_suffix("/.well-known/openid-configuration")
+    {
+        (prefix.trim_end_matches('/'), trimmed.to_string())
     } else {
-        format!("{trimmed}/.well-known/openid-configuration")
+        (trimmed, format!("{trimmed}/.well-known/openid-configuration"))
     };
+
+    reject_cloud_metadata_url(&url).context("Invalid OIDC discovery URL")?;
 
     let client = http.build(allow_insecure_tls, None)?;
     let res = client
         .get(&url)
         .send()
         .await
-        .with_context(|| format!("Failed to reach OIDC discovery URL: {url}"))?;
+        .map_err(|e| anyhow::anyhow!("Failed to reach OIDC discovery URL: {}", e.without_url()))?;
 
     if !res.status().is_success() {
         bail!("OIDC discovery returned HTTP {}", res.status());
     }
 
-    res.json::<OidcDiscoveryDoc>()
+    let doc: OidcDiscoveryDoc = res
+        .json()
         .await
-        .context("Invalid OIDC discovery JSON response")
+        .context("Invalid OIDC discovery JSON response")?;
+
+    // OIDC Discovery 1.0 §4.3: returned issuer MUST match the configured issuer URL.
+    if doc.issuer.trim().trim_end_matches('/') != expected_issuer {
+        bail!(
+            "OIDC discovery issuer '{}' does not match configured issuer '{expected_issuer}'",
+            doc.issuer
+        );
+    }
+
+    // Validate all discovered endpoints against SSRF/non-HTTP(S) schemes.
+    reject_cloud_metadata_url(&doc.authorization_endpoint)
+        .context("Invalid authorization_endpoint in OIDC discovery")?;
+    reject_cloud_metadata_url(&doc.token_endpoint)
+        .context("Invalid token_endpoint in OIDC discovery")?;
+    reject_cloud_metadata_url(&doc.jwks_uri)
+        .context("Invalid jwks_uri in OIDC discovery")?;
+    if let Some(userinfo) = doc.userinfo_endpoint.as_deref() {
+        reject_cloud_metadata_url(userinfo)
+            .context("Invalid userinfo_endpoint in OIDC discovery")?;
+    }
+
+    Ok(doc)
 }
 
 pub async fn build_authorization_url(
@@ -233,7 +256,7 @@ pub async fn build_authorization_url(
     flows: &OidcFlowStore,
     cfg: &OidcConfig,
     redirect_uri: &str,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let doc = discover(http, &cfg.issuer_url, cfg.allow_insecure_tls).await?;
 
     let state = generate_opaque_token();
@@ -265,7 +288,7 @@ pub async fn build_authorization_url(
         .append_pair("code_challenge", &pkce_challenge)
         .append_pair("code_challenge_method", "S256");
 
-    Ok(auth_url.to_string())
+    Ok((auth_url.to_string(), state))
 }
 
 #[derive(Deserialize)]
@@ -293,6 +316,9 @@ pub async fn complete_callback(
         .await
         .map_err(|e| AppError::ServiceUnavailable(format!("OIDC discovery failed: {e}")))?;
 
+    let token_client = http
+        .build_no_redirects(cfg.allow_insecure_tls, None)
+        .map_err(AppError::Internal)?;
     let client = http
         .build(cfg.allow_insecure_tls, None)
         .map_err(AppError::Internal)?;
@@ -308,12 +334,14 @@ pub async fn complete_callback(
         form.push(("client_secret", secret));
     }
 
-    let token_res = client
+    let token_res = token_client
         .post(&doc.token_endpoint)
         .form(&form)
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("OIDC token request failed: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("OIDC token request failed: {}", e.without_url()))
+        })?;
 
     if !token_res.status().is_success() {
         let status = token_res.status();
@@ -334,11 +362,20 @@ pub async fn complete_callback(
         .ok_or_else(|| AppError::Unauthorized("OIDC provider did not return an id_token".to_string()))?;
 
     // Fetch JWKS and verify ID token signature, iss, aud, exp, and nonce.
-    let jwks: JwkSet = client
+    let jwks_res = client
         .get(&doc.jwks_uri)
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to fetch OIDC JWKS: {e}")))?
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to fetch OIDC JWKS: {}", e.without_url()))
+        })?;
+    if !jwks_res.status().is_success() {
+        return Err(AppError::ServiceUnavailable(format!(
+            "OIDC JWKS endpoint returned HTTP {}",
+            jwks_res.status()
+        )));
+    }
+    let jwks: JwkSet = jwks_res
         .json()
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -354,13 +391,25 @@ pub async fn complete_callback(
         let missing_groups = merged_claims.get(&cfg.group_claim).is_none();
         let missing_email = merged_claims.get("email").is_none();
         if (missing_groups || missing_email)
-            && let Ok(res) = client.get(userinfo_url).bearer_auth(access_token).send().await
+            && let Ok(res) = token_client
+                .get(userinfo_url)
+                .bearer_auth(access_token)
+                .send()
+                .await
             && res.status().is_success()
             && let Ok(Value::Object(map)) = res.json::<Value>().await
-            && let Some(obj) = merged_claims.as_object_mut()
         {
-            for (k, v) in map {
-                obj.entry(k).or_insert(v);
+            // OIDC Core §5.3.4: UserInfo `sub` MUST match the ID token `sub`.
+            let id_sub = merged_claims.get("sub").and_then(Value::as_str);
+            let ui_sub = map.get("sub").and_then(Value::as_str);
+            if id_sub.is_some() && ui_sub == id_sub {
+                if let Some(obj) = merged_claims.as_object_mut() {
+                    for (k, v) in map {
+                        obj.entry(k).or_insert(v);
+                    }
+                }
+            } else {
+                tracing::warn!("ignoring OIDC UserInfo response with mismatched or missing 'sub'");
             }
         }
     }
@@ -468,11 +517,28 @@ fn verify_id_token(
     let token_data = decode::<Value>(id_token, &decoding_key, &validation)
         .context("JWT signature or claims validation failed")?;
 
-    let token_nonce = token_data
+    // OIDC Core §3.1.3.7: If `aud` contains multiple audiences, `azp` MUST be present and match `client_id`.
+    if let Some(Value::Array(auds)) = token_data.claims.get("aud")
+        && auds.len() > 1
+    {
+        let azp = token_data
+            .claims
+            .get("azp")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if azp != expected_audience {
+            bail!("OIDC ID token with multiple audiences must have matching 'azp' claim");
+        }
+    }
+
+    let Some(token_nonce) = token_data
         .claims
         .get("nonce")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .filter(|s| !s.is_empty())
+    else {
+        bail!("OIDC ID token missing 'nonce' claim");
+    };
     if token_nonce != expected_nonce {
         bail!("OIDC nonce mismatch");
     }

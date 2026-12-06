@@ -259,7 +259,7 @@ pub async fn try_authenticate(
 
     // Cloudflare Access JWT verification path.
     if cfg.preset == ForwardAuthPreset::Cloudflare && cfg.cf_verify_jwt {
-        let Some(jwt) = header_value(headers, "cf-access-jwt-assertion") else {
+        let Some(jwt) = single_header_value(headers, "cf-access-jwt-assertion")? else {
             return Ok(None);
         };
         let verified_email = verify_cloudflare_jwt(http, jwks_cache, &cfg, &jwt)
@@ -268,6 +268,23 @@ pub async fn try_authenticate(
                 tracing::warn!(error = ?e, "Cloudflare Access JWT verification failed");
                 AppError::Unauthorized("Invalid Cloudflare Access JWT".to_string())
             })?;
+
+        let cf_groups: Vec<String> = groups_hdr
+            .and_then(|h| header_value(headers, h))
+            .map(|raw| {
+                let delim = if cfg.group_delimiter.is_empty() {
+                    ","
+                } else {
+                    cfg.group_delimiter.as_str()
+                };
+                raw.split(delim)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let desired_roles = map_groups_to_roles(&cf_groups, &cfg.group_role_map);
 
         let username = verified_email
             .split('@')
@@ -283,12 +300,16 @@ pub async fn try_authenticate(
                 username,
                 email: Some(verified_email),
                 email_verified: true,
-                metadata: Some(serde_json::json!({ "preset": "cloudflare", "jwt_verified": true })),
+                metadata: Some(serde_json::json!({
+                    "preset": "cloudflare",
+                    "jwt_verified": true,
+                    "groups": cf_groups
+                })),
             },
             ProvisionOptions {
                 auto_provision: cfg.auto_provision,
                 role_source: "forward_auth_group",
-                desired_role_names: Vec::new(),
+                desired_role_names: desired_roles,
                 default_role_name: &cfg.default_role,
             },
         )
@@ -296,25 +317,37 @@ pub async fn try_authenticate(
         return Ok(Some(user));
     }
 
-    let Some(raw_user) = header_value(headers, user_hdr) else {
+    let Some(raw_user) = single_header_value(headers, user_hdr)? else {
         return Ok(None);
     };
 
-    let email = email_hdr
-        .and_then(|h| header_value(headers, h))
-        .or_else(|| {
-            if raw_user.contains('@') {
-                Some(raw_user.clone())
-            } else {
-                None
-            }
-        });
+    let email = match email_hdr {
+        Some(h) => single_header_value(headers, h)?,
+        None => None,
+    }
+    .or_else(|| {
+        if raw_user.contains('@') {
+            Some(raw_user.clone())
+        } else {
+            None
+        }
+    });
 
     let groups: Vec<String> = groups_hdr
         .and_then(|h| header_value(headers, h))
         .map(|raw| {
             let delim = if cfg.group_delimiter.is_empty() {
-                ","
+                if cfg.preset == ForwardAuthPreset::Authentik {
+                    "|"
+                } else {
+                    ","
+                }
+            } else if cfg.preset == ForwardAuthPreset::Authentik
+                && cfg.group_delimiter == ","
+                && raw.contains('|')
+                && !raw.contains(',')
+            {
+                "|"
             } else {
                 cfg.group_delimiter.as_str()
             };
@@ -366,11 +399,12 @@ async fn verify_cloudflare_jwt(
     if team_domain.is_empty() {
         bail!("Cloudflare Access team domain is not configured");
     }
-    let jwks_url = if team_domain.starts_with("http://") || team_domain.starts_with("https://") {
-        format!("{team_domain}/cdn-cgi/access/certs")
+    let expected_issuer = if team_domain.starts_with("http://") || team_domain.starts_with("https://") {
+        team_domain.to_string()
     } else {
-        format!("https://{team_domain}/cdn-cgi/access/certs")
+        format!("https://{team_domain}")
     };
+    let jwks_url = format!("{expected_issuer}/cdn-cgi/access/certs");
 
     let audience = cfg.cf_audience_tag.trim();
     if audience.is_empty() {
@@ -415,6 +449,7 @@ async fn verify_cloudflare_jwt(
     let mut validation = Validation::new(alg);
     validation.validate_exp = true;
     validation.set_audience(&[audience]);
+    validation.set_issuer(&[expected_issuer.as_str()]);
 
     let data = decode::<Value>(token, &key, &validation)
         .context("Cloudflare Access JWT signature/claims validation failed")?;
@@ -428,6 +463,22 @@ async fn verify_cloudflare_jwt(
         .context("Cloudflare Access JWT missing 'email' claim")?;
 
     Ok(email.to_lowercase())
+}
+
+fn single_header_value(headers: &HeaderMap, name: &str) -> Result<Option<String>, AppError> {
+    let mut values = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let first = values.next().map(str::to_string);
+    if values.next().is_some() {
+        return Err(AppError::BadRequest(format!(
+            "Duplicate identity header '{name}' is not allowed"
+        )));
+    }
+    Ok(first)
 }
 
 fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {

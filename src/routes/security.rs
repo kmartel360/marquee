@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::{
@@ -17,10 +18,12 @@ use crate::{
     auth::{
         audit::{AuditEvent, record_audit},
         extractor::{AuthMethod, AuthUser},
-        permissions::ALL_PERMISSIONS,
+        permissions::{
+            ALL_PERMISSIONS, UserPolicyOverrides, compute_effective_permissions, load_user_roles,
+        },
     },
     crypto::{generate_opaque_token, sha256_hex},
-    db::entities::{api_keys, audit_logs, sessions},
+    db::entities::{api_keys, audit_logs, sessions, users},
     error::AppError,
     middleware::proxy::RequestContext,
     routes::AppState,
@@ -32,6 +35,37 @@ fn require_interactive_auth(auth: &AuthUser) -> Result<(), AppError> {
             "API keys cannot manage sessions or API keys; use an interactive login session"
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+async fn ensure_caller_dominates_target_user(
+    db: &sea_orm::DatabaseConnection,
+    auth: &AuthUser,
+    target_user_id: &str,
+    action: &str,
+) -> Result<(), AppError> {
+    let Some(target_user) = users::Entity::find_by_id(target_user_id)
+        .one(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Ok(());
+    };
+    let target_roles = load_user_roles(db, target_user_id)
+        .await
+        .map_err(AppError::Internal)?;
+    let target_overrides: Option<UserPolicyOverrides> = target_user
+        .policy_overrides
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let effective = compute_effective_permissions(&target_roles, target_overrides.as_ref());
+    for perm in &effective {
+        if !auth.has_permission(perm) {
+            return Err(AppError::Forbidden(format!(
+                "Cannot {action} for a user with higher privileges (missing permission: {perm})"
+            )));
+        }
     }
     Ok(())
 }
@@ -73,12 +107,14 @@ struct CreateApiKeyResponse {
 #[derive(Deserialize)]
 struct AuditQuery {
     limit: Option<u64>,
+    event_prefix: Option<String>,
 }
 
 #[derive(Serialize)]
 struct AuditLogView {
     id: String,
     user_id: Option<String>,
+    username: Option<String>,
     event_type: String,
     provider: Option<String>,
     ip_address: Option<String>,
@@ -146,8 +182,14 @@ async fn revoke_session(
         return Err(AppError::NotFound);
     };
 
-    if row.user_id != auth.user.id && !auth.has_permission("system.users") {
-        return Err(AppError::Forbidden("Cannot revoke another user's session".to_string()));
+    if row.user_id != auth.user.id {
+        if !auth.has_permission("system.users") {
+            return Err(AppError::Forbidden(
+                "Cannot revoke another user's session".to_string(),
+            ));
+        }
+        ensure_caller_dominates_target_user(&state.db, &auth, &row.user_id, "revoke session")
+            .await?;
     }
 
     state
@@ -247,12 +289,13 @@ async fn create_api_key(
         ));
     }
 
-    if let Some(scopes) = &body.scopes {
+    let normalized_scopes: Option<Vec<String>> = if let Some(scopes) = &body.scopes {
         if scopes.is_empty() {
             return Err(AppError::BadRequest(
                 "API key scopes cannot be empty; omit scopes for full account access".to_string(),
             ));
         }
+        let mut dedup = BTreeSet::new();
         for scope in scopes {
             if !ALL_PERMISSIONS.contains(&scope.as_str()) {
                 return Err(AppError::BadRequest(format!(
@@ -264,14 +307,18 @@ async fn create_api_key(
                     "Cannot grant scope '{scope}' that your account does not hold"
                 )));
             }
+            dedup.insert(scope.clone());
         }
-    }
+        Some(dedup.into_iter().collect())
+    } else {
+        None
+    };
 
     let raw_key = format!("mq_{}", generate_opaque_token());
     let prefix = raw_key.chars().take(12).collect::<String>();
     let key_hash = sha256_hex(&raw_key);
 
-    let scopes_json = match &body.scopes {
+    let scopes_json = match &normalized_scopes {
         Some(list) => Some(serde_json::to_string(list).map_err(|e| AppError::Internal(e.into()))?),
         None => None,
     };
@@ -299,7 +346,10 @@ async fn create_api_key(
             provider: None,
             ip_address: Some(&ip),
             user_agent: ctx.user_agent.as_deref(),
-            details: Some(serde_json::json!({ "name": name })),
+            details: Some(serde_json::json!({
+                "name": name,
+                "scopes": normalized_scopes.as_deref().map(|s| serde_json::json!(s)).unwrap_or_else(|| serde_json::json!("full")),
+            })),
         },
     )
     .await;
@@ -328,8 +378,14 @@ async fn delete_api_key(
         return Err(AppError::NotFound);
     };
 
-    if row.user_id != auth.user.id && !auth.has_permission("system.users") {
-        return Err(AppError::Forbidden("Cannot delete another user's API key".to_string()));
+    if row.user_id != auth.user.id {
+        if !auth.has_permission("system.users") {
+            return Err(AppError::Forbidden(
+                "Cannot delete another user's API key".to_string(),
+            ));
+        }
+        ensure_caller_dominates_target_user(&state.db, &auth, &row.user_id, "delete API key")
+            .await?;
     }
 
     api_keys::Entity::delete_by_id(&key_id)
@@ -366,24 +422,60 @@ async fn list_audit_logs(
     auth.require_permission("system.audit")?;
 
     let limit = query.limit.unwrap_or(100).min(500);
-    let rows = audit_logs::Entity::find()
-        .order_by_desc(audit_logs::Column::CreatedAt)
+    let mut finder = audit_logs::Entity::find().order_by_desc(audit_logs::Column::CreatedAt);
+    if let Some(prefix) = query
+        .event_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        finder = finder.filter(audit_logs::Column::EventType.starts_with(prefix));
+    }
+
+    let rows = finder
         .limit(limit)
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    let user_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.user_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let username_map: HashMap<String, String> = if user_ids.is_empty() {
+        HashMap::new()
+    } else {
+        users::Entity::find()
+            .filter(users::Column::Id.is_in(user_ids))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .map(|u| (u.id, u.username))
+            .collect()
+    };
+
     let views = rows
         .into_iter()
-        .map(|a| AuditLogView {
-            id: a.id,
-            user_id: a.user_id,
-            event_type: a.event_type,
-            provider: a.provider,
-            ip_address: a.ip_address,
-            user_agent: a.user_agent,
-            details: a.details.as_deref().and_then(|s| serde_json::from_str(s).ok()),
-            created_at: a.created_at.to_rfc3339(),
+        .map(|a| {
+            let username = a
+                .user_id
+                .as_deref()
+                .and_then(|uid| username_map.get(uid).cloned());
+            AuditLogView {
+                id: a.id,
+                user_id: a.user_id,
+                username,
+                event_type: a.event_type,
+                provider: a.provider,
+                ip_address: a.ip_address,
+                user_agent: a.user_agent,
+                details: a.details.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+                created_at: a.created_at.to_rfc3339(),
+            }
         })
         .collect();
 

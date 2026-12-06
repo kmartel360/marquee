@@ -1,16 +1,43 @@
 <script setup lang="ts">
-import { CircleCheck, Database, Globe, Info, Plus, Save, Shield, TriangleAlert } from 'lucide-vue-next'
+import {
+  Activity,
+  Check,
+  CircleCheck,
+  Copy,
+  Database,
+  Globe,
+  Info,
+  Link2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Shield,
+  TriangleAlert,
+} from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+
+type GeneralTabId = 'proxy' | 'diagnostics'
+
+interface ObservedProxyHeaders {
+  host: string | null
+  x_forwarded_for: string | null
+  x_forwarded_proto: string | null
+  x_forwarded_host: string | null
+  cf_connecting_ip: string | null
+}
 
 interface GeneralSettings {
   public_url: string | null
   base_path: string
+  mounted_base_path: string
   trusted_proxies: string[]
   frame_ancestors: string
   config_dir: string
@@ -19,7 +46,12 @@ interface GeneralSettings {
   postgres_key_warning: boolean
   loaded_ca_certs: string[]
   observed_peer_ip: string
+  effective_client_ip: string
+  effective_origin: string | null
+  is_https: boolean
   matched_trusted_proxy: boolean
+  observed_headers: ObservedProxyHeaders
+  outbound_proxy_configured: boolean
 }
 
 interface ProxyPreset {
@@ -48,7 +80,8 @@ const PROXY_PRESETS: ProxyPreset[] = [
     label: 'Nginx / Nginx Proxy Manager (NPM) / SWAG',
     cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
     tip: 'In NPM, enable WebSockets Support. Marquee automatically sends X-Accel-Buffering: no so SSE live events work without extra Nginx config.',
-    snippet: 'proxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header X-Forwarded-Host $host;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    snippet:
+      'proxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header X-Forwarded-Host $host;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
   },
   {
     id: 'caddy',
@@ -83,53 +116,103 @@ const PROXY_PRESETS: ProxyPreset[] = [
   },
 ]
 
+const TABS: PageTabItem<GeneralTabId>[] = [
+  { id: 'proxy', label: 'Proxy & URLs', icon: Globe },
+  { id: 'diagnostics', label: 'Diagnostics & Storage', icon: Activity },
+]
+
+const activeTab = ref<GeneralTabId>('proxy')
+const loading = ref(true)
+const refreshing = ref(false)
 const data = ref<GeneralSettings | null>(null)
 const selectedPreset = ref<string>('custom')
 const publicUrlInput = ref('')
 const trustedProxiesInput = ref('')
 const frameAncestorsInput = ref("'none'")
 const saving = ref(false)
+const copiedSnippet = ref(false)
 const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
 
 const activePreset = computed(
-  () => PROXY_PRESETS.find((p) => p.id === selectedPreset.value) ?? PROXY_PRESETS[PROXY_PRESETS.length - 1],
+  () =>
+    PROXY_PRESETS.find((p) => p.id === selectedPreset.value) ??
+    PROXY_PRESETS[PROXY_PRESETS.length - 1],
 )
+
+const isDirty = computed(() => {
+  if (!data.value) return false
+  return (
+    publicUrlInput.value.trim() !== (data.value.public_url ?? '') ||
+    trustedProxiesInput.value.trim() !== data.value.trusted_proxies.join(',') ||
+    (frameAncestorsInput.value.trim() || "'none'") !== data.value.frame_ancestors
+  )
+})
+
+const restartRequiredForSubpath = computed(() => {
+  if (!data.value) return false
+  return data.value.base_path !== data.value.mounted_base_path
+})
+
+const headerRows = computed(() => {
+  const h = data.value?.observed_headers
+  if (!h) return []
+  return [
+    { name: 'Host', value: h.host },
+    { name: 'X-Forwarded-For', value: h.x_forwarded_for },
+    { name: 'X-Forwarded-Proto', value: h.x_forwarded_proto },
+    { name: 'X-Forwarded-Host', value: h.x_forwarded_host },
+    { name: 'CF-Connecting-IP', value: h.cf_connecting_ip },
+  ]
+})
 
 const PROXY_PRESET_STORAGE_KEY = 'marquee.proxy_preset'
 
-async function load() {
+function syncFormFromData(res: GeneralSettings) {
+  publicUrlInput.value = res.public_url ?? ''
+  trustedProxiesInput.value = res.trusted_proxies.join(',')
+  frameAncestorsInput.value = res.frame_ancestors
+
+  if (!res.public_url && res.trusted_proxies.length === 0) {
+    selectedPreset.value = 'direct'
+  } else {
+    let savedPresetId: string | null = null
+    try {
+      savedPresetId = localStorage.getItem(PROXY_PRESET_STORAGE_KEY)
+    } catch {
+      // ignore storage errors
+    }
+    const savedPreset = savedPresetId
+      ? PROXY_PRESETS.find((p) => p.id === savedPresetId && p.cidrs === trustedProxiesInput.value)
+      : undefined
+    const matched =
+      savedPreset ?? PROXY_PRESETS.find((p) => p.cidrs && p.cidrs === trustedProxiesInput.value)
+    selectedPreset.value = matched ? matched.id : 'custom'
+  }
+}
+
+async function load(isRefresh = false) {
+  if (isRefresh) {
+    refreshing.value = true
+  } else {
+    loading.value = true
+  }
   error.value = null
   try {
     const res = await apiFetch<GeneralSettings>('/api/v1/settings/general')
     data.value = res
-    publicUrlInput.value = res.public_url ?? ''
-    trustedProxiesInput.value = res.trusted_proxies.join(',')
-    frameAncestorsInput.value = res.frame_ancestors
-
-    if (!res.public_url && res.trusted_proxies.length === 0) {
-      selectedPreset.value = 'direct'
-    } else {
-      let savedPresetId: string | null = null
-      try {
-        savedPresetId = localStorage.getItem(PROXY_PRESET_STORAGE_KEY)
-      } catch {
-        // ignore storage errors
-      }
-      const savedPreset = savedPresetId
-        ? PROXY_PRESETS.find((p) => p.id === savedPresetId && p.cidrs === trustedProxiesInput.value)
-        : undefined
-      const matched =
-        savedPreset ??
-        PROXY_PRESETS.find((p) => p.cidrs && p.cidrs === trustedProxiesInput.value)
-      selectedPreset.value = matched ? matched.id : 'custom'
+    if (!isRefresh || !isDirty.value) {
+      syncFormFromData(res)
     }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load general settings'
+  } finally {
+    loading.value = false
+    refreshing.value = false
   }
 }
 
-onMounted(load)
+onMounted(() => load(false))
 
 function onPresetChange() {
   const preset = activePreset.value
@@ -144,6 +227,12 @@ function onPresetChange() {
   } else if (preset.id !== 'custom') {
     trustedProxiesInput.value = preset.cidrs
   }
+}
+
+function useCurrentBrowserUrl() {
+  if (typeof window === 'undefined') return
+  const base = getBasePath()
+  publicUrlInput.value = `${window.location.origin}${base}`.replace(/\/+$/, '')
 }
 
 function addCurrentPeerIp() {
@@ -161,6 +250,25 @@ function addCurrentPeerIp() {
   }
 }
 
+function discardChanges() {
+  if (!data.value) return
+  syncFormFromData(data.value)
+  error.value = null
+}
+
+async function copySnippet() {
+  if (!activePreset.value.snippet) return
+  try {
+    await navigator.clipboard.writeText(activePreset.value.snippet)
+    copiedSnippet.value = true
+    setTimeout(() => {
+      copiedSnippet.value = false
+    }, 2000)
+  } catch {
+    error.value = 'Could not copy to clipboard — please select and copy the snippet manually.'
+  }
+}
+
 async function saveGeneral() {
   error.value = null
   notice.value = null
@@ -174,15 +282,12 @@ async function saveGeneral() {
         frame_ancestors: frameAncestorsInput.value.trim() || "'none'",
       }),
     })
-    const prevBase = data.value?.base_path ?? ''
     data.value = res
-    publicUrlInput.value = res.public_url ?? ''
-    trustedProxiesInput.value = res.trusted_proxies.join(',')
-    frameAncestorsInput.value = res.frame_ancestors
-        notice.value =
-          res.base_path !== prevBase
-            ? 'Proxy & URL settings saved. Restart Marquee so the server mounts the new URL subpath (cookies and OAuth callbacks already use the new path).'
-            : 'Proxy & URL settings saved and applied immediately (no restart needed).'
+    syncFormFromData(res)
+    notice.value =
+      res.base_path !== res.mounted_base_path
+        ? 'Proxy & URL settings saved. Restart Marquee so the server mounts the new URL subpath (cookies and OAuth callbacks already use the new path).'
+        : 'Proxy & URL settings saved and applied immediately (no restart needed).'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save settings'
   } finally {
@@ -193,52 +298,109 @@ async function saveGeneral() {
 
 <template>
   <div class="space-y-4">
+    <!-- Loading / initial error states -->
     <div
-      v-if="notice"
-      class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
+      v-if="loading && !data"
+      class="flex items-center gap-2 rounded-lg border bg-card p-6 text-sm text-muted-foreground"
     >
-      <CircleCheck class="size-4" />
-      {{ notice }}
-    </div>
-    <div
-      v-if="error"
-      class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
-    >
-      {{ error }}
+      <RefreshCw class="size-4 animate-spin" />
+      Loading network &amp; URL settings…
     </div>
 
     <div
-      v-if="data?.postgres_key_warning"
-      class="flex items-start gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-300"
+      v-else-if="!data && error"
+      class="flex flex-col gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive sm:flex-row sm:items-center sm:justify-between"
     >
-      <TriangleAlert class="mt-0.5 size-5 shrink-0" />
-      <div>
-        <p class="font-medium">Back up your encryption key for PostgreSQL</p>
-        <p class="mt-1 text-xs text-amber-200/80">
-          Marquee is connected to PostgreSQL while using an auto-generated local
-          <code class="font-mono">secret.key</code> in <code class="font-mono">{{ data.config_dir }}</code>.
-          Set <code class="font-mono">MARQUEE_SECRET_KEY</code> in your environment or back up
-          <code class="font-mono">secret.key</code> so encrypted provider secrets remain readable across container rebuilds.
-        </p>
+      <span>{{ error }}</span>
+      <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0" @click="load(false)">
+        <RefreshCw class="size-3.5" />
+        Retry
+      </Button>
+    </div>
+
+    <template v-if="data">
+      <PageTabs v-model="activeTab" :tabs="TABS" aria-label="Network and URL sections" />
+
+      <div
+        v-if="notice"
+        class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-700 dark:text-emerald-300"
+      >
+        <CircleCheck class="size-4 shrink-0" />
+        {{ notice }}
       </div>
-    </div>
 
-    <Card v-if="data">
-      <CardHeader>
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle class="flex items-center gap-2">
-              <Globe class="size-4" />
+      <div
+        v-if="error"
+        class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+      >
+        {{ error }}
+      </div>
+
+      <!-- Persistent Subpath Restart Banner -->
+      <div
+        v-if="restartRequiredForSubpath"
+        class="flex items-start gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-800 dark:text-amber-300"
+      >
+        <TriangleAlert class="mt-0.5 size-5 shrink-0" />
+        <div>
+          <p class="font-medium">Restart required to mount new URL subpath</p>
+          <p class="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
+            Marquee is currently serving on
+            <code class="font-mono">{{ data.mounted_base_path || '/' }}</code>, while your saved Public URL uses
+            <code class="font-mono">{{ data.base_path || '/' }}</code>. Restart Marquee for the new subpath to take effect.
+          </p>
+        </div>
+      </div>
+
+      <!-- PostgreSQL Key Warning -->
+      <div
+        v-if="data.postgres_key_warning"
+        class="flex items-start gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-800 dark:text-amber-300"
+      >
+        <TriangleAlert class="mt-0.5 size-5 shrink-0" />
+        <div class="min-w-0 flex-1">
+          <p class="font-medium">Back up your encryption key for PostgreSQL</p>
+          <p class="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
+            Marquee is connected to PostgreSQL while using an auto-generated local
+            <code class="font-mono">secret.key</code> in <code class="break-all font-mono">{{ data.config_dir }}</code>.
+            Set <code class="font-mono">MARQUEE_SECRET_KEY</code> in your environment or back up
+            <code class="font-mono">secret.key</code> so encrypted provider secrets remain readable across container rebuilds.
+          </p>
+        </div>
+      </div>
+
+      <!-- TAB 1: Proxy & URLs -->
+      <Card v-if="activeTab === 'proxy'">
+        <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between sm:p-6 space-y-0">
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+              <Globe class="size-4 shrink-0 text-muted-foreground" />
               Reverse Proxy &amp; URL Configuration
+              <Badge
+                v-if="isDirty"
+                variant="outline"
+                class="border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300"
+              >
+                Unsaved changes
+              </Badge>
             </CardTitle>
             <CardDescription>
               Pick how you access Marquee to auto-fill recommended proxy settings. Origin, trusted proxies, and framing rules apply immediately; changing the URL subpath requires a restart.
             </CardDescription>
           </div>
-          <div class="flex items-center gap-2 rounded-md border bg-background/60 px-2.5 py-1.5 text-xs">
-            <span class="text-muted-foreground">Current Peer IP:</span>
-            <code class="font-mono">{{ data.observed_peer_ip }}</code>
-            <Badge :variant="data.matched_trusted_proxy ? 'success' : 'secondary'" class="text-[10px]">
+
+          <div class="flex flex-wrap items-center gap-2 rounded-md border bg-background/60 px-2.5 py-1.5 text-xs shrink-0">
+            <span class="text-muted-foreground">Peer IP:</span>
+            <code class="break-all font-mono">{{ data.observed_peer_ip }}</code>
+            <Badge
+              :variant="data.matched_trusted_proxy ? 'secondary' : 'outline'"
+              class="text-[10px]"
+              :class="
+                data.matched_trusted_proxy
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                  : 'text-muted-foreground'
+              "
+            >
               {{ data.matched_trusted_proxy ? 'Trusted' : 'Direct / Untrusted' }}
             </Badge>
             <Button
@@ -246,118 +408,255 @@ async function saveGeneral() {
               type="button"
               size="sm"
               variant="outline"
-              class="h-6 px-2 text-[11px]"
+              class="h-9 px-2.5 text-xs sm:h-7"
               @click="addCurrentPeerIp"
             >
               <Plus class="size-3" />
               Trust IP
             </Button>
           </div>
-        </div>
-      </CardHeader>
-      <CardContent>
-        <form class="space-y-4" @submit.prevent="saveGeneral">
-          <div class="space-y-1.5">
-            <Label for="proxy-preset">How are you accessing Marquee?</Label>
-            <select
-              id="proxy-preset"
-              v-model="selectedPreset"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
-              @change="onPresetChange"
-            >
-              <option v-for="p in PROXY_PRESETS" :key="p.id" :value="p.id">
-                {{ p.label }}
-              </option>
-            </select>
-          </div>
+        </CardHeader>
 
-          <div class="flex items-start gap-2.5 rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
-            <Info class="mt-0.5 size-4 shrink-0 text-foreground" />
-            <div class="space-y-2">
-              <p>{{ activePreset.tip }}</p>
-              <pre
-                v-if="activePreset.snippet"
-                class="overflow-x-auto rounded border bg-background p-2 font-mono text-[11px] text-foreground"
-              >{{ activePreset.snippet }}</pre>
+        <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
+          <form class="space-y-4" @submit.prevent="saveGeneral">
+            <div class="space-y-1.5">
+              <Label for="proxy-preset">How are you accessing Marquee?</Label>
+              <select
+                id="proxy-preset"
+                v-model="selectedPreset"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                @change="onPresetChange"
+              >
+                <option v-for="p in PROXY_PRESETS" :key="p.id" :value="p.id">
+                  {{ p.label }}
+                </option>
+              </select>
             </div>
-          </div>
 
-          <div class="space-y-1.5">
-            <Label for="public-url">Public URL</Label>
-            <Input
-              id="public-url"
-              v-model="publicUrlInput"
-              placeholder="https://marquee.example.com"
-              class="font-mono text-base sm:text-xs"
-            />
-            <p class="text-xs text-muted-foreground">
-              The exact URL you open in your browser. Used for CSRF origin validation, OIDC/Plex callbacks, and subpath routing. HTTPS <code>Secure</code> cookies require <code>X-Forwarded-Proto: https</code> from a trusted proxy.
-            </p>
-          </div>
+            <div class="flex items-start gap-2.5 rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
+              <Info class="mt-0.5 size-4 shrink-0 text-foreground" />
+              <div class="min-w-0 flex-1 space-y-2">
+                <p>{{ activePreset.tip }}</p>
+                <div v-if="activePreset.snippet" class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-medium text-foreground">Recommended proxy snippet</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-8 px-2 text-xs sm:h-7"
+                      @click="copySnippet"
+                    >
+                      <Check v-if="copiedSnippet" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <Copy v-else class="size-3.5" />
+                      {{ copiedSnippet ? 'Copied' : 'Copy' }}
+                    </Button>
+                  </div>
+                  <pre
+                    class="overflow-x-auto rounded border bg-background p-2.5 font-mono text-[11px] text-foreground"
+                  >{{ activePreset.snippet }}</pre>
+                </div>
+              </div>
+            </div>
 
-          <div class="space-y-1.5">
-            <Label for="trusted-proxies">Trusted Proxies (CIDRs or IPs, comma-separated)</Label>
-            <Input
-              id="trusted-proxies"
-              v-model="trustedProxiesInput"
-              placeholder="127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
-              class="font-mono text-base sm:text-xs"
-            />
-            <p class="text-xs text-muted-foreground">
-              Only connections from these IPs/subnets are allowed to set <code class="font-mono">X-Forwarded-*</code> and Forward-Auth headers.
-            </p>
-          </div>
+            <div class="space-y-1.5">
+              <Label for="public-url">Public URL</Label>
+              <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <Input
+                  id="public-url"
+                  v-model="publicUrlInput"
+                  placeholder="https://marquee.example.com"
+                  class="min-w-0 flex-1 font-mono text-base sm:text-sm"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-10 shrink-0 sm:h-9"
+                  @click="useCurrentBrowserUrl"
+                >
+                  <Link2 class="size-3.5" />
+                  Use Current URL
+                </Button>
+              </div>
+              <p class="text-xs text-muted-foreground">
+                The exact URL you open in your browser (scheme, host, optional port/subpath — no query string or credentials). Used for CSRF origin validation, OIDC/Plex callbacks, and subpath routing. HTTPS <code class="font-mono">Secure</code> cookies require <code class="font-mono">X-Forwarded-Proto: https</code> from a trusted proxy.
+              </p>
+            </div>
 
-          <div class="space-y-1.5">
-            <Label for="frame-ancestors">CSP frame-ancestors</Label>
-            <Input
-              id="frame-ancestors"
-              v-model="frameAncestorsInput"
-              placeholder="'none'"
-              class="font-mono text-base sm:text-xs"
-            />
-            <p class="text-xs text-muted-foreground">
-              Default <code class="font-mono">'none'</code> blocks iframe embedding. Set to e.g. <code class="font-mono">'self' https://home.example.com</code> for Homarr/Homepage iframes.
-            </p>
-          </div>
+            <div class="space-y-1.5">
+              <Label for="trusted-proxies">Trusted Proxies (CIDRs or IPs, comma-separated)</Label>
+              <Input
+                id="trusted-proxies"
+                v-model="trustedProxiesInput"
+                placeholder="127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+                class="font-mono text-base sm:text-sm"
+              />
+              <p class="text-xs text-muted-foreground">
+                Only connections from these IPs/subnets are allowed to set <code class="font-mono">X-Forwarded-*</code> and Forward-Auth headers. Wildcard ranges like <code class="font-mono">0.0.0.0/0</code> are rejected.
+              </p>
+            </div>
 
-          <Button type="submit" size="sm" :disabled="saving">
-            <Save class="size-3.5" />
-            {{ saving ? 'Saving…' : 'Save Proxy Settings' }}
-          </Button>
-        </form>
-      </CardContent>
-    </Card>
+            <div class="space-y-1.5">
+              <Label for="frame-ancestors">CSP frame-ancestors</Label>
+              <Input
+                id="frame-ancestors"
+                v-model="frameAncestorsInput"
+                placeholder="'none'"
+                class="font-mono text-base sm:text-sm"
+              />
+              <p class="text-xs text-muted-foreground">
+                Default <code class="font-mono">'none'</code> blocks iframe embedding. Set to e.g. <code class="font-mono">'self' https://home.example.com</code> for Homarr/Homepage iframes. Wildcard <code class="font-mono">*</code> is not permitted.
+              </p>
+            </div>
 
-    <Card v-if="data">
-      <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <Database class="size-4" />
-          Storage, Encryption &amp; Custom CA Certificates
-        </CardTitle>
-      </CardHeader>
-      <CardContent class="grid gap-4 sm:grid-cols-3">
-        <div class="rounded-lg border bg-background/50 p-3">
-          <div class="text-xs text-muted-foreground">Database Engine</div>
-          <div class="mt-1 font-mono text-sm uppercase">{{ data.database_engine }}</div>
-        </div>
-        <div class="rounded-lg border bg-background/50 p-3">
-          <div class="text-xs text-muted-foreground">Secret Key Source</div>
-          <div class="mt-1 font-mono text-sm uppercase">{{ data.secret_key_source }}</div>
-        </div>
-        <div class="rounded-lg border bg-background/50 p-3">
-          <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Shield class="size-3.5" />
-            Custom CA Certs
-          </div>
-          <div class="mt-1 text-sm">
-            {{ data.loaded_ca_certs.length > 0 ? data.loaded_ca_certs.join(', ') : 'System defaults' }}
-          </div>
-          <p class="mt-1 text-[11px] text-muted-foreground">
-            Loaded from <code class="font-mono">certs/</code> at startup (restart required after changes).
-          </p>
-        </div>
-      </CardContent>
-    </Card>
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              <Button type="submit" size="sm" class="h-10 sm:h-8" :disabled="saving">
+                <Save class="size-3.5" />
+                {{ saving ? 'Saving…' : 'Save Proxy Settings' }}
+              </Button>
+              <Button
+                v-if="isDirty"
+                type="button"
+                size="sm"
+                variant="ghost"
+                class="h-10 sm:h-8"
+                :disabled="saving"
+                @click="discardChanges"
+              >
+                <RotateCcw class="size-3.5" />
+                Discard
+              </Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+
+      <!-- TAB 2: Diagnostics & Storage -->
+      <div v-else-if="activeTab === 'diagnostics'" class="space-y-4">
+        <Card>
+          <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+            <div class="min-w-0 space-y-1">
+              <CardTitle class="flex items-center gap-2 text-base">
+                <Activity class="size-4 shrink-0 text-muted-foreground" />
+                Live Connection &amp; Proxy Diagnostics
+              </CardTitle>
+              <CardDescription>
+                What Marquee currently sees on your request. Use this to verify reverse-proxy trust, HTTPS cookie flags, and forwarded headers.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              class="h-10 shrink-0 sm:h-8"
+              :disabled="refreshing"
+              @click="load(true)"
+            >
+              <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshing }" />
+              Refresh
+            </Button>
+          </CardHeader>
+
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <div class="rounded-lg border bg-background/50 p-3">
+                <div class="text-xs text-muted-foreground">TCP Peer IP</div>
+                <div class="mt-1 flex flex-wrap items-center gap-2">
+                  <code class="break-all font-mono text-sm">{{ data.observed_peer_ip }}</code>
+                  <Badge
+                    :variant="data.matched_trusted_proxy ? 'secondary' : 'outline'"
+                    class="text-[10px]"
+                    :class="
+                      data.matched_trusted_proxy
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                        : 'text-muted-foreground'
+                    "
+                  >
+                    {{ data.matched_trusted_proxy ? 'Trusted Proxy' : 'Untrusted / Direct' }}
+                  </Badge>
+                </div>
+              </div>
+
+              <div class="rounded-lg border bg-background/50 p-3">
+                <div class="text-xs text-muted-foreground">Resolved Client IP</div>
+                <code class="mt-1 block break-all font-mono text-sm">{{ data.effective_client_ip }}</code>
+              </div>
+
+              <div class="rounded-lg border bg-background/50 p-3">
+                <div class="text-xs text-muted-foreground">Effective Origin &amp; TLS</div>
+                <div class="mt-1 flex flex-wrap items-center gap-2">
+                  <code class="break-all font-mono text-sm">{{ data.effective_origin ?? '—' }}</code>
+                  <Badge
+                    :variant="data.is_https ? 'secondary' : 'outline'"
+                    class="text-[10px]"
+                    :class="
+                      data.is_https
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                        : 'text-muted-foreground'
+                    "
+                  >
+                    {{ data.is_https ? 'HTTPS (Secure Cookies)' : 'HTTP' }}
+                  </Badge>
+                </div>
+              </div>
+            </div>
+
+            <div class="space-y-2 rounded-lg border bg-background/50 p-3">
+              <div class="text-xs font-medium text-foreground">Observed Forwarding Headers</div>
+              <div class="divide-y divide-border text-xs">
+                <div
+                  v-for="row in headerRows"
+                  :key="row.name"
+                  class="flex flex-col gap-1 py-2 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <code class="shrink-0 font-mono text-muted-foreground">{{ row.name }}</code>
+                  <code class="min-w-0 break-all font-mono text-foreground sm:text-right">
+                    {{ row.value ?? '—' }}
+                  </code>
+                </div>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader class="p-4 sm:p-6">
+            <CardTitle class="flex items-center gap-2 text-base">
+              <Database class="size-4 shrink-0 text-muted-foreground" />
+              Storage, Encryption &amp; Outbound Network
+            </CardTitle>
+          </CardHeader>
+          <CardContent class="grid grid-cols-1 gap-4 p-4 pt-0 sm:grid-cols-2 sm:p-6 sm:pt-0 lg:grid-cols-4">
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="text-xs text-muted-foreground">Database Engine</div>
+              <div class="mt-1 font-mono text-sm uppercase">{{ data.database_engine }}</div>
+            </div>
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="text-xs text-muted-foreground">Secret Key Source</div>
+              <div class="mt-1 font-mono text-sm uppercase">{{ data.secret_key_source }}</div>
+            </div>
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="text-xs text-muted-foreground">Outbound Proxy Env</div>
+              <div class="mt-1 text-sm">
+                {{ data.outbound_proxy_configured ? 'Active (HTTP_PROXY / ALL_PROXY)' : 'Direct (not set)' }}
+              </div>
+            </div>
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Shield class="size-3.5 shrink-0" />
+                Custom CA Certs
+              </div>
+              <div class="mt-1 break-all text-sm">
+                {{ data.loaded_ca_certs.length > 0 ? data.loaded_ca_certs.join(', ') : 'System defaults' }}
+              </div>
+              <p class="mt-1 text-[11px] text-muted-foreground">
+                Loaded from <code class="font-mono">certs/</code> at startup (restart required after changes).
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </template>
   </div>
 </template>

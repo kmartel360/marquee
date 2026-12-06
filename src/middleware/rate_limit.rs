@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -12,6 +12,18 @@ use governor::{Quota, RateLimiter, clock::DefaultClock, state::keyed::DefaultKey
 use crate::{error::AppError, middleware::proxy::RequestContext};
 
 pub type IpRateLimiter = RateLimiter<IpAddr, DefaultKeyedStateStore<IpAddr>, DefaultClock>;
+
+/// Normalize IPv6 addresses to their `/64` network prefix so an attacker with a `/64` allocation
+/// cannot rotate interface identifiers to bypass per-IP rate limiting.
+fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0))
+        }
+    }
+}
 
 pub fn new_auth_rate_limiter(per_minute: u32, burst: u32) -> Arc<IpRateLimiter> {
     let quota = Quota::per_minute(
@@ -41,11 +53,12 @@ pub async fn auth_rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let ip = req
-        .extensions()
-        .get::<RequestContext>()
-        .map(|ctx| ctx.client_ip)
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let ip = normalize_rate_limit_ip(
+        req.extensions()
+            .get::<RequestContext>()
+            .map(|ctx| ctx.client_ip)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    );
 
     if limiter.check_key(&ip).is_err() {
         tracing::warn!(client_ip = %ip, "auth rate limit exceeded");

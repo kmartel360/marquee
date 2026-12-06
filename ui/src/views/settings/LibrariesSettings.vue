@@ -16,18 +16,14 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import FolderBrowser from '@/components/FolderBrowser.vue'
+import LibraryFormModal, { type LibraryModalRootFolder } from '@/components/LibraryFormModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
-import {
-  MINIMUM_AVAILABILITY_OPTIONS,
-  MONITOR_PRESET_OPTIONS,
-  type QualityProfileOption,
-} from '@/lib/search'
+import type { QualityProfileOption } from '@/lib/search'
 import { useShellStore } from '@/stores/shell'
 
 interface RootFolderHealth {
@@ -99,12 +95,6 @@ type ConfirmDeleteTarget =
   | { kind: 'virtual'; item: VirtualLibraryItem }
   | { kind: 'root_folder'; libraryId: string; rf: RootFolderItem }
 
-const MEDIA_TYPES = [
-  { value: 'movies', label: 'Movies' },
-  { value: 'tv', label: 'TV Shows' },
-  { value: 'anime', label: 'Anime' },
-] as const
-
 const LANGUAGE_OPTIONS = [
   { value: '', label: 'Any Language' },
   { value: 'en', label: 'English (en)' },
@@ -149,24 +139,9 @@ const togglingVlId = ref<string | null>(null)
 const savingVl = ref(false)
 const vlError = ref<string | null>(null)
 
-// Unified Add / Edit Library modal state
+// Unified Add / Edit Library modal state (shared LibraryFormModal)
 const modalMode = ref<'create' | 'edit' | null>(null)
 const editingLibId = ref<string | null>(null)
-const formType = ref('movies')
-const formName = ref('Movies')
-const formProfileId = ref('')
-const formMonitorOnScan = ref(false)
-const formMonitorPreset = ref('all')
-const formMinAvailability = ref('released')
-const formUseSeasonFolders = ref(true)
-const formDefaultTags = ref('')
-const formEnabled = ref(true)
-const formFolderInput = ref('')
-const stagedFolders = ref<string[]>([])
-const showFolderBrowser = ref(false)
-const libOpenScan = ref(false)
-const libOpenTags = ref(false)
-const savingModal = ref(false)
 const modalError = ref<string | null>(null)
 
 // Confirm Delete modal state
@@ -182,52 +157,6 @@ const error = ref<string | null>(null)
 
 const editingLibrary = computed(
   () => libraries.value.find((l) => l.id === editingLibId.value) ?? null,
-)
-
-const activeMediaType = computed(() =>
-  modalMode.value === 'edit' && editingLibrary.value
-    ? editingLibrary.value.media_type
-    : formType.value,
-)
-
-const compatibleProfiles = computed(() =>
-  profiles.value.filter(
-    (p) => p.media_type === 'any' || p.media_type === activeMediaType.value,
-  ),
-)
-
-const parsedFormTags = computed(() => {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const raw of formDefaultTags.value.split(',')) {
-    const t = raw.trim().toLowerCase()
-    if (t && !seen.has(t)) {
-      seen.add(t)
-      out.push(t)
-    }
-  }
-  return out
-})
-
-const libScanSummary = computed(() => {
-  const monScan = formMonitorOnScan.value ? 'Monitor on scan' : 'Unmonitored on scan'
-  if (activeMediaType.value === 'movies') {
-    const avail =
-      MINIMUM_AVAILABILITY_OPTIONS.find((o) => o.value === formMinAvailability.value)?.label ??
-      formMinAvailability.value
-    return `${avail} · ${monScan}`
-  }
-  const preset =
-    MONITOR_PRESET_OPTIONS.find((o) => o.value === formMonitorPreset.value)?.label ??
-    formMonitorPreset.value
-  const sf = formUseSeasonFolders.value ? 'Season folders' : 'Flat folders'
-  return `${preset} · ${sf} · ${monScan}`
-})
-
-const libTagsSummary = computed(() =>
-  parsedFormTags.value.length > 0
-    ? parsedFormTags.value.map((t) => `#${t}`).join('  ')
-    : 'No default tags configured',
 )
 
 const vlSourcesSummary = computed(() =>
@@ -629,40 +558,12 @@ onUnmounted(() => {
 function openCreateModal() {
   modalMode.value = 'create'
   editingLibId.value = null
-  formType.value = 'movies'
-  formName.value = ''
-  formProfileId.value = ''
-  formMonitorOnScan.value = false
-  formMonitorPreset.value = 'all'
-  formMinAvailability.value = 'released'
-  formUseSeasonFolders.value = true
-  formDefaultTags.value = ''
-  formEnabled.value = true
-  formFolderInput.value = ''
-  stagedFolders.value = []
-  showFolderBrowser.value = false
-  libOpenScan.value = false
-  libOpenTags.value = false
   modalError.value = null
 }
 
 function openEditModal(lib: LibraryItem) {
   modalMode.value = 'edit'
   editingLibId.value = lib.id
-  formType.value = lib.media_type
-  formName.value = lib.name
-  formProfileId.value = lib.default_quality_profile_id ?? ''
-  formMonitorOnScan.value = lib.monitor_on_scan
-  formMonitorPreset.value = lib.default_monitor_preset || 'all'
-  formMinAvailability.value = lib.default_minimum_availability || 'released'
-  formUseSeasonFolders.value = lib.default_use_season_folders
-  formDefaultTags.value = (lib.default_tags ?? []).join(', ')
-  formEnabled.value = lib.enabled
-  formFolderInput.value = ''
-  stagedFolders.value = []
-  showFolderBrowser.value = false
-  libOpenScan.value = false
-  libOpenTags.value = (lib.default_tags ?? []).length > 0
   modalError.value = null
 }
 
@@ -670,117 +571,18 @@ function closeModal() {
   modalMode.value = null
   editingLibId.value = null
   modalError.value = null
-  showFolderBrowser.value = false
 }
 
-async function handleAddFolder(pathOverride?: string) {
-  const path = (pathOverride ?? formFolderInput.value).trim()
-  if (!path) return
-  modalError.value = null
-
-  if (modalMode.value === 'create') {
-    if (!stagedFolders.value.includes(path)) {
-      stagedFolders.value = [...stagedFolders.value, path]
-    }
-    formFolderInput.value = ''
-    showFolderBrowser.value = false
-    return
-  }
-
-  if (modalMode.value === 'edit' && editingLibrary.value) {
-    try {
-      await apiFetch(`/api/v1/libraries/${editingLibrary.value.id}/root-folders`, {
-        method: 'POST',
-        body: JSON.stringify({
-          path,
-          is_default: editingLibrary.value.root_folders.length === 0,
-        }),
-      })
-      formFolderInput.value = ''
-      showFolderBrowser.value = false
-      await load()
-    } catch (err) {
-      modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add folder'
-    }
-  }
+async function onLibraryModalSaved(payload: { message: string }) {
+  notice.value = payload.message
+  await load()
 }
 
-function removeStagedFolder(path: string) {
-  stagedFolders.value = stagedFolders.value.filter((p) => p !== path)
-}
-
-function makeStagedDefault(path: string) {
-  stagedFolders.value = [path, ...stagedFolders.value.filter((p) => p !== path)]
-}
-
-async function submitModal() {
-  const name = formName.value.trim()
-  if (!name) {
-    modalError.value = 'Library name is required.'
-    return
-  }
-
-  savingModal.value = true
-  modalError.value = null
-  notice.value = null
-
-  try {
-    if (modalMode.value === 'create') {
-      const pending = formFolderInput.value.trim()
-      const rootPaths =
-        pending && !stagedFolders.value.includes(pending)
-          ? [...stagedFolders.value, pending]
-          : [...stagedFolders.value]
-
-      await apiFetch('/api/v1/libraries', {
-        method: 'POST',
-        body: JSON.stringify({
-          name,
-          media_type: formType.value,
-          default_quality_profile_id: formProfileId.value || undefined,
-          default_monitor_preset: formMonitorPreset.value,
-          default_minimum_availability: formMinAvailability.value,
-          default_use_season_folders: formUseSeasonFolders.value,
-          monitor_on_scan: formMonitorOnScan.value,
-          default_tags: [...parsedFormTags.value],
-          root_paths: rootPaths,
-        }),
-      })
-      notice.value = `Library '${name}' created with ${rootPaths.length} folder(s)`
-    } else if (modalMode.value === 'edit' && editingLibrary.value) {
-      const pendingPath = formFolderInput.value.trim()
-      if (pendingPath) {
-        await apiFetch(`/api/v1/libraries/${editingLibrary.value.id}/root-folders`, {
-          method: 'POST',
-          body: JSON.stringify({
-            path: pendingPath,
-            is_default: editingLibrary.value.root_folders.length === 0,
-          }),
-        })
-      }
-
-      await apiFetch(`/api/v1/libraries/${editingLibrary.value.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          name,
-          default_quality_profile_id: formProfileId.value,
-          monitor_on_scan: formMonitorOnScan.value,
-          default_monitor_preset: formMonitorPreset.value,
-          default_minimum_availability: formMinAvailability.value,
-          default_use_season_folders: formUseSeasonFolders.value,
-          default_tags: [...parsedFormTags.value],
-          enabled: formEnabled.value,
-        }),
-      })
-      notice.value = `Updated library '${name}'`
-    }
-
-    closeModal()
-    await load()
-  } catch (err) {
-    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save library'
-  } finally {
-    savingModal.value = false
+function onRequestDeleteRootFolder(libraryId: string, rf: LibraryModalRootFolder) {
+  const lib = libraries.value.find((l) => l.id === libraryId)
+  const fullRf = lib?.root_folders.find((r) => r.id === rf.id)
+  if (fullRf) {
+    requestDelete({ kind: 'root_folder', libraryId, rf: fullRf })
   }
 }
 
@@ -1388,356 +1190,19 @@ async function scanAllLibraries() {
       </Card>
     </div>
 
-    <!-- Standardized Add / Edit Physical Library Modal -->
-    <div
-      v-if="modalMode"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="closeModal"
-    >
-      <Card class="flex max-h-[90dvh] w-full max-w-2xl flex-col shadow-2xl">
-        <CardHeader class="flex-row items-start justify-between gap-3 shrink-0 border-b p-4 sm:p-6">
-          <div class="min-w-0">
-            <CardTitle class="flex flex-wrap items-center gap-2 text-base">
-              <span>{{ modalMode === 'create' ? 'Add Library' : 'Edit Library' }}</span>
-              <Badge
-                v-if="modalMode === 'edit' && editingLibrary"
-                variant="secondary"
-                class="text-[10px] uppercase"
-              >
-                {{ editingLibrary.media_type }}
-              </Badge>
-            </CardTitle>
-            <CardDescription>
-              {{
-                modalMode === 'create'
-                  ? 'Attach one or more root folders. Default Quality Profile is optional — leave unset to match existing files on scan.'
-                  : 'Update library name, attached folders, scan defaults, and default tags.'
-              }}
-            </CardDescription>
-          </div>
-          <Button size="icon" variant="ghost" aria-label="Close modal" class="shrink-0" @click="closeModal">
-            <X class="size-4" />
-          </Button>
-        </CardHeader>
-
-        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto p-4 sm:p-6">
-          <!-- Media Type Picker (Create only) -->
-          <div v-if="modalMode === 'create'" class="space-y-1.5 rounded-lg border bg-muted/20 p-3">
-            <Label class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Media Type
-            </Label>
-            <div class="grid grid-cols-3 gap-2">
-              <button
-                v-for="mt in MEDIA_TYPES"
-                :key="mt.value"
-                type="button"
-                class="rounded-md border px-3 py-2 text-xs font-medium transition-colors cursor-pointer"
-                :class="
-                  formType === mt.value
-                    ? 'border-primary bg-primary/15 text-foreground'
-                    : 'border-border bg-background text-muted-foreground hover:bg-secondary'
-                "
-                @click="formType = mt.value"
-              >
-                {{ mt.label }}
-              </button>
-            </div>
-          </div>
-
-          <!-- ALWAYS VISIBLE: Core Name & Default Profile -->
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div class="space-y-1">
-              <Label class="text-xs">Library Name</Label>
-              <Input
-                v-model="formName"
-                placeholder="e.g. Movies or 4K Movies"
-                class="h-10 text-base sm:h-9 sm:text-sm"
-              />
-            </div>
-
-            <div class="space-y-1">
-              <Label class="text-xs">Default Quality Profile (Optional)</Label>
-              <select
-                v-model="formProfileId"
-                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-9 sm:text-sm"
-              >
-                <option value="">None (Match existing files on scan)</option>
-                <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
-                  {{ p.name }}
-                </option>
-              </select>
-            </div>
-          </div>
-
-          <!-- ALWAYS VISIBLE: Root Folders -->
-          <div class="space-y-2.5 rounded-lg border bg-muted/20 p-3.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <Label class="text-xs">
-                Root Folders ({{
-                  modalMode === 'create'
-                    ? stagedFolders.length
-                    : (editingLibrary?.root_folders.length ?? 0)
-                }})
-              </Label>
-              <span class="text-[11px] text-muted-foreground">
-                New imports go to the Default folder
-              </span>
-            </div>
-
-            <!-- Create mode staged folders -->
-            <div
-              v-if="modalMode === 'create' && stagedFolders.length > 0"
-              class="divide-y rounded-md border bg-background"
-            >
-              <div
-                v-for="(path, idx) in stagedFolders"
-                :key="path"
-                class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-xs"
-              >
-                <div class="flex min-w-0 items-center gap-2">
-                  <Folder class="size-3.5 shrink-0 text-muted-foreground" />
-                  <span class="min-w-0 break-all">{{ path }}</span>
-                  <Badge
-                    v-if="idx === 0"
-                    variant="outline"
-                    class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-300"
-                  >
-                    Default
-                  </Badge>
-                </div>
-                <div class="flex items-center gap-2 shrink-0 font-sans">
-                  <Button
-                    v-if="idx > 0"
-                    size="sm"
-                    variant="outline"
-                    class="h-6 px-2 text-[10px]"
-                    @click="makeStagedDefault(path)"
-                  >
-                    Set Default
-                  </Button>
-                  <button
-                    type="button"
-                    class="text-muted-foreground hover:text-destructive cursor-pointer"
-                    aria-label="Remove folder"
-                    title="Remove folder"
-                    @click="removeStagedFolder(path)"
-                  >
-                    <X class="size-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <!-- Edit mode existing folders -->
-            <div
-              v-if="modalMode === 'edit' && editingLibrary"
-              class="divide-y rounded-md border bg-background"
-            >
-              <div
-                v-for="rf in editingLibrary.root_folders"
-                :key="rf.id"
-                class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-xs"
-              >
-                <div class="flex min-w-0 items-center gap-2">
-                  <Folder class="size-3.5 shrink-0 text-muted-foreground" />
-                  <span class="min-w-0 break-all">{{ rf.path }}</span>
-                  <Badge
-                    v-if="rf.is_default"
-                    variant="outline"
-                    class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-300"
-                  >
-                    Default
-                  </Badge>
-                  <Badge
-                    :variant="folderStatus(rf.health).variant"
-                    :class="['shrink-0 font-sans text-[10px]', folderStatus(rf.health).badgeClass]"
-                  >
-                    {{ folderStatus(rf.health).label }}
-                  </Badge>
-                </div>
-                <div class="flex items-center gap-2 shrink-0 font-sans">
-                  <span
-                    v-if="rf.health.free_bytes != null"
-                    class="font-mono text-[11px] text-muted-foreground"
-                  >
-                    {{ formatBytes(rf.health.free_bytes) }} free
-                  </span>
-                  <Button
-                    v-if="!rf.is_default && editingLibrary.root_folders.length > 1"
-                    size="sm"
-                    variant="outline"
-                    class="h-6 px-2 text-[10px]"
-                    :disabled="settingDefaultRfId === rf.id"
-                    @click="setDefaultRootFolder(editingLibrary.id, rf.id)"
-                  >
-                    Set Default
-                  </Button>
-                  <button
-                    type="button"
-                    class="text-muted-foreground hover:text-destructive cursor-pointer"
-                    aria-label="Remove folder"
-                    title="Remove folder"
-                    @click="requestDelete({ kind: 'root_folder', libraryId: editingLibrary.id, rf })"
-                  >
-                    <X class="size-3.5" />
-                  </button>
-                </div>
-              </div>
-              <p
-                v-if="editingLibrary.root_folders.length === 0"
-                class="p-3 text-center text-xs text-muted-foreground"
-              >
-                No folders attached yet.
-              </p>
-            </div>
-
-            <div class="flex flex-wrap gap-2 pt-0.5">
-              <Input
-                v-model="formFolderInput"
-                placeholder="/data/media/movies"
-                class="h-9 sm:h-8 min-w-0 flex-1 font-mono text-base sm:text-xs"
-                @keyup.enter="handleAddFolder()"
-              />
-              <Button size="sm" variant="outline" class="h-8 text-xs" @click="showFolderBrowser = !showFolderBrowser">
-                Browse
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                class="h-8 text-xs"
-                :disabled="!formFolderInput.trim()"
-                @click="handleAddFolder()"
-              >
-                <Plus class="size-3" />
-                Add Folder
-              </Button>
-            </div>
-
-            <FolderBrowser
-              v-if="showFolderBrowser"
-              :initial-path="formFolderInput || '/'"
-              @select="(p) => handleAddFolder(p)"
-              @cancel="showFolderBrowser = false"
-            />
-          </div>
-
-          <!-- COLLAPSIBLE 1: Scan & Lifecycle Defaults -->
-          <div class="overflow-hidden rounded-lg border">
-            <button
-              type="button"
-              class="flex w-full items-center justify-between gap-2 bg-muted/25 px-3.5 py-2.5 text-left hover:bg-muted/45 cursor-pointer"
-              @click="libOpenScan = !libOpenScan"
-            >
-              <div class="min-w-0">
-                <div class="text-xs font-medium">Scan &amp; Lifecycle Defaults</div>
-                <div class="truncate text-[11px] text-muted-foreground">{{ libScanSummary }}</div>
-              </div>
-              <ChevronDown v-if="libOpenScan" class="size-4 shrink-0 text-muted-foreground" />
-              <ChevronRight v-else class="size-4 shrink-0 text-muted-foreground" />
-            </button>
-
-            <div v-if="libOpenScan" class="space-y-3 border-t p-3.5">
-              <div v-if="activeMediaType === 'movies'" class="space-y-1">
-                <Label class="text-xs text-muted-foreground">Default Min. Availability</Label>
-                <select
-                  v-model="formMinAvailability"
-                  class="flex h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
-                >
-                  <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
-                    {{ opt.label }}
-                  </option>
-                </select>
-              </div>
-              <div v-else class="grid gap-3 sm:grid-cols-2">
-                <div class="space-y-1">
-                  <Label class="text-xs text-muted-foreground">Default Monitor Preset</Label>
-                  <select
-                    v-model="formMonitorPreset"
-                    class="flex h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
-                  >
-                    <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
-                      {{ opt.label }}
-                    </option>
-                  </select>
-                </div>
-                <div class="flex items-end pb-1">
-                  <label class="flex items-center gap-2 text-xs cursor-pointer">
-                    <input v-model="formUseSeasonFolders" type="checkbox" class="accent-primary" />
-                    Use Season Folders
-                  </label>
-                </div>
-              </div>
-
-              <div class="flex flex-wrap gap-4 pt-1">
-                <label class="flex items-center gap-2 text-xs cursor-pointer">
-                  <input v-model="formMonitorOnScan" type="checkbox" class="accent-primary" />
-                  Monitor newly scanned items
-                </label>
-                <label v-if="modalMode === 'edit'" class="flex items-center gap-2 text-xs cursor-pointer">
-                  <input v-model="formEnabled" type="checkbox" class="accent-primary" />
-                  Library enabled
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <!-- COLLAPSIBLE 2: Default Tags & Routing -->
-          <div class="overflow-hidden rounded-lg border">
-            <button
-              type="button"
-              class="flex w-full items-center justify-between gap-2 bg-muted/25 px-3.5 py-2.5 text-left hover:bg-muted/45 cursor-pointer"
-              @click="libOpenTags = !libOpenTags"
-            >
-              <div class="min-w-0">
-                <div class="text-xs font-medium">Default Tags &amp; Routing</div>
-                <div class="truncate text-[11px] text-muted-foreground">{{ libTagsSummary }}</div>
-              </div>
-              <ChevronDown v-if="libOpenTags" class="size-4 shrink-0 text-muted-foreground" />
-              <ChevronRight v-else class="size-4 shrink-0 text-muted-foreground" />
-            </button>
-
-            <div v-if="libOpenTags" class="space-y-2.5 border-t p-3.5">
-              <div class="space-y-1">
-                <Label class="text-xs text-muted-foreground">Default Tags (comma-separated)</Label>
-                <Input
-                  v-model="formDefaultTags"
-                  placeholder="e.g. 4k, hdr, private-tracker"
-                  class="h-10 text-base sm:h-8 sm:text-sm"
-                />
-                <p class="text-[11px] text-muted-foreground">
-                  Automatically applied to titles added or scanned into this library — used for Download Client, Indexer, Delay Profile, and Virtual Library routing.
-                </p>
-              </div>
-              <div v-if="parsedFormTags.length > 0" class="flex flex-wrap gap-1.5">
-                <Badge v-for="t in parsedFormTags" :key="t" variant="secondary" class="text-[11px]">
-                  #{{ t }}
-                </Badge>
-              </div>
-            </div>
-          </div>
-
-          <div
-            v-if="modalError"
-            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
-          >
-            {{ modalError }}
-          </div>
-        </CardContent>
-
-        <div class="flex justify-end gap-2 border-t p-4 shrink-0 sm:px-6">
-          <Button size="sm" variant="ghost" @click="closeModal">Cancel</Button>
-          <Button size="sm" :disabled="savingModal || !formName.trim()" @click="submitModal">
-            {{
-              savingModal
-                ? 'Saving…'
-                : modalMode === 'create'
-                  ? 'Add Library'
-                  : 'Save Changes'
-            }}
-          </Button>
-        </div>
-      </Card>
-    </div>
+    <!-- Standardized Add / Edit Physical Library Modal (shared with Setup Wizard) -->
+    <LibraryFormModal
+      :mode="modalMode"
+      :library="editingLibrary"
+      :profiles="profiles"
+      :setting-default-rf-id="settingDefaultRfId"
+      :external-error="modalError"
+      @close="closeModal"
+      @saved="onLibraryModalSaved"
+      @folders-changed="load"
+      @set-default-root-folder="setDefaultRootFolder"
+      @request-delete-root-folder="onRequestDeleteRootFolder"
+    />
 
     <!-- Shared Delete Confirmation Modal -->
     <div

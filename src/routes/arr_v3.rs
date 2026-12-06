@@ -67,7 +67,7 @@ impl ArrFlavor {
 }
 
 /// Extractor for `/api/v3/*` routes supporting both `X-Api-Key` header and `?apikey=` query param.
-struct ArrAuth(AuthUser);
+pub struct ArrAuth(pub AuthUser);
 
 impl FromRequestParts<Arc<AppState>> for ArrAuth {
     type Rejection = AppError;
@@ -116,6 +116,10 @@ pub fn uuid_to_arr_id(uuid: &str) -> i32 {
 }
 
 /// Stable quality IDs matching canonical tier index (1-based).
+pub fn canonical_quality_id_pub(canonical: &str) -> i32 {
+    canonical_quality_id(canonical)
+}
+
 fn canonical_quality_id(canonical: &str) -> i32 {
     CANONICAL_QUALITIES
         .iter()
@@ -183,6 +187,67 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             "/qualitydefinition/{id}",
             get(get_quality_definition).put(update_quality_definition),
         )
+        // Wave 1 read-only Arr v3 endpoints (Bazarr, Homepage / Homarr / Organizr)
+        .route(
+            "/rootfolder",
+            get(move |state, auth| async move {
+                super::arr_v3_read::list_root_folders(state, auth, flavor).await
+            }),
+        )
+        .route(
+            "/tag",
+            get(super::arr_v3_read::list_tags).post(super::arr_v3_write::create_tag),
+        )
+        .route(
+            "/movie",
+            get(super::arr_v3_read::list_movies).post(super::arr_v3_write::add_movie),
+        )
+        .route("/movie/lookup", get(super::arr_v3_write::lookup_movies))
+        .route("/movie/{id}", get(super::arr_v3_read::get_movie))
+        .route(
+            "/series",
+            get(super::arr_v3_read::list_series).post(super::arr_v3_write::add_series),
+        )
+        .route("/series/lookup", get(super::arr_v3_write::lookup_series))
+        .route("/series/{id}", get(super::arr_v3_read::get_series))
+        .route("/episode", get(super::arr_v3_read::list_episodes))
+        .route("/episodefile", get(super::arr_v3_read::list_episode_files))
+        .route("/episodefile/{id}", get(super::arr_v3_read::get_episode_file))
+        .route(
+            "/config/naming",
+            get(super::arr_v3_write::get_naming_config)
+                .put(super::arr_v3_write::update_naming_config),
+        )
+        .route(
+            "/config/mediamanagement",
+            get(super::arr_v3_write::get_media_management_config),
+        )
+        .route(
+            "/command",
+            axum::routing::post(move |state, auth, body| async move {
+                super::arr_v3_write::run_command(state, auth, flavor, body).await
+            }),
+        )
+        .route(
+            "/queue",
+            get(move |state, auth, query| async move {
+                super::arr_v3_read::list_queue(state, auth, flavor, query).await
+            }),
+        )
+        .route(
+            "/queue/status",
+            get(move |state, auth| async move {
+                super::arr_v3_read::queue_status(state, auth, flavor).await
+            }),
+        )
+        .route(
+            "/calendar",
+            get(move |state, auth, query| async move {
+                super::arr_v3_read::list_calendar(state, auth, flavor, query).await
+            }),
+        )
+        .route("/health", get(super::arr_v3_read::list_health))
+        .route("/history", get(super::arr_v3_read::list_history))
         .fallback(arr_v3_not_found)
 }
 

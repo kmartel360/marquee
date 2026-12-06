@@ -800,7 +800,7 @@ async fn arr_v3_json_404_subpath_urlbase_and_media_type_preservation() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/marquee/radarr/api/v3/movie")
+                .uri("/marquee/radarr/api/v3/does-not-exist")
                 .header("x-api-key", &api_key)
                 .body(Body::empty())
                 .unwrap(),
@@ -939,4 +939,798 @@ async fn arr_v3_json_404_subpath_urlbase_and_media_type_preservation() {
             .iter()
             .any(|s| s["implementation"] == "ReleaseTitleSpecification")
     );
+}
+
+#[tokio::test]
+async fn arr_v3_wave1_bazarr_and_dashboard_read_endpoints() {
+    use chrono::Utc;
+    use marquee::db::entities::{
+        episodes, libraries, media_files, media_items, root_folders, seasons, version_targets,
+    };
+    use sea_orm::{ActiveModelTrait, Set};
+    use uuid::Uuid;
+
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Seed a Movie library + TV library + root folders + items + files
+    let now = Utc::now().fixed_offset();
+    let movie_dir = tempfile::tempdir().unwrap();
+    let tv_dir = tempfile::tempdir().unwrap();
+
+    let movie_lib_id = Uuid::new_v4().to_string();
+    libraries::ActiveModel {
+        id: Set(movie_lib_id.clone()),
+        name: Set("Movies".to_string()),
+        media_type: Set("movies".to_string()),
+        default_tier: Set("1080p".to_string()),
+        default_quality_profile_id: Set(None),
+        default_minimum_availability: Set("released".to_string()),
+        default_monitor_preset: Set("all".to_string()),
+        default_use_season_folders: Set(true),
+        default_tags_json: Set(json!(["4k"]).to_string()),
+        monitor_on_scan: Set(false),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let movie_rf_id = Uuid::new_v4().to_string();
+    root_folders::ActiveModel {
+        id: Set(movie_rf_id.clone()),
+        library_id: Set(movie_lib_id.clone()),
+        path: Set(movie_dir.path().to_string_lossy().into_owned()),
+        is_default: Set(true),
+        created_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let movie_item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(movie_item_id.clone()),
+        media_type: Set("movies".to_string()),
+        tmdb_id: Set(Some(693134)),
+        tvdb_id: Set(None),
+        imdb_id: Set(Some("tt15239678".to_string())),
+        title: Set("Dune: Part Two".to_string()),
+        sort_title: Set("dune: part two".to_string()),
+        year: Set(Some(2024)),
+        overview: Set(Some("Paul Atreides unites with the Fremen.".to_string())),
+        status: Set("released".to_string()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(Some(166)),
+        genres: Set(None),
+        content_rating: Set(Some("PG-13".to_string())),
+        original_language: Set(Some("en".to_string())),
+        in_cinemas_date: Set(Some("2024-03-01".to_string())),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".to_string()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set("standard".to_string()),
+        use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(None),
+        tvmaze_id: Set(None),
+        tags_json: Set(json!(["sci-fi"]).to_string()),
+        last_metadata_sync_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let movie_vt_id = Uuid::new_v4().to_string();
+    version_targets::ActiveModel {
+        id: Set(movie_vt_id.clone()),
+        media_item_id: Set(movie_item_id.clone()),
+        library_id: Set(movie_lib_id.clone()),
+        root_folder_id: Set(movie_rf_id.clone()),
+        label: Set("4K".to_string()),
+        folder_path: Set("Dune Part Two (2024)".to_string()),
+        quality_profile_id: Set(None),
+        monitored: Set(true),
+        monitor_preset: Set("all".to_string()),
+        edition: Set(None),
+        minimum_availability: Set(None),
+        tags_json: Set(json!(["4k"]).to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    media_files::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        version_target_id: Set(movie_vt_id.clone()),
+        episode_id: Set(None),
+        relative_path: Set("Dune Part Two (2024)/Dune.2024.2160p.mkv".to_string()),
+        size_bytes: Set(10_000_000_000),
+        resolution: Set(Some("2160p".to_string())),
+        video_codec: Set(Some("HEVC".to_string())),
+        hdr_format: Set(Some("DV".to_string())),
+        audio_codec: Set(Some("TrueHD".to_string())),
+        audio_channels: Set(Some("7.1".to_string())),
+        release_group: Set(Some("FraMeSToR".to_string())),
+        quality_source: Set(Some("bluray".to_string())),
+        quality_tier: Set(Some("Remux-2160p".to_string())),
+        custom_format_score: Set(None),
+        edition: Set(None),
+        original_filename: Set(None),
+        media_info_json: Set(Some(
+            json!({ "audio_languages": ["eng"], "subtitle_languages": ["eng", "spa"] }).to_string(),
+        )),
+        discovered_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let tv_lib_id = Uuid::new_v4().to_string();
+    libraries::ActiveModel {
+        id: Set(tv_lib_id.clone()),
+        name: Set("TV".to_string()),
+        media_type: Set("tv".to_string()),
+        default_tier: Set("1080p".to_string()),
+        default_quality_profile_id: Set(None),
+        default_minimum_availability: Set("released".to_string()),
+        default_monitor_preset: Set("all".to_string()),
+        default_use_season_folders: Set(true),
+        default_tags_json: Set("[]".to_string()),
+        monitor_on_scan: Set(false),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let tv_rf_id = Uuid::new_v4().to_string();
+    root_folders::ActiveModel {
+        id: Set(tv_rf_id.clone()),
+        library_id: Set(tv_lib_id.clone()),
+        path: Set(tv_dir.path().to_string_lossy().into_owned()),
+        is_default: Set(true),
+        created_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let tv_item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(tv_item_id.clone()),
+        media_type: Set("tv".to_string()),
+        tmdb_id: Set(Some(1396)),
+        tvdb_id: Set(Some(81189)),
+        imdb_id: Set(Some("tt0903747".to_string())),
+        title: Set("Breaking Bad".to_string()),
+        sort_title: Set("breaking bad".to_string()),
+        year: Set(Some(2008)),
+        overview: Set(None),
+        status: Set("ended".to_string()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(Some(45)),
+        genres: Set(None),
+        content_rating: Set(Some("TV-MA".to_string())),
+        original_language: Set(Some("en".to_string())),
+        in_cinemas_date: Set(None),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".to_string()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set("standard".to_string()),
+        use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(Some("AMC".to_string())),
+        tvmaze_id: Set(None),
+        tags_json: Set("[]".to_string()),
+        last_metadata_sync_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let season_id = Uuid::new_v4().to_string();
+    seasons::ActiveModel {
+        id: Set(season_id.clone()),
+        media_item_id: Set(tv_item_id.clone()),
+        season_number: Set(1),
+        name: Set(Some("Season 1".to_string())),
+        overview: Set(None),
+        poster_url: Set(None),
+        air_date: Set(Some("2008-01-20".to_string())),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let ep_id = Uuid::new_v4().to_string();
+    episodes::ActiveModel {
+        id: Set(ep_id.clone()),
+        media_item_id: Set(tv_item_id.clone()),
+        season_id: Set(season_id),
+        season_number: Set(1),
+        episode_number: Set(1),
+        absolute_number: Set(Some(1)),
+        title: Set(Some("Pilot".to_string())),
+        overview: Set(None),
+        air_date: Set(Some(Utc::now().format("%Y-%m-%d").to_string())),
+        air_timestamp: Set(Some(now)),
+        runtime_mins: Set(Some(58)),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let tv_vt_id = Uuid::new_v4().to_string();
+    version_targets::ActiveModel {
+        id: Set(tv_vt_id.clone()),
+        media_item_id: Set(tv_item_id.clone()),
+        library_id: Set(tv_lib_id),
+        root_folder_id: Set(tv_rf_id),
+        label: Set("1080p".to_string()),
+        folder_path: Set("Breaking Bad (2008)".to_string()),
+        quality_profile_id: Set(None),
+        monitored: Set(true),
+        monitor_preset: Set("all".to_string()),
+        edition: Set(None),
+        minimum_availability: Set(None),
+        tags_json: Set("[]".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    media_files::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        version_target_id: Set(tv_vt_id.clone()),
+        episode_id: Set(Some(ep_id)),
+        relative_path: Set("Breaking Bad (2008)/Season 01/S01E01.mkv".to_string()),
+        size_bytes: Set(2_000_000_000),
+        resolution: Set(Some("1080p".to_string())),
+        video_codec: Set(Some("H.264".to_string())),
+        hdr_format: Set(None),
+        audio_codec: Set(Some("DTS".to_string())),
+        audio_channels: Set(Some("5.1".to_string())),
+        release_group: Set(None),
+        quality_source: Set(Some("bluray".to_string())),
+        quality_tier: Set(Some("Bluray-1080p".to_string())),
+        custom_format_score: Set(None),
+        edition: Set(None),
+        original_filename: Set(None),
+        media_info_json: Set(None),
+        discovered_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // 2. Create Bazarr-scoped API key (library.view only) and Dashboard-scoped API key
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "name": "Bazarr", "scopes": ["library.view"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let bazarr_key = body_json(res).await["raw_key"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Homepage",
+                        "scopes": ["library.view", "queue.view", "calendar.view"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let dash_key = body_json(res).await["raw_key"].as_str().unwrap().to_string();
+
+    // 3. Bazarr key reads movies, movieFile mediaInfo, tags, rootfolders, series, episodes, episodefiles
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/movie?tmdbId=693134")
+                .header("x-api-key", &bazarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let movies = body_json(res).await;
+    assert_eq!(movies.as_array().unwrap().len(), 1);
+    assert_eq!(movies[0]["title"], "Dune: Part Two");
+    assert_eq!(movies[0]["hasFile"], true);
+    assert_eq!(movies[0]["movieFile"]["mediaInfo"]["subtitles"], "eng/spa");
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/tag")
+                .header("x-api-key", &bazarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let tags = body_json(res).await;
+    assert!(tags.as_array().unwrap().iter().any(|t| t["label"] == "4k"));
+    assert!(tags.as_array().unwrap().iter().any(|t| t["label"] == "sci-fi"));
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sonarr/api/v3/series?tvdbId=81189")
+                .header("x-api-key", &bazarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let series = body_json(res).await;
+    assert_eq!(series.as_array().unwrap().len(), 1);
+    let series_arr_id = series[0]["id"].as_i64().unwrap();
+    assert_eq!(series[0]["statistics"]["episodeFileCount"], 1);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/sonarr/api/v3/episode?seriesId={series_arr_id}"))
+                .header("x-api-key", &bazarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let eps = body_json(res).await;
+    assert_eq!(eps.as_array().unwrap().len(), 1);
+    assert_eq!(eps[0]["hasFile"], true);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/sonarr/api/v3/episodefile?seriesId={series_arr_id}"))
+                .header("x-api-key", &bazarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let efs = body_json(res).await;
+    assert_eq!(efs.as_array().unwrap().len(), 1);
+    assert_eq!(efs[0]["seasonNumber"], 1);
+
+    // 4. Least-privilege enforcement: Bazarr key (library.view only) is forbidden on /queue & /calendar
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/queue")
+                .header("x-api-key", &bazarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sonarr/api/v3/calendar")
+                .header("x-api-key", &bazarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 5. Dashboard key succeeds on /queue, /queue/status, /calendar, /health, /history
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/queue/status")
+                .header("x-api-key", &dash_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["totalCount"], 0);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sonarr/api/v3/calendar")
+                .header("x-api-key", &dash_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await.as_array().unwrap().len(), 1);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/health")
+                .header("x-api-key", &dash_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn arr_v3_wave2_seerr_requests_and_recyclarr_naming_sync() {
+    use chrono::Utc;
+    use marquee::db::entities::{libraries, root_folders};
+    use sea_orm::{ActiveModelTrait, Set};
+    use uuid::Uuid;
+
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let now = Utc::now().fixed_offset();
+    let movie_dir = tempfile::tempdir().unwrap();
+    let tv_dir = tempfile::tempdir().unwrap();
+
+    let movie_lib_id = Uuid::new_v4().to_string();
+    libraries::ActiveModel {
+        id: Set(movie_lib_id.clone()),
+        name: Set("Movies".to_string()),
+        media_type: Set("movies".to_string()),
+        default_tier: Set("1080p".to_string()),
+        default_quality_profile_id: Set(None),
+        default_minimum_availability: Set("released".to_string()),
+        default_monitor_preset: Set("all".to_string()),
+        default_use_season_folders: Set(true),
+        default_tags_json: Set("[]".to_string()),
+        monitor_on_scan: Set(false),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let movie_root = movie_dir.path().to_string_lossy().into_owned();
+    root_folders::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        library_id: Set(movie_lib_id),
+        path: Set(movie_root.clone()),
+        is_default: Set(true),
+        created_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let tv_lib_id = Uuid::new_v4().to_string();
+    libraries::ActiveModel {
+        id: Set(tv_lib_id.clone()),
+        name: Set("TV".to_string()),
+        media_type: Set("tv".to_string()),
+        default_tier: Set("1080p".to_string()),
+        default_quality_profile_id: Set(None),
+        default_minimum_availability: Set("released".to_string()),
+        default_monitor_preset: Set("all".to_string()),
+        default_use_season_folders: Set(true),
+        default_tags_json: Set("[]".to_string()),
+        monitor_on_scan: Set(false),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let tv_root = tv_dir.path().to_string_lossy().into_owned();
+    root_folders::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        library_id: Set(tv_lib_id),
+        path: Set(tv_root.clone()),
+        is_default: Set(true),
+        created_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // 1. Create Seerr-scoped API key & Recyclarr-scoped API key
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Seerr",
+                        "scopes": ["library.view", "library.manage", "queue.manage"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let seerr_key = body_json(res).await["raw_key"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Recyclarr",
+                        "scopes": ["library.view", "system.settings"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let recyclarr_key = body_json(res).await["raw_key"].as_str().unwrap().to_string();
+
+    // 2. Seerr creates tag -> adds movie with tag -> looks it up -> triggers MoviesSearch command
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/radarr/api/v3/tag")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &seerr_key)
+                .body(Body::from(json!({ "label": "1-alice" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let tag = body_json(res).await;
+    let tag_id = tag["id"].as_i64().unwrap();
+    assert_eq!(tag["label"], "1-alice");
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/radarr/api/v3/movie")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &seerr_key)
+                .body(Body::from(
+                    json!({
+                        "title": "Inception",
+                        "tmdbId": 27205,
+                        "year": 2010,
+                        "rootFolderPath": movie_root,
+                        "monitored": true,
+                        "tags": [tag_id],
+                        "addOptions": { "searchForMovie": false }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created_movie = body_json(res).await;
+    let movie_arr_id = created_movie["id"].as_i64().unwrap();
+    assert_eq!(created_movie["tmdbId"], 27205);
+    assert_eq!(created_movie["tags"], json!([tag_id]));
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/movie/lookup?term=tmdb:27205")
+                .header("x-api-key", &seerr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let lookup = body_json(res).await;
+    assert_eq!(lookup[0]["title"], "Inception");
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sonarr/api/v3/series")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &seerr_key)
+                .body(Body::from(
+                    json!({
+                        "title": "Severance",
+                        "tvdbId": 371980,
+                        "tmdbId": 95396,
+                        "year": 2022,
+                        "rootFolderPath": tv_root,
+                        "monitored": true,
+                        "seasonFolder": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    assert_eq!(body_json(res).await["tvdbId"], 371980);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/radarr/api/v3/command")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &seerr_key)
+                .body(Body::from(
+                    json!({ "name": "MoviesSearch", "movieIds": [movie_arr_id] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    assert_eq!(body_json(res).await["status"], "queued");
+
+    // 3. Seerr key is forbidden on PUT /config/naming (requires system.settings)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/radarr/api/v3/config/naming")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &seerr_key)
+                .body(Body::from(json!({ "renameMovies": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 4. Recyclarr key reads & updates /config/naming and reads /config/mediamanagement
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/radarr/api/v3/config/naming")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &recyclarr_key)
+                .body(Body::from(
+                    json!({
+                        "renameMovies": true,
+                        "colonReplacementFormat": 2,
+                        "standardMovieFormat": "{Movie Title} ({Release Year})"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated_naming = body_json(res).await;
+    assert_eq!(updated_naming["colonReplacementFormat"], 2);
+    assert_eq!(
+        updated_naming["standardMovieFormat"],
+        "{Movie Title} ({Release Year})"
+    );
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/config/mediamanagement")
+                .header("x-api-key", &recyclarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["copyUsingHardlinks"], true);
 }

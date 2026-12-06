@@ -128,12 +128,25 @@ impl Config {
 
 pub fn parse_public_url(raw: &str) -> Result<(Option<Url>, Option<String>, String)> {
     let trimmed = raw.trim().trim_end_matches('/');
+    if let Some((_, rest)) = trimmed.split_once("://")
+        && let Some((_, raw_path)) = rest.split_once('/')
+        && raw_path.split('/').any(|seg| seg == "..")
+    {
+        bail!("PUBLIC_URL path must not contain '..' segments");
+    }
     let parsed = Url::parse(trimmed)
         .with_context(|| format!("Invalid PUBLIC_URL: {raw}"))?;
 
     match parsed.scheme() {
         "http" | "https" => {}
         other => bail!("PUBLIC_URL scheme must be http or https, got: {other}"),
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("PUBLIC_URL must not contain embedded credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("PUBLIC_URL must not contain a query string or fragment");
     }
 
     let origin = parsed.origin().ascii_serialization();
@@ -155,6 +168,11 @@ pub fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpNet>> {
     let mut nets = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(net) = part.parse::<IpNet>() {
+            if net.prefix_len() == 0 {
+                bail!(
+                    "Wildcard CIDR '{part}' is not permitted in TRUSTED_PROXIES (allows header spoofing from any IP)"
+                );
+            }
             nets.push(net);
         } else if let Ok(ip) = part.parse::<IpAddr>() {
             nets.push(IpNet::from(ip));

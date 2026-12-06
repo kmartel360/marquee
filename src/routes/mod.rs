@@ -1,4 +1,6 @@
 pub mod arr_v3;
+pub mod arr_v3_read;
+pub mod arr_v3_write;
 pub mod auth;
 pub mod downloads;
 pub mod iam;

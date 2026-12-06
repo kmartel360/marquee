@@ -18,30 +18,20 @@ pub fn is_builtin_role(name: &str) -> bool {
     matches!(name, ROLE_ADMIN | ROLE_MODERATOR | ROLE_USER | ROLE_VIEWER)
 }
 
-/// All 15 canonical permissions across the 5 buckets defined in SPEC.md.
+/// All 9 canonical permissions actively enforced across Marquee's API and scoped API keys.
 pub const ALL_PERMISSIONS: &[&str] = &[
-    // System & IAM
-    "system.settings",
-    "system.users",
-    "system.audit",
-    // Library
+    // Library & Calendar
     "library.view",
     "library.manage",
     "library.delete",
-    // Queue & Activity
+    "calendar.view",
+    // Downloads & Queue
     "queue.view",
     "queue.manage",
-    // Requests
-    "requests.view_own",
-    "requests.view_all",
-    "requests.create.movie",
-    "requests.create.tv",
-    "requests.auto_approve.movie",
-    "requests.auto_approve.tv",
-    "requests.manage",
-    // Calendar & Lists
-    "calendar.view",
-    "lists.manage",
+    // System & Security
+    "system.settings",
+    "system.users",
+    "system.audit",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

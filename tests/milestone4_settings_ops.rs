@@ -160,9 +160,9 @@ async fn iam_users_roles_and_last_admin_guardrails() {
                 .header(header::COOKIE, &cookie)
                 .body(Body::from(
                     json!({
-                        "name": "4K VIP",
-                        "description": "4K access",
-                        "permissions": ["library.view", "requests.create.movie", "requests.auto_approve.movie"]
+                        "name": "Library Operator",
+                        "description": "Manage library and queue",
+                        "permissions": ["library.view", "library.manage", "queue.view"]
                     })
                     .to_string(),
                 ))
@@ -188,7 +188,7 @@ async fn iam_users_roles_and_last_admin_guardrails() {
                     json!({
                         "username": "vipuser",
                         "password": "vippassword123",
-                        "role_names": ["4K VIP"]
+                        "role_names": ["Library Operator"]
                     })
                     .to_string(),
                 ))

@@ -87,11 +87,10 @@ impl HttpClientFactory {
     }
 
     pub fn build(&self, allow_insecure_tls: bool, explicit_proxy: Option<&str>) -> Result<Client> {
-        let mut builder = Client::builder()
-            .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        self.build_with_redirect_policy(
+            allow_insecure_tls,
+            explicit_proxy,
+            reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
                     return attempt.error("Too many redirects");
                 }
@@ -99,7 +98,36 @@ impl HttpClientFactory {
                     return attempt.error(err);
                 }
                 attempt.follow()
-            }));
+            }),
+        )
+    }
+
+    /// Builds an outbound HTTP client that refuses to follow redirects.
+    /// Use for credential-bearing requests (OIDC token exchange, Jellyfin/Emby
+    /// password auth, etc.) so secrets are never forwarded across 3xx redirects.
+    pub fn build_no_redirects(
+        &self,
+        allow_insecure_tls: bool,
+        explicit_proxy: Option<&str>,
+    ) -> Result<Client> {
+        self.build_with_redirect_policy(
+            allow_insecure_tls,
+            explicit_proxy,
+            reqwest::redirect::Policy::none(),
+        )
+    }
+
+    fn build_with_redirect_policy(
+        &self,
+        allow_insecure_tls: bool,
+        explicit_proxy: Option<&str>,
+        redirect_policy: reqwest::redirect::Policy,
+    ) -> Result<Client> {
+        let mut builder = Client::builder()
+            .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(redirect_policy);
 
         for cert in &self.custom_certs {
             builder = builder.add_root_certificate(cert.clone());

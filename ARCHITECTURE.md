@@ -43,7 +43,7 @@ Incoming HTTP Request
 - **Trusted Proxy Boundary (`src/middleware/proxy.rs`):** `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and Forward-Auth headers are honored **only** when the TCP peer IP matches `TRUSTED_PROXIES`.
 - **CSRF Guard (`src/middleware/security.rs`):** Cookie-authenticated state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) require `X-Requested-With: Marquee` and valid `Origin` checks. `X-Api-Key` requests bypass cookie CSRF.
 - **Secrets at Rest (`src/crypto.rs`, `src/db/settings_store.rs`):** Sensitive settings (OIDC secret, Plex tokens, API credentials, etc.) are encrypted with ChaCha20-Poly1305 using `MARQUEE_SECRET_KEY` or `$CONFIG_DIR/secret.key`.
-- **RBAC (`src/auth/permissions.rs`, `src/auth/extractor.rs`):** 15 canonical permissions across 5 buckets (`system.*`, `library.*`, `queue.*`, `requests.*`, `calendar.view`/`lists.manage`), computed as the union of a user's roles plus explicit per-user grant/deny overrides.
+- **RBAC (`src/auth/permissions.rs`, `src/auth/extractor.rs`):** 9 active canonical permissions across 3 buckets (`library.*` & `calendar.view`, `queue.*`, `system.*`), computed as the union of a user's roles plus explicit per-user grant/deny overrides.
 
 ---
 
@@ -140,7 +140,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/retry-import`, `/manual-import`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
 | `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections, Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |
 | `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & test delivery |
-| `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs` | Sonarr/Radarr v3 compatibility layer for external sync tools (Recyclarr, Profilarr, etc.) |
+| `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs`, `routes/arr_v3_read.rs`, `routes/arr_v3_write.rs` | Sonarr/Radarr v3 compatibility layer for external apps (Recyclarr, Profilarr, Seerr/Overseerr/Jellyseerr, Bazarr, Homepage/Homarr) + `/api` version discovery |
 
 ---
 

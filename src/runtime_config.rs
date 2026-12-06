@@ -184,7 +184,8 @@ impl ProxyConfigStore {
     }
 }
 
-/// Validates a CSP `frame-ancestors` directive value against header/directive injection.
+/// Validates a CSP `frame-ancestors` directive value against header/directive injection
+/// and unsafe wildcard/scheme values.
 pub fn validate_frame_ancestors(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 512 {
         bail!("frame_ancestors must be between 1 and 512 characters");
@@ -194,6 +195,22 @@ pub fn validate_frame_ancestors(value: &str) -> Result<()> {
         .any(|c| !c.is_ascii() || c.is_ascii_control() || matches!(c, ';' | ',' | '"' | '\\'))
     {
         bail!("frame_ancestors contains invalid CSP characters");
+    }
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    if tokens.is_empty() {
+        bail!("frame_ancestors must not be empty");
+    }
+    if tokens.len() > 1 && tokens.iter().any(|t| t.eq_ignore_ascii_case("'none'")) {
+        bail!("frame_ancestors cannot combine 'none' with other sources");
+    }
+    for token in &tokens {
+        let lower = token.to_ascii_lowercase();
+        if lower == "*" {
+            bail!("Wildcard '*' is not permitted in frame_ancestors (disables clickjacking protection)");
+        }
+        if lower.starts_with("javascript:") || lower.starts_with("data:") {
+            bail!("Unsafe scheme in frame_ancestors: {token}");
+        }
     }
     Ok(())
 }

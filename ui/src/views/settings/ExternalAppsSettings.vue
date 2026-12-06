@@ -54,8 +54,35 @@ interface ProwlarrDeleteResult {
 const activeTab = ref('prowlarr')
 const tabs = [
   { id: 'prowlarr', label: 'Prowlarr Sync', icon: Plug },
-  { id: 'arr-v3', label: 'Arr v3 API (Recyclarr / Profilarr)', icon: KeyRound },
+  { id: 'arr-v3', label: 'Arr v3 API (External Apps)', icon: KeyRound },
 ]
+
+const COMPANION_APPS = [
+  {
+    id: 'recyclarr',
+    name: 'Recyclarr & Profilarr',
+    role: 'Quality Profiles, Custom Formats, Size Definitions & Naming Config',
+    scopes: ['library.view', 'system.settings'],
+  },
+  {
+    id: 'seerr',
+    name: 'Overseerr / Jellyseerr / Seerr',
+    role: 'User Requests, Media Lookup, Auto-Add & Search Triggers',
+    scopes: ['library.view', 'library.manage', 'queue.manage'],
+  },
+  {
+    id: 'bazarr',
+    name: 'Bazarr',
+    role: 'Automated Subtitles (Movies, Series, Episodes, Files & Tags)',
+    scopes: ['library.view'],
+  },
+  {
+    id: 'homepage',
+    name: 'Homepage / Homarr / Organizr',
+    role: 'Dashboard Widgets (Counts, Queue, Calendar & Health)',
+    scopes: ['library.view', 'queue.view', 'calendar.view'],
+  },
+] as const
 
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -627,15 +654,59 @@ onMounted(load)
         <Info class="mt-0.5 size-4 shrink-0 text-blue-500" />
         <div class="min-w-0 space-y-1">
           <p class="font-medium text-foreground">
-            Quality Sync Only (Recyclarr &amp; Profilarr)
+            Compatible with Recyclarr, Profilarr, Seerr, Bazarr &amp; Dashboard Widgets
           </p>
           <p>
-            These Radarr/Sonarr v3 endpoints expose system status, custom formats, quality profiles,
-            and quality definitions. To connect <strong>Prowlarr</strong>, use the
-            <strong>Prowlarr Sync</strong> tab instead of adding Marquee as an app inside Prowlarr.
+            Marquee exposes Radarr &amp; Sonarr v3 endpoints for quality &amp; naming sync
+            (Recyclarr / Profilarr), media requests (Overseerr / Jellyseerr / Seerr), subtitles
+            (Bazarr), and dashboard widgets (Homepage / Homarr). To connect
+            <strong>Prowlarr</strong>, use the <strong>Prowlarr Sync</strong> tab instead of adding
+            Marquee as an app inside Prowlarr.
           </p>
         </div>
       </div>
+
+      <!-- Supported Companion Apps & Least-Privilege Scopes -->
+      <Card>
+        <CardHeader class="p-4 sm:p-6">
+          <CardTitle class="text-base">Supported Companion Apps &amp; Scopes</CardTitle>
+          <CardDescription>
+            Create a least-privilege scoped API key for each app using its preset below.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
+          <div class="divide-y rounded-md border">
+            <div
+              v-for="app in COMPANION_APPS"
+              :key="app.id"
+              class="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0 flex-1 space-y-1">
+                <p class="text-sm font-medium">{{ app.name }}</p>
+                <p class="text-xs text-muted-foreground">{{ app.role }}</p>
+                <div class="flex flex-wrap gap-1 pt-0.5">
+                  <Badge
+                    v-for="scope in app.scopes"
+                    :key="scope"
+                    variant="outline"
+                    class="font-mono text-[11px]"
+                  >
+                    {{ scope }}
+                  </Badge>
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-2">
+                <Button as-child size="sm" variant="outline" class="h-10 sm:h-8">
+                  <RouterLink :to="`/settings/security?preset=${app.id}`">
+                    Create Scoped Key
+                    <ArrowRight class="size-3.5" />
+                  </RouterLink>
+                </Button>
+              </div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader

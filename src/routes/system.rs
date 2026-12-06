@@ -11,7 +11,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -51,12 +51,15 @@ struct FsBrowseQuery {
     path: Option<String>,
 }
 
+const MAX_BACKUP_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/tasks", get(list_tasks))
         .route("/tasks/{id}/run", post(run_task_now))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/backups/restore", post(restore_backup_upload))
+        .route("/backups/{filename}", delete(delete_backup))
         .route("/backups/{filename}/download", get(download_backup))
         .route("/backups/{filename}/restore", post(restore_backup))
         .route("/logs", get(tail_logs))
@@ -147,6 +150,7 @@ async fn create_backup(
     ctx: RequestContext,
 ) -> Result<(StatusCode, Json<BackupFileInfo>), AppError> {
     auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
     let info = tasks::create_backup(&state.db, &state.config)
         .await
         .map_err(AppError::Internal)?;
@@ -174,9 +178,13 @@ async fn download_backup(
     Path(filename): Path<String>,
 ) -> Result<Response, AppError> {
     auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
     let path = tasks::safe_backup_path(&state.config, &filename)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
-    let bytes = std::fs::read(&path).map_err(|e| AppError::Internal(e.into()))?;
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Backup read task failed: {e}")))?
+        .map_err(|e| AppError::Internal(e.into()))?;
 
     let mut res = (StatusCode::OK, bytes).into_response();
     res.headers_mut().insert(
@@ -187,6 +195,39 @@ async fn download_backup(
         res.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
     }
     Ok(res)
+}
+
+async fn delete_backup(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Path(filename): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
+    let path = tasks::safe_backup_path(&state.config, &filename)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    tokio::task::spawn_blocking(move || std::fs::remove_file(&path))
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Backup delete task failed: {e}")))?
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "system.backup.deleted",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "filename": filename })),
+        },
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn reload_runtime_after_restore(state: &AppState) {
@@ -222,6 +263,7 @@ async fn restore_backup(
     Path(filename): Path<String>,
 ) -> Result<Json<tasks::BackupRestoreSummary>, AppError> {
     auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
     let path = tasks::safe_backup_path(&state.config, &filename)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
     let summary = tasks::restore_backup(&state.db, &state.secret_key, &path)
@@ -258,8 +300,14 @@ async fn restore_backup_upload(
     body: axum::body::Bytes,
 ) -> Result<Json<tasks::BackupRestoreSummary>, AppError> {
     auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
     if body.is_empty() {
         return Err(AppError::BadRequest("Backup file is empty".to_string()));
+    }
+    if body.len() > MAX_BACKUP_UPLOAD_BYTES {
+        return Err(AppError::BadRequest(
+            "Backup file exceeds the 25 MB upload limit".to_string(),
+        ));
     }
     let summary = tasks::restore_backup_bytes(&state.db, &state.secret_key, &body)
         .await
@@ -390,10 +438,12 @@ async fn get_log_level(
 async fn set_log_level(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
     Json(body): Json<SetLogLevelRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
-    let directive = match body.level.to_ascii_lowercase().as_str() {
+    let level_lower = body.level.to_ascii_lowercase();
+    let directive = match level_lower.as_str() {
         "trace" => "marquee=trace,tower_http=debug",
         "debug" => "marquee=debug,tower_http=debug",
         "info" => "marquee=info,tower_http=info",
@@ -411,7 +461,21 @@ async fn set_log_level(
         .set_level(directive)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    Ok(Json(serde_json::json!({ "level": body.level, "directive": directive })))
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "system.log_level.updated",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "level": level_lower })),
+        },
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "level": level_lower, "directive": directive })))
 }
 
 async fn get_diagnostics(

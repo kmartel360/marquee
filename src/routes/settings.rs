@@ -30,14 +30,16 @@ use crate::{
         settings_store::{SETTING_LOCAL_AUTH_ENABLED, get_bool_setting, set_setting},
     },
     error::AppError,
-    middleware::proxy::RequestContext,
+    middleware::proxy::{ObservedProxyHeaders, RequestContext},
     routes::AppState,
+    runtime_config::RuntimeProxyConfig,
 };
 
 #[derive(Serialize)]
 struct GeneralSettingsResponse {
     public_url: Option<String>,
     base_path: String,
+    mounted_base_path: String,
     trusted_proxies: Vec<String>,
     frame_ancestors: String,
     config_dir: String,
@@ -46,7 +48,12 @@ struct GeneralSettingsResponse {
     postgres_key_warning: bool,
     loaded_ca_certs: Vec<String>,
     observed_peer_ip: String,
+    effective_client_ip: String,
+    effective_origin: Option<String>,
+    is_https: bool,
     matched_trusted_proxy: bool,
+    observed_headers: ObservedProxyHeaders,
+    outbound_proxy_configured: bool,
 }
 
 #[derive(Serialize)]
@@ -100,24 +107,37 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/delay-profiles/{id}", put(update_delay_profile).delete(delete_delay_profile))
 }
 
-async fn get_general(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    ctx: RequestContext,
-) -> Result<Json<GeneralSettingsResponse>, AppError> {
-    auth.require_permission("system.settings")?;
+fn outbound_proxy_env_configured() -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn build_general_response(
+    state: &AppState,
+    proxy: &RuntimeProxyConfig,
+    ctx: &RequestContext,
+) -> GeneralSettingsResponse {
     let is_pg = state.config.is_postgres();
     let key_from_file = state.secret_key.source == SecretKeySource::File;
-    let proxy = state.proxy_config.snapshot();
+    let matched_trusted = proxy.is_trusted_proxy(ctx.peer_ip);
 
-    Ok(Json(GeneralSettingsResponse {
+    GeneralSettingsResponse {
         public_url: proxy
             .public_url
             .as_ref()
             .map(|u| u.as_str().trim_end_matches('/').to_string()),
-        base_path: proxy.base_path,
+        base_path: proxy.base_path.clone(),
+        mounted_base_path: state.config.base_path.clone(),
         trusted_proxies: proxy.trusted_proxies.iter().map(|n| n.to_string()).collect(),
-        frame_ancestors: proxy.frame_ancestors,
+        frame_ancestors: proxy.frame_ancestors.clone(),
         config_dir: state.config.config_dir.display().to_string(),
         database_engine: if is_pg { "postgres" } else { "sqlite" },
         secret_key_source: match state.secret_key.source {
@@ -127,8 +147,23 @@ async fn get_general(
         postgres_key_warning: is_pg && key_from_file,
         loaded_ca_certs: state.http_client.loaded_cert_files().to_vec(),
         observed_peer_ip: ctx.peer_ip.to_string(),
-        matched_trusted_proxy: ctx.is_trusted_proxy,
-    }))
+        effective_client_ip: ctx.client_ip.to_string(),
+        effective_origin: ctx.effective_origin(),
+        is_https: ctx.is_https,
+        matched_trusted_proxy: matched_trusted,
+        observed_headers: ctx.observed_headers.clone(),
+        outbound_proxy_configured: outbound_proxy_env_configured(),
+    }
+}
+
+async fn get_general(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+) -> Result<Json<GeneralSettingsResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    let proxy = state.proxy_config.snapshot();
+    Ok(Json(build_general_response(&state, &proxy, &ctx)))
 }
 
 async fn ensure_auth_method_remains(
@@ -241,33 +276,7 @@ async fn update_general(
     )
     .await;
 
-    let is_pg = state.config.is_postgres();
-    let key_from_file = state.secret_key.source == SecretKeySource::File;
-
-    let matched_after = updated.is_trusted_proxy(ctx.peer_ip);
-    Ok(Json(GeneralSettingsResponse {
-        public_url: updated
-            .public_url
-            .as_ref()
-            .map(|u| u.as_str().trim_end_matches('/').to_string()),
-        base_path: updated.base_path,
-        trusted_proxies: updated
-            .trusted_proxies
-            .iter()
-            .map(|n| n.to_string())
-            .collect(),
-        frame_ancestors: updated.frame_ancestors,
-        config_dir: state.config.config_dir.display().to_string(),
-        database_engine: if is_pg { "postgres" } else { "sqlite" },
-        secret_key_source: match state.secret_key.source {
-            SecretKeySource::EnvVar => "env",
-            SecretKeySource::File => "file",
-        },
-        postgres_key_warning: is_pg && key_from_file,
-        loaded_ca_certs: state.http_client.loaded_cert_files().to_vec(),
-        observed_peer_ip: ctx.peer_ip.to_string(),
-        matched_trusted_proxy: matched_after,
-    }))
+    Ok(Json(build_general_response(&state, &updated, &ctx)))
 }
 
 async fn get_auth(
@@ -351,6 +360,48 @@ async fn update_local_auth(
     Ok(Json(serde_json::json!({ "local_login_enabled": body.enabled })))
 }
 
+/// Prevents privilege escalation where a non-Admin with `system.settings` configures an external
+/// auth provider to grant `Admin` (or any role containing permissions the caller does not hold).
+async fn ensure_caller_dominates_role_names(
+    db: &sea_orm::DatabaseConnection,
+    caller: &AuthUser,
+    role_names: &[&str],
+) -> Result<(), AppError> {
+    if caller.roles.iter().any(|r| r == crate::auth::permissions::ROLE_ADMIN) {
+        return Ok(());
+    }
+    use sea_orm::EntityTrait;
+    let all_roles = crate::db::entities::roles::Entity::find()
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    for raw_name in role_names {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(role) = all_roles
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+        {
+            let perms: Vec<String> = serde_json::from_str(&role.permissions).unwrap_or_default();
+            for perm in perms {
+                if !caller.has_permission(&perm) {
+                    return Err(AppError::Forbidden(format!(
+                        "Cannot configure auth provider role '{name}': you do not hold permission '{perm}'"
+                    )));
+                }
+            }
+        } else if name.eq_ignore_ascii_case(crate::auth::permissions::ROLE_ADMIN) {
+            return Err(AppError::Forbidden(
+                "Only an Admin can configure auth providers to assign the Admin role".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn update_oidc(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -358,6 +409,11 @@ async fn update_oidc(
     Json(body): Json<UpdateOidcRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    let mut role_refs: Vec<&str> = vec![body.config.default_role.as_str()];
+    for v in body.config.group_role_map.values() {
+        role_refs.push(v.as_str());
+    }
+    ensure_caller_dominates_role_names(&state.db, &auth, &role_refs).await?;
     let issuer = body.config.issuer_url.trim();
     if !issuer.is_empty() {
         crate::http_client::reject_cloud_metadata_url(issuer)
@@ -409,12 +465,25 @@ async fn update_plex(
     Json(body): Json<PlexConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    ensure_caller_dominates_role_names(&state.db, &auth, &[body.default_role.as_str()]).await?;
     let api_base = body.api_base_url.trim();
     if !api_base.is_empty() {
         crate::http_client::reject_cloud_metadata_url(api_base)
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
-    if !body.enabled {
+    if body.enabled {
+        let has_machine_id = body
+            .server_machine_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_machine_id {
+            return Err(AppError::BadRequest(
+                "Plex Server Machine ID is required when Plex authentication is enabled (prevents unrestricted sign-in by any Plex.tv user)"
+                    .to_string(),
+            ));
+        }
+    } else {
         ensure_auth_method_remains(&state, None, None, Some(false), None, None, None).await?;
     }
     plex::save_config(&state.db, &state.secret_key, &body)
@@ -445,6 +514,7 @@ async fn update_jellyfin(
     Json(body): Json<JellyfinConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    ensure_caller_dominates_role_names(&state.db, &auth, &[body.default_role.as_str()]).await?;
     let server_url = body.server_url.trim();
     if !server_url.is_empty() {
         crate::http_client::reject_cloud_metadata_url(server_url)
@@ -487,6 +557,11 @@ async fn update_forward_auth(
     Json(body): Json<ForwardAuthConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    let mut role_refs: Vec<&str> = vec![body.default_role.as_str()];
+    for v in body.group_role_map.values() {
+        role_refs.push(v.as_str());
+    }
+    ensure_caller_dominates_role_names(&state.db, &auth, &role_refs).await?;
     let cf_domain = body.cf_team_domain.trim();
     if !cf_domain.is_empty() {
         let candidate = if cf_domain.starts_with("http://") || cf_domain.starts_with("https://") {

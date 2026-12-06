@@ -24,7 +24,7 @@ use crate::{
         permissions::{ROLE_ADMIN, compute_effective_permissions, load_user_roles},
         session::{DEFAULT_SESSION_TTL_DAYS, SESSION_COOKIE_NAME},
     },
-    crypto::{hash_password, verify_password},
+    crypto::{MAX_PASSWORD_BYTES, hash_password, verify_dummy_password, verify_password},
     db::{
         entities::{
             download_clients, indexers, libraries, media_servers, notification_channels, roles,
@@ -214,6 +214,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/setup", post(setup))
         .route("/setup/restore", post(setup_restore))
         .route("/login", post(login))
+        .route("/me", axum::routing::patch(update_me))
         .route_layer(middleware::from_fn_with_state(
             state.auth_rate_limiter.clone(),
             auth_rate_limit_middleware,
@@ -224,7 +225,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/setup/backups", get(setup_list_backups))
         .route("/onboarding", get(get_onboarding).patch(update_onboarding))
         .route("/logout", post(logout))
-        .route("/me", get(me).patch(update_me))
+        .route("/me", get(me))
         .route("/me/preferences", get(get_preferences).patch(update_preferences))
         .merge(rate_limited)
         .merge(crate::routes::providers::router(state))
@@ -344,10 +345,10 @@ async fn setup(
             "Username must be between 2 and 64 characters".to_string(),
         ));
     }
-    if body.password.len() < 8 {
-        return Err(AppError::BadRequest(
-            "Password must be at least 8 characters long".to_string(),
-        ));
+    if body.password.len() < 8 || body.password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Password must be between 8 and {MAX_PASSWORD_BYTES} bytes"
+        )));
     }
 
     let email = body
@@ -505,6 +506,8 @@ async fn login(
         .map_err(|e| AppError::Internal(e.into()))?;
 
     let Some(user) = user else {
+        let pw = body.password.clone();
+        let _ = tokio::task::spawn_blocking(move || verify_dummy_password(&pw)).await;
         record_audit(
             &state.db,
             AuditEvent {
@@ -513,7 +516,7 @@ async fn login(
                 provider: Some("local"),
                 ip_address: Some(&ip_str),
                 user_agent: ctx.user_agent.as_deref(),
-                details: Some(serde_json::json!({ "reason": "unknown_user", "identifier": identifier })),
+                details: Some(serde_json::json!({ "reason": "unknown_user" })),
             },
         )
         .await;
@@ -523,6 +526,8 @@ async fn login(
     };
 
     if user.disabled {
+        let pw = body.password.clone();
+        let _ = tokio::task::spawn_blocking(move || verify_dummy_password(&pw)).await;
         record_audit(
             &state.db,
             AuditEvent {
@@ -541,6 +546,8 @@ async fn login(
     }
 
     let Some(stored_hash) = user.password_hash.clone() else {
+        let pw = body.password.clone();
+        let _ = tokio::task::spawn_blocking(move || verify_dummy_password(&pw)).await;
         record_audit(
             &state.db,
             AuditEvent {
@@ -644,19 +651,21 @@ async fn logout(
             .map_err(AppError::Internal)?;
     }
 
-    let ip_str = ctx.client_ip.to_string();
-    record_audit(
-        &state.db,
-        AuditEvent {
-            user_id: user_id.as_deref(),
-            event_type: "auth.logout",
-            provider: Some("session"),
-            ip_address: Some(&ip_str),
-            user_agent: ctx.user_agent.as_deref(),
-            details: None,
-        },
-    )
-    .await;
+    if user_id.is_some() {
+        let ip_str = ctx.client_ip.to_string();
+        record_audit(
+            &state.db,
+            AuditEvent {
+                user_id: user_id.as_deref(),
+                event_type: "auth.logout",
+                provider: Some("session"),
+                ip_address: Some(&ip_str),
+                user_agent: ctx.user_agent.as_deref(),
+                details: None,
+            },
+        )
+        .await;
+    }
 
     let proxy_snap = state.proxy_config.snapshot();
     let removal = build_removal_cookie(&proxy_snap, ctx.is_https);
@@ -674,8 +683,9 @@ async fn update_me(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     ctx: RequestContext,
+    jar: CookieJar,
     Json(body): Json<UpdateMeRequest>,
-) -> Result<Json<AuthUserResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     if auth.auth_method == AuthMethod::ApiKey {
         return Err(AppError::Forbidden(
             "API keys cannot update account profile; use an interactive session".to_string(),
@@ -700,10 +710,10 @@ async fn update_me(
     }
 
     if let Some(new_pw) = body.new_password.filter(|s| !s.is_empty()) {
-        if new_pw.len() < 8 {
-            return Err(AppError::BadRequest(
-                "New password must be at least 8 characters long".to_string(),
-            ));
+        if new_pw.len() < 8 || new_pw.len() > MAX_PASSWORD_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "New password must be between 8 and {MAX_PASSWORD_BYTES} bytes"
+            )));
         }
         if let Some(existing_hash) = auth.user.password_hash.clone() {
             let cur = body.current_password.unwrap_or_default();
@@ -716,8 +726,31 @@ async fn update_me(
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
             if !valid {
+                let ip = ctx.client_ip.to_string();
+                record_audit(
+                    &state.db,
+                    AuditEvent {
+                        user_id: Some(&auth.user.id),
+                        event_type: "auth.password_change.failed",
+                        provider: Some("local"),
+                        ip_address: Some(&ip),
+                        user_agent: ctx.user_agent.as_deref(),
+                        details: Some(serde_json::json!({ "reason": "invalid_current_password" })),
+                    },
+                )
+                .await;
                 return Err(AppError::BadRequest(
                     "Current password is incorrect".to_string(),
+                ));
+            }
+        } else {
+            let local_enabled =
+                get_bool_setting(&state.db, &state.secret_key, SETTING_LOCAL_AUTH_ENABLED, true)
+                    .await
+                    .map_err(AppError::Internal)?;
+            if !local_enabled {
+                return Err(AppError::Forbidden(
+                    "Local password login is disabled by an administrator".to_string(),
                 ));
             }
         }
@@ -729,6 +762,7 @@ async fn update_me(
         changed_password = true;
     }
 
+    let mut out_jar = jar;
     let updated = if changed_email || changed_password {
         active.updated_at = Set(Utc::now().fixed_offset());
         let saved = active.update(&state.db).await.map_err(|e| {
@@ -736,6 +770,28 @@ async fn update_me(
             AppError::Conflict("Could not update profile (email may already be in use)".to_string())
         })?;
         let ip = ctx.client_ip.to_string();
+        if changed_password {
+            // Revoke all existing sessions and rotate the current interactive session cookie.
+            state
+                .sessions
+                .revoke_all_for_user(&state.db, &auth.user.id)
+                .await
+                .map_err(AppError::Internal)?;
+            if auth.auth_method == AuthMethod::Session {
+                let (raw_token, _sid) = state
+                    .sessions
+                    .create(
+                        &state.db,
+                        &auth.user.id,
+                        Some(ip.clone()),
+                        ctx.user_agent.clone(),
+                    )
+                    .await
+                    .map_err(AppError::Internal)?;
+                let proxy_snap = state.proxy_config.snapshot();
+                out_jar = out_jar.add(build_session_cookie(&proxy_snap, raw_token, ctx.is_https));
+            }
+        }
         record_audit(
             &state.db,
             AuditEvent {
@@ -757,15 +813,18 @@ async fn update_me(
     };
 
     let preferences = parse_user_preferences(updated.preferences.as_deref());
-    Ok(Json(AuthUserResponse {
-        id: updated.id,
-        username: updated.username,
-        email: updated.email,
-        roles: auth.roles,
-        permissions: auth.permissions.into_iter().collect(),
-        auth_method: auth.auth_method,
-        preferences,
-    }))
+    Ok((
+        out_jar,
+        Json(AuthUserResponse {
+            id: updated.id,
+            username: updated.username,
+            email: updated.email,
+            roles: auth.roles,
+            permissions: auth.permissions.into_iter().collect(),
+            auth_method: auth.auth_method,
+            preferences,
+        }),
+    ))
 }
 
 async fn me(auth: AuthUser) -> Json<AuthUserResponse> {

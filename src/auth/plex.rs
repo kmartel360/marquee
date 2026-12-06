@@ -102,8 +102,8 @@ impl PlexPinStore {
         self.cache.get(&pin_id).await
     }
 
-    pub async fn remove(&self, pin_id: i64) {
-        self.cache.invalidate(&pin_id).await;
+    pub async fn take(&self, pin_id: i64) -> Option<String> {
+        self.cache.remove(&pin_id).await
     }
 }
 
@@ -178,7 +178,9 @@ pub async fn create_pin(
         .header("X-Plex-Client-Identifier", &cfg.client_identifier)
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to reach Plex API: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to reach Plex API: {}", e.without_url()))
+        })?;
 
     if !res.status().is_success() {
         return Err(AppError::ServiceUnavailable(format!(
@@ -222,12 +224,19 @@ pub async fn poll_and_authenticate(
     pins: &PlexPinStore,
     cfg: &PlexConfig,
     pin_id: i64,
+    caller_code: &str,
 ) -> Result<PlexPollResult, AppError> {
     let Some(expected_code) = pins.get(pin_id).await else {
         return Err(AppError::BadRequest(
             "Plex login PIN is unknown or expired. Please start again.".to_string(),
         ));
     };
+
+    if caller_code.is_empty() || expected_code != caller_code {
+        return Err(AppError::BadRequest(
+            "Plex login PIN verification failed. Please start again.".to_string(),
+        ));
+    }
 
     let client = http.default_client().map_err(AppError::Internal)?;
     let base = cfg.api_base_url.trim_end_matches('/');
@@ -240,7 +249,9 @@ pub async fn poll_and_authenticate(
         .query(&[("code", expected_code.as_str())])
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to poll Plex PIN: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to poll Plex PIN: {}", e.without_url()))
+        })?;
 
     if !pin_res.status().is_success() {
         return Err(AppError::ServiceUnavailable(format!(
@@ -258,8 +269,12 @@ pub async fn poll_and_authenticate(
         return Ok(PlexPollResult::Pending);
     };
 
-    // One-time consumption once authorized.
-    pins.remove(pin_id).await;
+    // Atomic one-time consumption once authorized so concurrent polls cannot mint duplicate sessions.
+    if pins.take(pin_id).await.is_none() {
+        return Err(AppError::BadRequest(
+            "Plex login PIN has already been consumed. Please start again.".to_string(),
+        ));
+    }
 
     // Fetch Plex user profile.
     let user_url = format!("{base}/api/v2/user");
@@ -270,7 +285,9 @@ pub async fn poll_and_authenticate(
         .header("X-Plex-Token", &auth_token)
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Failed to fetch Plex user: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Failed to fetch Plex user: {}", e.without_url()))
+        })?;
 
     if !user_res.status().is_success() {
         return Err(AppError::Unauthorized(format!(
@@ -301,7 +318,10 @@ pub async fn poll_and_authenticate(
             .send()
             .await
             .map_err(|e| {
-                AppError::ServiceUnavailable(format!("Failed to verify Plex server access: {e}"))
+                AppError::ServiceUnavailable(format!(
+                    "Failed to verify Plex server access: {}",
+                    e.without_url()
+                ))
             })?;
 
         if !res.status().is_success() {
@@ -358,7 +378,7 @@ pub async fn poll_and_authenticate(
             subject: plex_user.id.to_string(),
             username,
             email: plex_user.email,
-            email_verified: true,
+            email_verified: false,
             metadata: Some(serde_json::json!({ "thumb": plex_user.thumb })),
         },
         ProvisionOptions {

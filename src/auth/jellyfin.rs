@@ -13,7 +13,7 @@ use crate::{
         settings_store::{get_setting, set_setting},
     },
     error::AppError,
-    http_client::HttpClientFactory,
+    http_client::{HttpClientFactory, reject_cloud_metadata_url},
 };
 
 pub const SETTING_JELLYFIN_CONFIG: &str = "auth.jellyfin.config";
@@ -139,6 +139,8 @@ pub async fn test_connection(
         return Err(AppError::BadRequest("Server URL is required".to_string()));
     }
 
+    reject_cloud_metadata_url(base).map_err(|e| AppError::BadRequest(e.to_string()))?;
+
     let client = http
         .build(allow_insecure_tls, None)
         .map_err(AppError::Internal)?;
@@ -148,7 +150,9 @@ pub async fn test_connection(
         .get(&url)
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Cannot reach media server: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Cannot reach media server: {}", e.without_url()))
+        })?;
 
     if !res.status().is_success() {
         return Err(AppError::ServiceUnavailable(format!(
@@ -176,8 +180,10 @@ pub async fn authenticate(
         ));
     }
 
+    reject_cloud_metadata_url(base).map_err(|e| AppError::BadRequest(e.to_string()))?;
+
     let client = http
-        .build(cfg.allow_insecure_tls, None)
+        .build_no_redirects(cfg.allow_insecure_tls, None)
         .map_err(AppError::Internal)?;
     let url = format!("{base}/Users/AuthenticateByName");
 
@@ -195,7 +201,9 @@ pub async fn authenticate(
         }))
         .send()
         .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("Media server login failed: {e}")))?;
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("Media server login failed: {}", e.without_url()))
+        })?;
 
     if res.status() == reqwest::StatusCode::UNAUTHORIZED
         || res.status() == reqwest::StatusCode::FORBIDDEN

@@ -23,52 +23,62 @@ pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
         },
         BuiltInRoleSpec {
             name: ROLE_MODERATOR,
-            description: "Manage library, queue, and user requests without changing system settings or deleting media.",
+            description: "Manage library, delete media, control download queue, and view audit logs without changing system settings or users.",
             is_system: false,
             permissions: &[
                 "library.view",
                 "library.manage",
+                "library.delete",
                 "queue.view",
                 "queue.manage",
-                "requests.view_own",
-                "requests.view_all",
-                "requests.create.movie",
-                "requests.create.tv",
-                "requests.auto_approve.movie",
-                "requests.auto_approve.tv",
-                "requests.manage",
                 "calendar.view",
                 "system.audit",
             ],
         },
         BuiltInRoleSpec {
             name: ROLE_USER,
-            description: "Standard user able to browse library and submit media requests.",
+            description: "Standard user able to browse, add, and manage library items and view queue and calendar.",
             is_system: false,
             permissions: &[
                 "library.view",
+                "library.manage",
+                "queue.view",
                 "calendar.view",
-                "requests.view_own",
-                "requests.create.movie",
-                "requests.create.tv",
             ],
         },
         BuiltInRoleSpec {
             name: ROLE_VIEWER,
-            description: "Read-only access to library and calendar.",
+            description: "Read-only access to browse the library and calendar.",
             is_system: false,
             permissions: &["library.view", "calendar.view"],
         },
     ];
 
     let now = Utc::now().fixed_offset();
-    for spec in specs {
+    for spec in &specs {
         let existing = roles::Entity::find()
             .filter(roles::Column::Name.eq(spec.name))
             .one(db)
             .await?;
 
-        if existing.is_none() {
+        if let Some(role) = existing {
+            // Upgrade legacy seeded built-in roles that still carry removed `requests.*` / `lists.manage`
+            // permissions or outdated request-system descriptions.
+            let current_perms: Vec<String> =
+                serde_json::from_str(&role.permissions).unwrap_or_default();
+            let has_legacy = current_perms
+                .iter()
+                .any(|p| p.starts_with("requests.") || p == "lists.manage");
+            let has_legacy_desc = role.description.to_ascii_lowercase().contains("request");
+            if !role.is_system && (has_legacy || has_legacy_desc) {
+                let mut active: roles::ActiveModel = role.into();
+                active.description = Set(spec.description.to_string());
+                active.permissions = Set(serde_json::to_string(&spec.permissions)?);
+                active.updated_at = Set(now);
+                active.update(db).await?;
+                tracing::info!(role = spec.name, "migrated legacy built-in role permissions");
+            }
+        } else {
             let model = roles::ActiveModel {
                 id: Set(Uuid::new_v4().to_string()),
                 name: Set(spec.name.to_string()),
@@ -81,6 +91,29 @@ pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
             };
             model.insert(db).await?;
             tracing::debug!(role = spec.name, "seeded built-in role");
+        }
+    }
+
+    // Strip any removed legacy permissions (`requests.*`, `lists.manage`) from custom roles.
+    let all_roles = roles::Entity::find().all(db).await?;
+    for role in all_roles {
+        if role.is_system {
+            continue;
+        }
+        let current_perms: Vec<String> =
+            serde_json::from_str(&role.permissions).unwrap_or_default();
+        let cleaned: Vec<String> = current_perms
+            .iter()
+            .filter(|p| !p.starts_with("requests.") && p.as_str() != "lists.manage")
+            .cloned()
+            .collect();
+        if cleaned.len() != current_perms.len() {
+            let role_name = role.name.clone();
+            let mut active: roles::ActiveModel = role.into();
+            active.permissions = Set(serde_json::to_string(&cleaned)?);
+            active.updated_at = Set(now);
+            active.update(db).await?;
+            tracing::info!(role = %role_name, "stripped legacy permissions from role");
         }
     }
 

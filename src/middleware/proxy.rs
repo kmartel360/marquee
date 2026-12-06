@@ -81,11 +81,10 @@ impl RequestContext {
         let effective_host = if is_trusted_proxy {
             xfh.as_deref()
                 .and_then(|v| v.split(',').next())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| raw_host.clone())
+                .and_then(sanitize_host)
+                .or_else(|| raw_host.as_deref().and_then(sanitize_host))
         } else {
-            raw_host.clone()
+            raw_host.as_deref().and_then(sanitize_host)
         };
 
         let is_https = effective_scheme == "https";
@@ -146,6 +145,26 @@ fn resolve_trusted_client_ip(
     peer_ip
 }
 
+fn sanitize_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.chars().any(|c| {
+            !c.is_ascii()
+                || c.is_ascii_control()
+                || c.is_ascii_whitespace()
+                || matches!(c, '/' | '\\' | '@' | '?' | '#')
+        })
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("http://{trimmed}")).ok()?;
+    if parsed.host_str().is_none() || parsed.path() != "/" || !parsed.username().is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -174,14 +193,25 @@ pub async fn proxy_context_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let peer_ip = req
+    let connect_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        .map(|ci| ci.0.ip());
 
     let snapshot = proxy_config.snapshot();
-    let ctx = RequestContext::from_runtime_headers(&snapshot, peer_ip, req.headers());
+    // Fail closed: if ConnectInfo is absent, never treat the peer as a trusted proxy.
+    let ctx = match connect_ip {
+        Some(peer_ip) => RequestContext::from_runtime_headers(&snapshot, peer_ip, req.headers()),
+        None => {
+            let mut untrusted = RequestContext::from_runtime_headers(
+                &snapshot,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                req.headers(),
+            );
+            untrusted.is_trusted_proxy = false;
+            untrusted
+        }
+    };
     req.extensions_mut().insert(ctx);
 
     next.run(req).await

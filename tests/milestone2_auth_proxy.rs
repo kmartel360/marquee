@@ -399,17 +399,17 @@ fn rbac_multi_role_union_and_overrides() {
         name: "User".to_string(),
         description: String::new(),
         is_system: false,
-        permissions: r#"["library.view","requests.create.movie"]"#.to_string(),
+        permissions: r#"["library.view","library.manage"]"#.to_string(),
         policy: "{}".to_string(),
         created_at: now,
         updated_at: now,
     };
-    let vip_role = roles::Model {
+    let ops_role = roles::Model {
         id: "r2".to_string(),
-        name: "4K VIP".to_string(),
+        name: "Queue Operator".to_string(),
         description: String::new(),
         is_system: false,
-        permissions: r#"["requests.auto_approve.movie","calendar.view"]"#.to_string(),
+        permissions: r#"["queue.manage","calendar.view"]"#.to_string(),
         policy: "{}".to_string(),
         created_at: now,
         updated_at: now,
@@ -420,10 +420,10 @@ fn rbac_multi_role_union_and_overrides() {
         deny_permissions: vec!["calendar.view".to_string()],
     };
 
-    let perms = compute_effective_permissions(&[user_role, vip_role], Some(&overrides));
+    let perms = compute_effective_permissions(&[user_role, ops_role], Some(&overrides));
     assert!(perms.contains("library.view"));
-    assert!(perms.contains("requests.create.movie"));
-    assert!(perms.contains("requests.auto_approve.movie"));
+    assert!(perms.contains("library.manage"));
+    assert!(perms.contains("queue.manage"));
     assert!(perms.contains("queue.view"));
     assert!(!perms.contains("calendar.view"));
 

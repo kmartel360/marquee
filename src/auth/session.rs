@@ -112,18 +112,18 @@ impl SessionStore {
 
     pub async fn revoke_by_token(&self, db: &DatabaseConnection, raw_token: &str) -> Result<()> {
         let token_hash = sha256_hex(raw_token);
-        self.cache.invalidate(&token_hash).await;
         sessions::Entity::delete_many()
             .filter(sessions::Column::TokenHash.eq(&token_hash))
             .exec(db)
             .await?;
+        self.cache.invalidate(&token_hash).await;
         Ok(())
     }
 
     pub async fn revoke_by_id(&self, db: &DatabaseConnection, session_id: &str) -> Result<()> {
         if let Some(row) = sessions::Entity::find_by_id(session_id).one(db).await? {
-            self.cache.invalidate(&row.token_hash).await;
             sessions::Entity::delete_by_id(session_id).exec(db).await?;
+            self.cache.invalidate(&row.token_hash).await;
         }
         Ok(())
     }
@@ -134,14 +134,14 @@ impl SessionStore {
             .all(db)
             .await?;
 
-        for row in &rows {
-            self.cache.invalidate(&row.token_hash).await;
-        }
-
         sessions::Entity::delete_many()
             .filter(sessions::Column::UserId.eq(user_id))
             .exec(db)
             .await?;
+
+        for row in &rows {
+            self.cache.invalidate(&row.token_hash).await;
+        }
         Ok(())
     }
 

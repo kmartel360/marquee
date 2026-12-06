@@ -1585,3 +1585,923 @@ async fn p1_ssrf_recycle_bin_media_servers_rbac_and_notification_secret_isolatio
         "Gotify token must not leak into ntfy Authorization header"
     );
 }
+
+#[tokio::test]
+async fn delegated_settings_user_cannot_escalate_provider_roles_to_admin() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Create a custom role with `system.settings` only (no `system.users`).
+    let role_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "SettingsMgr",
+                        "description": "Can edit settings only",
+                        "permissions": ["system.settings"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(role_res.status(), StatusCode::CREATED);
+
+    // 2. Create a user with SettingsMgr role and log in.
+    let user_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "settings_mgr",
+                        "email": "mgr@example.com",
+                        "password": "StrongPassword123!",
+                        "role_names": ["SettingsMgr"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_res.status(), StatusCode::CREATED);
+
+    let login_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "settings_mgr",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let mgr_cookie = extract_cookie_pair(&login_res);
+
+    // 3. Attempting to map OIDC group or default_role to Admin must return 403.
+    let oidc_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/oidc")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": false,
+                        "issuer_url": "https://idp.example.com",
+                        "client_id": "marquee",
+                        "default_role": "User",
+                        "group_role_map": { "evil": "Admin" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oidc_res.status(), StatusCode::FORBIDDEN);
+
+    // 4. Attempting to set Plex or Jellyfin default_role to Admin must return 403.
+    let plex_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/plex")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": false,
+                        "default_role": "Admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plex_res.status(), StatusCode::FORBIDDEN);
+
+    let jf_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/jellyfin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": false,
+                        "server_url": "http://jellyfin.local:8096",
+                        "default_role": "Admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jf_res.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn trusted_proxies_rejects_wildcard_cidrs() {
+    assert!(marquee::config::parse_trusted_proxies("0.0.0.0/0").is_err());
+    assert!(marquee::config::parse_trusted_proxies("::/0").is_err());
+    assert!(marquee::config::parse_trusted_proxies("10.0.0.0/8,0.0.0.0/0").is_err());
+    assert!(marquee::config::parse_trusted_proxies("127.0.0.1/32,172.16.0.0/12").is_ok());
+}
+
+#[tokio::test]
+async fn password_change_revokes_other_sessions_and_rotates_cookie() {
+    let app = TestApp::new().await;
+    let session_a = setup_admin(&app).await;
+
+    // Create a second independent session (session B)
+    let login_b = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "secadmin",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_b.status(), StatusCode::OK);
+    let session_b = extract_cookie_pair(&login_b);
+
+    // Change password using session B
+    let patch_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v1/auth/me")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &session_b)
+                .body(Body::from(
+                    json!({
+                        "current_password": "StrongPassword123!",
+                        "new_password": "EvenStrongerPassword456!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+    let rotated_cookie = extract_cookie_pair(&patch_res);
+    assert_ne!(rotated_cookie, session_b);
+
+    // Session A must now be revoked (401)
+    let check_a = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &session_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(check_a.status(), StatusCode::UNAUTHORIZED);
+
+    // Old Session B token must also be revoked (401)
+    let check_old_b = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &session_b)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(check_old_b.status(), StatusCode::UNAUTHORIZED);
+
+    // Newly rotated cookie must work (200)
+    let check_new = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &rotated_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(check_new.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn plex_requires_server_machine_id_and_pin_ownership_proof() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Enabling Plex without server_machine_id must be rejected (400)
+    let bad_cfg = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/plex")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "server_machine_id": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_cfg.status(), StatusCode::BAD_REQUEST);
+
+    // 2. When enabled with a server_machine_id, /plex/callback without cookie/code is rejected
+    let mock_plex = MockServer::start().await;
+    let plex_cfg = marquee::auth::plex::PlexConfig {
+        enabled: true,
+        client_identifier: "marquee-sec-test".to_string(),
+        server_machine_id: Some("pms-sec-123".to_string()),
+        api_base_url: mock_plex.uri(),
+        ..Default::default()
+    };
+    marquee::auth::plex::save_config(&app.state.db, &app.state.secret_key, &plex_cfg)
+        .await
+        .unwrap();
+    app.state.plex_pins.insert(9001, "SECRET_CODE".to_string()).await;
+
+    let hijack_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "pin_id": 9001 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hijack_res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn email_auto_linking_blocked_for_admin_accounts() {
+    let app = TestApp::new().await;
+    let _admin_cookie = setup_admin(&app).await;
+
+    // External identity with verified email matching the Admin's email must be rejected
+    // rather than silently auto-linking to a privileged Admin account.
+    let res = marquee::auth::provisioning::resolve_or_provision_user(
+        &app.state.db,
+        marquee::auth::provisioning::ExternalIdentity {
+            provider: "oidc".to_string(),
+            subject: "ext-sub-999".to_string(),
+            username: "external_user".to_string(),
+            email: Some("secadmin@example.com".to_string()),
+            email_verified: true,
+            metadata: None,
+        },
+        marquee::auth::provisioning::ProvisionOptions {
+            auto_provision: true,
+            role_source: "oidc_group",
+            desired_role_names: vec![],
+            default_role_name: "User",
+        },
+    )
+    .await;
+
+    assert!(
+        matches!(res, Err(marquee::error::AppError::Forbidden(_))),
+        "Expected Forbidden when auto-linking external identity to Admin email, got: {res:?}"
+    );
+}
+
+#[test]
+fn public_url_rejects_credentials_query_fragment_and_dotdot() {
+    assert!(marquee::config::parse_public_url("https://user:pass@marquee.example.com").is_err());
+    assert!(marquee::config::parse_public_url("https://marquee.example.com/?foo=bar").is_err());
+    assert!(marquee::config::parse_public_url("https://marquee.example.com/#frag").is_err());
+    assert!(marquee::config::parse_public_url("https://marquee.example.com/a/../b").is_err());
+    assert!(marquee::config::parse_public_url("https://marquee.example.com/marquee").is_ok());
+}
+
+#[test]
+fn frame_ancestors_rejects_wildcard_and_unsafe_schemes() {
+    assert!(marquee::runtime_config::validate_frame_ancestors("*").is_err());
+    assert!(marquee::runtime_config::validate_frame_ancestors("'self' *").is_err());
+    assert!(marquee::runtime_config::validate_frame_ancestors("javascript:alert(1)").is_err());
+    assert!(marquee::runtime_config::validate_frame_ancestors("data:text/html").is_err());
+    assert!(
+        marquee::runtime_config::validate_frame_ancestors("'none' https://home.example.com")
+            .is_err()
+    );
+    assert!(
+        marquee::runtime_config::validate_frame_ancestors("'self' https://home.example.com")
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn general_settings_returns_diagnostics_and_mounted_base_path() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/settings/general")
+                .header(header::COOKIE, &admin_cookie)
+                .header("host", "marquee.local:9898")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    assert_eq!(body["mounted_base_path"], "");
+    assert_eq!(body["base_path"], "");
+    assert_eq!(body["effective_origin"], "http://marquee.local:9898");
+    assert_eq!(body["is_https"], false);
+    assert_eq!(body["observed_headers"]["host"], "marquee.local:9898");
+    assert!(body["outbound_proxy_configured"].is_boolean());
+}
+
+#[tokio::test]
+async fn iam_admin_password_reset_revokes_target_sessions_and_updates_email() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Create a regular user
+    let create_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "regular_user",
+                        "email": "old@example.com",
+                        "password": "OldPassword123!",
+                        "role_names": ["User"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let user_id = body_json(create_res).await["id"].as_str().unwrap().to_string();
+
+    // 2. Log in as regular_user
+    let login_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "regular_user",
+                        "password": "OldPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let user_cookie = extract_cookie_pair(&login_res);
+
+    // 3. Admin resets password & updates email
+    let patch_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{user_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "email": "new@example.com",
+                        "new_password": "ResetPassword456!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+    let patched = body_json(patch_res).await;
+    assert_eq!(patched["email"], "new@example.com");
+
+    // 4. Target user's old session must be revoked (401)
+    let me_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &user_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Target user can log in with the new password
+    let login_new = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "regular_user",
+                        "password": "ResetPassword456!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_new.status(), StatusCode::OK);
+
+    // 6. Verify legacy `requests.*` permissions are no longer in /api/v1/iam/roles
+    let roles_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/iam/roles")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(roles_res.status(), StatusCode::OK);
+    let roles_body = body_json(roles_res).await;
+    let all_perms: Vec<&str> = roles_body["all_permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(all_perms.len(), 9);
+    assert!(all_perms.iter().all(|p| !p.starts_with("requests.") && *p != "lists.manage"));
+}
+
+#[tokio::test]
+async fn delegated_user_manager_cannot_revoke_admin_session_or_key_and_audit_resolves_usernames() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Admin creates a scoped API key (with duplicate scope to verify deduplication)
+    let key_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "AdminKey",
+                        "scopes": ["library.view", "library.view"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(key_res.status(), StatusCode::CREATED);
+    let key_json = body_json(key_res).await;
+    let admin_key_id = key_json["key"]["id"].as_str().unwrap().to_string();
+    assert_eq!(key_json["key"]["scopes"], json!(["library.view"]));
+
+    // Get Admin's active session ID
+    let sess_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/security/sessions")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_res.status(), StatusCode::OK);
+    let admin_session_id = body_json(sess_res).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Create a delegated user manager (system.users + system.audit only, NOT Admin)
+    let role_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "UserOps",
+                        "description": "Delegated user manager",
+                        "permissions": ["system.users", "system.audit"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(role_res.status(), StatusCode::CREATED);
+
+    let user_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "userops",
+                        "password": "StrongPassword123!",
+                        "role_names": ["UserOps"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_res.status(), StatusCode::CREATED);
+
+    let login_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "userops",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let ops_cookie = extract_cookie_pair(&login_res);
+
+    // 3. Delegated user manager must NOT be able to revoke Admin's session or delete Admin's API key
+    let revoke_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/security/sessions/{admin_session_id}"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &ops_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_res.status(), StatusCode::FORBIDDEN);
+
+    let del_key_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/security/api-keys/{admin_key_id}"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &ops_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_key_res.status(), StatusCode::FORBIDDEN);
+
+    // 4. Audit log event_prefix filter + resolved username + scopes in details
+    let audit_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/security/audit-logs?event_prefix=security.")
+                .header(header::COOKIE, &ops_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_res.status(), StatusCode::OK);
+    let logs = body_json(audit_res).await;
+    let arr = logs.as_array().unwrap();
+    assert!(!arr.is_empty());
+    assert!(arr.iter().all(|e| e["event_type"].as_str().unwrap().starts_with("security.")));
+    let created_evt = arr
+        .iter()
+        .find(|e| e["event_type"] == "security.api_key.created")
+        .expect("security.api_key.created audit event");
+    assert_eq!(created_evt["username"], "secadmin");
+    assert_eq!(created_evt["details"]["scopes"], json!(["library.view"]));
+}
+
+#[tokio::test]
+async fn backup_endpoints_require_system_users_and_support_delete() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Create a user with system.settings ONLY (no system.users)
+    let role_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "SettingsOnly",
+                        "description": "Settings without IAM",
+                        "permissions": ["system.settings"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(role_res.status(), StatusCode::CREATED);
+
+    let user_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "settings_only",
+                        "password": "StrongPassword123!",
+                        "role_names": ["SettingsOnly"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_res.status(), StatusCode::CREATED);
+
+    let login_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "settings_only",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let limited_cookie = extract_cookie_pair(&login_res);
+
+    // 2. Delegated system.settings user cannot create or upload-restore backups (403)
+    let create_denied = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &limited_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_denied.status(), StatusCode::FORBIDDEN);
+
+    let restore_denied = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups/restore")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &limited_cookie)
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restore_denied.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin creates, downloads, and deletes a backup cleanly
+    let create_ok = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_ok.status(), StatusCode::CREATED);
+    let filename = body_json(create_ok).await["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let dl_ok = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/system/backups/{filename}/download"))
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_ok.status(), StatusCode::OK);
+
+    let del_ok = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/system/backups/{filename}"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), StatusCode::NO_CONTENT);
+
+    let list_after = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/backups")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_after.status(), StatusCode::OK);
+    let remaining = body_json(list_after).await;
+    assert!(
+        remaining
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["filename"] != filename)
+    );
+}

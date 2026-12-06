@@ -142,10 +142,10 @@ export const useAuthStore = defineStore('auth', () => {
     return apiFetch<PlexPin>('/api/v1/auth/plex/pin', { method: 'POST' })
   }
 
-  async function pollPlexPin(pinId: number): Promise<boolean> {
+  async function pollPlexPin(pinId: number, code?: string): Promise<boolean> {
     const res = await apiFetch<{ pending: boolean; user?: AuthUser }>('/api/v1/auth/plex/callback', {
       method: 'POST',
-      body: JSON.stringify({ pin_id: pinId }),
+      body: JSON.stringify(code ? { pin_id: pinId, code } : { pin_id: pinId }),
     })
     if (!res.pending && res.user) {
       applyUser(res.user)

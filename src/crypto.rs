@@ -173,7 +173,13 @@ fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     }
 }
 
+/// Upper bound on password byte length to prevent Argon2id CPU/memory DoS.
+pub const MAX_PASSWORD_BYTES: usize = 256;
+
 pub fn hash_password(password: &str) -> Result<String> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        bail!("Password must not exceed {MAX_PASSWORD_BYTES} bytes");
+    }
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
     let hash = argon2
@@ -183,12 +189,27 @@ pub fn hash_password(password: &str) -> Result<String> {
 }
 
 pub fn verify_password(password: &str, password_hash: &str) -> bool {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return false;
+    }
     let Ok(parsed) = PasswordHash::new(password_hash) else {
         return false;
     };
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
+}
+
+/// Runs a dummy Argon2id verification against a precomputed hash to equalize response latency
+/// on unknown/disabled/SSO-only login attempts and prevent timing-based user enumeration.
+pub fn verify_dummy_password(password: &str) {
+    use std::sync::OnceLock;
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    let hash = DUMMY_HASH.get_or_init(|| {
+        hash_password("marquee-dummy-timing-equalizer-password")
+            .expect("dummy argon2 hash")
+    });
+    let _ = verify_password(password, hash);
 }
 
 pub fn generate_opaque_token() -> String {
