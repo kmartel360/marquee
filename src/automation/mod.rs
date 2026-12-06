@@ -5,7 +5,9 @@ pub mod hygiene;
 pub mod rss;
 pub mod sweep;
 
-use crate::db::entities::media_items;
+use chrono::{DateTime, Utc};
+
+use crate::db::entities::{episodes, media_items};
 
 /// Evaluate whether a movie satisfies its effective `minimum_availability` threshold.
 /// Precedence: per-target `minimum_availability` override -> `media_item.minimum_availability`.
@@ -49,6 +51,40 @@ pub fn movie_is_available(
             false
         }
     }
+}
+
+/// Evaluate whether a TV/anime episode is eligible for active missing-episode sweeping.
+/// - Episodes with `air_timestamp <= now` are always eligible.
+/// - Broadcast episodes (`broadcast_type == Some("broadcast")`) with a future `air_timestamp`
+///   are blocked while `broadcast_pre_air_guard_enabled` is true.
+/// - Streaming drops (`broadcast_type == Some("streaming")`) and broadcast episodes when
+///   `broadcast_pre_air_guard_enabled` is false are eligible on their air date (`air_date <= today`
+///   or `air_timestamp.date_naive() <= now.date_naive()`), without prematurely sweeping episodes
+///   scheduled for future dates.
+pub fn episode_is_sweep_eligible(
+    item: &media_items::Model,
+    ep: &episodes::Model,
+    broadcast_pre_air_guard_enabled: bool,
+    now: DateTime<Utc>,
+    today: &str,
+) -> bool {
+    if let Some(ts) = ep.air_timestamp {
+        let air_ts = ts.with_timezone(&Utc);
+        if air_ts <= now {
+            return true;
+        }
+        if broadcast_pre_air_guard_enabled && item.broadcast_type.as_deref() == Some("broadcast") {
+            return false;
+        }
+        if let Some(air_date) = ep.air_date.as_deref().filter(|s| !s.is_empty()) {
+            return air_date <= today;
+        }
+        return air_ts.date_naive() <= now.date_naive();
+    }
+
+    ep.air_date
+        .as_deref()
+        .is_some_and(|d| !d.is_empty() && d <= today)
 }
 
 #[cfg(test)]
@@ -129,6 +165,89 @@ mod tests {
             &announced_item,
             Some("released"),
             "2026-12-06"
+        ));
+    }
+
+    fn sample_episode(
+        air_date: Option<&str>,
+        air_timestamp: Option<DateTime<Utc>>,
+    ) -> episodes::Model {
+        episodes::Model {
+            id: "ep1".to_string(),
+            media_item_id: "tv1".to_string(),
+            season_id: "s1".to_string(),
+            season_number: 1,
+            episode_number: 1,
+            absolute_number: None,
+            title: Some("Pilot".to_string()),
+            overview: None,
+            air_date: air_date.map(str::to_string),
+            air_timestamp: air_timestamp.map(|dt| dt.fixed_offset()),
+            runtime_mins: Some(45),
+        }
+    }
+
+    #[test]
+    fn sweep_eligibility_respects_broadcast_pre_air_guard_and_streaming_type() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = "2026-12-06";
+        let later_today = DateTime::parse_from_rfc3339("2026-12-06T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next_week = DateTime::parse_from_rfc3339("2026-12-13T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut broadcast_show = sample_movie("returning", "released", None, None);
+        broadcast_show.media_type = "tv".to_string();
+        broadcast_show.broadcast_type = Some("broadcast".to_string());
+
+        let mut streaming_show = broadcast_show.clone();
+        streaming_show.broadcast_type = Some("streaming".to_string());
+
+        let ep_later_today = sample_episode(Some("2026-12-06"), Some(later_today));
+        let ep_next_week = sample_episode(Some("2026-12-13"), Some(next_week));
+
+        // Broadcast with guard enabled -> blocked before airstamp
+        assert!(!episode_is_sweep_eligible(
+            &broadcast_show,
+            &ep_later_today,
+            true,
+            now,
+            today
+        ));
+        // Broadcast with guard disabled -> allowed on air date
+        assert!(episode_is_sweep_eligible(
+            &broadcast_show,
+            &ep_later_today,
+            false,
+            now,
+            today
+        ));
+        // Streaming drop with guard enabled -> allowed on air date
+        assert!(episode_is_sweep_eligible(
+            &streaming_show,
+            &ep_later_today,
+            true,
+            now,
+            today
+        ));
+        // Future air date -> still blocked for both streaming and disabled guard
+        assert!(!episode_is_sweep_eligible(
+            &streaming_show,
+            &ep_next_week,
+            true,
+            now,
+            today
+        ));
+        assert!(!episode_is_sweep_eligible(
+            &broadcast_show,
+            &ep_next_week,
+            false,
+            now,
+            today
         ));
     }
 }

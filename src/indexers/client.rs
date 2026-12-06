@@ -1,3 +1,7 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use quick_xml::{Reader, events::Event};
@@ -6,6 +10,27 @@ use url::Url;
 use crate::{db::entities::indexers, http_client::HttpClientFactory};
 
 use super::{IndexerCapabilities, IndexerCategory, RawRelease, SearchQueryParams};
+
+static INDEXER_RATE_LIMITER: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
+
+fn check_indexer_rate_limit(indexer_id: &str, max_per_min: i32) -> Result<()> {
+    if max_per_min <= 0 {
+        return Ok(());
+    }
+    let map = INDEXER_RATE_LIMITER.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let q = guard.entry(indexer_id.to_string()).or_default();
+    while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
+        q.pop_front();
+    }
+    if q.len() >= max_per_min as usize {
+        bail!("Indexer rate limit reached ({max_per_min} queries/min)");
+    }
+    q.push_back(now);
+    Ok(())
+}
 
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "apikey",
@@ -57,24 +82,89 @@ pub fn redact_url_secrets(raw: &str) -> String {
     parsed.to_string()
 }
 
-/// Build the canonical Newznab/Torznab `/api` URL from a configured base URL.
+/// Build the canonical Newznab/Torznab API URL from a configured base URL and custom API path.
 pub fn build_api_url(base_url: &str) -> String {
+    build_api_url_with_path(base_url, "/api")
+}
+
+pub fn build_api_url_with_path(base_url: &str, api_path: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/api") {
+    let raw_path = api_path.trim();
+    let clean_path = if raw_path.is_empty() {
+        "/api".to_string()
+    } else if raw_path.starts_with('/') {
+        raw_path.trim_end_matches('/').to_string()
+    } else {
+        format!("/{}", raw_path.trim_end_matches('/'))
+    };
+    if clean_path.is_empty() || trimmed.ends_with(&clean_path) {
         trimmed.to_string()
     } else {
-        format!("{trimmed}/api")
+        format!("{trimmed}{clean_path}")
     }
 }
 
-/// Probe an indexer via `?t=caps` and parse its capabilities XML.
+fn parse_additional_params(raw: Option<&str>) -> Vec<(String, String)> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let s = s.trim_start_matches('?').trim_start_matches('&');
+    url::form_urlencoded::parse(s.as_bytes())
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !lower.is_empty() && lower != "t" && lower != "apikey"
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+/// Probe an indexer via `?t=caps` (or direct RSS feed for `torrent_rss`) and parse capabilities.
 pub async fn test_indexer(
     http: &HttpClientFactory,
     base_url: &str,
     api_key: Option<&str>,
 ) -> Result<IndexerCapabilities> {
-    let client = http.default_client()?;
-    let url = build_api_url(base_url);
+    test_indexer_with_options(http, "newznab", base_url, "/api", api_key, false).await
+}
+
+pub async fn test_indexer_with_options(
+    http: &HttpClientFactory,
+    protocol: &str,
+    base_url: &str,
+    api_path: &str,
+    api_key: Option<&str>,
+    allow_insecure_tls: bool,
+) -> Result<IndexerCapabilities> {
+    let client = http.build(allow_insecure_tls, None)?;
+
+    if protocol.eq_ignore_ascii_case("torrent_rss") {
+        let url = base_url.trim();
+        let res = client
+            .get(url)
+            .header("User-Agent", "Marquee/0.1")
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("Failed to reach RSS feed at {}", redact_url_secrets(url)))?;
+        if !res.status().is_success() {
+            bail!("RSS feed returned HTTP {}", res.status());
+        }
+        let xml = res
+            .text()
+            .await
+            .map_err(|e| e.without_url())
+            .context("Failed to read RSS feed XML")?;
+        let items = parse_rss_xml(&xml, "test", "Torrent RSS", "torrent_rss")?;
+        return Ok(IndexerCapabilities {
+            server_title: Some(format!("Torrent RSS Feed ({} items)", items.len())),
+            search_available: false,
+            movie_search_available: false,
+            tv_search_available: false,
+            categories: Vec::new(),
+        });
+    }
+
+    let url = build_api_url_with_path(base_url, api_path);
     let mut params: Vec<(&str, String)> = vec![("t", "caps".to_string())];
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         params.push(("apikey", key.to_string()));
@@ -102,7 +192,7 @@ pub async fn test_indexer(
     parse_caps_xml(&xml)
 }
 
-/// Execute a Newznab/Torznab search query and parse the returned RSS XML items.
+/// Execute a Newznab/Torznab search query (or direct Torrent RSS fetch) and parse the returned RSS XML items.
 ///
 /// When a structured external-ID search (`tvdbid`/`imdbid`/`tmdbid`) returns 0 releases and a
 /// title `query` is available, automatically falls back to a title-based search (and for TV
@@ -114,8 +204,35 @@ pub async fn search_indexer(
     api_key: Option<&str>,
     query: &SearchQueryParams,
 ) -> Result<Vec<RawRelease>> {
-    let client = http.default_client()?;
-    let url = build_api_url(&indexer.base_url);
+    let client = http.build(indexer.allow_insecure_tls, None)?;
+
+    if indexer.protocol.eq_ignore_ascii_case("torrent_rss") {
+        check_indexer_rate_limit(&indexer.id, indexer.rate_limit_per_min)?;
+        let url = indexer.base_url.trim();
+        let res = client
+            .get(url)
+            .header("User-Agent", "Marquee/0.1")
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("Indexer '{}' RSS fetch failed", indexer.name))?;
+        if !res.status().is_success() {
+            bail!("Indexer '{}' returned HTTP {}", indexer.name, res.status());
+        }
+        let xml = res
+            .text()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("Failed to read RSS XML from '{}'", indexer.name))?;
+        let mut releases = parse_rss_xml(&xml, &indexer.id, &indexer.name, "torznab")?;
+        if let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let needle = q.to_ascii_lowercase();
+            releases.retain(|r| r.title.to_ascii_lowercase().contains(&needle));
+        }
+        return Ok(releases);
+    }
+
+    let url = build_api_url_with_path(&indexer.base_url, &indexer.api_path);
 
     let search_type = if query.search_type.is_empty() {
         "search"
@@ -276,16 +393,25 @@ async fn execute_indexer_query(
     params: &[(&str, String)],
     stage: &'static str,
 ) -> Result<Vec<RawRelease>> {
-    let debug_params: String = params
+    check_indexer_rate_limit(&indexer.id, indexer.rate_limit_per_min)?;
+
+    let extra = parse_additional_params(indexer.additional_params.as_deref());
+    let mut all_params: Vec<(String, String)> = params
         .iter()
-        .filter(|(k, _)| *k != "apikey")
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    all_params.extend(extra);
+
+    let debug_params: String = all_params
+        .iter()
+        .filter(|(k, _)| k != "apikey")
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
 
     let res = client
         .get(url)
-        .query(params)
+        .query(&all_params)
         .header("User-Agent", "Marquee/0.1")
         .send()
         .await
@@ -302,7 +428,16 @@ async fn execute_indexer_query(
         .map_err(|e| e.without_url())
         .with_context(|| format!("Failed to read XML from '{}'", indexer.name))?;
     check_newznab_error(&xml)?;
-    let releases = parse_rss_xml(&xml, &indexer.id, &indexer.name, &indexer.protocol)?;
+    let mut releases = parse_rss_xml(&xml, &indexer.id, &indexer.name, &indexer.protocol)?;
+
+    // Enforce Usenet maximum retention (days) when configured.
+    if indexer.protocol.eq_ignore_ascii_case("newznab")
+        && let Some(max_days) = indexer.retention_days.filter(|&d| d > 0)
+    {
+        let max_hours = f64::from(max_days) * 24.0;
+        releases.retain(|r| r.age_hours.is_none_or(|h| h <= max_hours));
+    }
+
     tracing::debug!(
         indexer = %indexer.name,
         stage,
@@ -356,6 +491,10 @@ pub fn parse_caps_xml(xml: &str) -> Result<IndexerCapabilities> {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
                 match tag.as_str() {
+                    "server" => {
+                        caps.server_title =
+                            attr_str(&e, "title").filter(|s| !s.trim().is_empty());
+                    }
                     "search" => {
                         caps.search_available = attr_str(&e, "available")
                             .is_some_and(|v| v.eq_ignore_ascii_case("yes"));

@@ -202,6 +202,24 @@ async function triggerSync(id: string) {
   }
 }
 
+const togglingId = ref<string | null>(null)
+
+async function toggleSyncSource(id: string, enabled: boolean) {
+  togglingId.value = id
+  try {
+    await apiFetch(`/api/v1/quality/sync/sources/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    })
+    emit('notify', enabled ? 'Auto-sync enabled for repository.' : 'Auto-sync paused for repository.')
+    emit('reload')
+  } catch (err) {
+    emit('error', err instanceof Error ? err.message : 'Failed to update sync source')
+  } finally {
+    togglingId.value = null
+  }
+}
+
 async function deleteSyncSource(id: string) {
   try {
     await apiFetch(`/api/v1/quality/sync/sources/${id}`, { method: 'DELETE' })
@@ -454,13 +472,17 @@ async function importRaw() {
             <div
               v-for="s in props.syncSources"
               :key="s.id"
-              class="flex items-center justify-between gap-2 rounded-lg border border-border p-2.5"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-2.5"
+              :class="{ 'opacity-65': !s.enabled }"
             >
-              <div class="min-w-0">
+              <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="text-xs font-medium truncate">{{ s.name }}</span>
                   <Badge variant="outline" class="text-[10px] font-mono">{{ s.branch }}</Badge>
                   <Badge variant="secondary" class="text-[10px] uppercase">{{ s.media_type }}</Badge>
+                  <Badge v-if="!s.enabled" variant="outline" class="text-[10px] uppercase text-muted-foreground">
+                    Paused
+                  </Badge>
                 </div>
                 <div class="text-[11px] text-muted-foreground truncate">
                   {{ s.last_status ?? 'Never synced' }}
@@ -471,12 +493,28 @@ async function importRaw() {
                   size="sm"
                   variant="outline"
                   class="h-7 px-2 text-xs"
+                  :disabled="togglingId === s.id"
+                  @click="toggleSyncSource(s.id, !s.enabled)"
+                >
+                  {{ s.enabled ? 'Pause' : 'Enable' }}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  class="h-7 px-2 text-xs"
+                  aria-label="Sync repository now"
                   :disabled="syncingId === s.id"
                   @click="triggerSync(s.id)"
                 >
                   <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingId === s.id }" />
                 </Button>
-                <Button size="sm" variant="ghost" class="h-7 px-2 text-destructive" @click="deleteSyncSource(s.id)">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-destructive"
+                  aria-label="Delete sync repository"
+                  @click="deleteSyncSource(s.id)"
+                >
                   <Trash2 class="h-3 w-3" />
                 </Button>
               </div>

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::{
     crypto::SecretKey,
     db::entities::{
-        episodes, libraries, media_files, media_items, quality_profiles, root_folders, seasons,
-        version_targets,
+        episodes, import_exclusions, libraries, media_files, media_items, quality_profiles,
+        root_folders, seasons, version_targets,
     },
     events::{AppEvent, EventBus, ScanJobStore},
     http_client::HttpClientFactory,
@@ -115,9 +115,17 @@ pub async fn scan_library(
         .await?;
 
     let all_profiles = quality_profiles::Entity::find().all(db).await?;
-    let probe_enabled = mediainfo::ffprobe_available().await;
+    let probe_enabled = is_probe_enabled(db, secret_key).await;
     let tmdb_key = tmdb::load_api_key(db, secret_key).await.ok().flatten();
     let tmdb_base = tmdb::load_base_url(db, secret_key).await;
+    let excluded_tmdb_ids: HashSet<i32> = import_exclusions::Entity::find()
+        .filter(import_exclusions::Column::MediaType.eq(media_type.as_str()))
+        .all(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.tmdb_id)
+        .collect();
 
     for rf in roots {
         let root_path = Path::new(&rf.path);
@@ -143,6 +151,7 @@ pub async fn scan_library(
                     probe_enabled,
                     tmdb_key.as_deref(),
                     &tmdb_base,
+                    &excluded_tmdb_ids,
                     progress,
                     &mut summary,
                 )
@@ -161,6 +170,7 @@ pub async fn scan_library(
                     probe_enabled,
                     tmdb_key.as_deref(),
                     &tmdb_base,
+                    &excluded_tmdb_ids,
                     progress,
                     &mut summary,
                 )
@@ -185,10 +195,18 @@ pub async fn scan_library(
     Ok(summary)
 }
 
+async fn is_probe_enabled(db: &DatabaseConnection, secret_key: &SecretKey) -> bool {
+    let mm_cfg = crate::library::media_management::load_config(db, secret_key)
+        .await
+        .unwrap_or_default();
+    mm_cfg.use_ffprobe && mediainfo::ffprobe_available().await
+}
+
 /// Rescan only the folder(s) belonging to a single `media_item` (all of its version targets),
 /// pruning missing files and indexing any new/updated files without scanning the entire library.
 pub async fn rescan_media_item(
     db: &DatabaseConnection,
+    secret_key: &SecretKey,
     media_item_id: &str,
 ) -> Result<RescanItemSummary> {
     let Some(item) = media_items::Entity::find_by_id(media_item_id)
@@ -210,7 +228,7 @@ pub async fn rescan_media_item(
 
     let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
     let all_profiles = quality_profiles::Entity::find().all(db).await?;
-    let probe_enabled = mediainfo::ffprobe_available().await;
+    let probe_enabled = is_probe_enabled(db, secret_key).await;
 
     let lib_ids: Vec<String> = targets.iter().map(|t| t.library_id.clone()).collect();
     let rf_ids: Vec<String> = targets.iter().map(|t| t.root_folder_id.clone()).collect();
@@ -390,7 +408,7 @@ pub async fn rescan_media_item(
                     {
                         label = format!("{label} ({res_key})");
                     }
-                    let target_id = upsert_version_target(
+                    let (target_id, _) = upsert_version_target(
                         db,
                         &item.id,
                         library,
@@ -493,6 +511,7 @@ async fn scan_movies_root(
     probe_enabled: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
+    excluded_tmdb_ids: &HashSet<i32>,
     progress: Option<&ScanProgressCtx>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
@@ -548,8 +567,21 @@ async fn scan_movies_root(
                 None => None,
             };
 
+            if let Some(hit) = &tmdb_hit
+                && excluded_tmdb_ids.contains(&hit.tmdb_id)
+            {
+                tracing::info!(
+                    title = %hit.title,
+                    tmdb_id = hit.tmdb_id,
+                    folder = %folder_str,
+                    "skipping excluded movie during disk scan"
+                );
+                continue;
+            }
+
             let (id, was_enriched) = upsert_media_item(
                 db,
+                library,
                 MediaType::Movies,
                 &fallback_title,
                 parsed.year,
@@ -651,7 +683,7 @@ async fn scan_movies_root(
             {
                 label = format!("{label} ({res_key})");
             }
-            let target_id = upsert_version_target(
+            let (target_id, _) = upsert_version_target(
                 db,
                 &item_id,
                 library,
@@ -696,6 +728,7 @@ async fn scan_series_root(
     probe_enabled: bool,
     tmdb_key: Option<&str>,
     tmdb_base: &str,
+    excluded_tmdb_ids: &HashSet<i32>,
     progress: Option<&ScanProgressCtx>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
@@ -753,8 +786,21 @@ async fn scan_series_root(
                 None => None,
             };
 
+            if let Some(hit) = &tmdb_hit
+                && excluded_tmdb_ids.contains(&hit.tmdb_id)
+            {
+                tracing::info!(
+                    title = %hit.title,
+                    tmdb_id = hit.tmdb_id,
+                    folder = %show_folder_str,
+                    "skipping excluded series during disk scan"
+                );
+                continue;
+            }
+
             let (id, was_enriched) = upsert_media_item(
                 db,
+                library,
                 media_type,
                 &fallback_title,
                 parsed.year,
@@ -800,7 +846,7 @@ async fn scan_series_root(
             &library.name,
         );
 
-        let target_id = upsert_version_target(
+        let (target_id, target_created) = upsert_version_target(
             db,
             &item_id,
             library,
@@ -840,6 +886,16 @@ async fn scan_series_root(
             )
             .await?;
             summary.files_indexed += 1;
+        }
+
+        if target_created {
+            let _ = crate::library::lifecycle::apply_monitor_preset_to_target(
+                db,
+                &item_id,
+                &target_id,
+                &library.default_monitor_preset,
+            )
+            .await;
         }
     }
 
@@ -1140,6 +1196,7 @@ async fn ensure_season_and_episode(
 
 async fn upsert_media_item(
     db: &DatabaseConnection,
+    library: &libraries::Model,
     media_type: MediaType,
     fallback_title: &str,
     fallback_year: Option<i32>,
@@ -1219,11 +1276,14 @@ async fn upsert_media_item(
         in_cinemas_date: Set(None),
         digital_release_date: Set(None),
         physical_release_date: Set(None),
-        minimum_availability: Set("released".to_string()),
+        minimum_availability: Set(crate::library::lifecycle::normalize_min_availability(
+            Some(&library.default_minimum_availability),
+            "released",
+        )),
         collection_tmdb_id: Set(None),
         collection_name: Set(None),
         series_type: Set(series_type),
-        use_season_folders: Set(true),
+        use_season_folders: Set(library.default_use_season_folders),
         broadcast_type: Set(None),
         network_name: Set(None),
         tvmaze_id: Set(None),
@@ -1249,7 +1309,7 @@ async fn upsert_version_target(
     quality_profile_id: Option<&str>,
     label: &str,
     monitored: bool,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let existing_list = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(media_item_id))
         .filter(version_targets::Column::LibraryId.eq(&library.id))
@@ -1267,7 +1327,7 @@ async fn upsert_version_target(
             && t.quality_profile_id.as_deref() == quality_profile_id
             && t.label.trim().to_ascii_lowercase() == label_key
     }) {
-        return Ok(existing.id.clone());
+        return Ok((existing.id.clone(), false));
     }
 
     // 2. If the folder was moved/renamed externally on disk, reuse an existing matching target
@@ -1295,7 +1355,7 @@ async fn upsert_version_target(
             active.folder_path = Set(folder_path.to_string());
             active.updated_at = Set(Utc::now().fixed_offset());
             active.update(db).await?;
-            return Ok(id);
+            return Ok((id, false));
         }
     }
 
@@ -1320,7 +1380,7 @@ async fn upsert_version_target(
     .insert(db)
     .await?;
 
-    Ok(id)
+    Ok((id, true))
 }
 
 /// Remove `media_files` rows under a root folder whose paths no longer exist on disk.

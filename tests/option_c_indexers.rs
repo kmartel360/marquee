@@ -773,3 +773,292 @@ async fn prowlarr_pull_sync_imports_indexers_and_download_clients_idempotently()
     let remaining_dc = body_json(res).await;
     assert_eq!(remaining_dc.as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn indexer_parity_custom_api_path_retention_torrent_rss_and_client_override() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Custom API path (/v2/api) + additional_params (extended=1) + retention_days filtering old NZBs
+    Mock::given(method("GET"))
+        .and(path("/custom-nzb/v2/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?><caps><server title="CustomNZB"/><categories><category id="2000" name="Movies"/></categories></caps>"#,
+        ))
+        .mount(&mock)
+        .await;
+
+    let recent_pub = chrono::Utc::now().to_rfc2822();
+    let old_pub = (chrono::Utc::now() - chrono::Duration::days(1000)).to_rfc2822();
+    Mock::given(method("GET"))
+        .and(path("/custom-nzb/v2/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("extended", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<?xml version="1.0"?><rss version="2.0"><channel>
+  <item>
+    <title>Fresh.Movie.2025.1080p.WEB-DL-GRP</title>
+    <guid>fresh-guid</guid>
+    <pubDate>{recent_pub}</pubDate>
+    <enclosure url="{}/dl/fresh.nzb" length="5000000000" type="application/x-nzb"/>
+  </item>
+  <item>
+    <title>Ancient.Movie.2025.1080p.WEB-DL-OLD</title>
+    <guid>ancient-guid</guid>
+    <pubDate>{old_pub}</pubDate>
+    <enclosure url="{}/dl/ancient.nzb" length="5000000000" type="application/x-nzb"/>
+  </item>
+</channel></rss>"#,
+            mock.uri(),
+            mock.uri()
+        )))
+        .mount(&mock)
+        .await;
+
+    // 2. Direct Torrent RSS feed (with query params in URL)
+    Mock::given(method("GET"))
+        .and(path("/fansub/rss"))
+        .and(query_param("r", "1080"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?><rss version="2.0"><channel>
+  <item>
+    <title>[SubsPlease] Frieren - 01 (1080p)</title>
+    <guid>frieren-01</guid>
+    <link>magnet:?xt=urn:btih:1111222233334444</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&mock)
+        .await;
+
+    // 3. Two SABnzbd clients (prio 1 default vs prio 10 override target)
+    Mock::given(method("GET"))
+        .and(path("/sab-override/api"))
+        .and(query_param("mode", "addurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SAB_OVERRIDE_NZO"]
+        })))
+        .mount(&mock)
+        .await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "SAB Default",
+                        "client_type": "sabnzbd",
+                        "base_url": format!("{}/sab-default", mock.uri()),
+                        "secret": "k1",
+                        "priority": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "SAB Dedicated",
+                        "client_type": "sabnzbd",
+                        "base_url": format!("{}/sab-override", mock.uri()),
+                        "secret": "k2",
+                        "priority": 10
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let override_client_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Create Newznab indexer with custom api_path, additional_params, retention_days=30, and download_client_id override
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "CustomNZB",
+                        "protocol": "newznab",
+                        "base_url": format!("{}/custom-nzb", mock.uri()),
+                        "api_key": "secret-key",
+                        "api_path": "/v2/api",
+                        "additional_params": "extended=1",
+                        "retention_days": 30,
+                        "download_client_id": override_client_id,
+                        "categories": [2000],
+                        "priority": 5
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let custom_idx = body_json(res).await;
+    let custom_idx_id = custom_idx["id"].as_str().unwrap().to_string();
+    assert_eq!(custom_idx["api_path"], "/v2/api");
+    assert_eq!(custom_idx["retention_days"], 30);
+
+    // Test custom api_path via /test
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/test")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "id": custom_idx_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["categories"][0]["id"], 2000);
+
+    // Interactive search -> only Fresh.Movie should remain (Ancient.Movie filtered out by 30-day retention)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/search")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "query": "Movie 2025",
+                        "search_type": "movie"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let search = body_json(res).await;
+    let releases = search["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1);
+    assert!(releases[0]["release"]["title"].as_str().unwrap().contains("Fresh.Movie"));
+
+    // Grab release with indexer_id -> routes to SAB Dedicated (priority 10) instead of SAB Default (priority 1)!
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/grab")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "protocol": "usenet",
+                        "indexer_id": custom_idx_id,
+                        "release_token": releases[0]["release_token"],
+                        "title": releases[0]["release"]["title"],
+                        "media_type": "movies"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let grab_res = body_json(res).await;
+    assert_eq!(grab_res["client_name"], "SAB Dedicated");
+    assert_eq!(grab_res["external_id"], "SAB_OVERRIDE_NZO");
+
+    // Create & test Torrent RSS indexer with query params in URL
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "SubsPlease RSS",
+                        "protocol": "torrent_rss",
+                        "base_url": format!("{}/fansub/rss?r=1080", mock.uri()),
+                        "enable_rss": true,
+                        "enable_automatic_search": false,
+                        "enable_interactive_search": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let rss_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/test")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "id": rss_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        body_json(res).await["server_title"]
+            .as_str()
+            .unwrap()
+            .contains("1 items")
+    );
+}

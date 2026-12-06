@@ -71,7 +71,7 @@ Incoming HTTP Request
 | `src/library/` | `scanner.rs`, `parser.rs`, `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs`, `tvmaze.rs`, `fs.rs` |
 | `src/quality/` | `mod.rs`, `scorer.rs` (custom format & quality scoring), `sync.rs` (TRaSH-style profile/format sync) |
 | `src/indexers/` | `client.rs` (Newznab/Torznab), `prowlarr.rs`, `search.rs`, `ReleaseTokenStore` |
-| `src/downloads/` | `manager.rs` + `clients/` (`qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`) |
+| `src/downloads/` | `manager.rs` + `clients/` (`qbittorrent.rs` (cookie + v5.2+ API key), `transmission.rs`, `deluge.rs`, `rtorrent.rs`, `blackhole.rs`, `sabnzbd.rs`, `nzbget.rs`) |
 | `src/media_servers/` | Media server integration client (`client.rs`) for library refresh / connectivity, plus `plex_discovery.rs` (`PlexDiscoveryStore`) for Plex.tv PIN OAuth & server discovery |
 | `src/notifications/` | Notification channel delivery client |
 | `src/routes/` | Axum route handlers mounted in `src/routes/mod.rs` (see Section 4) |
@@ -94,6 +94,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 12. `m20260112_000001_tracked_downloads_and_history` — `tracked_downloads`, `activity_history`, indexer seeding/RSS columns, and download client `seed_relocate_path`
 13. `m20260113_000001_queue_hygiene_and_tracker_rules` — `tracked_downloads` (`files_checked`, `stalled_since`) and `indexers` (`season_pack_seed_time_mins`, `freeleech_mode`, `skip_stalled_strikes`)
 14. `m20260114_000001_delay_profiles_and_airtimes` — `delay_profiles`, `pending_delayed_grabs`, TVMaze `broadcast_type`/`network_name`/`tvmaze_id` on `media_items`, and `air_timestamp` on `episodes`
+15. `m20260115_000001_indexer_parity` — `indexers` (`download_client_id`, `api_path`, `additional_params`, `retention_days`, `allow_insecure_tls`)
 
 ### Frontend (`ui/src/`)
 

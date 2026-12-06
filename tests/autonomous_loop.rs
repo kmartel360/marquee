@@ -252,6 +252,11 @@ async fn insert_torznab_indexer(
         minimum_seeders: Set(1),
         use_proxy: Set(false),
         tags_json: Set("[]".to_string()),
+        download_client_id: Set(None),
+        api_path: Set("/api".to_string()),
+        additional_params: Set(None),
+        retention_days: Set(None),
+        allow_insecure_tls: Set(false),
         total_queries: Set(0),
         total_failures: Set(0),
         consecutive_failures: Set(0),
@@ -1919,6 +1924,10 @@ async fn stalled_cleanup_kills_public_torrent_and_protects_private_tracker() {
         .unwrap()
         .unwrap();
     assert_ne!(priv_after.state, "failed", "private tracker must be exempt from stalled strikes");
+    assert!(
+        priv_after.stalled_since.is_none(),
+        "exempt private tracker must have stale stalled_since cleared"
+    );
 
     let bl = download_blocklist::Entity::find()
         .all(&app.state.db)
@@ -1927,6 +1936,29 @@ async fn stalled_cleanup_kills_public_torrent_and_protects_private_tracker() {
     assert_eq!(bl.len(), 1);
     assert_eq!(bl[0].reason, "stalled_download");
     assert_eq!(bl[0].release_title, "Public.Stalled.2020.1080p");
+
+    // Saving config with stalled_cleanup_enabled = false clears any existing stalled_since timestamps
+    let mut priv_active: tracked_downloads::ActiveModel = priv_after.into();
+    priv_active.stalled_since = Set(Some(twenty_mins_ago));
+    priv_active.update(&app.state.db).await.unwrap();
+
+    let disabled_cfg = AutomationConfig {
+        stalled_cleanup_enabled: false,
+        ..cfg
+    };
+    save_automation_config(&app.state.db, &app.state.secret_key, &disabled_cfg)
+        .await
+        .unwrap();
+
+    let priv_cleared = tracked_downloads::Entity::find_by_id(&g_priv.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        priv_cleared.stalled_since.is_none(),
+        "disabling stalled_cleanup_enabled must clear existing stalled_since timestamps"
+    );
 }
 
 #[tokio::test]
@@ -1963,6 +1995,11 @@ async fn freeleech_only_and_usenet_first_protocol_preference() {
         minimum_seeders: Set(0),
         use_proxy: Set(false),
         tags_json: Set("[]".to_string()),
+        download_client_id: Set(None),
+        api_path: Set("/api".to_string()),
+        additional_params: Set(None),
+        retention_days: Set(None),
+        allow_insecure_tls: Set(false),
         total_queries: Set(0),
         total_failures: Set(0),
         consecutive_failures: Set(0),
@@ -2099,6 +2136,11 @@ async fn insert_newznab_indexer(app: &TestApp, base_url: &str) -> String {
         minimum_seeders: Set(0),
         use_proxy: Set(false),
         tags_json: Set("[]".to_string()),
+        download_client_id: Set(None),
+        api_path: Set("/api".to_string()),
+        additional_params: Set(None),
+        retention_days: Set(None),
+        allow_insecure_tls: Set(false),
         total_queries: Set(0),
         total_failures: Set(0),
         consecutive_failures: Set(0),

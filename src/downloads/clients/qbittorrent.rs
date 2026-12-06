@@ -43,17 +43,35 @@ struct QbitTorrentInfo {
     save_path: String,
 }
 
-async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option<String>> {
+enum QbitAuth {
+    None,
+    Cookie(String),
+    Bearer(String),
+}
+
+fn apply_auth(req: reqwest::RequestBuilder, auth: &QbitAuth) -> reqwest::RequestBuilder {
+    match auth {
+        QbitAuth::None => req,
+        QbitAuth::Cookie(c) => req.header(COOKIE, c),
+        QbitAuth::Bearer(key) => req.bearer_auth(key),
+    }
+}
+
+async fn authenticate(http: &reqwest::Client, conn: &ClientConnection) -> Result<QbitAuth> {
     let username = conn.username.as_deref().unwrap_or("").trim();
-    let password = conn.secret.as_deref().unwrap_or("");
-    if username.is_empty() && password.is_empty() {
-        return Ok(None);
+    let secret = conn.secret.as_deref().unwrap_or("");
+    if username.is_empty() && secret.trim().is_empty() {
+        return Ok(QbitAuth::None);
+    }
+    // qBittorrent v5.2+ WebUI API key mode: no username, stateless Bearer token header.
+    if username.is_empty() {
+        return Ok(QbitAuth::Bearer(secret.trim().to_string()));
     }
 
     let url = format!("{}/api/v2/auth/login", conn.base_url.trim_end_matches('/'));
     let res = http
         .post(&url)
-        .form(&[("username", username), ("password", password)])
+        .form(&[("username", username), ("password", secret)])
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -77,16 +95,16 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
         bail!("qBittorrent rejected credentials");
     }
 
-    Ok(cookie)
+    Ok(match cookie {
+        Some(c) => QbitAuth::Cookie(c),
+        None => QbitAuth::None,
+    })
 }
 
 pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
-    let cookie = login(http, conn).await?;
+    let auth = authenticate(http, conn).await?;
     let url = format!("{}/api/v2/app/version", conn.base_url.trim_end_matches('/'));
-    let mut req = http.get(&url);
-    if let Some(c) = &cookie {
-        req = req.header(COOKIE, c);
-    }
+    let req = apply_auth(http.get(&url), &auth);
 
     let res = req
         .send()
@@ -97,11 +115,16 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
         bail!("qBittorrent version endpoint returned HTTP {}", res.status());
     }
     let version = res.text().await.unwrap_or_default().trim().to_string();
+    let mode_suffix = if matches!(auth, QbitAuth::Bearer(_)) {
+        " (API key)"
+    } else {
+        ""
+    };
     Ok(ClientTestResult {
         ok: true,
         client_type: "qbittorrent".to_string(),
         version: Some(version.clone()),
-        message: format!("Connected to qBittorrent {version}"),
+        message: format!("Connected to qBittorrent {version}{mode_suffix}"),
     })
 }
 
@@ -110,7 +133,7 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let cookie = login(http, conn).await?;
+    let auth = authenticate(http, conn).await?;
     let url = format!("{}/api/v2/torrents/add", conn.base_url.trim_end_matches('/'));
 
     let mut form: Vec<(&str, String)> = vec![("urls", add.download_url.clone())];
@@ -131,10 +154,7 @@ pub async fn add_download(
         form.push(("seedingTimeLimit", mins.to_string()));
     }
 
-    let mut req = http.post(&url).form(&form);
-    if let Some(c) = &cookie {
-        req = req.header(COOKIE, c);
-    }
+    let req = apply_auth(http.post(&url).form(&form), &auth);
     let res = req
         .send()
         .await
@@ -156,12 +176,9 @@ pub async fn fetch_queue(
     client_id: &str,
     client_name: &str,
 ) -> Result<Vec<QueueItem>> {
-    let cookie = login(http, conn).await?;
+    let auth = authenticate(http, conn).await?;
     let url = format!("{}/api/v2/torrents/info", conn.base_url.trim_end_matches('/'));
-    let mut req = http.get(&url);
-    if let Some(c) = &cookie {
-        req = req.header(COOKIE, c);
-    }
+    let req = apply_auth(http.get(&url), &auth);
 
     let res = req
         .send()
@@ -233,15 +250,15 @@ pub async fn remove_download(
     external_id: &str,
     delete_files: bool,
 ) -> Result<()> {
-    let cookie = login(http, conn).await?;
+    let auth = authenticate(http, conn).await?;
     let url = format!("{}/api/v2/torrents/delete", conn.base_url.trim_end_matches('/'));
-    let mut req = http.post(&url).form(&[
-        ("hashes", external_id),
-        ("deleteFiles", if delete_files { "true" } else { "false" }),
-    ]);
-    if let Some(c) = &cookie {
-        req = req.header(COOKIE, c);
-    }
+    let req = apply_auth(
+        http.post(&url).form(&[
+            ("hashes", external_id),
+            ("deleteFiles", if delete_files { "true" } else { "false" }),
+        ]),
+        &auth,
+    );
     let res = req
         .send()
         .await
@@ -258,15 +275,12 @@ pub async fn fetch_torrent_files(
     conn: &ClientConnection,
     external_id: &str,
 ) -> Result<Vec<TorrentFileEntry>> {
-    let cookie = login(http, conn).await?;
+    let auth = authenticate(http, conn).await?;
     let url = format!(
         "{}/api/v2/torrents/files",
         conn.base_url.trim_end_matches('/')
     );
-    let mut req = http.get(&url).query(&[("hash", external_id)]);
-    if let Some(c) = &cookie {
-        req = req.header(COOKIE, c);
-    }
+    let req = apply_auth(http.get(&url).query(&[("hash", external_id)]), &auth);
     let res = req
         .send()
         .await
@@ -294,17 +308,16 @@ pub async fn relocate_download(
     external_id: &str,
     destination_path: &str,
 ) -> Result<()> {
-    let cookie = login(http, conn).await?;
+    let auth = authenticate(http, conn).await?;
     let url = format!(
         "{}/api/v2/torrents/setLocation",
         conn.base_url.trim_end_matches('/')
     );
-    let mut req = http
-        .post(&url)
-        .form(&[("hashes", external_id), ("location", destination_path)]);
-    if let Some(c) = &cookie {
-        req = req.header(COOKIE, c);
-    }
+    let req = apply_auth(
+        http.post(&url)
+            .form(&[("hashes", external_id), ("location", destination_path)]),
+        &auth,
+    );
     let res = req
         .send()
         .await

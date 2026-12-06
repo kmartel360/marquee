@@ -48,33 +48,33 @@ Fix these first: they silently lose configuration, break external integrations, 
 - **Recommended Action:** **Fix / Wire** — Enforce effective `minimum_availability` (target override → library default) consistently in both `rss.rs` and `sweep.rs`.
 - **Decision:** **Fix / Wire** — Promoted `movie_is_available(item, target_override, today)` into `src/automation/mod.rs` (precedence: `target.minimum_availability` → `item.minimum_availability`), moved RSS availability checking into the per-target loop in `rss.rs`, and added the same check to movie targets in `sweep.rs`.
 
-### - [ ] P0.4 — Automation: `broadcast_pre_air_guard_enabled`
-- **Where:** `delay.rs`, `sweep.rs`
-- **Current Status:** Partially wired.
+### - [x] P0.4 — Automation: `broadcast_pre_air_guard_enabled`
+- **Where:** `automation/mod.rs`, `automation/delay.rs`, `automation/sweep.rs`, `automation/rss.rs`
+- **Current Status:** Resolved.
 - **Impact:** Respected by RSS delay logic, but `sweep.rs` unconditionally enforces `air_timestamp <= now` regardless of this setting or streaming release type.
 - **Recommended Action:** **Fix** — Make `sweep.rs` respect `broadcast_pre_air_guard_enabled` and streaming type consistently with `delay.rs`.
-- **Decision:** _TBD_
+- **Decision:** **Fix** — Added `episode_is_sweep_eligible()` in `src/automation/mod.rs` so `sweep.rs` blocks pre-air `broadcast` episodes only when `broadcast_pre_air_guard_enabled` is true, allows same-day `streaming` drops (and broadcast episodes when the guard is disabled) without prematurely sweeping future dates, and gated `rss.rs`'s fallback `air_date` guard behind `broadcast_pre_air_guard_enabled`.
 
-### - [ ] P0.5 — Automation: `block_no_video_torrents`
-- **Where:** `cdh.rs`, `DownloadClientsSettings.vue`
-- **Current Status:** Scope mismatch.
+### - [x] P0.5 — Automation: `block_no_video_torrents`
+- **Where:** `cdh.rs`, `config.rs`, `DownloadClientsSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Labeled in UI as torrents-only, but CDH Hook 2 enforces it on Usenet downloads as well, unexpectedly blocking valid Usenet grabs.
 - **Recommended Action:** **Fix** — Either scope CDH Hook 2 strictly to torrent clients, or rename the setting/UI copy to reflect that it applies to all downloads (e.g., `block_no_video_downloads`).
-- **Decision:** _TBD_
+- **Decision:** **Option A (Keep on Torrents & Usenet, update UI copy)** — Updated `DownloadClientsSettings.vue` card description and checkbox copy to clarify that the check applies to both torrents and Usenet downloads, and documented backwards-compatible field naming in `src/automation/config.rs`.
 
-### - [ ] P0.6 — Media Mgmt: `delete_empty_folders`
+### - [x] P0.6 — Media Mgmt: `delete_empty_folders`
 - **Where:** `importer.rs`, `routes/libraries.rs`
-- **Current Status:** Partially wired.
+- **Current Status:** Resolved.
 - **Impact:** Respected in `execute_organize`, but `delete_target_files_on_disk` *always* deletes empty folders (ignoring `false`) and `delete_media_file` *never* deletes them (ignoring `true`).
 - **Recommended Action:** **Fix** — Read `delete_empty_folders` consistently across all three code paths (`execute_organize`, `delete_target_files_on_disk`, `delete_media_file`).
-- **Decision:** _TBD_
+- **Decision:** **Fix** — Exported `importer::cleanup_empty_parents`, gated folder & empty-parent removal in `delete_target_files_on_disk` behind `mm_cfg.delete_empty_folders`, and added `cleanup_empty_parents` gated by `mm_config.delete_empty_folders` in `delete_media_file`.
 
-### - [ ] P0.7 — Automation: `stalled_cleanup_enabled`
-- **Where:** `cdh.rs`, `sabnzbd.rs`
-- **Current Status:** Partially wired.
+### - [x] P0.7 — Automation: `stalled_cleanup_enabled`
+- **Where:** `automation/config.rs`, `automation/cdh.rs`, `DownloadClientsSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Disabling the setting never clears existing `stalled_since` timestamps (risking immediate cleanup if re-enabled later). Also torrent-only since SABnzbd/NZBGet hardcode `is_stalled: false`.
 - **Recommended Action:** **Fix** — Clear `stalled_since` when `stalled_cleanup_enabled` is disabled, and clearly label the UI option as torrent-only (unless Usenet stalled detection is planned).
-- **Decision:** _TBD_
+- **Decision:** **Fix** — Cleared `tracked_downloads.stalled_since` immediately in `save_automation_config()` when `stalled_cleanup_enabled` is saved as `false`, added cleanup in `cdh.rs` whenever cleanup is disabled or the indexer is exempt, and clarified torrent-only scope in `DownloadClientsSettings.vue`.
 
 ---
 
@@ -82,54 +82,54 @@ Fix these first: they silently lose configuration, break external integrations, 
 
 High-impact inconsistencies where users configure a setting in the UI and expect it to apply across scanning, naming, exclusions, and scheduled tasks.
 
-### - [ ] P1.1 — Libraries: `default_minimum_availability` (Scanner parity)
+### - [x] P1.1 — Libraries: `default_minimum_availability` (Scanner parity)
 - **Where:** `libraries.rs`, `scanner.rs`
-- **Current Status:** Partially wired.
+- **Current Status:** Resolved.
 - **Impact:** Used on Discover add, but ignored by disk scanner (hardcodes `"released"`).
 - **Recommended Action:** **Wire** — Read the library's `default_minimum_availability` during disk scans.
-- **Decision:** _TBD_
+- **Decision:** **Wire** — Passed `library` to `upsert_media_item()` and initialized `minimum_availability` from `library.default_minimum_availability` (normalized).
 
-### - [ ] P1.2 — Libraries: `default_use_season_folders` (Scanner parity)
+### - [x] P1.2 — Libraries: `default_use_season_folders` (Scanner parity)
 - **Where:** `libraries.rs`, `scanner.rs`
-- **Current Status:** Partially wired.
+- **Current Status:** Resolved.
 - **Impact:** Used on Discover add, but ignored by disk scanner (hardcodes `true`).
 - **Recommended Action:** **Wire** — Read the library's `default_use_season_folders` during disk scans.
-- **Decision:** _TBD_
+- **Decision:** **Wire** — Initialized `media_items.use_season_folders` from `library.default_use_season_folders` in `upsert_media_item()`.
 
-### - [ ] P1.3 — Libraries: `default_monitor_preset` (Scanner parity)
+### - [x] P1.3 — Libraries: `default_monitor_preset` (Scanner parity)
 - **Where:** `libraries.rs`, `scanner.rs`
-- **Current Status:** Partially wired.
+- **Current Status:** Resolved.
 - **Impact:** Stored on scanned `version_targets`, but `scan_series_root()` never populates `version_target_episodes`, so all episodes default to monitored regardless of preset.
 - **Recommended Action:** **Wire** — Apply the monitor preset in `scan_series_root()` to populate `version_target_episodes` accurately.
-- **Decision:** _TBD_
+- **Decision:** **Wire** — Updated `upsert_version_target()` to return `(id, created)` and invoked `apply_monitor_preset_to_target()` in `scan_series_root()` after indexing episode files on newly created targets (preserving manual overrides on subsequent rescans).
 
-### - [ ] P1.4 — Media Mgmt: `use_ffprobe`
-- **Where:** `media_management.rs`, `scanner.rs`
-- **Current Status:** Partially wired.
+### - [x] P1.4 — Media Mgmt: `use_ffprobe`
+- **Where:** `media_management.rs`, `scanner.rs`, `routes/libraries.rs`
+- **Current Status:** Resolved.
 - **Impact:** Checked by importer, completely ignored by `scan_library` and `rescan_media_item` (users disabling ffprobe for NAS/IO performance still incur probe calls on scan).
 - **Recommended Action:** **Wire** — Gate ffprobe calls in `scan_library` and `rescan_media_item` behind `use_ffprobe`.
-- **Decision:** _TBD_
+- **Decision:** **Wire** — Added `is_probe_enabled(db, secret_key)` in `scanner.rs` checking `media_management::load_config().use_ffprobe && ffprobe_available()` for both `scan_library()` and `rescan_media_item()`.
 
-### - [ ] P1.5 — Media Mgmt: `rename_movies` / `rename_episodes`
-- **Where:** `naming.rs`
-- **Current Status:** Partially wired.
+### - [x] P1.5 — Media Mgmt: `rename_movies` / `rename_episodes`
+- **Where:** `naming.rs`, `MediaManagementSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Respected for filenames, ignored for folder names (`render_movie_folder` / `render_series_folder`).
 - **Recommended Action:** **Fix / Clarify** — Decide whether folder renaming should follow `rename_movies` / `rename_episodes` (like Radarr/Sonarr) or remain always-on and update UI help text accordingly.
-- **Decision:** _TBD_
+- **Decision:** **Clarify (Match Radarr/Sonarr)** — Kept `rename_movies` / `rename_episodes` scoped strictly to media files while folder formats always apply on create/organize, and added explicit helper copy in `MediaManagementSettings.vue`.
 
-### - [ ] P1.6 — Media Mgmt: `import_exclusions` table
-- **Where:** `routes/libraries.rs`
-- **Current Status:** Dead (write-only).
+### - [x] P1.6 — Media Mgmt: `import_exclusions` table
+- **Where:** `routes/media_management.rs`, `routes/libraries.rs`, `library/scanner.rs`, `MediaManagementSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Deleting with `?add_exclusion=true` inserts rows, but there are zero read sites and no list/delete API or UI. Users believe excluded titles won't be re-imported, which is false.
 - **Recommended Action:** **Wire or Prune** — Either enforce exclusions in scanner/Discover/import + add list/delete API & UI, or remove `?add_exclusion=true` and drop the table.
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Added `GET/POST /api/v1/media-management/exclusions` and `DELETE /api/v1/media-management/exclusions/{id}`, enforced exclusions in `scanner.rs` (skipping excluded TMDB IDs on disk scan) and `routes/libraries.rs::add_media_item` (returns `409 Conflict` unless `ignore_exclusion: true`), and added an **Import Exclusions** tab in `MediaManagementSettings.vue`.
 
-### - [ ] P1.7 — Quality: `profile_sync_sources` auto-sync & `enabled`
-- **Where:** `CommunitySyncTab.vue`, `tasks.rs`
-- **Current Status:** Dead (manual-only).
+### - [x] P1.7 — Quality: `profile_sync_sources` auto-sync & `enabled`
+- **Where:** `quality/sync.rs`, `tasks.rs`, `routes/quality.rs`, `CommunitySyncTab.vue`
+- **Current Status:** Resolved.
 - **Impact:** UI labels this "Saved Auto-Sync Sources" with an `enabled` column, but no scheduled task exists in `tasks.rs`.
 - **Recommended Action:** **Wire or Relabel** — Add a periodic sync task in `tasks.rs` that honors `enabled`, or remove `enabled` and relabel the UI to "Saved Sync Sources" (manual).
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Added `run_all_enabled_sync_sources()` in `src/quality/sync.rs`, registered a daily `profile_sync` scheduled task in `src/tasks.rs` (also triggerable on-demand from System Tasks), added `PATCH /api/v1/quality/sync/sources/{id}` to toggle `enabled`, and added a Pause/Enable button + `Paused` badge in `CommunitySyncTab.vue`.
 
 ### - [ ] P1.8 — Libraries: `libraries.default_tier`
 - **Where:** `routes/libraries.rs`, `lifecycle.rs`

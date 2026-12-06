@@ -59,6 +59,16 @@ struct UpsertIndexerRequest {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    download_client_id: Option<String>,
+    #[serde(default = "default_api_path")]
+    api_path: String,
+    #[serde(default)]
+    additional_params: Option<String>,
+    #[serde(default)]
+    retention_days: Option<i32>,
+    #[serde(default)]
+    allow_insecure_tls: bool,
+    #[serde(default)]
     seed_ratio_limit: Option<f64>,
     #[serde(default)]
     seed_time_limit_mins: Option<i32>,
@@ -98,14 +108,35 @@ fn default_min_seeders() -> i32 {
     1
 }
 
+fn default_api_path() -> String {
+    "/api".to_string()
+}
+
+fn normalize_api_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "/api".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        format!("/{}", trimmed.trim_end_matches('/'))
+    }
+}
+
 #[derive(Deserialize)]
 struct TestIndexerRequest {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
     base_url: Option<String>,
     #[serde(default)]
+    api_path: Option<String>,
+    #[serde(default)]
     api_key: Option<String>,
+    #[serde(default)]
+    allow_insecure_tls: Option<bool>,
 }
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -174,6 +205,21 @@ async fn create_indexer(
         tags_json: Set(
             serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?
         ),
+        download_client_id: Set(body
+            .download_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)),
+        api_path: Set(normalize_api_path(&body.api_path)),
+        additional_params: Set(body
+            .additional_params
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)),
+        retention_days: Set(body.retention_days.filter(|d| *d > 0)),
+        allow_insecure_tls: Set(body.allow_insecure_tls),
         total_queries: Set(0),
         total_failures: Set(0),
         consecutive_failures: Set(0),
@@ -243,6 +289,21 @@ async fn update_indexer(
     active.use_proxy = Set(body.use_proxy);
     active.tags_json =
         Set(serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?);
+    active.download_client_id = Set(body
+        .download_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string));
+    active.api_path = Set(normalize_api_path(&body.api_path));
+    active.additional_params = Set(body
+        .additional_params
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string));
+    active.retention_days = Set(body.retention_days.filter(|d| *d > 0));
+    active.allow_insecure_tls = Set(body.allow_insecure_tls);
     active.seed_ratio_limit = Set(body.seed_ratio_limit.filter(|r| *r >= 0.0));
     active.seed_time_limit_mins = Set(body.seed_time_limit_mins.filter(|m| *m >= 0));
     active.season_pack_seed_time_mins = Set(body.season_pack_seed_time_mins.filter(|m| *m >= 0));
@@ -312,7 +373,7 @@ async fn test_indexer_connection(
 ) -> Result<Json<IndexerCapabilities>, AppError> {
     auth.require_permission("system.settings")?;
 
-    let (existing_model_for_health, base_url, api_key) =
+    let (existing_model_for_health, protocol, base_url, api_path, api_key, allow_insecure_tls) =
         if let Some(id) = body.id.as_deref().filter(|s| !s.is_empty()) {
             let Some(existing) = indexers::Entity::find_by_id(id)
                 .one(&state.db)
@@ -331,7 +392,15 @@ async fn test_indexer_connection(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let is_unsaved_override = override_url.is_some() || override_key.is_some();
+            let override_path = body
+                .api_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_unsaved_override = override_url.is_some()
+                || override_key.is_some()
+                || override_path.is_some()
+                || body.allow_insecure_tls.is_some();
 
             let key = if let Some(raw) = override_key {
                 Some(raw.to_string())
@@ -346,15 +415,26 @@ async fn test_indexer_connection(
                     }
                 })
             };
+            let proto = body
+                .protocol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&existing.protocol)
+                .to_ascii_lowercase();
             let url = override_url
                 .map(str::to_string)
                 .unwrap_or_else(|| existing.base_url.clone());
+            let path = override_path
+                .map(normalize_api_path)
+                .unwrap_or_else(|| existing.api_path.clone());
+            let tls = body.allow_insecure_tls.unwrap_or(existing.allow_insecure_tls);
             let health_model = if is_unsaved_override {
                 None
             } else {
                 Some(existing)
             };
-            (health_model, url, key)
+            (health_model, proto, url, path, key, tls)
         } else {
             let url = body
                 .base_url
@@ -362,16 +442,36 @@ async fn test_indexer_connection(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::BadRequest("Indexer URL is required".to_string()))?;
-            (None, url.to_string(), body.api_key)
+            let proto = body
+                .protocol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("newznab")
+                .to_ascii_lowercase();
+            let path = body
+                .api_path
+                .as_deref()
+                .map(normalize_api_path)
+                .unwrap_or_else(default_api_path);
+            let tls = body.allow_insecure_tls.unwrap_or(false);
+            (None, proto, url.to_string(), path, body.api_key, tls)
         };
 
     crate::http_client::reject_cloud_metadata_url(&base_url)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     let started = std::time::Instant::now();
-    let caps = client::test_indexer(&state.http_client, &base_url, api_key.as_deref())
-        .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let caps = client::test_indexer_with_options(
+        &state.http_client,
+        &protocol,
+        &base_url,
+        &api_path,
+        api_key.as_deref(),
+        allow_insecure_tls,
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     if let Some(model) = existing_model_for_health {
         let elapsed_ms = started.elapsed().as_millis() as i32;
@@ -490,9 +590,9 @@ fn validate_indexer_input(body: &UpsertIndexerRequest) -> Result<(), AppError> {
         return Err(AppError::BadRequest("Indexer name is required".to_string()));
     }
     let proto = body.protocol.to_ascii_lowercase();
-    if proto != "newznab" && proto != "torznab" {
+    if proto != "newznab" && proto != "torznab" && proto != "torrent_rss" {
         return Err(AppError::BadRequest(
-            "Protocol must be 'newznab' or 'torznab'".to_string(),
+            "Protocol must be 'newznab', 'torznab', or 'torrent_rss'".to_string(),
         ));
     }
     let url = body.base_url.trim();
@@ -504,9 +604,9 @@ fn validate_indexer_input(body: &UpsertIndexerRequest) -> Result<(), AppError> {
                 "Indexer base URL must not embed username/password credentials".to_string(),
             ));
         }
-        if parsed.query().is_some() {
+        if proto != "torrent_rss" && parsed.query().is_some() {
             return Err(AppError::BadRequest(
-                "Indexer base URL must not contain query parameters; put API keys in the API Key field"
+                "Indexer base URL must not contain query parameters; put API keys in the API Key field and extra parameters in Additional Parameters"
                     .to_string(),
             ));
         }

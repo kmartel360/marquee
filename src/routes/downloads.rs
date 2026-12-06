@@ -106,6 +106,8 @@ struct TestClientRequest {
     secret: Option<String>,
     #[serde(default)]
     ignore_tls_errors: bool,
+    #[serde(default)]
+    seed_relocate_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -172,7 +174,7 @@ async fn create_client(
     Json(body): Json<UpsertClientRequest>,
 ) -> Result<(StatusCode, Json<DownloadClientView>), AppError> {
     auth.require_permission("system.settings")?;
-    let client_type = validate_client_input(&body)?;
+    let client_type = validate_client_input(&body, &state.config.config_dir)?;
 
     let secret_enc = match body.secret.as_deref().filter(|s| !s.is_empty()) {
         Some(raw) => Some(state.secret_key.encrypt(raw).map_err(AppError::Internal)?),
@@ -236,7 +238,7 @@ async fn update_client(
     Json(body): Json<UpsertClientRequest>,
 ) -> Result<Json<DownloadClientView>, AppError> {
     auth.require_permission("system.settings")?;
-    let client_type = validate_client_input(&body)?;
+    let client_type = validate_client_input(&body, &state.config.config_dir)?;
 
     let Some(existing) = download_clients::Entity::find_by_id(&id)
         .one(&state.db)
@@ -364,6 +366,10 @@ async fn test_client(
         if body.base_url.is_some() || body.client_type.is_some() {
             saved.ignore_tls_errors = body.ignore_tls_errors;
         }
+        if let Some(cp) = body.seed_relocate_path {
+            let trimmed = cp.trim();
+            saved.completed_path = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
         saved
     } else {
         let ct = body
@@ -372,7 +378,7 @@ async fn test_client(
             .and_then(ClientType::parse)
             .ok_or_else(|| {
                 AppError::BadRequest(
-                    "client_type must be qbittorrent, transmission, deluge, sabnzbd, or nzbget"
+                    "client_type must be qbittorrent, transmission, deluge, rtorrent, torrent_blackhole, sabnzbd, nzbget, or usenet_blackhole"
                         .to_string(),
                 )
             })?;
@@ -388,11 +394,30 @@ async fn test_client(
             username: body.username,
             secret: body.secret,
             ignore_tls_errors: body.ignore_tls_errors,
+            completed_path: body
+                .seed_relocate_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         }
     };
 
-    crate::http_client::reject_cloud_metadata_url(&conn.base_url)
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if conn.client_type.is_blackhole() {
+        crate::routes::media_management::validate_import_source_path(
+            &conn.base_url,
+            &state.config.config_dir,
+        )?;
+        if let Some(ref cp) = conn.completed_path {
+            crate::routes::media_management::validate_import_source_path(
+                cp,
+                &state.config.config_dir,
+            )?;
+        }
+    } else {
+        crate::http_client::reject_cloud_metadata_url(&conn.base_url)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
 
     let result = test_connection(&state.http_client, &conn)
         .await
@@ -1196,7 +1221,10 @@ async fn cancel_delayed_grab(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn validate_client_input(body: &UpsertClientRequest) -> Result<ClientType, AppError> {
+fn validate_client_input(
+    body: &UpsertClientRequest,
+    config_dir: &std::path::Path,
+) -> Result<ClientType, AppError> {
     if body.name.trim().is_empty() {
         return Err(AppError::BadRequest(
             "Download client name is required".to_string(),
@@ -1204,16 +1232,28 @@ fn validate_client_input(body: &UpsertClientRequest) -> Result<ClientType, AppEr
     }
     let ct = ClientType::parse(&body.client_type).ok_or_else(|| {
         AppError::BadRequest(
-            "client_type must be qbittorrent, transmission, deluge, sabnzbd, or nzbget".to_string(),
+            "client_type must be qbittorrent, transmission, deluge, rtorrent, torrent_blackhole, sabnzbd, nzbget, or usenet_blackhole".to_string(),
         )
     })?;
     let url = body.base_url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(AppError::BadRequest(
-            "Base URL must start with http:// or https://".to_string(),
-        ));
+    if ct.is_blackhole() {
+        crate::routes::media_management::validate_import_source_path(url, config_dir)?;
+        if let Some(cp) = body
+            .seed_relocate_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::routes::media_management::validate_import_source_path(cp, config_dir)?;
+        }
+    } else {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(AppError::BadRequest(
+                "Base URL must start with http:// or https://".to_string(),
+            ));
+        }
+        crate::http_client::reject_cloud_metadata_url(url)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
-    crate::http_client::reject_cloud_metadata_url(url)
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(ct)
 }

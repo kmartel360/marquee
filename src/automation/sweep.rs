@@ -306,13 +306,13 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                     if !is_monitored {
                         continue;
                     }
-                    let is_aired = if let Some(ts) = ep.air_timestamp {
-                        ts.with_timezone(&Utc) <= now
-                    } else {
-                        ep.air_date
-                            .as_deref()
-                            .is_some_and(|d| !d.is_empty() && d <= today_str.as_str())
-                    };
+                    let is_aired = super::episode_is_sweep_eligible(
+                        item,
+                        ep,
+                        cfg.broadcast_pre_air_guard_enabled,
+                        now,
+                        &today_str,
+                    );
                     if is_aired {
                         missing_by_season
                             .entry(ep.season_number)

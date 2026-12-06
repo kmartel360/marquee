@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import {
   ArrowRight,
+  Ban,
   CircleCheck,
   FileCode2,
   FolderSync,
   HardDrive,
+  Plus,
   Save,
   Sparkles,
+  Trash2,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
 import FolderBrowser from '@/components/FolderBrowser.vue'
@@ -102,6 +105,15 @@ interface OrganizePreview {
   items: OrganizePlan[]
 }
 
+interface ImportExclusionItem {
+  id: string
+  media_type: string
+  tmdb_id: number
+  title: string
+  year: number | null
+  created_at: string
+}
+
 const config = ref<MediaManagementConfig | null>(null)
 const previews = ref<NamingPreviewSet | null>(null)
 const tokens = ref<TokenDoc[]>([])
@@ -121,6 +133,15 @@ const selectedLibraryId = ref('')
 const organizePreview = ref<OrganizePreview | null>(null)
 const previewingOrganize = ref(false)
 const applyingOrganize = ref(false)
+
+// Import exclusions state
+const exclusions = ref<ImportExclusionItem[]>([])
+const newExclType = ref<'movies' | 'tv' | 'anime'>('movies')
+const newExclTmdbId = ref('')
+const newExclTitle = ref('')
+const newExclYear = ref('')
+const addingExclusion = ref(false)
+const deletingExclusionId = ref<string | null>(null)
 
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -143,9 +164,10 @@ const movieMultiVersionHint = computed(() => {
 async function load() {
   error.value = null
   try {
-    const [data, libs] = await Promise.all([
+    const [data, libs, excls] = await Promise.all([
       apiFetch<SettingsPayload>('/api/v1/media-management/settings'),
       apiFetch<LibraryOption[]>('/api/v1/libraries'),
+      apiFetch<ImportExclusionItem[]>('/api/v1/media-management/exclusions').catch(() => []),
     ])
     config.value = data.config
     previews.value = data.previews
@@ -155,11 +177,66 @@ async function load() {
     extraExtsText.value = data.config.extra_file_extensions.join(', ')
     recyclePath.value = data.config.recycle_bin_path ?? ''
     libraries.value = libs
+    exclusions.value = excls
     if (libs.length > 0 && !selectedLibraryId.value) {
       selectedLibraryId.value = libs[0].id
     }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load media management settings'
+  }
+}
+
+async function addExclusion() {
+  const tmdbId = Number.parseInt(newExclTmdbId.value.trim(), 10)
+  const title = newExclTitle.value.trim()
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) {
+    error.value = 'Enter a valid positive TMDB ID.'
+    return
+  }
+  if (!title) {
+    error.value = 'Enter a title for the exclusion.'
+    return
+  }
+  const yearNum = newExclYear.value.trim() ? Number.parseInt(newExclYear.value.trim(), 10) : null
+  addingExclusion.value = true
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch<ImportExclusionItem>('/api/v1/media-management/exclusions', {
+      method: 'POST',
+      body: JSON.stringify({
+        media_type: newExclType.value,
+        tmdb_id: tmdbId,
+        title,
+        year: yearNum && Number.isFinite(yearNum) ? yearNum : null,
+      }),
+    })
+    newExclTmdbId.value = ''
+    newExclTitle.value = ''
+    newExclYear.value = ''
+    exclusions.value = await apiFetch<ImportExclusionItem[]>('/api/v1/media-management/exclusions')
+    notice.value = `Added '${title}' (TMDB #${tmdbId}) to Import Exclusions.`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add import exclusion'
+  } finally {
+    addingExclusion.value = false
+  }
+}
+
+async function removeExclusion(excl: ImportExclusionItem) {
+  deletingExclusionId.value = excl.id
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/media-management/exclusions/${encodeURIComponent(excl.id)}`, {
+      method: 'DELETE',
+    })
+    exclusions.value = exclusions.value.filter((e) => e.id !== excl.id)
+    notice.value = `Removed '${excl.title}' from Import Exclusions.`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove import exclusion'
+  } finally {
+    deletingExclusionId.value = null
   }
 }
 
@@ -288,12 +365,13 @@ async function applyOrganize() {
   }
 }
 
-const activeTab = ref<'naming' | 'handling' | 'organize'>('naming')
-const tabs: PageTabItem<'naming' | 'handling' | 'organize'>[] = [
+const activeTab = ref<'naming' | 'handling' | 'organize' | 'exclusions'>('naming')
+const tabs = computed<PageTabItem<'naming' | 'handling' | 'organize' | 'exclusions'>[]>(() => [
   { id: 'naming', label: 'Naming Templates', icon: FileCode2 },
   { id: 'handling', label: 'Import & File Handling', icon: HardDrive },
   { id: 'organize', label: 'Bulk Organize', icon: FolderSync },
-]
+  { id: 'exclusions', label: 'Import Exclusions', icon: Ban, count: exclusions.value.length },
+])
 
 onMounted(load)
 </script>
@@ -368,6 +446,9 @@ onMounted(load)
               Replace Illegal Characters
             </label>
           </div>
+          <p class="text-xs text-muted-foreground">
+            Folder formats always apply when creating or organizing library folders (matching Radarr/Sonarr). Disabling file renaming keeps the original release filename.
+          </p>
 
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
@@ -726,6 +807,110 @@ onMounted(load)
               All files in this library already match your naming templates.
             </p>
           </div>
+        </CardContent>
+      </Card>
+
+      <!-- Tab 4: Import Exclusions -->
+      <Card v-if="activeTab === 'exclusions'">
+        <CardHeader class="p-4 sm:p-6">
+          <CardTitle class="flex items-center gap-2 text-base">
+            <Ban class="size-4" />
+            Import Exclusions ({{ exclusions.length }})
+          </CardTitle>
+          <CardDescription>
+            Titles on this list are skipped during disk scans and blocked from re-adding via Discover until removed.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+          <div class="grid grid-cols-1 gap-3 rounded-md border p-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div class="space-y-1">
+              <Label class="text-xs">Media Type</Label>
+              <select
+                v-model="newExclType"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2.5 text-base sm:h-9 sm:text-sm"
+              >
+                <option value="movies">Movies</option>
+                <option value="tv">TV Shows</option>
+                <option value="anime">Anime</option>
+              </select>
+            </div>
+            <div class="space-y-1">
+              <Label class="text-xs">TMDB ID</Label>
+              <Input
+                v-model="newExclTmdbId"
+                type="number"
+                min="1"
+                placeholder="e.g. 27205"
+                class="h-10 text-base sm:h-9 sm:text-sm"
+              />
+            </div>
+            <div class="space-y-1">
+              <Label class="text-xs">Title</Label>
+              <Input
+                v-model="newExclTitle"
+                placeholder="e.g. Inception"
+                class="h-10 text-base sm:h-9 sm:text-sm"
+              />
+            </div>
+            <div class="flex items-end gap-2">
+              <div class="w-24 space-y-1">
+                <Label class="text-xs">Year</Label>
+                <Input
+                  v-model="newExclYear"
+                  type="number"
+                  min="1880"
+                  max="2100"
+                  placeholder="2010"
+                  class="h-10 text-base sm:h-9 sm:text-sm"
+                />
+              </div>
+              <Button
+                size="sm"
+                class="h-10 flex-1 sm:h-9"
+                :disabled="addingExclusion || !newExclTmdbId.trim() || !newExclTitle.trim()"
+                @click="addExclusion"
+              >
+                <Plus class="size-3.5" />
+                {{ addingExclusion ? 'Adding…' : 'Add' }}
+              </Button>
+            </div>
+          </div>
+
+          <div v-if="exclusions.length > 0" class="divide-y rounded-md border">
+            <div
+              v-for="excl in exclusions"
+              :key="excl.id"
+              class="flex flex-wrap items-center justify-between gap-3 p-3"
+            >
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
+                  <span class="truncate">
+                    {{ excl.title }}<span v-if="excl.year" class="text-muted-foreground"> ({{ excl.year }})</span>
+                  </span>
+                  <Badge variant="secondary" class="text-[10px] uppercase">{{ excl.media_type }}</Badge>
+                  <Badge variant="outline" class="font-mono text-[10px]">TMDB #{{ excl.tmdb_id }}</Badge>
+                </div>
+                <p class="text-[11px] text-muted-foreground">
+                  Excluded {{ new Date(excl.created_at).toLocaleDateString() }}
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="shrink-0 text-destructive hover:text-destructive"
+                :aria-label="`Remove exclusion for ${excl.title}`"
+                :disabled="deletingExclusionId === excl.id"
+                @click="removeExclusion(excl)"
+              >
+                <Trash2 class="size-4" />
+                Remove
+              </Button>
+            </div>
+          </div>
+
+          <p v-else class="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
+            No import exclusions yet. Check <span class="font-medium text-foreground">Add to Import Exclusion list</span> when deleting a title, or add one manually above.
+          </p>
         </CardContent>
       </Card>
     </template>

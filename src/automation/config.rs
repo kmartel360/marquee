@@ -1,8 +1,16 @@
 use anyhow::Result;
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    prelude::DateTimeWithTimeZone,
+    sea_query::Expr,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::{crypto::SecretKey, db::entities::settings, db::settings_store};
+use crate::{
+    crypto::SecretKey,
+    db::entities::{settings, tracked_downloads},
+    db::settings_store,
+};
 
 pub const SETTING_AUTOMATION_CONFIG: &str = "automation.config";
 pub const SETTING_CROSS_SEED_API_KEY: &str = "automation.cross_seed_api_key";
@@ -37,6 +45,8 @@ pub struct AutomationConfig {
     // Queue Hygiene & Malware Blocker
     pub malware_blocker_enabled: bool,
     pub blocked_extensions: Vec<String>,
+    /// Blocks downloads (mid-download torrents and pre-import torrents & Usenet) with no video or archive files.
+    /// Field name preserved for backwards compatibility with saved configs.
     pub block_no_video_torrents: bool,
 
     // Stalled / Metadata-Stuck Cleanup (Opt-in)
@@ -110,7 +120,22 @@ pub async fn save_automation_config(
     cfg: &AutomationConfig,
 ) -> Result<()> {
     let raw = serde_json::to_string(cfg)?;
-    settings_store::set_setting(db, secret_key, SETTING_AUTOMATION_CONFIG, &raw, false).await
+    settings_store::set_setting(db, secret_key, SETTING_AUTOMATION_CONFIG, &raw, false).await?;
+
+    // Clear any stale stalled_since timestamps when stalled cleanup is disabled so re-enabling
+    // starts the timer fresh instead of immediately purging previously stalled downloads.
+    if !cfg.stalled_cleanup_enabled {
+        let _ = tracked_downloads::Entity::update_many()
+            .col_expr(
+                tracked_downloads::Column::StalledSince,
+                Expr::value(Option::<DateTimeWithTimeZone>::None),
+            )
+            .filter(tracked_downloads::Column::StalledSince.is_not_null())
+            .exec(db)
+            .await;
+    }
+
+    Ok(())
 }
 
 pub async fn load_cross_seed_api_key(

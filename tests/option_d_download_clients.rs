@@ -527,3 +527,270 @@ async fn core_5_download_clients_queue_remote_path_mapping_grab_and_blocklist() 
     assert_eq!(bl.as_array().unwrap().len(), 1);
     assert_eq!(bl[0]["release_title"], "Bad.Torrent");
 }
+
+#[tokio::test]
+async fn qbittorrent_api_key_rtorrent_and_blackhole_clients_work() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock = MockServer::start().await;
+
+    // 1. qBittorrent v5.2+ API Key mode: expects Authorization: Bearer qbt_testkey123 and NO /auth/login call
+    Mock::given(method("GET"))
+        .and(path("/qbit-apikey/api/v2/app/version"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer qbt_testkey123",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("v5.2.0"))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit-apikey/api/v2/torrents/add"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer qbt_testkey123",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    // 2. rTorrent XML-RPC mocks
+    Mock::given(method("POST"))
+        .and(path("/rtorrent/RPC2"))
+        .and(wiremock::matchers::body_string_contains(
+            "<methodName>system.client_version</methodName>",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<?xml version=\"1.0\"?><methodResponse><params><param><value><string>0.9.8</string></value></param></params></methodResponse>",
+        ))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/rtorrent/RPC2"))
+        .and(wiremock::matchers::body_string_contains(
+            "<methodName>d.multicall2</methodName>",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?><methodResponse><params><param><value><array><data>
+<value><array><data>
+  <value><string>RTORRENTHASH1</string></value>
+  <value><string>Arrival.2016.2160p</string></value>
+  <value><string>marquee-movies</string></value>
+  <value><i8>4000000</i8></value>
+  <value><i8>0</i8></value>
+  <value><i8>0</i8></value>
+  <value><i8>2000</i8></value>
+  <value><i8>1</i8></value>
+  <value><i8>1</i8></value>
+  <value><string>/downloads</string></value>
+  <value><string>/downloads/Arrival.2016.2160p</string></value>
+  <value><string></string></value>
+</data></array></value>
+</data></array></value></param></params></methodResponse>"#,
+        ))
+        .mount(&mock)
+        .await;
+
+    // Create qBittorrent client in API Key mode (no username, only secret)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "qBit API Key",
+                        "client_type": "qbittorrent",
+                        "base_url": format!("{}/qbit-apikey", mock.uri()),
+                        "username": null,
+                        "secret": "qbt_testkey123",
+                        "priority": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let qbit = body_json(res).await;
+    let qbit_id = qbit["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients/test")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "id": qbit_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let test_res = body_json(res).await;
+    assert_eq!(test_res["ok"], true);
+    assert!(test_res["message"].as_str().unwrap().contains("API key"));
+
+    // Create & test rTorrent client
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Seedbox rTorrent",
+                        "client_type": "rtorrent",
+                        "base_url": format!("{}/rtorrent/RPC2", mock.uri()),
+                        "username": "seedbox",
+                        "secret": "secret",
+                        "priority": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let rt_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients/test")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "id": rt_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["version"], "0.9.8");
+
+    // 3. Torrent Blackhole client with temp watch & completed folders
+    let bh_dir = tempfile::tempdir().unwrap();
+    let watch_dir = bh_dir.path().join("watch");
+    let completed_dir = bh_dir.path().join("completed");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::create_dir_all(&completed_dir).unwrap();
+    std::fs::write(completed_dir.join("Finished.Movie.2025.mkv"), b"fake video").unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Local Blackhole",
+                        "client_type": "torrent_blackhole",
+                        "base_url": watch_dir.to_string_lossy(),
+                        "seed_relocate_path": completed_dir.to_string_lossy(),
+                        "priority": 3
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let bh_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Test blackhole watch folder
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients/test")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "id": bh_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Grab magnet directly to Blackhole -> drops .magnet file
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/grab")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "protocol": "torrent",
+                        "client_id": bh_id,
+                        "download_url": "magnet:?xt=urn:btih:ABCDEF1234567890",
+                        "title": "Blackhole.Test.2025",
+                        "media_type": "movies"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    assert!(watch_dir.join("Blackhole.Test.2025.magnet").exists());
+
+    // Fetch live queue -> should include rTorrent item and Blackhole completed file
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/downloads/queue")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let queue = body_json(res).await;
+    let items = queue["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["external_id"] == "RTORRENTHASH1"));
+    assert!(
+        items
+            .iter()
+            .any(|i| i["external_id"] == "Finished.Movie.2025.mkv" && i["status"] == "completed")
+    );
+}

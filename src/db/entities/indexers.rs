@@ -7,7 +7,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
     pub name: String,
-    /// `newznab` | `torznab`
+    /// `newznab` | `torznab` | `torrent_rss`
     pub protocol: String,
     pub base_url: String,
     pub api_key_enc: Option<String>,
@@ -21,6 +21,11 @@ pub struct Model {
     pub minimum_seeders: i32,
     pub use_proxy: bool,
     pub tags_json: String,
+    pub download_client_id: Option<String>,
+    pub api_path: String,
+    pub additional_params: Option<String>,
+    pub retention_days: Option<i32>,
+    pub allow_insecure_tls: bool,
     pub total_queries: i64,
     pub total_failures: i64,
     pub consecutive_failures: i32,

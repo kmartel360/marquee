@@ -340,8 +340,10 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                     continue;
                 };
                 let air_ts = ep.air_timestamp.map(|d| d.with_timezone(&Utc));
-                // If no exact air_timestamp and not streaming, fall back to air_date lexical check
-                if air_ts.is_none()
+                // If no exact air_timestamp, pre-air guard is enabled, and not streaming,
+                // fall back to air_date lexical check.
+                if cfg.broadcast_pre_air_guard_enabled
+                    && air_ts.is_none()
                     && item.broadcast_type.as_deref() != Some("streaming")
                     && let Some(air) = ep.air_date.as_deref().filter(|s| !s.is_empty())
                     && air > today_str.as_str()

@@ -164,6 +164,20 @@ impl TaskRegistry {
                 last_message: None,
             },
         );
+        map.insert(
+            "profile_sync".to_string(),
+            TaskInfo {
+                id: "profile_sync".to_string(),
+                name: "Profile Auto-Sync".to_string(),
+                description: "Syncs enabled community quality profile & custom format repositories (Profilarr / TRaSH Guides)."
+                    .to_string(),
+                interval_secs: 86_400,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(86_400),
+                last_message: None,
+            },
+        );
 
         Self {
             tasks: Arc::new(RwLock::new(map)),
@@ -242,6 +256,13 @@ impl TaskRegistry {
                         crate::automation::sweep::run_missing_upgrade_sweep(&deps)
                             .await
                             .map(|summary| summary.to_message())
+                    }
+                    "profile_sync" => {
+                        crate::quality::sync::run_all_enabled_sync_sources(
+                            &deps.db,
+                            &deps.http_client,
+                        )
+                        .await
                     }
                     _ => bail!("Unknown task id: {id_inner}"),
                 }

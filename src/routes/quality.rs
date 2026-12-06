@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
 };
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
@@ -192,7 +192,10 @@ pub fn router() -> Router<Arc<AppState>> {
             "/sync/sources",
             get(list_sync_sources).post(create_sync_source),
         )
-        .route("/sync/sources/{id}", delete(delete_sync_source))
+        .route(
+            "/sync/sources/{id}",
+            axum::routing::patch(update_sync_source).delete(delete_sync_source),
+        )
         .route("/sync/sources/{id}/run", post(trigger_sync_source))
         .route(
             "/version-targets/{id}/profile",
@@ -707,6 +710,37 @@ async fn create_sync_source(
     .map_err(|e| AppError::Internal(e.into()))?;
 
     Ok((StatusCode::CREATED, Json(inserted)))
+}
+
+#[derive(Deserialize)]
+struct UpdateSyncSourceRequest {
+    enabled: bool,
+}
+
+async fn update_sync_source(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateSyncSourceRequest>,
+) -> Result<Json<profile_sync_sources::Model>, AppError> {
+    auth.require_permission("system.settings")?;
+    let Some(existing) = profile_sync_sources::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let mut active: profile_sync_sources::ActiveModel = existing.into();
+    active.enabled = Set(body.enabled);
+    active.updated_at = Set(Utc::now().fixed_offset());
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(updated))
 }
 
 async fn delete_sync_source(

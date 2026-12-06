@@ -418,6 +418,110 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
         1
     );
 
+    // 5b. Verify Import Exclusions API lists it, blocks re-add with 409 Conflict, and allows removal
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/media-management/exclusions")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let excls = body_json(res).await;
+    assert_eq!(excls.as_array().unwrap().len(), 1);
+    let excl_id = excls[0]["id"].as_str().unwrap().to_string();
+    let excl_tmdb_id = excls[0]["tmdb_id"].as_i64().unwrap();
+
+    // Attempting to re-add the excluded movie without ignore_exclusion returns 409 Conflict
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": excl_tmdb_id,
+                        "library_ids": [movie_lib_id]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+
+    // Delete exclusion via API
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/media-management/exclusions/{excl_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // Manual exclusion creation is idempotent
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/exclusions")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": 999999,
+                        "title": "Excluded Test Movie",
+                        "year": 2025
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let manual_excl_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/media-management/exclusions/{manual_excl_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
     // 6. TV Show with 2 Version Targets + Independent Per-Target Episode Monitoring
     let res = app
         .router
@@ -1058,6 +1162,11 @@ async fn search_on_add_grabs_monitored_targets_and_skips_unmonitored() {
         minimum_seeders: Set(1),
         use_proxy: Set(false),
         tags_json: Set("[]".to_string()),
+        download_client_id: Set(None),
+        api_path: Set("/api".to_string()),
+        additional_params: Set(None),
+        retention_days: Set(None),
+        allow_insecure_tls: Set(false),
         total_queries: Set(0),
         total_failures: Set(0),
         consecutive_failures: Set(0),

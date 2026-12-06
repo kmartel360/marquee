@@ -497,6 +497,59 @@ pub async fn run_sync_source(
     result
 }
 
+/// Run all enabled `profile_sync_sources` (used by the scheduled `profile_sync` task).
+pub async fn run_all_enabled_sync_sources(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+) -> Result<String> {
+    let sources = profile_sync_sources::Entity::find()
+        .filter(profile_sync_sources::Column::Enabled.eq(true))
+        .all(db)
+        .await?;
+
+    if sources.is_empty() {
+        return Ok("No enabled profile sync sources configured".to_string());
+    }
+
+    let total = sources.len();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut profiles_synced = 0usize;
+    let mut formats_synced = 0usize;
+
+    for source in &sources {
+        match run_sync_source(db, http, source).await {
+            Ok(summary) => {
+                succeeded += 1;
+                profiles_synced += summary.profiles_synced;
+                formats_synced += summary.formats_synced;
+            }
+            Err(err) => {
+                failed += 1;
+                tracing::warn!(
+                    source_id = %source.id,
+                    source_name = %source.name,
+                    error = %err,
+                    "scheduled profile sync failed for source"
+                );
+            }
+        }
+    }
+
+    if failed > 0 && succeeded == 0 {
+        bail!("All {total} enabled profile sync source(s) failed");
+    }
+
+    Ok(format!(
+        "Synced {succeeded}/{total} source(s): {profiles_synced} profile(s), {formats_synced} format(s){}",
+        if failed > 0 {
+            format!(" ({failed} failed)")
+        } else {
+            String::new()
+        }
+    ))
+}
+
 async fn sync_profilarr_source(
     db: &DatabaseConnection,
     client: &reqwest::Client,

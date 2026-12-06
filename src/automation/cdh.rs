@@ -551,7 +551,14 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                 .and_then(|id| indexers_by_id.get(id))
                 .is_some_and(|idx| idx.skip_stalled_strikes);
 
-            if !exempt {
+            if exempt {
+                if tracked.stalled_since.is_some() {
+                    let mut active: tracked_downloads::ActiveModel = tracked.into();
+                    active.stalled_since = Set(None);
+                    active.updated_at = Set(Utc::now().fixed_offset());
+                    let _ = active.update(&deps.db).await;
+                }
+            } else {
                 let is_meta_stuck = q_item.is_metadata_stalled;
                 let is_dl_stalled = !is_meta_stuck
                     && q_item.progress_pct < 100.0
@@ -610,6 +617,11 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                     let _ = active.update(&deps.db).await;
                 }
             }
+        } else if tracked.stalled_since.is_some() {
+            let mut active: tracked_downloads::ActiveModel = tracked.into();
+            active.stalled_since = Set(None);
+            active.updated_at = Set(Utc::now().fixed_offset());
+            let _ = active.update(&deps.db).await;
         }
     }
 

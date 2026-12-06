@@ -562,3 +562,180 @@ async fn tmdb_search_add_title_with_multiple_targets_and_fix_match() {
     assert_eq!(fixed["imdb_id"], "tt1375666");
     assert_eq!(fixed["runtime_mins"], 148);
 }
+
+#[tokio::test]
+async fn scanner_applies_library_defaults_for_availability_season_folders_and_monitor_preset() {
+    let app = TestApp::new().await;
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "supersecurepassword"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let cookie = extract_cookie_pair(&res);
+
+    let tmp = TempDir::new().unwrap();
+    let movies_root = tmp.path().join("movies");
+    let movie_dir = movies_root.join("Dune (2021)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    std::fs::write(movie_dir.join("Dune (2021) 1080p.mkv"), b"movie").unwrap();
+
+    let tv_root = tmp.path().join("tv");
+    let show_dir = tv_root.join("Silo (2023)");
+    std::fs::create_dir_all(&show_dir).unwrap();
+    std::fs::write(show_dir.join("Silo.S01E01.1080p.mkv"), b"ep1").unwrap();
+    std::fs::write(show_dir.join("Silo.S01E02.1080p.mkv"), b"ep2").unwrap();
+
+    // 1. Movie library with default_minimum_availability = "in_cinemas"
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_minimum_availability": "in_cinemas",
+                        "root_paths": [movies_root.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let movies_lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // 2. TV library with default_use_season_folders = false and default_monitor_preset = "pilot"
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "TV",
+                        "media_type": "tv",
+                        "default_use_season_folders": false,
+                        "default_monitor_preset": "pilot",
+                        "root_paths": [tv_root.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let tv_lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Scan both libraries
+    for lib_id in [&movies_lib_id, &tv_lib_id] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // Verify movie inherited default_minimum_availability = "in_cinemas"
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/library/items?library_id={movies_lib_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let movies = body_json(res).await;
+    assert_eq!(movies[0]["minimum_availability"], "in_cinemas");
+
+    // Verify TV show inherited default_use_season_folders = false and applied "pilot" monitor preset
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/library/items?library_id={tv_lib_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let shows = body_json(res).await;
+    let show_id = shows[0]["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/library/items/{show_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let show_detail = body_json(res).await;
+    assert_eq!(show_detail["use_season_folders"], false);
+    assert_eq!(show_detail["versions"][0]["monitor_preset"], "pilot");
+
+    let eps = show_detail["seasons"][0]["episodes"].as_array().unwrap();
+    assert_eq!(eps.len(), 2);
+    let ep1 = eps.iter().find(|e| e["episode_number"] == 1).unwrap();
+    let ep2 = eps.iter().find(|e| e["episode_number"] == 2).unwrap();
+    assert_eq!(
+        ep1["version_status"][0]["monitored"], true,
+        "pilot preset must monitor S01E01 on initial scan"
+    );
+    assert_eq!(
+        ep2["version_status"][0]["monitored"], false,
+        "pilot preset must unmonitor S01E02 on initial scan"
+    );
+}

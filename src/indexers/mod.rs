@@ -71,6 +71,11 @@ pub struct IndexerView {
     pub minimum_seeders: i32,
     pub use_proxy: bool,
     pub tags: Vec<String>,
+    pub download_client_id: Option<String>,
+    pub api_path: String,
+    pub additional_params: Option<String>,
+    pub retention_days: Option<i32>,
+    pub allow_insecure_tls: bool,
     pub prowlarr_synced: bool,
     pub seed_ratio_limit: Option<f64>,
     pub seed_time_limit_mins: Option<i32>,
@@ -112,6 +117,11 @@ impl IndexerView {
             minimum_seeders: m.minimum_seeders,
             use_proxy: m.use_proxy,
             tags,
+            download_client_id: m.download_client_id,
+            api_path: m.api_path,
+            additional_params: m.additional_params,
+            retention_days: m.retention_days,
+            allow_insecure_tls: m.allow_insecure_tls,
             prowlarr_synced,
             seed_ratio_limit: m.seed_ratio_limit,
             seed_time_limit_mins: m.seed_time_limit_mins,
@@ -138,6 +148,8 @@ pub struct IndexerCategory {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexerCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_title: Option<String>,
     pub search_available: bool,
     pub movie_search_available: bool,
     pub tv_search_available: bool,

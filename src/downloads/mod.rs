@@ -8,13 +8,16 @@ use url::Url;
 use crate::db::entities::{download_clients, remote_path_mappings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ClientType {
     Qbittorrent,
     Transmission,
     Deluge,
+    Rtorrent,
+    TorrentBlackhole,
     Sabnzbd,
     Nzbget,
+    UsenetBlackhole,
 }
 
 impl ClientType {
@@ -23,8 +26,11 @@ impl ClientType {
             "qbittorrent" | "qbit" => Some(Self::Qbittorrent),
             "transmission" => Some(Self::Transmission),
             "deluge" => Some(Self::Deluge),
+            "rtorrent" | "rutorrent" => Some(Self::Rtorrent),
+            "torrent_blackhole" | "torrentblackhole" => Some(Self::TorrentBlackhole),
             "sabnzbd" | "sab" => Some(Self::Sabnzbd),
             "nzbget" => Some(Self::Nzbget),
+            "usenet_blackhole" | "usenetblackhole" => Some(Self::UsenetBlackhole),
             _ => None,
         }
     }
@@ -34,16 +40,27 @@ impl ClientType {
             Self::Qbittorrent => "qbittorrent",
             Self::Transmission => "transmission",
             Self::Deluge => "deluge",
+            Self::Rtorrent => "rtorrent",
+            Self::TorrentBlackhole => "torrent_blackhole",
             Self::Sabnzbd => "sabnzbd",
             Self::Nzbget => "nzbget",
+            Self::UsenetBlackhole => "usenet_blackhole",
         }
     }
 
     pub fn protocol(self) -> &'static str {
         match self {
-            Self::Qbittorrent | Self::Transmission | Self::Deluge => "torrent",
-            Self::Sabnzbd | Self::Nzbget => "usenet",
+            Self::Qbittorrent
+            | Self::Transmission
+            | Self::Deluge
+            | Self::Rtorrent
+            | Self::TorrentBlackhole => "torrent",
+            Self::Sabnzbd | Self::Nzbget | Self::UsenetBlackhole => "usenet",
         }
+    }
+
+    pub fn is_blackhole(self) -> bool {
+        matches!(self, Self::TorrentBlackhole | Self::UsenetBlackhole)
     }
 }
 
@@ -106,6 +123,8 @@ pub struct ClientConnection {
     pub username: Option<String>,
     pub secret: Option<String>,
     pub ignore_tls_errors: bool,
+    /// Used by Blackhole clients as the completed downloads folder (stored in `seed_relocate_path`).
+    pub completed_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

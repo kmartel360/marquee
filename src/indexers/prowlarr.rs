@@ -599,6 +599,11 @@ pub async fn sync_from_prowlarr(
                     minimum_seeders: Set(min_seeders),
                     use_proxy: Set(false),
                     tags_json: Set(serde_json::to_string(&tags)?),
+                    download_client_id: Set(None),
+                    api_path: Set("/api".to_string()),
+                    additional_params: Set(None),
+                    retention_days: Set(None),
+                    allow_insecure_tls: Set(allow_insecure_tls),
                     total_queries: Set(0),
                     total_failures: Set(0),
                     consecutive_failures: Set(0),
@@ -659,7 +664,9 @@ pub async fn sync_from_prowlarr(
                 ));
                 continue;
             };
-            if let Err(err) = crate::http_client::reject_cloud_metadata_url(&client_url) {
+            if !client_type.is_blackhole()
+                && let Err(err) = crate::http_client::reject_cloud_metadata_url(&client_url)
+            {
                 clients_skipped += 1;
                 warnings.push(format!(
                     "Skipped download client '{}': {err}",
@@ -859,13 +866,29 @@ fn map_prowlarr_client_type(implementation: &str) -> Option<ClientType> {
         "qbittorrent" => Some(ClientType::Qbittorrent),
         "transmission" => Some(ClientType::Transmission),
         "deluge" => Some(ClientType::Deluge),
+        "rtorrent" => Some(ClientType::Rtorrent),
+        "torrentblackhole" => Some(ClientType::TorrentBlackhole),
         "sabnzbd" => Some(ClientType::Sabnzbd),
         "nzbget" => Some(ClientType::Nzbget),
+        "usenetblackhole" => Some(ClientType::UsenetBlackhole),
         _ => None,
     }
 }
 
 fn build_client_url(fields: &[ProwlarrField], client_type: ClientType) -> Option<String> {
+    if client_type == ClientType::TorrentBlackhole {
+        return field_str(fields, "torrentFolder")
+            .or_else(|| field_str(fields, "watchFolder"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if client_type == ClientType::UsenetBlackhole {
+        return field_str(fields, "nzbFolder")
+            .or_else(|| field_str(fields, "watchFolder"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
     let host = field_str(fields, "host")?;
     let host = host.trim();
     if host.is_empty() {
@@ -879,15 +902,17 @@ fn build_client_url(fields: &[ProwlarrField], client_type: ClientType) -> Option
     let use_ssl = field_bool(fields, "useSsl").unwrap_or(false);
     let scheme = if use_ssl { "https" } else { "http" };
     let default_port = match client_type {
-        ClientType::Qbittorrent | ClientType::Sabnzbd => 8080,
+        ClientType::Qbittorrent | ClientType::Sabnzbd | ClientType::Rtorrent => 8080,
         ClientType::Transmission => 9091,
         ClientType::Deluge => 8112,
         ClientType::Nzbget => 6789,
+        ClientType::TorrentBlackhole | ClientType::UsenetBlackhole => 80,
     };
     let port = field_i32(fields, "port").unwrap_or(default_port);
     let url_base = field_str(fields, "urlBase")
         .map(|s| s.trim().trim_matches('/').to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| (client_type == ClientType::Rtorrent).then(|| "RPC2".to_string()));
 
     let mut url = format!("{scheme}://{host}:{port}");
     if let Some(base) = url_base {

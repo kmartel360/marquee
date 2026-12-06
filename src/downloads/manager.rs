@@ -98,6 +98,7 @@ pub fn connection_from_model(
         username: m.username.clone(),
         secret,
         ignore_tls_errors: m.ignore_tls_errors,
+        completed_path: m.seed_relocate_path.clone(),
     })
 }
 
@@ -110,6 +111,10 @@ pub async fn test_connection(
         ClientType::Qbittorrent => clients::qbittorrent::test(&http, conn).await,
         ClientType::Transmission => clients::transmission::test(&http, conn).await,
         ClientType::Deluge => clients::deluge::test(&http, conn).await,
+        ClientType::Rtorrent => clients::rtorrent::test(&http, conn).await,
+        ClientType::TorrentBlackhole | ClientType::UsenetBlackhole => {
+            clients::blackhole::test(conn).await
+        }
         ClientType::Sabnzbd => clients::sabnzbd::test(&http, conn).await,
         ClientType::Nzbget => clients::nzbget::test(&http, conn).await,
     }
@@ -127,12 +132,39 @@ pub async fn grab_release(
     }
 
     let protocol = match req.protocol.trim().to_ascii_lowercase().as_str() {
-        "torrent" | "torznab" => "torrent",
+        "torrent" | "torznab" | "torrent_rss" => "torrent",
         "usenet" | "newznab" => "usenet",
         other => bail!("Unsupported download protocol '{other}'"),
     };
 
-    let client_row = if let Some(cid) = req.client_id.as_deref().filter(|s| !s.is_empty()) {
+    // Resolve per-indexer Download Client override when caller did not specify an explicit client_id.
+    let mut preferred_client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if preferred_client_id.is_none()
+        && let Some(idx_id) = req.indexer_id.as_deref().filter(|s| !s.is_empty())
+        && let Ok(Some(idx_row)) = indexers::Entity::find_by_id(idx_id).one(db).await
+        && let Some(override_cid) = idx_row
+            .download_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        // Only apply override if the target client still exists, is enabled, and matches protocol.
+        if let Ok(Some(target_client)) = download_clients::Entity::find_by_id(override_cid)
+            .one(db)
+            .await
+            && target_client.enabled
+            && target_client.protocol == protocol
+        {
+            preferred_client_id = Some(target_client.id);
+        }
+    }
+
+    let client_row = if let Some(cid) = preferred_client_id.as_deref() {
         download_clients::Entity::find_by_id(cid)
             .one(db)
             .await?
@@ -220,6 +252,10 @@ pub async fn grab_release(
         ClientType::Qbittorrent => clients::qbittorrent::add_download(&http, &conn, &add_req).await?,
         ClientType::Transmission => clients::transmission::add_download(&http, &conn, &add_req).await?,
         ClientType::Deluge => clients::deluge::add_download(&http, &conn, &add_req).await?,
+        ClientType::Rtorrent => clients::rtorrent::add_download(&http, &conn, &add_req).await?,
+        ClientType::TorrentBlackhole | ClientType::UsenetBlackhole => {
+            clients::blackhole::add_download(&http, &conn, &add_req).await?
+        }
         ClientType::Sabnzbd => clients::sabnzbd::add_download(&http, &conn, &add_req).await?,
         ClientType::Nzbget => clients::nzbget::add_download(&http, &conn, &add_req).await?,
     };
@@ -360,6 +396,12 @@ pub async fn fetch_all_queues(
                 ClientType::Deluge => {
                     clients::deluge::fetch_queue(&http, &conn, &row.id, &row.name).await
                 }
+                ClientType::Rtorrent => {
+                    clients::rtorrent::fetch_queue(&http, &conn, &row.id, &row.name).await
+                }
+                ClientType::TorrentBlackhole | ClientType::UsenetBlackhole => {
+                    clients::blackhole::fetch_queue(&conn, &row.id, &row.name).await
+                }
                 ClientType::Sabnzbd => {
                     clients::sabnzbd::fetch_queue(&http, &conn, &row.id, &row.name).await
                 }
@@ -460,6 +502,12 @@ pub async fn remove_queue_item(
         ClientType::Deluge => {
             clients::deluge::remove_download(&http, &conn, external_id, delete_files).await?
         }
+        ClientType::Rtorrent => {
+            clients::rtorrent::remove_download(&http, &conn, external_id, delete_files).await?
+        }
+        ClientType::TorrentBlackhole | ClientType::UsenetBlackhole => {
+            clients::blackhole::remove_download(&conn, external_id, delete_files).await?
+        }
         ClientType::Sabnzbd => {
             clients::sabnzbd::remove_download(&http, &conn, external_id, delete_files).await?
         }
@@ -546,8 +594,14 @@ pub async fn relocate_queue_item(
         ClientType::Deluge => {
             clients::deluge::relocate_download(&http, &conn, external_id, destination_path).await
         }
-        ClientType::Sabnzbd | ClientType::Nzbget => {
-            bail!("Seed relocation is only supported for torrent download clients")
+        ClientType::Rtorrent => {
+            clients::rtorrent::relocate_download(&http, &conn, external_id, destination_path).await
+        }
+        ClientType::Sabnzbd
+        | ClientType::Nzbget
+        | ClientType::TorrentBlackhole
+        | ClientType::UsenetBlackhole => {
+            bail!("Seed relocation is only supported for RPC torrent download clients")
         }
     }
 }
@@ -577,7 +631,13 @@ pub async fn fetch_torrent_files(
         ClientType::Deluge => {
             clients::deluge::fetch_torrent_files(&http, &conn, external_id).await
         }
-        ClientType::Sabnzbd | ClientType::Nzbget => Ok(Vec::new()),
+        ClientType::Rtorrent => {
+            clients::rtorrent::fetch_torrent_files(&http, &conn, external_id).await
+        }
+        ClientType::Sabnzbd
+        | ClientType::Nzbget
+        | ClientType::TorrentBlackhole
+        | ClientType::UsenetBlackhole => Ok(Vec::new()),
     }
 }
 

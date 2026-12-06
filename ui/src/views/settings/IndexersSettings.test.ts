@@ -167,7 +167,13 @@ describe('IndexersSettings', () => {
 
     expect(wrapper.text()).toContain('Edit Indexer — PrivateTracker')
     expect(wrapper.text()).toContain('Torrent & Private Tracker Rules')
-    expect(wrapper.text()).toContain('Enable RSS Sync')
+
+    // Expand Torrent & Private Tracker Rules collapsible section
+    const rulesToggle = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Torrent & Private Tracker Rules'))
+    expect(rulesToggle).toBeDefined()
+    await rulesToggle!.trigger('click')
 
     await wrapper.find('#idx-ratio').setValue('2.5')
     await wrapper.find('#idx-fl').setValue('prefer')

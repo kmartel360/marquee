@@ -2,15 +2,21 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::State,
-    routing::{get, post},
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{delete, get, post},
 };
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     auth::extractor::AuthUser,
+    db::entities::import_exclusions,
     error::AppError,
     library::{
+        MediaType,
         importer::{
             ImportFileRequest, ImportFileResult, OrganizeApplyResult, OrganizePreviewResponse,
             OrganizeScope, execute_organize, import_downloaded_file, preview_organize,
@@ -58,6 +64,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/organize/apply", post(organize_apply))
         .route("/import", post(import_file))
         .route("/probe", post(probe_file))
+        .route(
+            "/exclusions",
+            get(list_import_exclusions).post(create_import_exclusion),
+        )
+        .route("/exclusions/{id}", delete(delete_import_exclusion))
 }
 
 async fn get_settings(
@@ -389,4 +400,116 @@ async fn probe_file(
         probed: info.is_some(),
         info,
     }))
+}
+
+#[derive(Serialize)]
+struct ImportExclusionView {
+    id: String,
+    media_type: String,
+    tmdb_id: i32,
+    title: String,
+    year: Option<i32>,
+    created_at: String,
+}
+
+impl From<import_exclusions::Model> for ImportExclusionView {
+    fn from(m: import_exclusions::Model) -> Self {
+        Self {
+            id: m.id,
+            media_type: m.media_type,
+            tmdb_id: m.tmdb_id,
+            title: m.title,
+            year: m.year,
+            created_at: m.created_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateImportExclusionRequest {
+    media_type: String,
+    tmdb_id: i32,
+    title: String,
+    #[serde(default)]
+    year: Option<i32>,
+}
+
+async fn list_import_exclusions(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<ImportExclusionView>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = import_exclusions::Entity::find()
+        .order_by_desc(import_exclusions::Column::CreatedAt)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(rows.into_iter().map(ImportExclusionView::from).collect()))
+}
+
+async fn create_import_exclusion(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<CreateImportExclusionRequest>,
+) -> Result<(StatusCode, Json<ImportExclusionView>), AppError> {
+    auth.require_permission("library.manage")?;
+    let media_type = MediaType::parse(&body.media_type)
+        .filter(|m| m.is_video())
+        .ok_or_else(|| AppError::BadRequest("media_type must be movies, tv, or anime".to_string()))?;
+    if body.tmdb_id <= 0 {
+        return Err(AppError::BadRequest(
+            "tmdb_id must be a positive integer".to_string(),
+        ));
+    }
+    let title = body.title.trim().to_string();
+    if title.is_empty() || title.len() > 256 {
+        return Err(AppError::BadRequest(
+            "title must be between 1 and 256 characters".to_string(),
+        ));
+    }
+
+    let type_str = media_type.as_str();
+    if let Some(existing) = import_exclusions::Entity::find()
+        .filter(import_exclusions::Column::MediaType.eq(type_str))
+        .filter(import_exclusions::Column::TmdbId.eq(body.tmdb_id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    {
+        return Ok((StatusCode::OK, Json(ImportExclusionView::from(existing))));
+    }
+
+    let created = import_exclusions::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        media_type: Set(type_str.to_string()),
+        tmdb_id: Set(body.tmdb_id),
+        title: Set(title),
+        year: Set(body.year),
+        created_at: Set(Utc::now().fixed_offset()),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ImportExclusionView::from(created)),
+    ))
+}
+
+async fn delete_import_exclusion(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("library.manage")?;
+    let res = import_exclusions::Entity::delete_by_id(&id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if res.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

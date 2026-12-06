@@ -223,6 +223,8 @@ struct AddMediaItemRequest {
     tags: Vec<String>,
     #[serde(default)]
     search_on_add: bool,
+    #[serde(default)]
+    ignore_exclusion: bool,
 }
 
 #[derive(Deserialize)]
@@ -1586,6 +1588,26 @@ async fn add_media_item(
         .filter(|m| m.is_video())
         .ok_or_else(|| AppError::BadRequest("media_type must be movies, tv, or anime".to_string()))?;
 
+    // Check Import Exclusion list before adding a new title.
+    if let Some(excl) = import_exclusions::Entity::find()
+        .filter(import_exclusions::Column::MediaType.eq(media_type.as_str()))
+        .filter(import_exclusions::Column::TmdbId.eq(body.tmdb_id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    {
+        if body.ignore_exclusion {
+            let _ = import_exclusions::Entity::delete_by_id(&excl.id)
+                .exec(&state.db)
+                .await;
+        } else {
+            return Err(AppError::Conflict(format!(
+                "'{}' (TMDB #{}) is on your Import Exclusion list. Remove it in Settings → Media Management → Import Exclusions before re-adding.",
+                excl.title, excl.tmdb_id
+            )));
+        }
+    }
+
     let target_inputs: Vec<AddVersionTargetInput> = if !body.targets.is_empty() {
         body.targets.clone()
     } else {
@@ -2323,6 +2345,10 @@ async fn delete_target_files_on_disk(
         return;
     };
 
+    if !mm_cfg.delete_empty_folders {
+        return;
+    }
+
     // Determine whether any OTHER (non-deleted) version_target still uses this target's folder.
     let folder_canon = std::fs::canonicalize(&target.folder_path).ok();
     if let Some(folder) = folder_canon
@@ -2356,19 +2382,7 @@ async fn delete_target_files_on_disk(
         let root_stop = root.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for start in deleted_file_parents {
-                let mut cur = start;
-                while cur != root_stop && cur.starts_with(&root_stop) {
-                    let is_empty = std::fs::read_dir(&cur)
-                        .map(|mut d| d.next().is_none())
-                        .unwrap_or(false);
-                    if !is_empty || std::fs::remove_dir(&cur).is_err() {
-                        break;
-                    }
-                    let Some(parent) = cur.parent() else {
-                        break;
-                    };
-                    cur = parent.to_path_buf();
-                }
+                crate::library::importer::cleanup_empty_parents(&start, &root_stop);
             }
         })
         .await;
@@ -2502,7 +2516,7 @@ async fn rescan_media_item(
         return Err(AppError::NotFound);
     };
 
-    let summary = scanner::rescan_media_item(&state.db, &item.id)
+    let summary = scanner::rescan_media_item(&state.db, &state.secret_key, &item.id)
         .await
         .map_err(AppError::Internal)?;
 
@@ -2840,6 +2854,11 @@ async fn delete_media_file(
                 .await
                 .unwrap_or_default();
             recycle_or_remove(&target_canon, &mm_config).map_err(AppError::Internal)?;
+            if mm_config.delete_empty_folders
+                && let Some(parent) = target_canon.parent()
+            {
+                crate::library::importer::cleanup_empty_parents(parent, &root_canon);
+            }
         }
     }
 

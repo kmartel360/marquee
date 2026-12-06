@@ -1259,7 +1259,7 @@ pub fn find_matching_sidecars(video_path: &Path, allowed_exts: &[String]) -> Vec
     found
 }
 
-fn cleanup_empty_parents(start: &Path, stop_at: &Path) {
+pub fn cleanup_empty_parents(start: &Path, stop_at: &Path) {
     let mut current = start.to_path_buf();
     while current != stop_at && current.starts_with(stop_at) {
         let is_empty = std::fs::read_dir(&current)

@@ -312,7 +312,7 @@ onMounted(load)
           </label>
           <label class="flex items-center gap-2 cursor-pointer">
             <input v-model="prowlarrSyncClients" type="checkbox" class="accent-primary" />
-            <span>Sync Download Clients (qBittorrent, Transmission, Deluge, SABnzbd, NZBGet)</span>
+            <span>Sync Download Clients (qBittorrent, Transmission, Deluge, rTorrent, Blackhole, SABnzbd, NZBGet)</span>
           </label>
           <label class="flex items-center gap-2 cursor-pointer">
             <input v-model="prowlarrAllowInsecureTls" type="checkbox" class="accent-primary" />

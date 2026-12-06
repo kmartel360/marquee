@@ -1134,3 +1134,167 @@ async fn obfuscated_import_and_reorganize_preserves_edition_and_original_filenam
         "expected -FraMeSToR.mkv in target path, got: {target_rel}"
     );
 }
+
+#[tokio::test]
+async fn delete_empty_folders_respected_by_file_and_target_deletes() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("movies");
+    let movie_a_dir = root.join("Movie A (2024)");
+    let movie_b_dir = root.join("Movie B (2024)");
+    std::fs::create_dir_all(&movie_a_dir).unwrap();
+    std::fs::create_dir_all(&movie_b_dir).unwrap();
+    let file_a = movie_a_dir.join("Movie A (2024).mkv");
+    let file_b = movie_b_dir.join("Movie B (2024).mkv");
+    std::fs::write(&file_a, b"movie-a-bytes").unwrap();
+    std::fs::write(&file_b, b"movie-b-bytes").unwrap();
+
+    // Create library + root folder
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "root_paths": [root.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_json = body_json(res).await;
+    let lib_id = lib_json["id"].as_str().unwrap().to_string();
+
+    // Scan library to create media_items, version_targets, and media_files
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Fetch library items
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items?library_id={lib_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let items = body_json(res).await;
+    let arr = items.as_array().unwrap();
+    let item_a = arr.iter().find(|i| i["title"] == "Movie A").unwrap();
+    let item_b = arr.iter().find(|i| i["title"] == "Movie B").unwrap();
+    let item_a_id = item_a["id"].as_str().unwrap().to_string();
+    let file_a_id = item_a["versions"][0]["files"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let item_b_id = item_b["id"].as_str().unwrap().to_string();
+
+    // 1. Default delete_empty_folders = true -> DELETE single media file removes empty parent folder
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{item_a_id}/files/{file_a_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!file_a.exists(), "Movie A file should be deleted");
+    assert!(
+        !movie_a_dir.exists(),
+        "empty parent folder should be deleted when delete_empty_folders is true"
+    );
+    assert!(root.exists(), "library root folder must never be deleted");
+
+    // 2. Disable delete_empty_folders -> DELETE item with ?delete_files=true deletes file but keeps empty folder
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut cfg = body_json(res).await;
+    cfg["delete_empty_folders"] = json!(false);
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{item_b_id}?delete_files=true"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(!file_b.exists(), "Movie B file should be deleted");
+    assert!(
+        movie_b_dir.exists(),
+        "empty folder should be preserved when delete_empty_folders is false"
+    );
+}
