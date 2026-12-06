@@ -97,13 +97,15 @@ pub async fn add_download(
         "filename": add.download_url,
         "paused": add.paused,
     });
-    let mut labels = Vec::new();
-    if !add.category.trim().is_empty() {
-        labels.push(add.category.clone());
+    let mut labels: Vec<String> = Vec::new();
+    let cat = add.category.trim();
+    if !cat.is_empty() {
+        labels.push(cat.to_string());
     }
     for tag in &add.tags {
-        if !tag.trim().is_empty() && !labels.contains(tag) {
-            labels.push(tag.clone());
+        let t = tag.trim();
+        if !t.is_empty() && !labels.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            labels.push(t.to_string());
         }
     }
     if !labels.is_empty() {
@@ -195,12 +197,19 @@ pub async fn fetch_queue(
                     _ => "downloading",
                 }
             };
-            let category = t
+            let labels: Vec<String> = t
                 .get("labels")
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let category = labels.first().cloned();
             let download_dir = t
                 .get("downloadDir")
                 .and_then(Value::as_str)
@@ -228,6 +237,7 @@ pub async fn fetch_queue(
                 external_id: hash,
                 title: name,
                 category,
+                labels,
                 status: status.to_string(),
                 size_bytes: t.get("totalSize").and_then(Value::as_u64).unwrap_or(0),
                 remaining_bytes: t.get("leftUntilDone").and_then(Value::as_u64).unwrap_or(0),

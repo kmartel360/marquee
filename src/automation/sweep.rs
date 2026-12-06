@@ -238,6 +238,9 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
             .unwrap_or(&[]);
 
         if item.media_type == "movies" {
+            if !super::movie_is_available(item, target.minimum_availability.as_deref(), &today_str) {
+                continue;
+            }
             if active_slots.contains(&(target.id.clone(), None)) {
                 continue;
             }

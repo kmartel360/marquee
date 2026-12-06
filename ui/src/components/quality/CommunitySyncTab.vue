@@ -330,17 +330,17 @@ async function importRaw() {
         <div class="grid gap-3 sm:grid-cols-12 items-end">
           <div class="sm:col-span-6 space-y-1">
             <Label class="text-xs">Repository URL</Label>
-            <Input v-model="catalogRepoUrl" class="text-xs font-mono" />
+            <Input v-model="catalogRepoUrl" class="text-base sm:text-xs font-mono" />
           </div>
           <div class="sm:col-span-2 space-y-1">
             <Label class="text-xs">Branch</Label>
-            <Input v-model="catalogBranch" class="text-xs font-mono" />
+            <Input v-model="catalogBranch" class="text-base sm:text-xs font-mono" />
           </div>
           <div class="sm:col-span-2 space-y-1">
             <Label class="text-xs">Media Type</Label>
             <select
               v-model="catalogMediaType"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
             >
               <option value="movies">Movies</option>
               <option value="tv">TV Shows</option>
@@ -496,14 +496,14 @@ async function importRaw() {
           <div class="flex gap-2">
             <select
               v-model="importKind"
-              class="flex h-8 rounded-md border border-input bg-background px-2 text-xs"
+              class="flex h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
             >
               <option value="profilarr">Profilarr YAML</option>
               <option value="trash">TRaSH JSON</option>
             </select>
             <select
               v-model="importMediaType"
-              class="flex h-8 rounded-md border border-input bg-background px-2 text-xs"
+              class="flex h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
             >
               <option value="movies">Movies</option>
               <option value="tv">TV Shows</option>
@@ -514,7 +514,7 @@ async function importRaw() {
             v-model="importPayload"
             rows="4"
             placeholder="Paste Profilarr YAML or TRaSH JSON here..."
-            class="w-full rounded-md border border-input bg-background p-2 text-xs font-mono"
+            class="w-full rounded-md border border-input bg-background p-2 text-base sm:text-xs font-mono"
           />
           <Button size="sm" :disabled="importing || !importPayload.trim()" @click="importRaw">
             <Upload class="mr-1.5 h-3.5 w-3.5" />

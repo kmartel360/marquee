@@ -142,6 +142,9 @@ pub struct QueueItem {
     pub external_id: String,
     pub title: String,
     pub category: Option<String>,
+    /// Multi-value labels/tags reported by clients that store category and tags together (e.g. Transmission).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// `queued` | `downloading` | `paused` | `seeding` | `completed` | `failed` | `moving`
     pub status: String,
     pub size_bytes: u64,
@@ -217,4 +220,17 @@ pub fn apply_remote_path_mappings(
 
 fn normalize_slashes(p: &str) -> String {
     p.trim().replace('\\', "/")
+}
+
+/// Trim, drop empty entries, and deduplicate download client tags case-insensitively.
+pub fn normalize_client_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }

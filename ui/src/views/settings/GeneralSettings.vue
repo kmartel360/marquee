@@ -262,7 +262,7 @@ async function saveGeneral() {
             <select
               id="proxy-preset"
               v-model="selectedPreset"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
               @change="onPresetChange"
             >
               <option v-for="p in PROXY_PRESETS" :key="p.id" :value="p.id">
@@ -314,7 +314,7 @@ async function saveGeneral() {
               id="frame-ancestors"
               v-model="frameAncestorsInput"
               placeholder="'none'"
-              class="font-mono text-xs"
+              class="font-mono text-base sm:text-xs"
             />
             <p class="text-xs text-muted-foreground">
               Default <code class="font-mono">'none'</code> blocks iframe embedding. Set to e.g. <code class="font-mono">'self' https://home.example.com</code> for Homarr/Homepage iframes.

@@ -134,6 +134,7 @@ pub async fn fetch_queue(
                     .unwrap_or("Unknown")
                     .to_string(),
                 category: s.get("cat").and_then(Value::as_str).map(str::to_string),
+                labels: Vec::new(),
                 status: status.to_string(),
                 size_bytes: (mb * 1024.0 * 1024.0) as u64,
                 remaining_bytes: (mbleft * 1024.0 * 1024.0) as u64,
@@ -197,6 +198,7 @@ pub async fn fetch_queue(
                     .unwrap_or("Unknown")
                     .to_string(),
                 category: s.get("category").and_then(Value::as_str).map(str::to_string),
+                labels: Vec::new(),
                 status: status.to_string(),
                 size_bytes: bytes,
                 remaining_bytes: 0,

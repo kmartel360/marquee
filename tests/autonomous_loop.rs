@@ -3314,3 +3314,118 @@ async fn cdh_enforces_seed_time_goal_and_runs_delayed_grabs_when_cdh_disabled() 
         "due delayed grabs must still be processed when cdh_enabled is false"
     );
 }
+
+#[tokio::test]
+async fn sweep_respects_movie_and_target_minimum_availability() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Future SciFi", 2027).await;
+
+    // Mark the movie as unreleased ("planned") with item minimum_availability = "released"
+    let item = media_items::Entity::find_by_id(&fixture.media_item_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut item_active: media_items::ActiveModel = item.into();
+    item_active.status = Set("planned".to_string());
+    item_active.minimum_availability = Set("released".to_string());
+    item_active.digital_release_date = Set(None);
+    item_active.physical_release_date = Set(None);
+    item_active.update(&app.state.db).await.unwrap();
+
+    let _client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let _indexer_id =
+        insert_torznab_indexer(&app, &format!("{}/torznab", mock.uri()), None, None).await;
+
+    let cfg = AutomationConfig {
+        sweep_enabled: true,
+        sweep_cooldown_hours: 0,
+        ..Default::default()
+    };
+    save_automation_config(&app.state.db, &app.state.secret_key, &cfg)
+        .await
+        .unwrap();
+
+    let pub_date = (Utc::now() - chrono::Duration::hours(2)).to_rfc2822();
+    let rss_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Future.SciFi.2027.1080p.WEB-DL.x264-GRP</title>
+      <guid>future-scifi-1</guid>
+      <link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link>
+      <pubDate>{pub_date}</pubDate>
+      <size>4000000000</size>
+      <torznab:attr name="seeders" value="20"/>
+    </item>
+  </channel>
+</rss>"#
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/torznab/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_xml))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    // 1. Without a target override, unreleased movie must NOT be swept or grabbed
+    app.state
+        .tasks
+        .run_now("missing_upgrade_sweep")
+        .await
+        .unwrap();
+    let tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked.len(),
+        0,
+        "sweep must skip unreleased movies when minimum_availability is 'released'"
+    );
+
+    // 2. Override target.minimum_availability to "announced" -> sweep MUST grab it
+    let target = version_targets::Entity::find_by_id(&fixture.version_target_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut target_active: version_targets::ActiveModel = target.into();
+    target_active.minimum_availability = Set(Some("announced".to_string()));
+    target_active.update(&app.state.db).await.unwrap();
+
+    app.state
+        .tasks
+        .run_now("missing_upgrade_sweep")
+        .await
+        .unwrap();
+    let tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked.len(),
+        1,
+        "sweep must honor per-target minimum_availability override"
+    );
+}

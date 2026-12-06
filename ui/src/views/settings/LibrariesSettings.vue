@@ -933,7 +933,7 @@ async function scanLibrary(lib: LibraryItem) {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       @click.self="closeModal"
     >
-      <Card class="max-h-[90vh] w-full max-w-xl overflow-y-auto shadow-2xl">
+      <Card class="max-h-[90dvh] w-full max-w-xl overflow-y-auto shadow-2xl">
         <CardHeader class="flex-row items-start justify-between gap-3">
           <div>
             <CardTitle class="flex items-center gap-2 text-base">
@@ -961,7 +961,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Label class="text-xs">Media Type</Label>
               <select
                 v-model="formType"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
               >
                 <option value="movies">Movies</option>
                 <option value="tv">TV Shows</option>
@@ -977,7 +977,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Input
                 v-model="formName"
                 placeholder="e.g. Movies or 4K Movies"
-                class="h-9 text-sm"
+                class="h-9 text-base sm:text-sm"
               />
             </div>
 
@@ -985,7 +985,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Label class="text-xs">Default Quality Profile (Optional)</Label>
               <select
                 v-model="formProfileId"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
               >
                 <option value="">None (Match existing files on scan)</option>
                 <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
@@ -1071,7 +1071,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Input
                 v-model="formFolderInput"
                 placeholder="/data/media/movies"
-                class="h-8 min-w-[200px] flex-1 font-mono text-xs"
+                class="h-9 sm:h-8 min-w-0 flex-1 font-mono text-base sm:text-xs"
                 @keyup.enter="handleAddFolder()"
               />
               <Button size="sm" variant="outline" class="h-8 text-xs" @click="showFolderBrowser = !showFolderBrowser">
@@ -1103,7 +1103,7 @@ async function scanLibrary(lib: LibraryItem) {
               <Label class="text-xs text-muted-foreground">Default Min. Availability</Label>
               <select
                 v-model="formMinAvailability"
-                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
               >
                 <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
                   {{ opt.label }}
@@ -1115,7 +1115,7 @@ async function scanLibrary(lib: LibraryItem) {
                 <Label class="text-xs text-muted-foreground">Default Monitor Preset</Label>
                 <select
                   v-model="formMonitorPreset"
-                  class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                 >
                   <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
                     {{ opt.label }}

@@ -127,7 +127,7 @@ async fn core_5_download_clients_queue_remote_path_mapping_grab_and_blocklist() 
                     "downloadDir": "/downloads/tv",
                     "error": 0,
                     "errorString": "",
-                    "labels": ["marquee-tv"]
+                    "labels": ["4k", "marquee-tv"]
                 }]
             }
         })))
@@ -317,6 +317,7 @@ async fn core_5_download_clients_queue_remote_path_mapping_grab_and_blocklist() 
                             "base_url": format!("{}/{sub}", mock.uri()),
                             "username": "admin",
                             "secret": "top-secret-password",
+                            "tags": [" 4k ", "marquee", "4K", ""],
                             "priority": prio
                         })
                         .to_string(),
@@ -329,6 +330,7 @@ async fn core_5_download_clients_queue_remote_path_mapping_grab_and_blocklist() 
         let created = body_json(res).await;
         assert_eq!(created["has_secret"], true);
         assert!(created.get("secret_enc").is_none());
+        assert_eq!(created["tags"], json!(["4k", "marquee"]));
         let id = created["id"].as_str().unwrap().to_string();
 
         // Test connection by saved client ID
@@ -410,6 +412,13 @@ async fn core_5_download_clients_queue_remote_path_mapping_grab_and_blocklist() 
         qbit_item["mapped_output_path"],
         "/data/downloads/complete/Dune.Part.Two.2024.2160p.REMUX"
     );
+
+    // Verify Transmission preserves all labels for multi-label category matching
+    let trans_item = items
+        .iter()
+        .find(|i| i["external_id"] == "trans-hash-7")
+        .unwrap();
+    assert_eq!(trans_item["labels"], json!(["4k", "marquee-tv"]));
 
     // Verify SABnzbd failed history item surfaced with error_message
     let failed_sab = items

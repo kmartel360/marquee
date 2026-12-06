@@ -320,13 +320,10 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             Option<String>,
             Option<DateTime<Utc>>,
             Option<i32>,
-        ) =
-            if item.media_type == "movies" {
-                if !movie_is_available(item, &today_str) {
-                    continue;
-                }
-                (None, None, None)
-            } else {
+        ) = if item.media_type == "movies" {
+            // Movie availability is checked per version_target below so per-target overrides work.
+            (None, None, None)
+        } else {
                 let Some(item_eps) = episodes_by_item.get(&item.id) else {
                     continue;
                 };
@@ -363,6 +360,15 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
         // Evaluate against each monitored version_target of this media_item
         for target in targets.iter().filter(|t| t.media_item_id == item.id) {
+            if item.media_type == "movies"
+                && !super::movie_is_available(
+                    item,
+                    target.minimum_availability.as_deref(),
+                    &today_str,
+                )
+            {
+                continue;
+            }
             if let Some(ref ep_id) = matched_episode_id
                 && episode_monitored_overrides
                     .get(&(target.id.clone(), ep_id.clone()))
@@ -689,31 +695,6 @@ fn match_release_to_media_item<'a>(
             _ => true,
         }
     })
-}
-
-fn movie_is_available(item: &media_items::Model, today: &str) -> bool {
-    match item.minimum_availability.as_str() {
-        "announced" => true,
-        "in_cinemas" => {
-            item.status.eq_ignore_ascii_case("released")
-                || item
-                    .in_cinemas_date
-                    .as_deref()
-                    .is_some_and(|d| !d.is_empty() && d <= today)
-        }
-        _ => {
-            if item.status.eq_ignore_ascii_case("released") {
-                return true;
-            }
-            if let Some(d) = item.digital_release_date.as_deref().filter(|s| !s.is_empty()) {
-                return d <= today;
-            }
-            if let Some(p) = item.physical_release_date.as_deref().filter(|s| !s.is_empty()) {
-                return p <= today;
-            }
-            false
-        }
-    }
 }
 
 fn parse_pub_date(raw: &str) -> Option<DateTime<Utc>> {

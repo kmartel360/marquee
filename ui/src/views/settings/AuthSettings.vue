@@ -573,7 +573,7 @@ async function saveForwardAuth() {
             <Label>Server Type</Label>
             <select
               v-model="settings.jellyfin.server_type"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
             >
               <option value="jellyfin">Jellyfin</option>
               <option value="emby">Emby</option>
@@ -696,7 +696,7 @@ async function saveForwardAuth() {
             <Label>Proxy / Identity Preset</Label>
             <select
               v-model="settings.forward_auth.preset"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
             >
               <option value="authelia">Authelia (Remote-User / Remote-Groups)</option>
               <option value="authentik">Authentik (X-authentik-*)</option>

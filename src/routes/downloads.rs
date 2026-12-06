@@ -197,8 +197,10 @@ async fn create_client(
         category_tv: Set(body.category_tv.trim().to_string()),
         category_anime: Set(body.category_anime.trim().to_string()),
         tags_json: Set(
-            serde_json::to_string(body.tags.as_deref().unwrap_or(&[]))
-                .map_err(|e| AppError::Internal(e.into()))?,
+            serde_json::to_string(&crate::downloads::normalize_client_tags(
+                body.tags.as_deref().unwrap_or(&[]),
+            ))
+            .map_err(|e| AppError::Internal(e.into()))?,
         ),
         priority: Set(body.priority.clamp(1, 50)),
         enabled: Set(body.enabled),
@@ -274,8 +276,9 @@ async fn update_client(
     active.category_tv = Set(body.category_tv.trim().to_string());
     active.category_anime = Set(body.category_anime.trim().to_string());
     if let Some(tags) = &body.tags {
+        let clean = crate::downloads::normalize_client_tags(tags);
         active.tags_json =
-            Set(serde_json::to_string(tags).map_err(|e| AppError::Internal(e.into()))?);
+            Set(serde_json::to_string(&clean).map_err(|e| AppError::Internal(e.into()))?);
     }
     active.priority = Set(body.priority.clamp(1, 50));
     active.enabled = Set(body.enabled);

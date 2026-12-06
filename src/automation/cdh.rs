@@ -174,7 +174,7 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
             if claimed.contains(&(item.client_id.clone(), item.external_id.clone())) {
                 return false;
             }
-            category_matches(tracked.category.as_deref(), item.category.as_deref())
+            category_matches(tracked.category.as_deref(), item.category.as_deref(), &item.labels)
                 && normalize_title(&item.title) == target_norm
         }) {
             let old_ext_id = tracked.external_id.clone();
@@ -1551,14 +1551,27 @@ fn has_active_unpack_markers(path: &Path) -> bool {
     false
 }
 
-fn category_matches(tracked_cat: Option<&str>, item_cat: Option<&str>) -> bool {
+fn category_matches(
+    tracked_cat: Option<&str>,
+    item_cat: Option<&str>,
+    item_labels: &[String],
+) -> bool {
     fn norm(c: Option<&str>) -> Option<&str> {
         c.map(str::trim)
             .filter(|s| !s.is_empty() && *s != "*" && !s.eq_ignore_ascii_case("default"))
     }
-    match (norm(tracked_cat), norm(item_cat)) {
-        (Some(tc), Some(ic)) => tc.eq_ignore_ascii_case(ic),
-        _ => true,
+    let Some(tc) = norm(tracked_cat) else {
+        return true;
+    };
+    if !item_labels.is_empty() {
+        return item_labels
+            .iter()
+            .filter_map(|l| norm(Some(l.as_str())))
+            .any(|l| tc.eq_ignore_ascii_case(l));
+    }
+    match norm(item_cat) {
+        Some(ic) => tc.eq_ignore_ascii_case(ic),
+        None => true,
     }
 }
 
@@ -1589,4 +1602,37 @@ fn path_is_within(remote_path: &str, base_dir: &str) -> bool {
         || norm_remote
             .strip_prefix(&norm_base)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_matches_supports_transmission_multi_labels() {
+        let labels = vec![
+            "4k".to_string(),
+            "marquee-movies".to_string(),
+            "private".to_string(),
+        ];
+        // Even though "4k" sorts before "marquee-movies", matching checks all labels.
+        assert!(category_matches(
+            Some("marquee-movies"),
+            Some("4k"),
+            &labels
+        ));
+        assert!(category_matches(
+            Some("MARQUEE-MOVIES"),
+            Some("4k"),
+            &labels
+        ));
+        assert!(!category_matches(
+            Some("marquee-tv"),
+            Some("4k"),
+            &labels
+        ));
+        // Clients without multi-labels still compare item_cat directly.
+        assert!(category_matches(Some("marquee-tv"), Some("marquee-tv"), &[]));
+        assert!(!category_matches(Some("marquee-tv"), Some("marquee-movies"), &[]));
+    }
 }

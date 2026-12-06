@@ -34,19 +34,19 @@ Fix these first: they silently lose configuration, break external integrations, 
 - **Recommended Action:** **Fix + Add UI** — Preserve `rules.library_ids` in the edit form (and expose a library multi-select), filter by `enabled` on read, and add an enable/disable toggle (or prune `enabled` if unused).
 - **Decision:** **Keep & Wire + Add UI** — Added `?enabled_only=true` filtering on `GET /api/v1/libraries/virtual`, enforced `enabled` on `GET /api/v1/library/items?virtual_library_id=...` (returns 404 when disabled), normalized `rules.library_ids` on upsert, and added inline Enable/Disable toggle + modal Enabled checkbox and Source Libraries multi-select in `LibrariesSettings.vue`.
 
-### - [ ] P0.2 — Downloads: `tags` (`tags_json`)
-- **Where:** `downloads/manager.rs`
-- **Current Status:** Partially wired, no UI.
+### - [x] P0.2 — Downloads: `tags` (`tags_json`)
+- **Where:** `downloads/manager.rs`, `downloads/clients/transmission.rs`, `downloads/clients/qbittorrent.rs`, `automation/cdh.rs`, `routes/downloads.rs`, `DownloadClientsSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** **Active integration bug** — Sent to qBittorrent and Transmission, where it breaks Transmission category matching. Ignored by Deluge, SABnzbd, and NZBGet; no UI to configure or clear it.
 - **Recommended Action:** **Fix or Prune** — Decide whether download-client tags are needed. If yes, fix Transmission handling and implement/document per-client behavior + UI. If no, stop sending tags to Transmission/qBit and prune `tags_json`.
-- **Decision:** _TBD_
+- **Decision:** **Fix + Add UI** — Added `labels: Vec<String>` to `QueueItem` populated from Transmission's full `labels` array, updated `cdh::category_matches` to match against all Transmission labels (fixing alphabetical label ordering breaking category checks), normalized/deduplicated tags on client upsert and qBit/Transmission grabs, and added a Tags input + tag pills + client-specific capability notes in `DownloadClientsSettings.vue`.
 
-### - [ ] P0.3 — Libraries: `version_targets.minimum_availability`
-- **Where:** `libraries.rs`, `rss.rs`, `sweep.rs`
-- **Current Status:** Dead / ignored.
+### - [x] P0.3 — Libraries: `version_targets.minimum_availability`
+- **Where:** `automation/mod.rs`, `automation/rss.rs`, `automation/sweep.rs`
+- **Current Status:** Resolved.
 - **Impact:** Per-target availability override is never checked in `rss.rs`, and `sweep.rs` ignores movie `minimum_availability` altogether — causing unwanted grabs of unreleased/early titles.
 - **Recommended Action:** **Fix / Wire** — Enforce effective `minimum_availability` (target override → library default) consistently in both `rss.rs` and `sweep.rs`.
-- **Decision:** _TBD_
+- **Decision:** **Fix / Wire** — Promoted `movie_is_available(item, target_override, today)` into `src/automation/mod.rs` (precedence: `target.minimum_availability` → `item.minimum_availability`), moved RSS availability checking into the per-target loop in `rss.rs`, and added the same check to movie targets in `sweep.rs`.
 
 ### - [ ] P0.4 — Automation: `broadcast_pre_air_guard_enabled`
 - **Where:** `delay.rs`, `sweep.rs`

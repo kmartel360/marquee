@@ -374,7 +374,7 @@ onMounted(load)
               <Label>Colon Replacement</Label>
               <select
                 v-model="config.colon_replacement"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
               >
                 <option value="smart">Smart Replace (Title: Sub → Title - Sub, 12:30 → 12-30)</option>
                 <option value="space_dash_space">Space Dash Space ( - )</option>
@@ -387,7 +387,7 @@ onMounted(load)
               <Label>Multi-Episode Style</Label>
               <select
                 v-model="config.multi_episode_style"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
               >
                 <option value="prefixed_range">Prefixed Range (S01E01-E03)</option>
                 <option value="range">Range (S01E01-03)</option>
@@ -404,7 +404,7 @@ onMounted(load)
             <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Movies</h3>
             <div class="space-y-1.5">
               <Label>Movie Folder Format</Label>
-              <Input v-model="config.movie_folder_format" class="font-mono text-xs" />
+              <Input v-model="config.movie_folder_format" class="font-mono text-base sm:text-xs" />
             </div>
             <div class="space-y-1.5">
               <Label>Movie File Format</Label>
@@ -426,28 +426,28 @@ onMounted(load)
             <div class="grid gap-3 sm:grid-cols-3">
               <div class="space-y-1.5 sm:col-span-1">
                 <Label>Series Folder Format</Label>
-                <Input v-model="config.series_folder_format" class="font-mono text-xs" />
+                <Input v-model="config.series_folder_format" class="font-mono text-base sm:text-xs" />
               </div>
               <div class="space-y-1.5">
                 <Label>Season Folder Format</Label>
-                <Input v-model="config.season_folder_format" class="font-mono text-xs" />
+                <Input v-model="config.season_folder_format" class="font-mono text-base sm:text-xs" />
               </div>
               <div class="space-y-1.5">
                 <Label>Specials Folder Format</Label>
-                <Input v-model="config.specials_folder_format" class="font-mono text-xs" />
+                <Input v-model="config.specials_folder_format" class="font-mono text-base sm:text-xs" />
               </div>
             </div>
             <div class="space-y-1.5">
               <Label>Standard Episode Format</Label>
-              <Input v-model="config.standard_episode_format" class="font-mono text-xs" />
+              <Input v-model="config.standard_episode_format" class="font-mono text-base sm:text-xs" />
             </div>
             <div class="space-y-1.5">
               <Label>Daily Episode Format</Label>
-              <Input v-model="config.daily_episode_format" class="font-mono text-xs" />
+              <Input v-model="config.daily_episode_format" class="font-mono text-base sm:text-xs" />
             </div>
             <div class="space-y-1.5">
               <Label>Anime Episode Format</Label>
-              <Input v-model="config.anime_episode_format" class="font-mono text-xs" />
+              <Input v-model="config.anime_episode_format" class="font-mono text-base sm:text-xs" />
             </div>
           </div>
 
@@ -565,7 +565,7 @@ onMounted(load)
                 v-model="extraExtsText"
                 :disabled="!config.import_extra_files"
                 placeholder="srt, ass, ssa, sub, idx, vtt, nfo"
-                class="font-mono text-xs"
+                class="font-mono text-base sm:text-xs"
               />
             </div>
 
@@ -575,7 +575,7 @@ onMounted(load)
                 <Input
                   v-model="recyclePath"
                   placeholder="/data/media/.recycle"
-                  class="font-mono text-xs"
+                  class="font-mono text-base sm:text-xs"
                 />
                 <Button size="sm" variant="outline" @click="showRecycleBrowser = !showRecycleBrowser">
                   Browse
@@ -601,7 +601,7 @@ onMounted(load)
               <Input
                 v-model="config.chmod_folder"
                 :disabled="!config.set_permissions"
-                class="font-mono text-xs"
+                class="font-mono text-base sm:text-xs"
               />
             </div>
             <div class="space-y-1">
@@ -609,7 +609,7 @@ onMounted(load)
               <Input
                 v-model="config.chmod_file"
                 :disabled="!config.set_permissions"
-                class="font-mono text-xs"
+                class="font-mono text-base sm:text-xs"
               />
             </div>
           </div>
@@ -638,7 +638,7 @@ onMounted(load)
           <div class="flex flex-wrap items-center gap-2">
             <select
               v-model="selectedLibraryId"
-              class="flex h-9 min-w-[220px] rounded-md border border-input bg-background px-2.5 text-sm"
+              class="flex h-9 w-full sm:w-auto sm:min-w-[220px] rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
             >
               <option v-for="lib in libraries" :key="lib.id" :value="lib.id">
                 {{ lib.name }} ({{ lib.media_type }})

@@ -334,7 +334,7 @@ function sourceBadgeLabel(src: string): string {
             <Input
               v-model="profileSearch"
               placeholder="Filter profiles..."
-              class="h-7 pl-8 text-xs w-48"
+              class="h-9 sm:h-7 pl-8 text-base sm:text-xs w-48"
             />
           </div>
         </div>
@@ -365,7 +365,7 @@ function sourceBadgeLabel(src: string): string {
             <Label class="text-xs">Media Type</Label>
             <select
               v-model="newProfileMediaType"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
             >
               <option value="any">Movies &amp; TV</option>
               <option value="movies">Movies</option>
@@ -597,7 +597,7 @@ function sourceBadgeLabel(src: string): string {
                   <Input
                     v-model.number="draft.min_format_score"
                     type="number"
-                    class="h-8 text-xs font-mono"
+                    class="h-9 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
                 </div>
@@ -606,7 +606,7 @@ function sourceBadgeLabel(src: string): string {
                   <Input
                     v-model.number="draft.cutoff_format_score"
                     type="number"
-                    class="h-8 text-xs font-mono"
+                    class="h-9 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
                 </div>
@@ -615,7 +615,7 @@ function sourceBadgeLabel(src: string): string {
                   <Input
                     v-model.number="draft.min_upgrade_increment"
                     type="number"
-                    class="h-8 text-xs font-mono"
+                    class="h-9 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
                 </div>
@@ -628,10 +628,14 @@ function sourceBadgeLabel(src: string): string {
               >
                 <div class="text-xs font-semibold">Create Custom Format</div>
                 <div class="grid gap-2 sm:grid-cols-2">
-                  <Input v-model="newFormatName" placeholder="Format name (e.g. IMAX Enhanced)" class="h-8 text-xs" />
+                  <Input
+                    v-model="newFormatName"
+                    placeholder="Format name (e.g. IMAX Enhanced)"
+                    class="h-9 sm:h-8 text-base sm:text-xs"
+                  />
                   <select
                     v-model="newFormatType"
-                    class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   >
                     <option value="release_title">Release Title Regex</option>
                     <option value="release_group">Release Group</option>
@@ -641,7 +645,11 @@ function sourceBadgeLabel(src: string): string {
                     <option value="edition">Edition</option>
                   </select>
                 </div>
-                <Input v-model="newFormatPattern" placeholder="Regex or token (e.g. \bIMAX\b)" class="h-8 text-xs font-mono" />
+                <Input
+                  v-model="newFormatPattern"
+                  placeholder="Regex or token (e.g. \bIMAX\b)"
+                  class="h-9 sm:h-8 text-base sm:text-xs font-mono"
+                />
                 <div class="flex items-center justify-between">
                   <label class="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <input v-model="newFormatNegate" type="checkbox" class="accent-primary" />
@@ -680,7 +688,7 @@ function sourceBadgeLabel(src: string): string {
                       <Input
                         type="number"
                         :model-value="getFormatScore(cf.id)"
-                        class="h-7 w-24 text-xs font-mono"
+                        class="h-9 sm:h-7 w-24 text-base sm:text-xs font-mono"
                         @update:model-value="setFormatScore(cf.id, Number($event) || 0)"
                       />
                     </template>
@@ -736,14 +744,14 @@ function sourceBadgeLabel(src: string): string {
                 <Input
                   v-model="customReleaseTitle"
                   placeholder="Test any release name..."
-                  class="h-8 text-xs font-mono"
+                  class="h-9 sm:h-8 text-base sm:text-xs font-mono"
                   @keyup.enter="runSimulation"
                 />
                 <Input
                   v-model="customSizeGb"
                   type="number"
                   step="0.5"
-                  class="h-8 w-16 text-xs font-mono"
+                  class="h-9 sm:h-8 w-20 sm:w-16 text-base sm:text-xs font-mono"
                   title="Size in GB"
                 />
                 <Button size="sm" variant="outline" class="h-8 px-2.5" @click="runSimulation">

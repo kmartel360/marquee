@@ -254,6 +254,7 @@ pub async fn fetch_queue(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
+                labels: Vec::new(),
                 status: status.to_string(),
                 size_bytes: total_size,
                 remaining_bytes: remaining,

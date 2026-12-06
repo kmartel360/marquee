@@ -20,6 +20,7 @@ interface DownloadClientItem {
   category_movies: string
   category_tv: string
   category_anime: string
+  tags: string[]
   priority: number
   enabled: boolean
   remove_completed?: boolean
@@ -379,6 +380,7 @@ const secret = ref('')
 const catMovies = ref('marquee-movies')
 const catTv = ref('marquee-tv')
 const catAnime = ref('marquee-anime')
+const tagsText = ref('')
 const priority = ref(1)
 const enabled = ref(true)
 const removeCompleted = ref(true)
@@ -428,6 +430,7 @@ function openAddModal() {
   catMovies.value = 'marquee-movies'
   catTv.value = 'marquee-tv'
   catAnime.value = 'marquee-anime'
+  tagsText.value = ''
   priority.value = 1
   enabled.value = true
   removeCompleted.value = true
@@ -458,6 +461,7 @@ function openEditModal(c: DownloadClientItem) {
   catMovies.value = c.category_movies
   catTv.value = c.category_tv
   catAnime.value = c.category_anime
+  tagsText.value = (c.tags ?? []).join(', ')
   priority.value = c.priority
   enabled.value = c.enabled
   removeCompleted.value = c.remove_completed ?? true
@@ -624,6 +628,10 @@ async function saveClient() {
         category_movies: catMovies.value,
         category_tv: catTv.value,
         category_anime: catAnime.value,
+        tags: tagsText.value
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
         priority: Number(priority.value) || 1,
         enabled: enabled.value,
         remove_completed: removeCompleted.value,
@@ -916,6 +924,11 @@ function formatSpeed(bps: number): string {
                   · Relocate → {{ c.seed_relocate_path }}
                 </span>
               </div>
+              <div v-if="c.tags && c.tags.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+                <Badge v-for="tag in c.tags" :key="tag" variant="outline" class="text-[10px]">
+                  #{{ tag }}
+                </Badge>
+              </div>
               <div v-if="getClientStatus(c).error" class="text-xs break-all text-destructive">
                 {{ getClientStatus(c).error }}
               </div>
@@ -1057,6 +1070,25 @@ function formatSpeed(bps: number): string {
               <Label>Priority (1 = highest)</Label>
               <Input v-model.number="priority" type="number" min="1" max="50" />
             </div>
+            <div class="space-y-1.5 sm:col-span-2">
+              <Label>Tags (Optional, comma-separated)</Label>
+              <Input
+                v-model="tagsText"
+                class="text-base sm:text-sm"
+                placeholder="e.g. marquee, 4k, private"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                <template v-if="clientType === 'qbittorrent'">
+                  Applied as qBittorrent torrent tags on every grab alongside the media category.
+                </template>
+                <template v-else-if="clientType === 'transmission'">
+                  Applied as Transmission torrent labels alongside the media category.
+                </template>
+                <template v-else>
+                  Stored for reference &amp; Prowlarr sync ({{ presets[clientType].label }} only supports a single category per download).
+                </template>
+              </p>
+            </div>
             <div
               v-if="clientType === 'qbittorrent' || clientType === 'transmission' || clientType === 'deluge'"
               class="space-y-1.5 sm:col-span-2"
@@ -1196,7 +1228,7 @@ function formatSpeed(bps: number): string {
               <Input
                 v-model="newBlockedExt"
                 placeholder=".lnk or .exe"
-                class="h-8 font-mono text-xs"
+                class="h-9 sm:h-8 font-mono text-base sm:text-xs"
                 @keyup.enter.prevent="addBlockedExtension"
               />
               <Button size="sm" variant="outline" class="h-8" @click="addBlockedExtension">Add</Button>
@@ -1215,11 +1247,11 @@ function formatSpeed(bps: number): string {
             </div>
             <div class="space-y-1.5">
               <Label>Max Stalled Time (minutes)</Label>
-              <Input v-model.number="maxStalledMins" type="number" min="5" max="10080" class="h-8 text-xs" />
+              <Input v-model.number="maxStalledMins" type="number" min="5" max="10080" class="h-9 sm:h-8 text-base sm:text-xs" />
             </div>
             <div class="space-y-1.5">
               <Label>Max Metadata Wait (minutes)</Label>
-              <Input v-model.number="maxMetadataMins" type="number" min="1" max="1440" class="h-8 text-xs" />
+              <Input v-model.number="maxMetadataMins" type="number" min="1" max="1440" class="h-9 sm:h-8 text-base sm:text-xs" />
             </div>
           </div>
 
@@ -1228,7 +1260,7 @@ function formatSpeed(bps: number): string {
               <Label>Hybrid Protocol Preference</Label>
               <select
                 v-model="protocolPreference"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-xs"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
               >
                 <option value="score_only">Score Only (quality &amp; CF score decides)</option>
                 <option value="usenet_first">Prefer Usenet (tie-break toward Usenet)</option>

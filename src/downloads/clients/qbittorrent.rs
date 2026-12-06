@@ -117,8 +117,9 @@ pub async fn add_download(
     if !add.category.trim().is_empty() {
         form.push(("category", add.category.clone()));
     }
-    if !add.tags.is_empty() {
-        form.push(("tags", add.tags.join(",")));
+    let clean_tags = crate::downloads::normalize_client_tags(&add.tags);
+    if !clean_tags.is_empty() {
+        form.push(("tags", clean_tags.join(",")));
     }
     if add.paused {
         form.push(("paused", "true".to_string()));
@@ -202,6 +203,7 @@ pub async fn fetch_queue(
                 } else {
                     Some(t.category)
                 },
+                labels: Vec::new(),
                 status: status.to_string(),
                 size_bytes: t.size.max(0) as u64,
                 remaining_bytes: t.amount_left.max(0) as u64,
