@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ use crate::{
     },
     error::AppError,
     events::{AppEvent, ScanJobStatus},
+    indexers::search::{InteractiveSearchRequest, run_automatic_search},
     library::{
         MediaType,
         fs::{PathHealth, inspect_path},
@@ -375,6 +376,7 @@ struct EpisodeView {
     title: Option<String>,
     overview: Option<String>,
     air_date: Option<String>,
+    air_timestamp: Option<String>,
     runtime_mins: Option<i32>,
     has_file: bool,
     version_status: Vec<EpisodeVersionStatus>,
@@ -417,6 +419,9 @@ struct MediaItemView {
     collection_name: Option<String>,
     series_type: String,
     use_season_folders: bool,
+    broadcast_type: Option<String>,
+    network_name: Option<String>,
+    tvmaze_id: Option<i64>,
     tags: Vec<String>,
     last_metadata_sync_at: Option<String>,
     created_at: String,
@@ -1520,6 +1525,9 @@ async fn add_media_item(
     Json(body): Json<AddMediaItemRequest>,
 ) -> Result<(StatusCode, Json<MediaItemView>), AppError> {
     auth.require_permission("library.manage")?;
+    if body.search_on_add {
+        auth.require_permission("queue.manage")?;
+    }
     let media_type = MediaType::parse(&body.media_type)
         .filter(|m| m.is_video())
         .ok_or_else(|| AppError::BadRequest("media_type must be movies, tv, or anime".to_string()))?;
@@ -1725,14 +1733,16 @@ async fn add_media_item(
         created_targets.push(vt);
     }
 
-    // For TV/Anime, fetch all season episodes + apply monitor presets in the background so
-    // adding a 20+ season show returns immediately and streams completion via SSE.
-    if !tv_seasons_to_enrich.is_empty() {
+    // For TV/Anime, fetch all season episodes + TVMaze airstamps + apply monitor presets in the
+    // background so adding a 20+ season show returns immediately and streams completion via SSE.
+    if !matches!(media_type, MediaType::Movies) {
         let state_bg = state.clone();
         let item_id_bg = item.id.clone();
         let tmdb_id_bg = body.tmdb_id;
         let tmdb_base_bg = tmdb_base.clone();
         let api_key_bg = api_key.clone();
+        let search_on_add_bg = body.search_on_add;
+        let created_targets_bg = created_targets.clone();
         let target_presets: Vec<(String, String)> = created_targets
             .iter()
             .map(|t| (t.id.clone(), t.monitor_preset.clone()))
@@ -1757,23 +1767,340 @@ async fn add_media_item(
                     .await;
             }
             state_bg.events.publish(AppEvent::MediaUpdated {
-                media_item_id: item_id_bg,
+                media_item_id: item_id_bg.clone(),
                 reason: "episodes_synced".to_string(),
             });
+            if search_on_add_bg {
+                run_search_on_add(state_bg, item_id_bg, false, created_targets_bg).await;
+            }
         });
-    }
-
-    if body.search_on_add {
-        tracing::info!(
-            media_item_id = %item.id,
-            title = %item.title,
-            targets = created_targets.len(),
-            "search_on_add requested for new media item"
-        );
+    } else if body.search_on_add {
+        let state_bg = state.clone();
+        let item_id_bg = item.id.clone();
+        let created_targets_bg = created_targets.clone();
+        tokio::spawn(async move {
+            run_search_on_add(state_bg, item_id_bg, true, created_targets_bg).await;
+        });
     }
 
     let view = build_media_item_view(&state, item, true).await?;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+const MAX_SEARCH_ON_ADD_REQUESTS: usize = 25;
+
+async fn run_search_on_add(
+    state: Arc<AppState>,
+    item_id: String,
+    is_movie: bool,
+    targets: Vec<version_targets::Model>,
+) {
+    let monitored_targets: Vec<version_targets::Model> =
+        targets.into_iter().filter(|t| t.monitored).collect();
+    if monitored_targets.is_empty() {
+        tracing::info!(
+            media_item_id = %item_id,
+            "search_on_add skipped: no monitored version targets"
+        );
+        return;
+    }
+
+    let mut searched = 0usize;
+    let mut grabbed = 0usize;
+
+    if is_movie {
+        for (idx, target) in monitored_targets.iter().enumerate() {
+            if searched >= MAX_SEARCH_ON_ADD_REQUESTS {
+                break;
+            }
+            let req = InteractiveSearchRequest {
+                query: None,
+                media_item_id: Some(item_id.clone()),
+                version_target_id: Some(target.id.clone()),
+                episode_ids: Vec::new(),
+                search_type: Some("movie".to_string()),
+                season: None,
+                episode: None,
+                quality_profile_id: target.quality_profile_id.clone(),
+                edition: target.edition.clone(),
+                categories: Vec::new(),
+                limit: Some(50),
+            };
+            searched += 1;
+            match run_automatic_search(
+                &state.db,
+                &state.secret_key,
+                &state.http_client,
+                &state.release_tokens,
+                Some(&state.events),
+                req,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    if resp.grabbed.is_some() {
+                        grabbed += 1;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        media_item_id = %item_id,
+                        version_target_id = %target.id,
+                        error = %err,
+                        "search_on_add movie search failed"
+                    );
+                }
+            }
+            if idx + 1 < monitored_targets.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    } else {
+        let ep_rows = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(&item_id))
+            .all(&state.db)
+            .await
+            .unwrap_or_default();
+
+        if ep_rows.is_empty() {
+            for (idx, target) in monitored_targets.iter().enumerate() {
+                if searched >= MAX_SEARCH_ON_ADD_REQUESTS {
+                    break;
+                }
+                let req = InteractiveSearchRequest {
+                    query: None,
+                    media_item_id: Some(item_id.clone()),
+                    version_target_id: Some(target.id.clone()),
+                    episode_ids: Vec::new(),
+                    search_type: Some("tvsearch".to_string()),
+                    season: None,
+                    episode: None,
+                    quality_profile_id: target.quality_profile_id.clone(),
+                    edition: target.edition.clone(),
+                    categories: Vec::new(),
+                    limit: Some(50),
+                };
+                searched += 1;
+                if let Ok(resp) = run_automatic_search(
+                    &state.db,
+                    &state.secret_key,
+                    &state.http_client,
+                    &state.release_tokens,
+                    Some(&state.events),
+                    req,
+                )
+                .await
+                    && resp.grabbed.is_some()
+                {
+                    grabbed += 1;
+                }
+                if idx + 1 < monitored_targets.len() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
+        } else {
+            let today = Utc::now().format("%Y-%m-%d").to_string();
+
+            for target in &monitored_targets {
+                if searched >= MAX_SEARCH_ON_ADD_REQUESTS {
+                    break;
+                }
+                let monitored_ep_ids: HashSet<String> = version_target_episodes::Entity::find()
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(&target.id))
+                    .filter(version_target_episodes::Column::Monitored.eq(true))
+                    .all(&state.db)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.episode_id)
+                    .collect();
+
+                if monitored_ep_ids.is_empty() {
+                    continue;
+                }
+
+                let owned_ep_ids: HashSet<String> = media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.eq(&target.id))
+                    .all(&state.db)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|f| f.episode_id)
+                    .collect();
+
+                let mut missing_by_season: BTreeMap<i32, Vec<&episodes::Model>> = BTreeMap::new();
+                for ep in &ep_rows {
+                    if ep.season_number <= 0
+                        || !monitored_ep_ids.contains(&ep.id)
+                        || owned_ep_ids.contains(&ep.id)
+                    {
+                        continue;
+                    }
+                    let is_aired = ep
+                        .air_date
+                        .as_deref()
+                        .is_some_and(|d| !d.is_empty() && d <= today.as_str());
+                    if is_aired {
+                        missing_by_season.entry(ep.season_number).or_default().push(ep);
+                    }
+                }
+
+                for (season_num, mut season_eps) in missing_by_season {
+                    if searched >= MAX_SEARCH_ON_ADD_REQUESTS {
+                        break;
+                    }
+                    season_eps.sort_by_key(|e| e.episode_number);
+
+                    if season_eps.len() == 1 {
+                        let ep = season_eps[0];
+                        let req = InteractiveSearchRequest {
+                            query: None,
+                            media_item_id: Some(item_id.clone()),
+                            version_target_id: Some(target.id.clone()),
+                            episode_ids: vec![ep.id.clone()],
+                            search_type: Some("tvsearch".to_string()),
+                            season: Some(season_num),
+                            episode: Some(ep.episode_number),
+                            quality_profile_id: target.quality_profile_id.clone(),
+                            edition: target.edition.clone(),
+                            categories: Vec::new(),
+                            limit: Some(50),
+                        };
+                        searched += 1;
+                        match run_automatic_search(
+                            &state.db,
+                            &state.secret_key,
+                            &state.http_client,
+                            &state.release_tokens,
+                            Some(&state.events),
+                            req,
+                        )
+                        .await
+                        {
+                            Ok(resp) => {
+                                if resp.grabbed.is_some() {
+                                    grabbed += 1;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    media_item_id = %item_id,
+                                    version_target_id = %target.id,
+                                    season = season_num,
+                                    episode = ep.episode_number,
+                                    error = %err,
+                                    "search_on_add episode search failed"
+                                );
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    }
+
+                    // Try a season pack first when multiple episodes in the season are missing.
+                    let season_ep_ids: Vec<String> =
+                        season_eps.iter().map(|e| e.id.clone()).collect();
+                    let pack_req = InteractiveSearchRequest {
+                        query: None,
+                        media_item_id: Some(item_id.clone()),
+                        version_target_id: Some(target.id.clone()),
+                        episode_ids: season_ep_ids,
+                        search_type: Some("tvsearch".to_string()),
+                        season: Some(season_num),
+                        episode: None,
+                        quality_profile_id: target.quality_profile_id.clone(),
+                        edition: target.edition.clone(),
+                        categories: Vec::new(),
+                        limit: Some(50),
+                    };
+                    searched += 1;
+                    let pack_grabbed = match run_automatic_search(
+                        &state.db,
+                        &state.secret_key,
+                        &state.http_client,
+                        &state.release_tokens,
+                        Some(&state.events),
+                        pack_req,
+                    )
+                    .await
+                    {
+                        Ok(resp) => resp.grabbed.is_some(),
+                        Err(err) => {
+                            tracing::warn!(
+                                media_item_id = %item_id,
+                                version_target_id = %target.id,
+                                season = season_num,
+                                error = %err,
+                                "search_on_add season search failed"
+                            );
+                            false
+                        }
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+                    if pack_grabbed {
+                        grabbed += 1;
+                        continue;
+                    }
+
+                    // Fall back to individual missing episodes in this season.
+                    for ep in season_eps {
+                        if searched >= MAX_SEARCH_ON_ADD_REQUESTS {
+                            break;
+                        }
+                        let ep_req = InteractiveSearchRequest {
+                            query: None,
+                            media_item_id: Some(item_id.clone()),
+                            version_target_id: Some(target.id.clone()),
+                            episode_ids: vec![ep.id.clone()],
+                            search_type: Some("tvsearch".to_string()),
+                            season: Some(season_num),
+                            episode: Some(ep.episode_number),
+                            quality_profile_id: target.quality_profile_id.clone(),
+                            edition: target.edition.clone(),
+                            categories: Vec::new(),
+                            limit: Some(50),
+                        };
+                        searched += 1;
+                        match run_automatic_search(
+                            &state.db,
+                            &state.secret_key,
+                            &state.http_client,
+                            &state.release_tokens,
+                            Some(&state.events),
+                            ep_req,
+                        )
+                        .await
+                        {
+                            Ok(resp) => {
+                                if resp.grabbed.is_some() {
+                                    grabbed += 1;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    media_item_id = %item_id,
+                                    version_target_id = %target.id,
+                                    season = season_num,
+                                    episode = ep.episode_number,
+                                    error = %err,
+                                    "search_on_add episode search failed"
+                                );
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    tracing::info!(
+        media_item_id = %item_id,
+        searched,
+        grabbed,
+        "search_on_add completed"
+    );
 }
 
 async fn update_media_item(
@@ -2520,7 +2847,8 @@ async fn fix_match_media_item(
             .map_err(|e| AppError::ServiceUnavailable(format!("TMDB movie lookup failed: {e}")))?;
         }
         _ => {
-            // If switching to a different TMDB show, prune stale seasons/episodes from the old match.
+            // If switching to a different TMDB show, prune stale seasons/episodes and TVMaze
+            // metadata from the old match before re-enriching.
             if item.tmdb_id != Some(body.tmdb_id) {
                 let _ = episodes::Entity::delete_many()
                     .filter(episodes::Column::MediaItemId.eq(&item.id))
@@ -2530,6 +2858,11 @@ async fn fix_match_media_item(
                     .filter(seasons::Column::MediaItemId.eq(&item.id))
                     .exec(&state.db)
                     .await;
+                let mut clear_tvmaze: media_items::ActiveModel = item.clone().into();
+                clear_tvmaze.tvmaze_id = Set(None);
+                clear_tvmaze.broadcast_type = Set(None);
+                clear_tvmaze.network_name = Set(None);
+                let _ = clear_tvmaze.update(&state.db).await;
             }
             scanner::enrich_tv_details_and_seasons(
                 &state.db,
@@ -3103,6 +3436,7 @@ async fn build_media_item_view(
                             title: e.title,
                             overview: e.overview,
                             air_date: e.air_date,
+                            air_timestamp: e.air_timestamp.map(|d| d.to_rfc3339()),
                             runtime_mins: e.runtime_mins,
                             has_file,
                             version_status,
@@ -3160,6 +3494,9 @@ async fn build_media_item_view(
         collection_name: item.collection_name,
         series_type: item.series_type,
         use_season_folders: item.use_season_folders,
+        broadcast_type: item.broadcast_type,
+        network_name: item.network_name,
+        tvmaze_id: item.tvmaze_id,
         tags: parse_tags_json(&item.tags_json),
         last_metadata_sync_at: item.last_metadata_sync_at.map(|d| d.to_rfc3339()),
         created_at: item.created_at.to_rfc3339(),

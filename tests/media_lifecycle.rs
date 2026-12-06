@@ -9,7 +9,10 @@ use axum::{
 use common::{TestApp, body_json, extract_cookie_pair};
 use marquee::{
     db::{
-        entities::{episodes, import_exclusions, media_items, seasons},
+        entities::{
+            download_clients, episodes, import_exclusions, indexers, media_items, seasons,
+            tracked_downloads,
+        },
         settings_store::set_setting,
     },
     library::tmdb::{SETTING_TMDB_API_KEY, SETTING_TMDB_BASE_URL},
@@ -20,6 +23,10 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use uuid::Uuid;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
 
 async fn setup_admin(app: &TestApp) -> String {
     let req = Request::builder()
@@ -836,4 +843,273 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn search_on_add_grabs_monitored_targets_and_skips_unmonitored() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let tmdb_base = start_mock_tmdb().await;
+
+    set_setting(&app.state.db, &app.state.secret_key, SETTING_TMDB_API_KEY, "test-key", true)
+        .await
+        .unwrap();
+    set_setting(&app.state.db, &app.state.secret_key, SETTING_TMDB_BASE_URL, &tmdb_base, false)
+        .await
+        .unwrap();
+
+    // Mock Torznab indexer returning a 1080p WEB-DL release
+    let indexer_server = MockServer::start().await;
+    let torznab_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Mission.Impossible.Dead.Reckoning.2023.1080p.WEB-DL.DDP5.1.H.264-TEST</title>
+      <guid>mi-1080p-guid</guid>
+      <link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</link>
+      <size>8500000000</size>
+      <pubDate>Tue, 10 Oct 2023 12:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="42"/>
+      <torznab:attr name="peers" value="50"/>
+    </item>
+  </channel>
+</rss>"#;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(torznab_xml),
+        )
+        .mount(&indexer_server)
+        .await;
+
+    // Mock qBittorrent client accepting login + torrent add
+    let qbit_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=testsid")
+                .set_body_string("Ok."),
+        )
+        .mount(&qbit_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit_server)
+        .await;
+
+    let now = chrono::Utc::now().fixed_offset();
+    indexers::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set("MockTorznab".to_string()),
+        protocol: Set("torznab".to_string()),
+        base_url: Set(indexer_server.uri()),
+        api_key_enc: Set(None),
+        categories_json: Set("[2000]".to_string()),
+        enabled: Set(true),
+        enable_rss: Set(true),
+        enable_interactive_search: Set(true),
+        enable_automatic_search: Set(true),
+        priority: Set(1),
+        rate_limit_per_min: Set(60),
+        minimum_seeders: Set(1),
+        use_proxy: Set(false),
+        tags_json: Set("[]".to_string()),
+        total_queries: Set(0),
+        total_failures: Set(0),
+        consecutive_failures: Set(0),
+        avg_response_ms: Set(0),
+        last_error: Set(None),
+        backoff_until: Set(None),
+        last_checked_at: Set(None),
+        seed_ratio_limit: Set(None),
+        seed_time_limit_mins: Set(None),
+        season_pack_seed_time_mins: Set(None),
+        freeleech_mode: Set("none".to_string()),
+        skip_stalled_strikes: Set(false),
+        last_rss_guid: Set(None),
+        last_rss_pub_date: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let secret_enc = app.state.secret_key.encrypt("adminpass").unwrap();
+    download_clients::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set("MockQBit".to_string()),
+        client_type: Set("qbittorrent".to_string()),
+        protocol: Set("torrent".to_string()),
+        base_url: Set(qbit_server.uri()),
+        username: Set(Some("admin".to_string())),
+        secret_enc: Set(Some(secret_enc)),
+        category_movies: Set("movies".to_string()),
+        category_tv: Set("tv".to_string()),
+        category_anime: Set("anime".to_string()),
+        tags_json: Set("[]".to_string()),
+        priority: Set(1),
+        enabled: Set(true),
+        remove_completed: Set(true),
+        remove_failed: Set(true),
+        add_paused: Set(false),
+        ignore_tls_errors: Set(false),
+        seed_relocate_path: Set(None),
+        last_error: Set(None),
+        last_checked_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Find the seeded HD-1080p quality profile
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/quality/profiles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let profiles = body_json(res).await;
+    let hd_profile_id = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "HD-1080p")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create two movie libraries (one monitored target, one unmonitored target)
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies Monitored",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [dir_a.path().to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_a_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies Unmonitored",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [dir_b.path().to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_b_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Add movie with search_on_add: true and 2 targets (1 monitored, 1 unmonitored)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "media_type": "movies",
+                        "tmdb_id": 575264,
+                        "search_on_add": true,
+                        "targets": [
+                            {
+                                "library_id": lib_a_id,
+                                "quality_profile_id": hd_profile_id,
+                                "monitored": true
+                            },
+                            {
+                                "library_id": lib_b_id,
+                                "quality_profile_id": hd_profile_id,
+                                "monitored": false
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = body_json(res).await;
+    let monitored_vt_id = created["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["library_id"] == lib_a_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait briefly for the background search_on_add task to grab the release
+    let mut grabbed = Vec::new();
+    for _ in 0..30 {
+        grabbed = tracked_downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap();
+        if !grabbed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    assert_eq!(grabbed.len(), 1, "only the monitored target should be searched and grabbed");
+    assert_eq!(grabbed[0].version_target_id.as_deref(), Some(monitored_vt_id.as_str()));
+    assert!(grabbed[0].release_title.contains("1080p.WEB-DL"));
 }

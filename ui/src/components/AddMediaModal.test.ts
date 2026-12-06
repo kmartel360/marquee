@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import type { SearchLibraryOption } from '@/lib/search'
@@ -120,7 +121,7 @@ describe('AddMediaModal', () => {
         defaultLibraryId: 'lib-tv-2',
         libraries: sampleLibraries,
       },
-      global: { plugins: [router] },
+      global: { plugins: [createPinia(), router] },
     })
 
     await flushPromises()
@@ -195,7 +196,7 @@ describe('AddMediaModal', () => {
         defaultLibraryId: 'lib-movies-1',
         libraries: sampleLibraries,
       },
-      global: { plugins: [router] },
+      global: { plugins: [createPinia(), router] },
     })
 
     await flushPromises()
@@ -233,7 +234,7 @@ describe('AddMediaModal', () => {
         },
         libraries: sampleLibraries,
       },
-      global: { plugins: [router] },
+      global: { plugins: [createPinia(), router] },
     })
 
     await flushPromises()

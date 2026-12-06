@@ -960,6 +960,8 @@ pub async fn enrich_tv_episodes_for_seasons(
             }
         }
     }
+    crate::library::tvmaze::enrich_tv_item_best_effort(db, http, media_item_id, tmdb_base, None)
+        .await;
     Ok(())
 }
 

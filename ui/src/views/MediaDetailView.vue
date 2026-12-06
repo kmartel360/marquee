@@ -96,6 +96,7 @@ interface EpisodeItem {
   absolute_number: number | null
   title: string | null
   air_date: string | null
+  air_timestamp?: string | null
   has_file: boolean
   version_status?: EpisodeVersionStatus[]
 }
@@ -131,6 +132,9 @@ interface MediaItemDetail {
   collection_name?: string | null
   series_type?: string
   use_season_folders?: boolean
+  broadcast_type?: string | null
+  network_name?: string | null
+  tvmaze_id?: number | null
   tags?: string[]
   last_metadata_sync_at?: string | null
   versions: VersionTarget[]
@@ -1982,7 +1986,11 @@ watch(activeVersionId, () => {
                             S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
                           </span>
                           <span class="ml-2 font-medium">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
-                          <span v-if="ep.air_date" class="ml-2 text-muted-foreground">{{ ep.air_date }}</span>
+                          <span
+                            v-if="ep.air_date"
+                            class="ml-2 text-muted-foreground"
+                            :title="ep.air_timestamp ? `Exact air time (TVMaze): ${new Date(ep.air_timestamp).toLocaleString()}` : undefined"
+                          >{{ ep.air_date }}</span>
                         </div>
                       </div>
                       <div class="flex flex-wrap shrink-0 items-center justify-end gap-1.5">
@@ -2113,9 +2121,31 @@ watch(activeVersionId, () => {
                   <span class="text-muted-foreground">Physical</span>
                   <span class="font-mono">{{ item.physical_release_date }}</span>
                 </div>
-                <div v-if="isSeries && item.series_type" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Series Type</span>
-                  <span class="capitalize">{{ item.series_type }}</span>
+                <div v-if="isSeries && item.series_type" class="flex items-center justify-between gap-2">
+                  <span class="shrink-0 text-muted-foreground">Series Type</span>
+                  <span class="min-w-0 truncate capitalize">{{ item.series_type }}</span>
+                </div>
+                <div v-if="isSeries && item.network_name" class="flex items-center justify-between gap-2">
+                  <span class="shrink-0 text-muted-foreground">Network</span>
+                  <span class="min-w-0 truncate">{{ item.network_name }}</span>
+                </div>
+                <div v-if="isSeries && item.broadcast_type" class="flex items-center justify-between gap-2">
+                  <span class="shrink-0 text-muted-foreground">Release Type</span>
+                  <Badge
+                    variant="outline"
+                    class="text-[10px] capitalize"
+                    :title="
+                      item.broadcast_type === 'broadcast'
+                        ? 'Broadcast TV (TVMaze Pre-Air Guard blocks releases before exact airstamp)'
+                        : 'Streaming release (TVMaze Pre-Air Guard does not delay streaming drops)'
+                    "
+                  >
+                    {{ item.broadcast_type }}
+                  </Badge>
+                </div>
+                <div v-if="isSeries && item.tvmaze_id" class="flex items-center justify-between gap-2">
+                  <span class="shrink-0 text-muted-foreground">TVMaze ID</span>
+                  <span class="font-mono text-xs text-muted-foreground">#{{ item.tvmaze_id }}</span>
                 </div>
                 <div v-if="item.runtime_mins" class="flex items-center justify-between">
                   <span class="text-muted-foreground">Runtime</span>

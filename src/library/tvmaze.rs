@@ -181,11 +181,12 @@ pub async fn enrich_tv_item(
 
     let mut active_item: media_items::ActiveModel = item.into();
     active_item.tvmaze_id = Set(Some(meta.tvmaze_id));
-    active_item.broadcast_type = Set(meta.broadcast_type);
-    active_item.network_name = Set(meta.network_name);
+    active_item.broadcast_type = Set(meta.broadcast_type.clone());
+    active_item.network_name = Set(meta.network_name.clone());
     active_item.updated_at = Set(Utc::now().fixed_offset());
     active_item.update(db).await?;
 
+    let mut episodes_updated = 0usize;
     if !tvmaze_eps.is_empty() {
         let existing_eps = episodes::Entity::find()
             .filter(episodes::Column::MediaItemId.eq(media_item_id))
@@ -204,10 +205,56 @@ pub async fn enrich_tv_item(
                 if let Some(rt) = tm.runtime_mins {
                     active_ep.runtime_mins = Set(Some(rt));
                 }
-                let _ = active_ep.update(db).await;
+                if active_ep.update(db).await.is_ok() {
+                    episodes_updated += 1;
+                }
             }
         }
     }
 
+    tracing::debug!(
+        media_item_id,
+        tvmaze_id = meta.tvmaze_id,
+        broadcast_type = ?meta.broadcast_type,
+        network = ?meta.network_name,
+        episodes_updated,
+        "enriched TV item from TVMaze"
+    );
+
     Ok(true)
+}
+
+/// Returns `true` when TMDB is pointed at a loopback mock server and no explicit TVMaze
+/// base URL override was provided, preventing offline/integration tests from calling live TVMaze.
+fn should_skip_live_tvmaze(tmdb_base: &str, base_url_override: Option<&str>) -> bool {
+    if base_url_override.is_some() {
+        return false;
+    }
+    url::Url::parse(tmdb_base.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+/// Best-effort wrapper around [`enrich_tv_item`] used by TV metadata sync flows.
+/// Logs any errors at `warn` level without failing the caller's TMDB enrichment.
+pub async fn enrich_tv_item_best_effort(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    media_item_id: &str,
+    tmdb_base: &str,
+    base_url_override: Option<&str>,
+) {
+    if should_skip_live_tvmaze(tmdb_base, base_url_override) {
+        return;
+    }
+    match enrich_tv_item(db, http, media_item_id, base_url_override).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(media_item_id, "TVMaze lookup returned no match");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, media_item_id, "TVMaze enrichment failed (best-effort)");
+        }
+    }
 }

@@ -32,6 +32,7 @@ import {
   type SearchLibraryOption,
   unifiedSearch,
 } from '@/lib/search'
+import { useAuthStore } from '@/stores/auth'
 
 export interface AddMediaCandidate {
   tmdb_id: number
@@ -69,6 +70,10 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
+const auth = useAuthStore()
+const canSearchOnAdd = computed(
+  () => auth.user?.permissions.includes('queue.manage') ?? false,
+)
 
 // Shared modal & options state
 const localLibraries = ref<SearchLibraryOption[]>([])
@@ -463,7 +468,7 @@ async function confirmAdd() {
         series_type: !isMovie.value ? seriesType.value : undefined,
         use_season_folders: !isMovie.value ? useSeasonFolders.value : undefined,
         tags,
-        search_on_add: searchOnAdd.value,
+        search_on_add: canSearchOnAdd.value && searchOnAdd.value,
         targets: targets.value.map((draft) => ({
           library_id: draft.library_id,
           root_folder_id: draft.root_folder_id || undefined,
@@ -1089,7 +1094,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <label class="flex cursor-pointer items-center gap-2 text-xs">
+        <label v-if="canSearchOnAdd" class="flex cursor-pointer items-center gap-2 text-xs">
           <input v-model="searchOnAdd" type="checkbox" class="accent-primary" />
           Search for missing media after adding
         </label>
