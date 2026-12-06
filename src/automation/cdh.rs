@@ -854,6 +854,8 @@ async fn handle_completed_download(
                 "copy_fallback_warning": is_copy_fallback && cfg.warn_on_copy_fallback,
                 "is_upgrade": is_upgrade,
                 "probed": res.probed,
+                "disambiguated": res.disambiguated,
+                "warning": res.warning,
             }),
         )
         .await?;

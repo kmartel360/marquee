@@ -88,6 +88,7 @@ interface OrganizePlan {
   target_relative_path: string
   status: string
   reason: string | null
+  disambiguated?: boolean
   sidecars: { current_path: string; target_path: string }[]
 }
 
@@ -96,6 +97,7 @@ interface OrganizePreview {
   changes_count: number
   conflicts_count: number
   missing_count: number
+  warnings?: string[]
   items: OrganizePlan[]
 }
 
@@ -124,6 +126,18 @@ let previewTimer: ReturnType<typeof setTimeout> | null = null
 const changedPlans = computed(() =>
   (organizePreview.value?.items ?? []).filter((i) => i.status !== 'unchanged'),
 )
+
+const movieMultiVersionHint = computed(() => {
+  const fmt = config.value?.movie_file_format?.toLowerCase() ?? ''
+  if (!fmt.trim()) return null
+  const hasQuality = fmt.includes('{quality') || fmt.includes('{mediainfo')
+  const hasEdition = fmt.includes('{edition')
+  if (hasQuality && hasEdition) return null
+  const missing: string[] = []
+  if (!hasQuality) missing.push('{Quality Full}')
+  if (!hasEdition) missing.push('{edition-{Edition}}')
+  return `Multi-version tip: your Movie File Format omits ${missing.join(' and ')}. Single-version movies will follow it as-is, and if multiple versions share a root folder Marquee will automatically append a Plex/Jellyfin-style suffix (e.g. {edition-Extended} or - 2160p) to prevent overwrites.`
+})
 
 async function load() {
   error.value = null
@@ -380,7 +394,13 @@ onMounted(load)
             </div>
             <div class="space-y-1.5">
               <Label>Movie File Format</Label>
-              <Input v-model="config.movie_file_format" class="font-mono text-xs" />
+              <Input v-model="config.movie_file_format" class="font-mono text-base sm:text-xs" />
+              <p
+                v-if="movieMultiVersionHint"
+                class="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+              >
+                {{ movieMultiVersionHint }}
+              </p>
             </div>
           </div>
 
@@ -630,6 +650,12 @@ onMounted(load)
           </div>
 
           <div v-if="organizePreview" class="space-y-3">
+            <div
+              v-if="organizePreview.warnings && organizePreview.warnings.length > 0"
+              class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200"
+            >
+              <p v-for="(w, idx) in organizePreview.warnings" :key="idx">{{ w }}</p>
+            </div>
             <div class="flex flex-wrap gap-2 text-xs">
               <Badge variant="secondary">{{ organizePreview.total_files }} total</Badge>
               <Badge :variant="organizePreview.changes_count > 0 ? 'default' : 'success'">
@@ -645,14 +671,23 @@ onMounted(load)
 
             <div v-if="changedPlans.length > 0" class="max-h-96 divide-y overflow-y-auto rounded-md border text-xs">
               <div v-for="plan in changedPlans" :key="plan.media_file_id" class="space-y-1 p-2.5">
-                <div class="flex items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="font-medium">{{ plan.media_title }}</span>
-                  <Badge
-                    :variant="plan.status === 'ready' ? 'success' : 'destructive'"
-                    class="text-[10px] uppercase"
-                  >
-                    {{ plan.status }}
-                  </Badge>
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <Badge
+                      v-if="plan.disambiguated"
+                      variant="outline"
+                      class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+                    >
+                      Auto-disambiguated
+                    </Badge>
+                    <Badge
+                      :variant="plan.status === 'ready' ? 'success' : 'destructive'"
+                      class="text-[10px] uppercase"
+                    >
+                      {{ plan.status }}
+                    </Badge>
+                  </div>
                 </div>
                 <div class="font-mono text-[11px] text-muted-foreground break-all">
                   {{ plan.current_relative_path }}
@@ -664,7 +699,13 @@ onMounted(load)
                 <div v-if="plan.sidecars.length > 0" class="text-[11px] text-muted-foreground">
                   + {{ plan.sidecars.length }} matching sidecar file(s)
                 </div>
-                <div v-if="plan.reason" class="text-[11px] text-destructive">{{ plan.reason }}</div>
+                <div
+                  v-if="plan.reason"
+                  class="text-[11px]"
+                  :class="plan.status === 'ready' ? 'text-amber-300' : 'text-destructive'"
+                >
+                  {{ plan.reason }}
+                </div>
               </div>
             </div>
             <p v-else class="text-xs text-muted-foreground">

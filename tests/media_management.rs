@@ -546,3 +546,299 @@ async fn scan_prunes_moved_files_and_organizes_multi_version_same_folder() {
         .unwrap();
     assert_eq!(all_items.len(), 1);
 }
+
+#[tokio::test]
+async fn simple_naming_template_disambiguates_multi_version_imports_and_organize() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let movies_dir = tmp.path().join("movies");
+    let dl_dir = tmp.path().join("downloads");
+    fs::create_dir_all(&movies_dir).unwrap();
+    fs::create_dir_all(&dl_dir).unwrap();
+
+    // Configure a simple naming template with NO quality and NO edition tokens.
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut cfg = body_json(res).await["config"].clone();
+    cfg["movie_folder_format"] = json!("{Movie Title} ({Release Year})");
+    cfg["movie_file_format"] = json!("{Movie Title} ({Release Year})");
+    cfg["use_ffprobe"] = json!(false);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Create library via API + movie + 3 version targets sharing the same root folder
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [movies_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let root_id = root_folders::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .id;
+
+    let now = Utc::now().fixed_offset();
+    let item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(item_id.clone()),
+        media_type: Set("movies".to_string()),
+        tmdb_id: Set(Some(120)),
+        tvdb_id: Set(None),
+        imdb_id: Set(None),
+        title: Set("The Fellowship of the Ring".to_string()),
+        sort_title: Set("fellowship of the ring".to_string()),
+        year: Set(Some(2001)),
+        overview: Set(None),
+        status: Set("released".to_string()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(Some(178)),
+        genres: Set(None),
+        content_rating: Set(None),
+        original_language: Set(None),
+        in_cinemas_date: Set(None),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".to_string()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set("standard".to_string()),
+        use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(None),
+        tvmaze_id: Set(None),
+        tags_json: Set("[]".to_string()),
+        last_metadata_sync_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let vt_std = Uuid::new_v4().to_string();
+    let vt_ext = Uuid::new_v4().to_string();
+    let vt_4k = Uuid::new_v4().to_string();
+    for (id, label, edition) in [
+        (&vt_std, "HD-1080p", None),
+        (&vt_ext, "HD-1080p (Extended)", Some("Extended".to_string())),
+        (&vt_4k, "Ultra-HD", None),
+    ] {
+        version_targets::ActiveModel {
+            id: Set(id.clone()),
+            media_item_id: Set(item_id.clone()),
+            library_id: Set(lib_id.clone()),
+            root_folder_id: Set(root_id.clone()),
+            label: Set(label.to_string()),
+            folder_path: Set(movies_dir
+                .join("The Fellowship of the Ring (2001)")
+                .to_string_lossy()
+                .to_string()),
+            quality_profile_id: Set(None),
+            monitored: Set(true),
+            monitor_preset: Set("all".to_string()),
+            edition: Set(edition),
+            minimum_availability: Set(None),
+            tags_json: Set("[]".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+
+    // Create 3 distinct downloaded source files
+    let src_std = dl_dir.join("The.Fellowship.of.the.Ring.2001.1080p.BluRay.x264-GRP.mkv");
+    let src_ext = dl_dir.join("The.Fellowship.of.the.Ring.2001.Extended.1080p.BluRay.x265-GRP.mkv");
+    let src_4k = dl_dir.join("The.Fellowship.of.the.Ring.2001.2160p.UHD.BluRay.REMUX-GRP.mkv");
+    fs::write(&src_std, b"standard-1080p-bytes").unwrap();
+    fs::write(&src_ext, b"extended-1080p-bytes").unwrap();
+    fs::write(&src_4k, b"uhd-2160p-bytes").unwrap();
+
+    // 1. Import Standard -> uses exact simple template
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/import")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "source_path": src_std.to_string_lossy(),
+                        "version_target_id": vt_std,
+                        "mode": "move"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let imp_std = body_json(res).await;
+    assert_eq!(imp_std["disambiguated"], false);
+    assert_eq!(
+        imp_std["relative_path"],
+        "The Fellowship of the Ring (2001)/The Fellowship of the Ring (2001).mkv"
+    );
+
+    // 2. Import Extended -> must NOT overwrite Standard; auto-appends `{edition-Extended}`
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/import")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "source_path": src_ext.to_string_lossy(),
+                        "version_target_id": vt_ext,
+                        "mode": "move"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let imp_ext = body_json(res).await;
+    assert_eq!(imp_ext["disambiguated"], true);
+    assert!(imp_ext["warning"].as_str().is_some());
+    assert_eq!(
+        imp_ext["relative_path"],
+        "The Fellowship of the Ring (2001)/The Fellowship of the Ring (2001) {edition-Extended}.mkv"
+    );
+
+    // 3. Import 4K -> must NOT overwrite Standard or Extended; auto-appends ` - 2160p`
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/import")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "source_path": src_4k.to_string_lossy(),
+                        "version_target_id": vt_4k,
+                        "mode": "move"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let imp_4k = body_json(res).await;
+    assert_eq!(imp_4k["disambiguated"], true);
+    assert_eq!(
+        imp_4k["relative_path"],
+        "The Fellowship of the Ring (2001)/The Fellowship of the Ring (2001) - 2160p.mkv"
+    );
+
+    // All 3 files exist intact on disk
+    let folder = movies_dir.join("The Fellowship of the Ring (2001)");
+    assert_eq!(
+        fs::read(folder.join("The Fellowship of the Ring (2001).mkv")).unwrap(),
+        b"standard-1080p-bytes"
+    );
+    assert_eq!(
+        fs::read(folder.join("The Fellowship of the Ring (2001) {edition-Extended}.mkv")).unwrap(),
+        b"extended-1080p-bytes"
+    );
+    assert_eq!(
+        fs::read(folder.join("The Fellowship of the Ring (2001) - 2160p.mkv")).unwrap(),
+        b"uhd-2160p-bytes"
+    );
+
+    // 4. Organize preview is completely idempotent (0 changes, 0 conflicts, warning surfaced)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/organize/preview")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "media_item_id": item_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let preview = body_json(res).await;
+    assert_eq!(preview["total_files"], 3);
+    assert_eq!(preview["changes_count"], 0);
+    assert_eq!(preview["conflicts_count"], 0);
+    assert!(!preview["warnings"].as_array().unwrap().is_empty());
+}

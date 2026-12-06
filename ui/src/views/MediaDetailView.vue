@@ -153,6 +153,7 @@ interface OrganizePlan {
   target_relative_path: string
   status: string
   reason: string | null
+  disambiguated?: boolean
   sidecars: { current_path: string; target_path: string }[]
 }
 
@@ -161,6 +162,7 @@ interface OrganizePreview {
   changes_count: number
   conflicts_count: number
   missing_count: number
+  warnings?: string[]
   items: OrganizePlan[]
 }
 
@@ -1454,6 +1456,12 @@ watch(activeVersionId, () => {
             <p v-if="loadingOrganize" class="text-muted-foreground">Calculating rename preview…</p>
             <template v-else-if="organizePreview">
               <div
+                v-if="organizePreview.warnings && organizePreview.warnings.length > 0"
+                class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-200"
+              >
+                <p v-for="(w, idx) in organizePreview.warnings" :key="idx">{{ w }}</p>
+              </div>
+              <div
                 v-if="organizePreview.items.filter((p) => p.status !== 'unchanged').length > 0"
                 class="divide-y rounded-md border"
               >
@@ -1462,7 +1470,7 @@ watch(activeVersionId, () => {
                   :key="plan.media_file_id"
                   class="space-y-1 p-2.5"
                 >
-                  <div class="flex items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex min-w-0 items-center gap-1.5">
                       <Badge
                         v-if="item.versions.length > 1"
@@ -1475,12 +1483,21 @@ watch(activeVersionId, () => {
                         {{ plan.current_relative_path }}
                       </span>
                     </div>
-                    <Badge
-                      :variant="plan.status === 'ready' ? 'success' : 'destructive'"
-                      class="shrink-0 text-[10px] uppercase"
-                    >
-                      {{ plan.status }}
-                    </Badge>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <Badge
+                        v-if="plan.disambiguated"
+                        variant="outline"
+                        class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+                      >
+                        Auto-disambiguated
+                      </Badge>
+                      <Badge
+                        :variant="plan.status === 'ready' ? 'success' : 'destructive'"
+                        class="text-[10px] uppercase"
+                      >
+                        {{ plan.status }}
+                      </Badge>
+                    </div>
                   </div>
                   <div class="flex items-start gap-1.5 font-mono text-[11px] text-emerald-300 break-all">
                     <ArrowRight class="mt-0.5 size-3 shrink-0" />
@@ -1489,7 +1506,13 @@ watch(activeVersionId, () => {
                   <div v-if="plan.sidecars.length > 0" class="text-[11px] text-muted-foreground">
                     + {{ plan.sidecars.length }} sidecar file(s)
                   </div>
-                  <div v-if="plan.reason" class="text-[11px] text-destructive">{{ plan.reason }}</div>
+                  <div
+                    v-if="plan.reason"
+                    class="text-[11px]"
+                    :class="plan.status === 'ready' ? 'text-amber-300' : 'text-destructive'"
+                  >
+                    {{ plan.reason }}
+                  </div>
                 </div>
               </div>
               <p v-else-if="organizePreview.total_files === 0" class="text-muted-foreground">
@@ -1647,7 +1670,15 @@ watch(activeVersionId, () => {
                           </button>
                         </div>
                       </div>
-                      <Input v-model="newVerEdition" class="h-8 text-xs" placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)" />
+                      <Input v-model="newVerEdition" class="h-8 text-base sm:text-xs" placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)" />
+                      <p
+                        v-if="item.versions.some((v) => v.root_folder_id === newVerRootFolderId)"
+                        class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200"
+                      >
+                        Sharing a root folder with an existing version: if your movie naming template omits
+                        <code class="font-mono">{Quality Full}</code> or <code class="font-mono">{edition-{Edition}}</code>,
+                        Marquee will automatically append a disambiguating suffix so versions never overwrite each other.
+                      </p>
                     </div>
                     <div v-else class="space-y-1 sm:col-span-2">
                       <Label class="text-xs">Monitor Preset</Label>

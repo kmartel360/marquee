@@ -230,6 +230,91 @@ function closeForm() {
   showForm.value = false
 }
 
+function parsePlexHostIp(uri: string): { display: string; isDockerBridge: boolean; isIpv6: boolean; isLanIpv4: boolean } {
+  try {
+    const u = new URL(uri)
+    const port = u.port ? `:${u.port}` : ''
+    let host = u.hostname
+    let suffix = u.protocol === 'https:' ? 'HTTPS' : 'HTTP'
+
+    if (host.endsWith('.plex.direct')) {
+      const firstLabel = host.split('.')[0] ?? host
+      const dashedIpv4 = /^\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}$/.test(firstLabel)
+      if (dashedIpv4) {
+        host = firstLabel.replace(/-/g, '.')
+      } else if (firstLabel.includes('-')) {
+        host = firstLabel.replace(/-/g, ':')
+      }
+      suffix = `${suffix} · plex.direct`
+    }
+
+    const isIpv6 = host.includes(':')
+    const isDockerBridge = /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    const isLanIpv4 = /^192\.168\./.test(host) || /^10\./.test(host)
+    const displayHost = isIpv6 && !host.startsWith('[') ? `[${host}]` : host
+    return {
+      display: `${displayHost}${port} (${suffix})`,
+      isDockerBridge,
+      isIpv6,
+      isLanIpv4,
+    }
+  } catch {
+    return { display: uri, isDockerBridge: false, isIpv6: false, isLanIpv4: false }
+  }
+}
+
+function rankPlexConnection(conn: DiscoveredPlexConnection): number {
+  const info = parsePlexHostIp(conn.uri)
+  let score = 0
+  if (conn.relay) score += 1000
+  else if (!conn.local) score += 500
+
+  if (conn.local && !conn.relay) {
+    if (info.isLanIpv4) score += 0
+    else if (info.isDockerBridge) score += 200
+    else if (info.isIpv6) score += 300
+    else score += 100
+  } else if (info.isIpv6) {
+    score += 50
+  }
+
+  // Prefer direct HTTP on LAN (avoids DNS rebind issues) and HTTPS on remote
+  if (conn.local && conn.protocol === 'https') score += 10
+  if (!conn.local && conn.protocol !== 'https') score += 10
+  return score
+}
+
+function formatPlexConnectionLabel(conn: DiscoveredPlexConnection): string {
+  const info = parsePlexHostIp(conn.uri)
+  const tag = conn.relay ? 'Relay' : conn.local ? (info.isDockerBridge ? 'Docker/Local' : 'Local') : 'Remote'
+  return `[${tag}] ${info.display}`
+}
+
+const groupedPlexConnections = computed(() => {
+  const conns = selectedPlexServer.value?.connections ?? []
+  const sorted = [...conns].sort((a, b) => rankPlexConnection(a) - rankPlexConnection(b))
+  return {
+    all: sorted,
+    local: sorted.filter((c) => c.local && !c.relay),
+    remote: sorted.filter((c) => !c.local && !c.relay),
+    relay: sorted.filter((c) => c.relay),
+  }
+})
+
+const selectedPlexConnectionValue = computed({
+  get() {
+    const cur = form.value.base_url.trim()
+    const match = groupedPlexConnections.value.all.find((c) => c.uri === cur)
+    return match ? match.uri : '__custom__'
+  },
+  set(val: string) {
+    if (val && val !== '__custom__') {
+      form.value.base_url = val
+      testResult.value = null
+    }
+  },
+})
+
 function selectDiscoveredPlexServer(srv: DiscoveredPlexServer, preserveExistingUrl = false) {
   selectedPlexMachineId.value = srv.machine_id
   testResult.value = null
@@ -237,19 +322,10 @@ function selectDiscoveredPlexServer(srv: DiscoveredPlexServer, preserveExistingU
     form.value.name = srv.name
     lastAutoFilledPlexName = srv.name
   }
-  if ((!preserveExistingUrl || !form.value.base_url.trim()) && srv.connections.length > 0 && srv.connections[0]) {
-    form.value.base_url = srv.connections[0].uri
+  const best = [...srv.connections].sort((a, b) => rankPlexConnection(a) - rankPlexConnection(b))[0]
+  if ((!preserveExistingUrl || !form.value.base_url.trim()) && best) {
+    form.value.base_url = best.uri
   }
-}
-
-function selectPlexConnection(conn: DiscoveredPlexConnection) {
-  form.value.base_url = conn.uri
-  testResult.value = null
-}
-
-function connectionBadgeLabel(conn: DiscoveredPlexConnection): string {
-  if (conn.relay) return 'Relay'
-  return conn.local ? 'Local' : 'Remote'
 }
 
 async function startPlexSignIn() {
@@ -582,34 +658,50 @@ onMounted(load)
 
           <!-- Discovered Connection Endpoints for Selected Server -->
           <div
-            v-if="selectedPlexServer && selectedPlexServer.connections.length > 0"
-            class="space-y-2"
+            v-if="selectedPlexServer && groupedPlexConnections.all.length > 0"
+            class="space-y-1.5"
           >
-            <p class="text-xs font-medium text-muted-foreground">
-              Connection Endpoints (or edit Server URL below for Docker networks)
-            </p>
-            <div class="flex flex-col gap-1.5">
-              <button
-                v-for="conn in selectedPlexServer.connections"
-                :key="conn.uri"
-                type="button"
-                class="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left text-xs transition-colors"
-                :class="
-                  form.base_url === conn.uri
-                    ? 'border-primary bg-primary/10'
-                    : 'border-border bg-background/60 hover:bg-muted/40'
-                "
-                @click="selectPlexConnection(conn)"
-              >
-                <span class="min-w-0 flex-1 break-all font-mono">{{ conn.uri }}</span>
-                <Badge
-                  :variant="conn.local && !conn.relay ? 'secondary' : 'outline'"
-                  class="shrink-0"
-                >
-                  {{ connectionBadgeLabel(conn) }}
-                </Badge>
-              </button>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <Label for="plex-connection-select" class="text-xs font-medium text-muted-foreground">
+                Connection Endpoint ({{ groupedPlexConnections.all.length }} discovered)
+              </Label>
             </div>
+            <select
+              id="plex-connection-select"
+              v-model="selectedPlexConnectionValue"
+              class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-1 text-base shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:h-9 sm:text-sm"
+            >
+              <option v-if="selectedPlexConnectionValue === '__custom__'" value="__custom__">
+                Custom URL (entered below)
+              </option>
+              <optgroup v-if="groupedPlexConnections.local.length > 0" label="Local Network">
+                <option
+                  v-for="conn in groupedPlexConnections.local"
+                  :key="conn.uri"
+                  :value="conn.uri"
+                >
+                  {{ formatPlexConnectionLabel(conn) }}
+                </option>
+              </optgroup>
+              <optgroup v-if="groupedPlexConnections.remote.length > 0" label="Remote">
+                <option
+                  v-for="conn in groupedPlexConnections.remote"
+                  :key="conn.uri"
+                  :value="conn.uri"
+                >
+                  {{ formatPlexConnectionLabel(conn) }}
+                </option>
+              </optgroup>
+              <optgroup v-if="groupedPlexConnections.relay.length > 0" label="Relay (Indirect)">
+                <option
+                  v-for="conn in groupedPlexConnections.relay"
+                  :key="conn.uri"
+                  :value="conn.uri"
+                >
+                  {{ formatPlexConnectionLabel(conn) }}
+                </option>
+              </optgroup>
+            </select>
           </div>
 
           <div class="flex items-center justify-between pt-0.5">

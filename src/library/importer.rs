@@ -44,6 +44,8 @@ pub struct ImportFileRequest {
     pub mode: Option<ImportMode>,
 }
 
+const MULTI_VERSION_DISAMBIGUATION_WARNING: &str = "Auto-disambiguated filename to avoid colliding with another version in the same folder. Add {Quality Full} or {edition-{Edition}} to your naming template, or use separate root folders, to customize.";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportFileResult {
     pub media_file_id: String,
@@ -53,6 +55,8 @@ pub struct ImportFileResult {
     pub transfer_method: String,
     pub sidecars_imported: Vec<String>,
     pub probed: bool,
+    pub disambiguated: bool,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -86,6 +90,7 @@ pub struct OrganizeFilePlan {
     /// `"ready"` | `"unchanged"` | `"missing_source"` | `"conflict"`
     pub status: String,
     pub reason: Option<String>,
+    pub disambiguated: bool,
     pub sidecars: Vec<OrganizeSidecarPlan>,
 }
 
@@ -95,6 +100,7 @@ pub struct OrganizePreviewResponse {
     pub changes_count: usize,
     pub conflicts_count: usize,
     pub missing_count: usize,
+    pub warnings: Vec<String>,
     pub items: Vec<OrganizeFilePlan>,
 }
 
@@ -214,7 +220,7 @@ pub async fn import_downloaded_file(
 
     let root_path = PathBuf::from(&root.path);
     let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
-    let (target_folder_path, dest_path) = compute_destination_paths(
+    let (target_folder_path, base_dest_path) = compute_destination_paths(
         &root_path,
         media_type,
         item.use_season_folders,
@@ -223,6 +229,30 @@ pub async fn import_downloaded_file(
         &ctx,
         ext,
     );
+
+    // Hybrid multi-version safety: never overwrite a file owned by a different version_target
+    // in the same root folder. If a collision would occur, auto-disambiguate the filename.
+    let sibling_occupied =
+        load_sibling_occupied_paths(db, &target.media_item_id, &target.root_folder_id, &target.id, &root_path).await?;
+    let (dest_path, disambiguated) = resolve_non_colliding_path(
+        &base_dest_path,
+        &target,
+        &ctx,
+        &sibling_occupied,
+        Some(&source),
+    );
+    let warning = if disambiguated {
+        tracing::warn!(
+            media_item_id = %item.id,
+            version_target_id = %target.id,
+            base_dest = %base_dest_path.display(),
+            resolved_dest = %dest_path.display(),
+            "auto-disambiguated imported filename to prevent multi-version collision"
+        );
+        Some(MULTI_VERSION_DISAMBIGUATION_WARNING.to_string())
+    } else {
+        None
+    };
 
     let mode = req.mode.unwrap_or(if config.use_hardlinks {
         ImportMode::HardlinkOrCopy
@@ -377,6 +407,8 @@ pub async fn import_downloaded_file(
         transfer_method: transfer_method.to_string(),
         sidecars_imported,
         probed: probed.is_some(),
+        disambiguated,
+        warning,
     })
 }
 
@@ -393,6 +425,7 @@ pub async fn preview_organize(
             changes_count: 0,
             conflicts_count: 0,
             missing_count: 0,
+            warnings: Vec::new(),
             items: Vec::new(),
         });
     }
@@ -417,8 +450,8 @@ pub async fn preview_organize(
         .map(|r| (r.id.clone(), r))
         .collect();
 
-    let files = media_files::Entity::find()
-        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+    let mut files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.is_in(target_ids.clone()))
         .all(db)
         .await?;
 
@@ -438,9 +471,70 @@ pub async fn preview_organize(
     let targets_map: HashMap<String, &version_targets::Model> =
         targets.iter().map(|t| (t.id.clone(), t)).collect();
 
+    // Seed occupied paths from out-of-scope sibling version_targets so organizing a single
+    // version never collides with another version living in the same root folder.
+    let in_scope_target_ids: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+    let all_item_ids: Vec<String> = targets.iter().map(|t| t.media_item_id.clone()).collect();
+    let mut occupied_by_target: HashMap<String, String> = HashMap::new();
+    if !all_item_ids.is_empty() {
+        let sibling_targets = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.is_in(all_item_ids))
+            .all(db)
+            .await?;
+        let out_of_scope_targets: Vec<&version_targets::Model> = sibling_targets
+            .iter()
+            .filter(|t| !in_scope_target_ids.contains(t.id.as_str()))
+            .collect();
+        if !out_of_scope_targets.is_empty() {
+            let oos_target_ids: Vec<String> =
+                out_of_scope_targets.iter().map(|t| t.id.clone()).collect();
+            let oos_roots: HashMap<&str, &str> = out_of_scope_targets
+                .iter()
+                .map(|t| (t.id.as_str(), t.root_folder_id.as_str()))
+                .collect();
+            let oos_files = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.is_in(oos_target_ids))
+                .all(db)
+                .await?;
+            for f in oos_files {
+                if let Some(root_id) = oos_roots.get(f.version_target_id.as_str())
+                    && let Some(root) = roots_map.get(*root_id)
+                {
+                    let key = PathBuf::from(&root.path)
+                        .join(&f.relative_path)
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    occupied_by_target.insert(key, f.version_target_id);
+                }
+            }
+        }
+    }
+
+    // Sort deterministically so standard (non-edition) targets claim the unsuffixed base filename
+    // first, making repeated Organize previews idempotent.
+    files.sort_by(|a, b| {
+        let ta = targets_map.get(&a.version_target_id);
+        let tb = targets_map.get(&b.version_target_id);
+        let a_has_ed = ta
+            .and_then(|t| t.edition.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let b_has_ed = tb
+            .and_then(|t| t.edition.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let a_label = ta.map(|t| t.label.as_str()).unwrap_or("");
+        let b_label = tb.map(|t| t.label.as_str()).unwrap_or("");
+        a_has_ed
+            .cmp(&b_has_ed)
+            .then_with(|| a_label.cmp(b_label))
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+
     let file_filter: HashSet<&str> = scope.file_ids.iter().map(String::as_str).collect();
     let mut planned_targets: HashSet<String> = HashSet::new();
     let mut plans = Vec::new();
+    let mut any_disambiguated = false;
 
     for file in files {
         if !file_filter.is_empty() && !file_filter.contains(file.id.as_str()) {
@@ -501,7 +595,7 @@ pub async fn preview_organize(
         };
 
         let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
-        let (target_folder, target_full) = compute_destination_paths(
+        let (target_folder, base_target_full) = compute_destination_paths(
             &root_path,
             media_type,
             item.use_season_folders,
@@ -510,6 +604,23 @@ pub async fn preview_organize(
             &ctx,
             ext,
         );
+
+        let other_target_occupied: HashSet<String> = occupied_by_target
+            .iter()
+            .filter(|(_, owner_id)| owner_id.as_str() != target.id.as_str())
+            .map(|(path_key, _)| path_key.clone())
+            .collect();
+        let (target_full, disambiguated) = resolve_non_colliding_path(
+            &base_target_full,
+            target,
+            &ctx,
+            &other_target_occupied,
+            Some(&current_full),
+        );
+        if disambiguated {
+            any_disambiguated = true;
+        }
+
         let target_rel = target_full
             .strip_prefix(&root_path)
             .unwrap_or(&target_full)
@@ -538,6 +649,10 @@ pub async fn preview_organize(
         }
 
         let target_key = target_full.to_string_lossy().to_ascii_lowercase();
+        occupied_by_target
+            .entry(target_key.clone())
+            .or_insert_with(|| target.id.clone());
+
         let (status, reason) = if !current_full.exists() {
             (
                 "missing_source".to_string(),
@@ -559,7 +674,10 @@ pub async fn preview_organize(
                 Some("Destination file already exists on disk".to_string()),
             )
         } else {
-            ("ready".to_string(), None)
+            (
+                "ready".to_string(),
+                disambiguated.then(|| MULTI_VERSION_DISAMBIGUATION_WARNING.to_string()),
+            )
         };
 
         plans.push(OrganizeFilePlan {
@@ -576,6 +694,7 @@ pub async fn preview_organize(
             target_folder_path: target_folder.to_string_lossy().to_string(),
             status,
             reason,
+            disambiguated,
             sidecars,
         });
     }
@@ -590,12 +709,18 @@ pub async fn preview_organize(
     let changes_count = plans.iter().filter(|p| p.status == "ready").count();
     let conflicts_count = plans.iter().filter(|p| p.status == "conflict").count();
     let missing_count = plans.iter().filter(|p| p.status == "missing_source").count();
+    let warnings = if any_disambiguated {
+        vec![MULTI_VERSION_DISAMBIGUATION_WARNING.to_string()]
+    } else {
+        Vec::new()
+    };
 
     Ok(OrganizePreviewResponse {
         total_files,
         changes_count,
         conflicts_count,
         missing_count,
+        warnings,
         items: plans,
     })
 }
@@ -1052,6 +1177,153 @@ fn is_case_only_rename(src: &Path, dst: &Path) -> bool {
         && src
             .to_string_lossy()
             .eq_ignore_ascii_case(&dst.to_string_lossy())
+}
+
+async fn load_sibling_occupied_paths(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    root_folder_id: &str,
+    current_target_id: &str,
+    root_path: &Path,
+) -> Result<HashSet<String>> {
+    let sibling_ids: Vec<String> = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(media_item_id))
+        .filter(version_targets::Column::RootFolderId.eq(root_folder_id))
+        .filter(version_targets::Column::Id.ne(current_target_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+
+    if sibling_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.is_in(sibling_ids))
+        .all(db)
+        .await?;
+
+    Ok(files
+        .into_iter()
+        .map(|f| {
+            root_path
+                .join(&f.relative_path)
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        })
+        .collect())
+}
+
+fn sanitize_disambiguation_tag(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+            _ => c,
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn append_filename_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let ext = path.extension().and_then(|e| e.to_str());
+    let new_name = match ext {
+        Some(e) if !e.is_empty() => format!("{stem}{suffix}.{e}"),
+        _ => format!("{stem}{suffix}"),
+    };
+    path.parent()
+        .map(|p| p.join(&new_name))
+        .unwrap_or_else(|| PathBuf::from(new_name))
+}
+
+fn disambiguation_candidates(
+    target: &version_targets::Model,
+    ctx: &NamingContext,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(ed) = target
+        .edition
+        .as_deref()
+        .map(sanitize_disambiguation_tag)
+        .filter(|s| !s.is_empty())
+    {
+        let suffix = format!(" {{edition-{ed}}}");
+        if seen.insert(suffix.to_ascii_lowercase()) {
+            out.push(suffix);
+        }
+    }
+
+    if let Some(res) = ctx
+        .resolution
+        .as_deref()
+        .map(sanitize_disambiguation_tag)
+        .filter(|s| !s.is_empty())
+    {
+        let suffix = format!(" - {res}");
+        if seen.insert(suffix.to_ascii_lowercase()) {
+            out.push(suffix);
+        }
+    }
+
+    let label = sanitize_disambiguation_tag(&target.label);
+    if !label.is_empty() {
+        let suffix = format!(" - {label}");
+        if seen.insert(suffix.to_ascii_lowercase()) {
+            out.push(suffix);
+        }
+    }
+
+    out
+}
+
+fn resolve_non_colliding_path(
+    base_path: &Path,
+    target: &version_targets::Model,
+    ctx: &NamingContext,
+    occupied_by_other_targets: &HashSet<String>,
+    current_full: Option<&Path>,
+) -> (PathBuf, bool) {
+    let base_key = base_path.to_string_lossy().to_ascii_lowercase();
+    if !occupied_by_other_targets.contains(&base_key) {
+        return (base_path.to_path_buf(), false);
+    }
+
+    for suffix in disambiguation_candidates(target, ctx) {
+        let candidate = append_filename_suffix(base_path, &suffix);
+        let cand_key = candidate.to_string_lossy().to_ascii_lowercase();
+        if occupied_by_other_targets.contains(&cand_key) {
+            continue;
+        }
+        let matches_self = current_full
+            .is_some_and(|cur| same_path(cur, &candidate) || is_case_only_rename(cur, &candidate));
+        if matches_self || !candidate.exists() {
+            return (candidate, true);
+        }
+    }
+
+    for n in 2..=99 {
+        let candidate = append_filename_suffix(base_path, &format!(" - v{n}"));
+        let cand_key = candidate.to_string_lossy().to_ascii_lowercase();
+        if occupied_by_other_targets.contains(&cand_key) {
+            continue;
+        }
+        let matches_self = current_full
+            .is_some_and(|cur| same_path(cur, &candidate) || is_case_only_rename(cur, &candidate));
+        if matches_self || !candidate.exists() {
+            return (candidate, true);
+        }
+    }
+
+    (base_path.to_path_buf(), false)
 }
 
 #[cfg(unix)]

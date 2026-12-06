@@ -3,8 +3,10 @@ set -eu
 
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
+UMASK="${UMASK:-022}"
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 
+umask "$UMASK"
 mkdir -p "$CONFIG_DIR"
 
 # If running as root, adjust marquee user/group to match PUID/PGID and drop privileges.

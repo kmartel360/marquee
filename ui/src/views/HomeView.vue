@@ -13,16 +13,14 @@ import {
   Search,
   SlidersHorizontal,
   Table2,
-  X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
+import AddMediaModal from '@/components/AddMediaModal.vue'
 import AppShell from '@/components/AppShell.vue'
 import LibraryScrubber from '@/components/LibraryScrubber.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
 import {
@@ -46,15 +44,7 @@ import {
   type ScrubberTick,
   type SortDirection,
 } from '@/lib/libraryView'
-import type { SearchLibraryOption } from '@/lib/search'
-
-interface TmdbResult {
-  tmdb_id: number
-  title: string
-  year: number | null
-  overview: string | null
-  poster_url: string | null
-}
+import type { SearchLibraryItem, SearchLibraryOption } from '@/lib/search'
 
 const PREFS_STORAGE_KEY = 'marquee.library.viewPrefs.v1'
 
@@ -100,13 +90,8 @@ const selectMode = ref(false)
 const selectedIds = ref<Set<string>>(new Set())
 const bulkBusy = ref(false)
 
-// Add Title drawer + modal state
-const showAddPanel = ref(false)
-const addType = ref<'movies' | 'tv' | 'anime'>('movies')
-const addQuery = ref('')
-const addResults = ref<TmdbResult[]>([])
-const searchingTmdb = ref(false)
-const addCandidate = ref<AddMediaCandidate | null>(null)
+// Add Title modal state
+const showAddModal = ref(false)
 
 let eventSource: EventSource | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
@@ -132,6 +117,12 @@ const activeVirtualLibrary = computed(() =>
 const pageTitle = computed(
   () => activeVirtualLibrary.value?.name || activeLibrary.value?.name || 'Library',
 )
+
+const activeMediaType = computed<'movies' | 'tv' | 'anime'>(() => {
+  const mt = activeVirtualLibrary.value?.media_type || activeLibrary.value?.media_type
+  if (mt === 'tv' || mt === 'anime' || mt === 'movies') return mt
+  return 'movies'
+})
 
 const hasTvItems = computed(() =>
   activeLibrary.value?.media_type === 'tv' ||
@@ -419,38 +410,10 @@ async function scanNow() {
   }
 }
 
-async function searchTmdb() {
-  if (!addQuery.value.trim()) return
-  searchingTmdb.value = true
-  error.value = null
-  try {
-    addResults.value = await apiFetch<TmdbResult[]>(
-      `/api/v1/library/tmdb/search?media_type=${addType.value}&q=${encodeURIComponent(addQuery.value.trim())}`,
-    )
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'TMDB search failed'
-  } finally {
-    searchingTmdb.value = false
-  }
-}
-
-function openAddCandidate(r: TmdbResult) {
-  addCandidate.value = {
-    tmdb_id: r.tmdb_id,
-    media_type: addType.value,
-    title: r.title,
-    year: r.year,
-    poster_url: r.poster_url,
-    overview: r.overview,
-  }
-}
-
-async function onMediaAdded() {
-  addCandidate.value = null
-  showAddPanel.value = false
-  addResults.value = []
-  addQuery.value = ''
+async function onMediaAdded(created: SearchLibraryItem) {
+  showAddModal.value = false
   await loadItems()
+  showNotice(`Added “${created.title}” to library.`)
 }
 
 function onDocumentClick(e: MouseEvent) {
@@ -480,9 +443,6 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
   if (mt === 'movies' && sortKey.value === 'progress') {
     sortKey.value = 'title'
     sortDir.value = 'asc'
-  }
-  if (mt === 'movies' || mt === 'tv' || mt === 'anime') {
-    addType.value = mt
   }
   loadItems()
 })
@@ -527,7 +487,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': scanning }" />
             {{ scanning ? 'Scanning…' : 'Scan' }}
           </Button>
-          <Button size="sm" class="h-8 text-xs" @click="showAddPanel = !showAddPanel">
+          <Button size="sm" class="h-8 text-xs" @click="showAddModal = true">
             <Plus class="size-3.5" />
             Add Title
           </Button>
@@ -819,69 +779,6 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
           />
         </div>
       </div>
-
-      <!-- Add Title from TMDB Panel -->
-      <Card v-if="showAddPanel">
-        <CardHeader class="flex-row items-center justify-between">
-          <div>
-            <CardTitle class="text-base">Add New Title (TMDB)</CardTitle>
-            <CardDescription>
-              Search TMDB and attach one or more Libraries / Version Targets (e.g. 1080p + 4K).
-            </CardDescription>
-          </div>
-          <Button size="icon" variant="ghost" @click="showAddPanel = false">
-            <X class="size-4" />
-          </Button>
-        </CardHeader>
-        <CardContent class="space-y-4">
-          <div class="flex flex-wrap gap-2">
-            <select
-              v-model="addType"
-              class="h-9 rounded-md border border-input bg-background px-3 text-sm"
-            >
-              <option value="movies">Movies</option>
-              <option value="tv">TV Shows</option>
-              <option value="anime">Anime</option>
-            </select>
-            <Input
-              v-model="addQuery"
-              placeholder="Search TMDB title…"
-              class="max-w-md"
-              @keyup.enter="searchTmdb"
-            />
-            <Button size="sm" :disabled="searchingTmdb" @click="searchTmdb">
-              {{ searchingTmdb ? 'Searching…' : 'Search' }}
-            </Button>
-          </div>
-
-          <div v-if="addResults.length > 0" class="grid gap-3 sm:grid-cols-2">
-            <div
-              v-for="r in addResults.slice(0, 8)"
-              :key="r.tmdb_id"
-              class="flex gap-3 rounded-lg border bg-background/60 p-2.5"
-            >
-              <img
-                v-if="r.poster_url"
-                :src="r.poster_url"
-                :alt="r.title"
-                class="h-20 w-14 shrink-0 rounded object-cover"
-              />
-              <div class="min-w-0 flex-1 space-y-1">
-                <div class="flex items-center justify-between gap-2">
-                  <p class="truncate text-sm font-medium">
-                    {{ r.title }} <span v-if="r.year" class="text-muted-foreground">({{ r.year }})</span>
-                  </p>
-                  <Button size="sm" variant="outline" @click="openAddCandidate(r)">
-                    <Plus class="size-3.5" />
-                    Add
-                  </Button>
-                </div>
-                <p class="line-clamp-2 text-xs text-muted-foreground">{{ r.overview }}</p>
-              </div>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
 
       <div
         v-if="error"
@@ -1317,9 +1214,11 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
     </div>
 
     <AddMediaModal
-      :target="addCandidate"
+      :open="showAddModal"
+      :default-media-type="activeMediaType"
+      :default-library-id="activeLibraryId || undefined"
       :libraries="libraries"
-      @close="addCandidate = null"
+      @close="showAddModal = false"
       @added="onMediaAdded"
     />
   </AppShell>

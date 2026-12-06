@@ -1,6 +1,21 @@
 <script setup lang="ts">
-import { Layers, LoaderCircle, Plus, Trash2, TriangleAlert, X } from 'lucide-vue-next'
-import { computed, onMounted, ref, watch } from 'vue'
+import {
+  ArrowLeft,
+  Check,
+  Film,
+  Layers,
+  LoaderCircle,
+  Plus,
+  Search,
+  Sparkles,
+  Star,
+  Trash2,
+  TriangleAlert,
+  Tv,
+  X,
+} from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -8,12 +23,14 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
 import {
+  type DiscoverSearchItem,
   MINIMUM_AVAILABILITY_OPTIONS,
   MONITOR_PRESET_OPTIONS,
   type QualityProfileOption,
   SERIES_TYPE_OPTIONS,
   type SearchLibraryItem,
   type SearchLibraryOption,
+  unifiedSearch,
 } from '@/lib/search'
 
 export interface AddMediaCandidate {
@@ -39,8 +56,11 @@ const EDITION_PRESETS = ['Extended', "Director's Cut", 'IMAX', 'Unrated', 'Theat
 const LAST_PROFILE_KEY = 'marquee.last_quality_profile_id'
 
 const props = defineProps<{
-  target: AddMediaCandidate | null
+  open?: boolean
+  target?: AddMediaCandidate | null
   libraries?: SearchLibraryOption[]
+  defaultMediaType?: 'movies' | 'tv' | 'anime'
+  defaultLibraryId?: string
 }>()
 
 const emit = defineEmits<{
@@ -48,8 +68,29 @@ const emit = defineEmits<{
   added: [item: SearchLibraryItem]
 }>()
 
+const router = useRouter()
+
+// Shared modal & options state
 const localLibraries = ref<SearchLibraryOption[]>([])
 const profiles = ref<QualityProfileOption[]>([])
+const selectedCandidate = ref<AddMediaCandidate | null>(null)
+
+// Stage 1: TMDB Search state
+const searchMediaType = ref<'movies' | 'tv' | 'anime'>('movies')
+const searchQuery = ref('')
+const searchResults = ref<DiscoverSearchItem[]>([])
+const searching = ref(false)
+const hasSearched = ref(false)
+const searchError = ref<string | null>(null)
+const tmdbConfigured = ref(true)
+const tmdbError = ref<string | null>(null)
+const searchInputRef = ref<HTMLInputElement | null>(null)
+
+let debounceTimer: ReturnType<typeof setTimeout> | null = null
+let abortController: AbortController | null = null
+let previousBodyOverflow: string | null = null
+
+// Stage 2: Configure & Add state
 const addAsMediaType = ref<'movies' | 'tv' | 'anime'>('movies')
 const targets = ref<DraftTarget[]>([])
 const minimumAvailability = ref('released')
@@ -60,9 +101,51 @@ const searchOnAdd = ref(false)
 const adding = ref(false)
 const addError = ref<string | null>(null)
 
+const isVisible = computed(() => Boolean(props.target || props.open))
+const activeTarget = computed<AddMediaCandidate | null>(() => props.target ?? selectedCandidate.value)
+const canGoBackToSearch = computed(() => !props.target && selectedCandidate.value !== null)
+
 const effectiveLibraries = computed(() =>
   props.libraries && props.libraries.length > 0 ? props.libraries : localLibraries.value,
 )
+
+const defaultLibrary = computed(() =>
+  props.defaultLibraryId
+    ? (effectiveLibraries.value.find((l) => l.id === props.defaultLibraryId) ?? null)
+    : null,
+)
+
+const showAnimeSearchOption = computed(
+  () =>
+    props.defaultMediaType === 'anime' ||
+    effectiveLibraries.value.some((l) => l.media_type === 'anime'),
+)
+
+const searchTypeOptions = computed(() => {
+  const opts: { value: 'movies' | 'tv' | 'anime'; label: string }[] = [
+    { value: 'movies', label: 'Movies' },
+    { value: 'tv', label: 'TV Shows' },
+  ]
+  if (showAnimeSearchOption.value) {
+    opts.push({ value: 'anime', label: 'Anime' })
+  }
+  return opts
+})
+
+const searchModalTitle = computed(() => {
+  if (defaultLibrary.value) {
+    return `Add to ${defaultLibrary.value.name}`
+  }
+  if (searchMediaType.value === 'tv') return 'Add TV Show'
+  if (searchMediaType.value === 'anime') return 'Add Anime'
+  return 'Add Movie'
+})
+
+const searchPlaceholder = computed(() => {
+  if (searchMediaType.value === 'tv') return 'Search TV shows on TMDB…'
+  if (searchMediaType.value === 'anime') return 'Search anime on TMDB…'
+  return 'Search movies on TMDB…'
+})
 
 const matchingLibraries = computed(() =>
   effectiveLibraries.value.filter((l) => l.media_type === addAsMediaType.value),
@@ -75,6 +158,17 @@ const compatibleProfiles = computed(() =>
 )
 
 const isMovie = computed(() => addAsMediaType.value === 'movies')
+
+function iconForMediaType(mediaType: string) {
+  switch (mediaType) {
+    case 'tv':
+      return Tv
+    case 'anime':
+      return Sparkles
+    default:
+      return Film
+  }
+}
 
 function getSavedLastProfileId(): string {
   try {
@@ -126,14 +220,15 @@ function makeDraftForLibrary(lib: SearchLibraryOption): DraftTarget {
 }
 
 function initFromTarget() {
-  if (!props.target) return
+  const t = activeTarget.value
+  if (!t) return
   addError.value = null
   tagsInput.value = ''
   searchOnAdd.value = false
   addAsMediaType.value =
-    props.target.media_type === 'movies'
+    t.media_type === 'movies'
       ? 'movies'
-      : props.target.media_type === 'anime'
+      : t.media_type === 'anime'
         ? 'anime'
         : 'tv'
   seriesType.value = addAsMediaType.value === 'anime' ? 'anime' : 'standard'
@@ -143,10 +238,12 @@ function initFromTarget() {
 function resetTargetsForCurrentType() {
   const matching = matchingLibraries.value
   if (matching.length > 0) {
-    const first = matching[0]
-    minimumAvailability.value = first.default_minimum_availability || 'released'
-    useSeasonFolders.value = first.default_use_season_folders ?? true
-    targets.value = [makeDraftForLibrary(first)]
+    const preferred =
+      (props.defaultLibraryId && matching.find((l) => l.id === props.defaultLibraryId)) ||
+      matching[0]
+    minimumAvailability.value = preferred.default_minimum_availability || 'released'
+    useSeasonFolders.value = preferred.default_use_season_folders ?? true
+    targets.value = [makeDraftForLibrary(preferred)]
   } else {
     targets.value = []
   }
@@ -201,6 +298,106 @@ const sameFolderCollisionWarning = computed(() => {
   return false
 })
 
+async function runSearch(q: string) {
+  abortController?.abort()
+  abortController = new AbortController()
+  searching.value = true
+  searchError.value = null
+  tmdbError.value = null
+
+  try {
+    const res = await unifiedSearch(q, {
+      mediaType: searchMediaType.value,
+      limit: 12,
+      signal: abortController.signal,
+    })
+    if (searchQuery.value.trim() !== q) return
+    searchResults.value = res.discover
+    tmdbConfigured.value = res.tmdb_configured
+    tmdbError.value = res.tmdb_error
+    hasSearched.value = true
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    if (err instanceof ApiError && err.status === 0 && abortController.signal.aborted) return
+    searchError.value = err instanceof ApiError ? err.displayMessage() : 'TMDB search failed'
+  } finally {
+    if (searchQuery.value.trim() === q) {
+      searching.value = false
+    }
+  }
+}
+
+function scheduleSearch() {
+  if (debounceTimer) clearTimeout(debounceTimer)
+  const q = searchQuery.value.trim()
+  if (q.length < 2) {
+    abortController?.abort()
+    searching.value = false
+    searchError.value = null
+    tmdbError.value = null
+    searchResults.value = []
+    hasSearched.value = false
+    return
+  }
+  searching.value = true
+  debounceTimer = setTimeout(() => {
+    runSearch(q)
+  }, 220)
+}
+
+function submitSearchNow() {
+  if (debounceTimer) clearTimeout(debounceTimer)
+  const q = searchQuery.value.trim()
+  if (q.length === 0) return
+  runSearch(q)
+}
+
+function setSearchMediaType(next: 'movies' | 'tv' | 'anime') {
+  if (searchMediaType.value === next) return
+  searchMediaType.value = next
+  const q = searchQuery.value.trim()
+  if (q.length >= 2) {
+    if (debounceTimer) clearTimeout(debounceTimer)
+    runSearch(q)
+  } else {
+    searchResults.value = []
+    hasSearched.value = false
+  }
+}
+
+function clearSearchQuery() {
+  searchQuery.value = ''
+  searchResults.value = []
+  searchError.value = null
+  tmdbError.value = null
+  hasSearched.value = false
+  searchInputRef.value?.focus()
+}
+
+function selectSearchResult(item: DiscoverSearchItem) {
+  if (item.library_item_id) {
+    emit('close')
+    router.push(`/media/${item.library_item_id}`)
+    return
+  }
+  selectedCandidate.value = {
+    tmdb_id: item.tmdb_id,
+    media_type: searchMediaType.value === 'anime' ? 'anime' : item.media_type,
+    title: item.title,
+    year: item.year,
+    poster_url: item.poster_url,
+    overview: item.overview,
+  }
+}
+
+function backToSearch() {
+  selectedCandidate.value = null
+  addError.value = null
+  nextTick(() => {
+    searchInputRef.value?.focus()
+  })
+}
+
 async function loadOptions() {
   try {
     const [libsRes, profRes] = await Promise.all([
@@ -211,7 +408,7 @@ async function loadOptions() {
     ])
     localLibraries.value = libsRes
     profiles.value = profRes
-    if (props.target && targets.value.length === 0) {
+    if (activeTarget.value && targets.value.length === 0) {
       initFromTarget()
     } else {
       for (const t of targets.value) {
@@ -227,13 +424,14 @@ async function loadOptions() {
 }
 
 async function confirmAdd() {
-  if (!props.target) return
+  const t = activeTarget.value
+  if (!t) return
   if (targets.value.length === 0) {
     addError.value = 'Create a library with a root folder in Settings → Libraries first.'
     return
   }
 
-  const missingRf = targets.value.find((t) => !t.root_folder_id)
+  const missingRf = targets.value.find((item) => !item.root_folder_id)
   if (missingRf) {
     const libName =
       matchingLibraries.value.find((l) => l.id === missingRf.library_id)?.name ?? 'Selected library'
@@ -241,7 +439,7 @@ async function confirmAdd() {
     return
   }
 
-  const missingProfile = targets.value.find((t) => !t.quality_profile_id)
+  const missingProfile = targets.value.find((item) => !item.quality_profile_id)
   if (missingProfile) {
     addError.value = 'Choose a Quality Profile for each version target.'
     return
@@ -260,19 +458,19 @@ async function confirmAdd() {
       method: 'POST',
       body: JSON.stringify({
         media_type: addAsMediaType.value,
-        tmdb_id: props.target.tmdb_id,
+        tmdb_id: t.tmdb_id,
         minimum_availability: isMovie.value ? minimumAvailability.value : undefined,
         series_type: !isMovie.value ? seriesType.value : undefined,
         use_season_folders: !isMovie.value ? useSeasonFolders.value : undefined,
         tags,
         search_on_add: searchOnAdd.value,
-        targets: targets.value.map((t) => ({
-          library_id: t.library_id,
-          root_folder_id: t.root_folder_id || undefined,
-          quality_profile_id: t.quality_profile_id,
-          monitored: t.monitored,
-          monitor_preset: !isMovie.value ? t.monitor_preset : 'all',
-          edition: isMovie.value && t.edition.trim() ? t.edition.trim() : undefined,
+        targets: targets.value.map((draft) => ({
+          library_id: draft.library_id,
+          root_folder_id: draft.root_folder_id || undefined,
+          quality_profile_id: draft.quality_profile_id,
+          monitored: draft.monitored,
+          monitor_preset: !isMovie.value ? draft.monitor_preset : 'all',
+          edition: isMovie.value && draft.edition.trim() ? draft.edition.trim() : undefined,
         })),
       }),
     })
@@ -285,36 +483,344 @@ async function confirmAdd() {
   }
 }
 
-onMounted(loadOptions)
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && isVisible.value) {
+    emit('close')
+  }
+}
+
+function lockBodyScroll() {
+  if (typeof document === 'undefined' || previousBodyOverflow !== null) return
+  previousBodyOverflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+}
+
+function unlockBodyScroll() {
+  if (typeof document === 'undefined' || previousBodyOverflow === null) return
+  document.body.style.overflow = previousBodyOverflow
+  previousBodyOverflow = null
+}
+
+function resetSearchModalState() {
+  selectedCandidate.value = null
+  searchQuery.value = ''
+  searchResults.value = []
+  searchError.value = null
+  tmdbError.value = null
+  hasSearched.value = false
+  searching.value = false
+  searchMediaType.value = props.defaultMediaType ?? 'movies'
+}
+
+watch(searchQuery, () => {
+  if (isVisible.value && !activeTarget.value) {
+    scheduleSearch()
+  }
+})
+
 watch(
-  () => props.target,
+  () => props.open,
+  (isOpen) => {
+    if (isOpen && !props.target) {
+      resetSearchModalState()
+      if (profiles.value.length === 0) {
+        loadOptions()
+      }
+      nextTick(() => {
+        searchInputRef.value?.focus()
+      })
+    } else if (!isOpen) {
+      abortController?.abort()
+      if (debounceTimer) clearTimeout(debounceTimer)
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  activeTarget,
   (val) => {
     if (val) initFromTarget()
   },
   { immediate: true },
 )
+
+watch(
+  isVisible,
+  (visible) => {
+    if (visible) {
+      lockBodyScroll()
+    } else {
+      unlockBodyScroll()
+    }
+  },
+  { immediate: true },
+)
+
+onMounted(() => {
+  loadOptions()
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+  unlockBodyScroll()
+  if (debounceTimer) clearTimeout(debounceTimer)
+  abortController?.abort()
+})
 </script>
 
 <template>
   <div
-    v-if="target"
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+    v-if="isVisible"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-xs"
     @click.self="emit('close')"
   >
-    <Card class="max-h-[90vh] w-full max-w-xl overflow-y-auto shadow-2xl">
-      <CardHeader class="flex-row items-start justify-between gap-3">
-        <div class="flex min-w-0 items-start gap-3">
+    <!-- STAGE 1: SEARCH TMDB -->
+    <Card
+      v-if="!activeTarget"
+      class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden shadow-2xl"
+    >
+      <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="truncate text-base">
+            {{ searchModalTitle }}
+          </CardTitle>
+          <CardDescription>
+            Search TMDB and pick a title to configure libraries, quality profiles, and monitoring.
+          </CardDescription>
+        </div>
+        <Button
+          size="icon"
+          variant="ghost"
+          class="size-10 shrink-0 sm:size-8"
+          aria-label="Close add title modal"
+          @click="emit('close')"
+        >
+          <X class="size-4" />
+        </Button>
+      </CardHeader>
+
+      <!-- Pinned Search Controls -->
+      <div class="shrink-0 space-y-3 border-b bg-muted/20 p-4 sm:px-6">
+        <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+          <!-- Media Type Segmented Pills -->
+          <div
+            class="inline-flex shrink-0 items-center self-start rounded-md border bg-background p-0.5"
+            role="tablist"
+            aria-label="Search media type"
+          >
+            <button
+              v-for="opt in searchTypeOptions"
+              :key="opt.value"
+              type="button"
+              role="tab"
+              :aria-selected="searchMediaType === opt.value"
+              class="flex h-9 cursor-pointer items-center gap-1.5 rounded px-3 text-xs font-medium transition-colors sm:h-8"
+              :class="
+                searchMediaType === opt.value
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              "
+              @click="setSearchMediaType(opt.value)"
+            >
+              <component :is="iconForMediaType(opt.value)" class="size-3.5" />
+              {{ opt.label }}
+            </button>
+          </div>
+
+          <!-- Live Search Input -->
+          <div class="relative min-w-0 flex-1">
+            <LoaderCircle
+              v-if="searching"
+              class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 animate-spin text-muted-foreground"
+            />
+            <Search
+              v-else
+              class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+            />
+            <input
+              ref="searchInputRef"
+              v-model="searchQuery"
+              type="search"
+              :placeholder="searchPlaceholder"
+              aria-label="Search TMDB title"
+              class="h-10 w-full rounded-md border border-input bg-background pl-9 pr-9 text-base text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 sm:h-9 sm:text-sm [&::-webkit-search-cancel-button]:hidden"
+              @keyup.enter="submitSearchNow"
+            />
+            <button
+              v-if="searchQuery.length > 0"
+              type="button"
+              aria-label="Clear search query"
+              class="absolute right-2 top-1/2 flex size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground sm:size-6"
+              @click="clearSearchQuery"
+            >
+              <X class="size-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Scrollable Results Body -->
+      <CardContent class="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+        <div
+          v-if="searchError"
+          class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
+          {{ searchError }}
+        </div>
+
+        <div
+          v-else-if="!tmdbConfigured && hasSearched"
+          class="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground"
+        >
+          <p class="font-medium text-foreground">TMDB API key not configured</p>
+          <p class="mt-1">
+            Add your TMDB API key in
+            <RouterLink
+              to="/settings/libraries"
+              class="font-medium text-foreground underline underline-offset-2"
+              @click="emit('close')"
+            >
+              Settings → Libraries
+            </RouterLink>
+            to search and add new titles.
+          </p>
+        </div>
+
+        <div
+          v-else-if="tmdbError"
+          class="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300"
+        >
+          TMDB search unavailable: {{ tmdbError }}
+        </div>
+
+        <div
+          v-else-if="searchQuery.trim().length < 2 && searchResults.length === 0"
+          class="flex min-h-48 flex-col items-center justify-center text-center text-muted-foreground"
+        >
+          <component :is="iconForMediaType(searchMediaType)" class="size-9 opacity-40" />
+          <p class="mt-3 text-sm font-medium text-foreground">
+            Start typing to search {{ searchMediaType === 'movies' ? 'movies' : searchMediaType === 'anime' ? 'anime' : 'TV shows' }}
+          </p>
+          <p class="mt-1 max-w-xs text-xs">
+            Results appear automatically as you type. Titles already in your library are marked.
+          </p>
+        </div>
+
+        <div
+          v-else-if="searching && searchResults.length === 0"
+          class="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground"
+        >
+          <LoaderCircle class="size-4 animate-spin" />
+          Searching TMDB…
+        </div>
+
+        <div
+          v-else-if="hasSearched && searchResults.length === 0"
+          class="flex min-h-48 flex-col items-center justify-center text-center text-muted-foreground"
+        >
+          <Search class="size-8 opacity-40" />
+          <p class="mt-2.5 text-sm font-medium text-foreground">
+            No {{ searchMediaType === 'movies' ? 'movies' : searchMediaType === 'anime' ? 'anime' : 'TV shows' }} found for “{{ searchQuery.trim() }}”
+          </p>
+          <p class="mt-1 text-xs">
+            Check the spelling or try switching the media type above.
+          </p>
+        </div>
+
+        <div v-else class="space-y-2">
+          <button
+            v-for="item in searchResults"
+            :key="`${item.media_type}-${item.tmdb_id}`"
+            type="button"
+            class="flex w-full cursor-pointer items-center gap-3 rounded-lg border bg-background/60 p-2.5 text-left transition-colors hover:border-primary/50 hover:bg-accent/40"
+            @click="selectSearchResult(item)"
+          >
+            <div class="flex h-16 w-11 shrink-0 items-center justify-center overflow-hidden rounded bg-muted">
+              <img
+                v-if="item.poster_url"
+                :src="item.poster_url"
+                :alt="item.title"
+                class="h-full w-full object-cover"
+                loading="lazy"
+              />
+              <component
+                :is="iconForMediaType(searchMediaType)"
+                v-else
+                class="size-4 text-muted-foreground"
+              />
+            </div>
+
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex items-center gap-1.5">
+                <span class="truncate text-sm font-medium text-foreground">{{ item.title }}</span>
+                <span v-if="item.year" class="shrink-0 text-xs text-muted-foreground">
+                  ({{ item.year }})
+                </span>
+                <span
+                  v-if="item.vote_average"
+                  class="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-muted-foreground"
+                >
+                  <Star class="size-3 fill-amber-400 text-amber-400" />
+                  {{ item.vote_average.toFixed(1) }}
+                </span>
+              </div>
+              <p v-if="item.overview" class="line-clamp-2 text-xs text-muted-foreground">
+                {{ item.overview }}
+              </p>
+            </div>
+
+            <div class="shrink-0">
+              <Badge
+                v-if="item.library_item_id"
+                variant="secondary"
+                class="gap-1 bg-emerald-500/15 text-[11px] text-emerald-400"
+              >
+                <Check class="size-3" />
+                In Library
+              </Badge>
+              <span
+                v-else
+                class="inline-flex h-9 items-center gap-1 rounded-md border bg-background px-2.5 text-xs font-medium text-foreground sm:h-8"
+              >
+                <Plus class="size-3.5" />
+                Add
+              </span>
+            </div>
+          </button>
+        </div>
+      </CardContent>
+    </Card>
+
+    <!-- STAGE 2: CONFIGURE & ADD TO LIBRARY -->
+    <Card
+      v-else
+      class="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden shadow-2xl"
+    >
+      <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
+        <div class="flex min-w-0 items-start gap-2.5 sm:gap-3">
+          <Button
+            v-if="canGoBackToSearch"
+            size="icon"
+            variant="ghost"
+            class="size-10 shrink-0 sm:size-8"
+            aria-label="Back to search results"
+            @click="backToSearch"
+          >
+            <ArrowLeft class="size-4" />
+          </Button>
           <img
-            v-if="target.poster_url"
-            :src="target.poster_url"
-            :alt="target.title"
+            v-if="activeTarget.poster_url"
+            :src="activeTarget.poster_url"
+            :alt="activeTarget.title"
             class="h-16 w-11 shrink-0 rounded border object-cover"
           />
           <div class="min-w-0">
             <CardTitle class="truncate text-base">
-              Add {{ target.title }}
-              <span v-if="target.year" class="font-normal text-muted-foreground">
-                ({{ target.year }})
+              Add {{ activeTarget.title }}
+              <span v-if="activeTarget.year" class="font-normal text-muted-foreground">
+                ({{ activeTarget.year }})
               </span>
             </CardTitle>
             <CardDescription class="mt-0.5">
@@ -322,19 +828,25 @@ watch(
             </CardDescription>
           </div>
         </div>
-        <Button size="icon" variant="ghost" @click="emit('close')">
+        <Button
+          size="icon"
+          variant="ghost"
+          class="size-10 shrink-0 sm:size-8"
+          aria-label="Close modal"
+          @click="emit('close')"
+        >
           <X class="size-4" />
         </Button>
       </CardHeader>
 
-      <CardContent class="space-y-4">
+      <CardContent class="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
         <!-- TV vs Anime toggle -->
-        <div v-if="target.media_type !== 'movies'" class="space-y-1.5">
+        <div v-if="activeTarget.media_type !== 'movies'" class="space-y-1.5">
           <Label class="text-xs text-muted-foreground">Library Type</Label>
           <div class="flex gap-2">
             <button
               type="button"
-              class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+              class="h-10 cursor-pointer rounded-md border px-3 text-xs font-medium transition-colors sm:h-8"
               :class="
                 addAsMediaType === 'tv'
                   ? 'border-primary bg-primary text-primary-foreground'
@@ -346,7 +858,7 @@ watch(
             </button>
             <button
               type="button"
-              class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+              class="h-10 cursor-pointer rounded-md border px-3 text-xs font-medium transition-colors sm:h-8"
               :class="
                 addAsMediaType === 'anime'
                   ? 'border-primary bg-primary text-primary-foreground'
@@ -361,7 +873,7 @@ watch(
 
         <!-- Version Targets Builder -->
         <div class="space-y-2.5">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-2">
             <Label class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               <Layers class="size-3.5" />
               Versions ({{ targets.length }})
@@ -370,7 +882,7 @@ watch(
               v-if="matchingLibraries.length > 0"
               size="sm"
               variant="outline"
-              class="h-7 text-xs"
+              class="h-9 text-xs sm:h-7"
               @click="addAnotherTarget"
             >
               <Plus class="size-3" />
@@ -404,7 +916,7 @@ watch(
                   {{ profileNameFor(draft.quality_profile_id) }}{{ draft.edition.trim() ? ` · ${draft.edition.trim()}` : '' }}
                 </Badge>
                 <div class="flex items-center gap-3">
-                  <label class="flex items-center gap-1.5 text-xs cursor-pointer">
+                  <label class="flex cursor-pointer items-center gap-1.5 text-xs">
                     <input v-model="draft.monitored" type="checkbox" class="accent-primary" />
                     Monitored
                   </label>
@@ -412,7 +924,8 @@ watch(
                     v-if="targets.length > 1"
                     size="icon"
                     variant="ghost"
-                    class="size-6"
+                    class="size-8 sm:size-6"
+                    aria-label="Remove version target"
                     @click="removeTarget(idx)"
                   >
                     <Trash2 class="size-3.5 text-destructive" />
@@ -425,7 +938,7 @@ watch(
                   <Label class="text-[11px] text-muted-foreground">Library</Label>
                   <select
                     v-model="draft.library_id"
-                    class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                     @change="onLibraryChange(draft)"
                   >
                     <option v-for="lib in matchingLibraries" :key="lib.id" :value="lib.id">
@@ -438,7 +951,7 @@ watch(
                   <Label class="text-[11px] text-muted-foreground">Quality Profile</Label>
                   <select
                     v-model="draft.quality_profile_id"
-                    class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                   >
                     <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
                       {{ p.name }}
@@ -450,7 +963,7 @@ watch(
                   <Label class="text-[11px] text-muted-foreground">Root Folder</Label>
                   <select
                     v-model="draft.root_folder_id"
-                    class="flex h-8 w-full rounded-md border border-input bg-background px-2 font-mono text-[11px]"
+                    class="flex h-10 w-full rounded-md border border-input bg-background px-2 font-mono text-base sm:h-8 sm:text-[11px]"
                   >
                     <option v-if="rootFoldersFor(draft.library_id).length === 0" value="">
                       (No root folder configured)
@@ -466,14 +979,14 @@ watch(
                 </div>
 
                 <div v-if="isMovie" class="space-y-1.5 sm:col-span-2">
-                  <div class="flex items-center justify-between">
+                  <div class="flex flex-wrap items-center justify-between gap-1.5">
                     <Label class="text-[11px] text-muted-foreground">Edition (optional)</Label>
                     <div class="flex flex-wrap gap-1">
                       <button
                         v-for="preset in EDITION_PRESETS"
                         :key="preset"
                         type="button"
-                        class="rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer"
+                        class="cursor-pointer rounded border px-1.5 py-0.5 text-[10px] transition-colors"
                         :class="
                           draft.edition === preset
                             ? 'border-primary bg-primary text-primary-foreground'
@@ -487,7 +1000,7 @@ watch(
                   </div>
                   <Input
                     v-model="draft.edition"
-                    class="h-8 text-xs"
+                    class="h-10 text-base sm:h-8 sm:text-xs"
                     placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)"
                   />
                 </div>
@@ -496,7 +1009,7 @@ watch(
                   <Label class="text-[11px] text-muted-foreground">Monitor Preset</Label>
                   <select
                     v-model="draft.monitor_preset"
-                    class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                   >
                     <option
                       v-for="opt in MONITOR_PRESET_OPTIONS"
@@ -530,7 +1043,7 @@ watch(
             <Label class="text-xs text-muted-foreground">Minimum Availability</Label>
             <select
               v-model="minimumAvailability"
-              class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
             >
               <option
                 v-for="opt in MINIMUM_AVAILABILITY_OPTIONS"
@@ -547,7 +1060,7 @@ watch(
               <Label class="text-xs text-muted-foreground">Series Type</Label>
               <select
                 v-model="seriesType"
-                class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
               >
                 <option
                   v-for="opt in SERIES_TYPE_OPTIONS"
@@ -559,7 +1072,7 @@ watch(
               </select>
             </div>
             <div class="flex items-end pb-1.5">
-              <label class="flex items-center gap-2 text-xs cursor-pointer">
+              <label class="flex cursor-pointer items-center gap-2 text-xs">
                 <input v-model="useSeasonFolders" type="checkbox" class="accent-primary" />
                 Use Season Folders
               </label>
@@ -568,11 +1081,15 @@ watch(
 
           <div class="space-y-1" :class="isMovie ? '' : 'sm:col-span-2'">
             <Label class="text-xs text-muted-foreground">Tags (comma-separated)</Label>
-            <Input v-model="tagsInput" class="h-8 text-xs" placeholder="e.g. hdr, family, anime" />
+            <Input
+              v-model="tagsInput"
+              class="h-10 text-base sm:h-8 sm:text-xs"
+              placeholder="e.g. hdr, family, anime"
+            />
           </div>
         </div>
 
-        <label class="flex items-center gap-2 text-xs cursor-pointer">
+        <label class="flex cursor-pointer items-center gap-2 text-xs">
           <input v-model="searchOnAdd" type="checkbox" class="accent-primary" />
           Search for missing media after adding
         </label>
@@ -583,15 +1100,21 @@ watch(
         >
           {{ addError }}
         </div>
-
-        <div class="flex justify-end gap-2 pt-1">
-          <Button variant="ghost" size="sm" @click="emit('close')">Cancel</Button>
-          <Button size="sm" :disabled="adding || targets.length === 0" @click="confirmAdd">
-            <LoaderCircle v-if="adding" class="size-3.5 animate-spin" />
-            {{ adding ? 'Adding…' : 'Add to Library' }}
-          </Button>
-        </div>
       </CardContent>
+
+      <!-- Pinned Footer -->
+      <div class="flex shrink-0 items-center justify-end gap-2 border-t bg-card p-4 sm:px-6">
+        <Button variant="ghost" size="sm" class="h-10 sm:h-8" @click="emit('close')">Cancel</Button>
+        <Button
+          size="sm"
+          class="h-10 sm:h-8"
+          :disabled="adding || targets.length === 0"
+          @click="confirmAdd"
+        >
+          <LoaderCircle v-if="adding" class="size-3.5 animate-spin" />
+          {{ adding ? 'Adding…' : 'Add to Library' }}
+        </Button>
+      </div>
     </Card>
   </div>
 </template>

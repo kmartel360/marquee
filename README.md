@@ -107,7 +107,7 @@ cargo test
 | `FRAME_ANCESTORS` | `'none'` | CSP `frame-ancestors` directive (e.g. allow framing in Homarr/Homepage) |
 | `RUST_LOG` | `marquee=info,tower_http=info` | Tracing log filter |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |
-| `PUID` / `PGID` / `TZ` | `1000` / `1000` / `UTC` | Docker runtime user/group IDs and timezone |
+| `PUID` / `PGID` / `UMASK` / `TZ` | `1000` / `1000` / `022` / `UTC` | Docker runtime user/group IDs, file creation mask (use `002` for TRaSH/Unraid shared folders), and timezone |
 
 ---
 
