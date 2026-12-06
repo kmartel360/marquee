@@ -2025,7 +2025,19 @@ async fn run_search_on_add(
                     )
                     .await
                     {
-                        Ok(resp) => resp.grabbed.is_some(),
+                        Ok(resp) => {
+                            if resp.grabbed.is_none() {
+                                tracing::debug!(
+                                    media_item_id = %item_id,
+                                    season = season_num,
+                                    total_found = resp.total_found,
+                                    accepted = resp.accepted_count,
+                                    message = %resp.message,
+                                    "search_on_add season pack search did not grab"
+                                );
+                            }
+                            resp.grabbed.is_some()
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 media_item_id = %item_id,
@@ -2076,6 +2088,16 @@ async fn run_search_on_add(
                             Ok(resp) => {
                                 if resp.grabbed.is_some() {
                                     grabbed += 1;
+                                } else {
+                                    tracing::debug!(
+                                        media_item_id = %item_id,
+                                        season = season_num,
+                                        episode = ep.episode_number,
+                                        total_found = resp.total_found,
+                                        accepted = resp.accepted_count,
+                                        message = %resp.message,
+                                        "search_on_add episode search did not grab"
+                                    );
                                 }
                             }
                             Err(err) => {

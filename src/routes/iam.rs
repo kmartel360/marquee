@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::{
@@ -18,8 +19,9 @@ use crate::{
         audit::{AuditEvent, record_audit},
         extractor::AuthUser,
         permissions::{
-            ALL_PERMISSIONS, ROLE_ADMIN, RolePolicy, UserPolicyOverrides, ensure_not_last_admin,
-            load_user_roles,
+            ALL_PERMISSIONS, ROLE_ADMIN, RolePolicy, UserPolicyOverrides,
+            compute_effective_permissions, ensure_not_last_admin, expand_role_permissions,
+            is_builtin_role, load_user_roles,
         },
     },
     crypto::hash_password,
@@ -46,6 +48,7 @@ struct RoleView {
     name: String,
     description: String,
     is_system: bool,
+    is_builtin: bool,
     permissions: Vec<String>,
     policy: RolePolicy,
 }
@@ -94,6 +97,72 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/users/{id}", patch(update_user).delete(delete_user))
         .route("/roles", get(list_roles).post(create_role))
         .route("/roles/{id}", patch(update_role).delete(delete_role))
+}
+
+/// Validates a permission list against `ALL_PERMISSIONS` and enforces the
+/// no-privilege-escalation rule: a caller may only grant/modify permissions
+/// they themselves hold.
+fn validate_permission_list(
+    auth: &AuthUser,
+    perms: &[String],
+    allow_wildcard: bool,
+) -> Result<(), AppError> {
+    for p in perms {
+        if p == "*" && allow_wildcard {
+            if !ALL_PERMISSIONS.iter().all(|req| auth.has_permission(req)) {
+                return Err(AppError::Forbidden(
+                    "Cannot grant wildcard permissions you do not hold".to_string(),
+                ));
+            }
+            continue;
+        }
+        if !ALL_PERMISSIONS.contains(&p.as_str()) {
+            return Err(AppError::BadRequest(format!("Unknown permission: {p}")));
+        }
+        if !auth.has_permission(p) {
+            return Err(AppError::Forbidden(format!(
+                "Cannot grant or modify permission you do not hold: {p}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ensures the caller holds every permission in `target_perms`.
+fn ensure_caller_dominates_permissions(
+    auth: &AuthUser,
+    target_perms: &BTreeSet<String>,
+    action: &str,
+) -> Result<(), AppError> {
+    for p in target_perms {
+        if !auth.has_permission(p) {
+            return Err(AppError::Forbidden(format!(
+                "Cannot {action} with higher privileges (missing permission: {p})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ensures the caller holds every permission granted by `role_models`.
+fn ensure_caller_dominates_roles(
+    auth: &AuthUser,
+    role_models: &[roles::Model],
+    action: &str,
+) -> Result<(), AppError> {
+    let mut union = BTreeSet::new();
+    for r in role_models {
+        union.extend(expand_role_permissions(r));
+    }
+    ensure_caller_dominates_permissions(auth, &union, action)
+}
+
+/// Validates per-user permission overrides against `ALL_PERMISSIONS` and the
+/// caller's own permissions.
+fn validate_user_overrides(auth: &AuthUser, overrides: &UserPolicyOverrides) -> Result<(), AppError> {
+    validate_permission_list(auth, &overrides.grant_permissions, false)?;
+    validate_permission_list(auth, &overrides.deny_permissions, false)?;
+    Ok(())
 }
 
 async fn list_users(
@@ -179,6 +248,7 @@ async fn create_user(
     if matched_roles.is_empty() {
         return Err(AppError::BadRequest("No valid roles specified".to_string()));
     }
+    ensure_caller_dominates_roles(&auth, &matched_roles, "assign role")?;
 
     let user_id = Uuid::new_v4().to_string();
     let now = Utc::now().fixed_offset();
@@ -269,16 +339,56 @@ async fn update_user(
         return Err(AppError::NotFound);
     };
 
+    // Enforce no-privilege-escalation: caller must dominate target user's current
+    // effective permissions before modifying them.
+    let existing_roles = load_user_roles(&state.db, &target_id)
+        .await
+        .map_err(AppError::Internal)?;
+    let existing_overrides: Option<UserPolicyOverrides> = user
+        .policy_overrides
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let current_effective =
+        compute_effective_permissions(&existing_roles, existing_overrides.as_ref());
+    ensure_caller_dominates_permissions(&auth, &current_effective, "modify user")?;
+
+    // Validate requested overrides and roles before mutating anything.
+    if let Some(Some(ref ov)) = body.policy_overrides {
+        validate_user_overrides(&auth, ov)?;
+    }
+
+    let matched_roles = if let Some(ref role_names) = body.role_names {
+        let matched = roles::Entity::find()
+            .filter(roles::Column::Name.is_in(role_names.clone()))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        if matched.is_empty() {
+            return Err(AppError::BadRequest(
+                "At least one valid role is required".to_string(),
+            ));
+        }
+        ensure_caller_dominates_roles(&auth, &matched, "assign role")?;
+        Some(matched)
+    } else {
+        None
+    };
+
     // Enforce last-admin protection when disabling or removing Admin role.
-    let removing_admin = body
-        .role_names
+    let removing_admin = matched_roles
         .as_ref()
-        .is_some_and(|names| !names.iter().any(|n| n == ROLE_ADMIN));
+        .is_some_and(|list| !list.iter().any(|r| r.name == ROLE_ADMIN));
     if body.disabled == Some(true) || removing_admin {
         ensure_not_last_admin(&state.db, &target_id)
             .await
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
+
+    let txn = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
 
     let mut active: users::ActiveModel = user.into();
     if let Some(disabled) = body.disabled {
@@ -294,27 +404,14 @@ async fn update_user(
     active.updated_at = Set(Utc::now().fixed_offset());
 
     let updated = active
-        .update(&state.db)
+        .update(&txn)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    if body.disabled == Some(true) {
-        let _ = state.sessions.revoke_all_for_user(&state.db, &target_id).await;
-    }
-
-    if let Some(role_names) = body.role_names {
-        let matched = roles::Entity::find()
-            .filter(roles::Column::Name.is_in(role_names))
-            .all(&state.db)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-        if matched.is_empty() {
-            return Err(AppError::BadRequest("At least one valid role is required".to_string()));
-        }
-
+    if let Some(matched) = matched_roles {
         user_roles::Entity::delete_many()
             .filter(user_roles::Column::UserId.eq(&target_id))
-            .exec(&state.db)
+            .exec(&txn)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
@@ -324,10 +421,18 @@ async fn update_user(
                 role_id: Set(r.id),
                 source: Set("manual".to_string()),
             }
-            .insert(&state.db)
+            .insert(&txn)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         }
+    }
+
+    txn.commit()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    if body.disabled == Some(true) {
+        let _ = state.sessions.revoke_all_for_user(&state.db, &target_id).await;
     }
 
     let final_roles = load_user_roles(&state.db, &target_id)
@@ -370,6 +475,25 @@ async fn delete_user(
     Path(target_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     auth.require_permission("system.users")?;
+
+    let Some(user) = users::Entity::find_by_id(&target_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let existing_roles = load_user_roles(&state.db, &target_id)
+        .await
+        .map_err(AppError::Internal)?;
+    let existing_overrides: Option<UserPolicyOverrides> = user
+        .policy_overrides
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let current_effective =
+        compute_effective_permissions(&existing_roles, existing_overrides.as_ref());
+    ensure_caller_dominates_permissions(&auth, &current_effective, "delete user")?;
 
     ensure_not_last_admin(&state.db, &target_id)
         .await
@@ -427,6 +551,7 @@ async fn list_roles(
 async fn create_role(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
     Json(body): Json<CreateRoleRequest>,
 ) -> Result<(StatusCode, Json<RoleView>), AppError> {
     auth.require_permission("system.users")?;
@@ -438,10 +563,12 @@ async fn create_role(
         ));
     }
 
+    validate_permission_list(&auth, &body.permissions, true)?;
+
     let now = Utc::now().fixed_offset();
     let created = roles::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
-        name: Set(name),
+        name: Set(name.clone()),
         description: Set(body.description),
         is_system: Set(false),
         permissions: Set(
@@ -460,12 +587,31 @@ async fn create_role(
         AppError::Conflict("Unable to create role (role name may already exist)".to_string())
     })?;
 
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "iam.role.created",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "role_id": created.id,
+                "name": name,
+                "permissions": body.permissions,
+            })),
+        },
+    )
+    .await;
+
     Ok((StatusCode::CREATED, Json(role_to_view(created))))
 }
 
 async fn update_role(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
     Path(role_id): Path<String>,
     Json(body): Json<UpdateRoleRequest>,
 ) -> Result<Json<RoleView>, AppError> {
@@ -485,6 +631,13 @@ async fn update_role(
         ));
     }
 
+    ensure_caller_dominates_permissions(&auth, &expand_role_permissions(&role), "modify role")?;
+
+    if let Some(ref perms) = body.permissions {
+        validate_permission_list(&auth, perms, true)?;
+    }
+
+    let role_name = role.name.clone();
     let mut active: roles::ActiveModel = role.into();
     if let Some(desc) = body.description {
         active.description = Set(desc);
@@ -506,12 +659,30 @@ async fn update_role(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "iam.role.updated",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "role_id": role_id,
+                "name": role_name,
+            })),
+        },
+    )
+    .await;
+
     Ok(Json(role_to_view(updated)))
 }
 
 async fn delete_role(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
     Path(role_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     auth.require_permission("system.users")?;
@@ -524,14 +695,36 @@ async fn delete_role(
         return Err(AppError::NotFound);
     };
 
-    if role.is_system {
-        return Err(AppError::BadRequest("System roles cannot be deleted".to_string()));
+    if role.is_system || is_builtin_role(&role.name) {
+        return Err(AppError::BadRequest(
+            "Built-in system roles cannot be deleted".to_string(),
+        ));
     }
 
+    ensure_caller_dominates_permissions(&auth, &expand_role_permissions(&role), "delete role")?;
+
+    let role_name = role.name.clone();
     roles::Entity::delete_by_id(&role_id)
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "iam.role.deleted",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "role_id": role_id,
+                "name": role_name,
+            })),
+        },
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -539,11 +732,13 @@ async fn delete_role(
 fn role_to_view(r: roles::Model) -> RoleView {
     let permissions = serde_json::from_str(&r.permissions).unwrap_or_default();
     let policy = serde_json::from_str(&r.policy).unwrap_or_default();
+    let is_builtin = r.is_system || is_builtin_role(&r.name);
     RoleView {
         id: r.id,
         name: r.name,
         description: r.description,
         is_system: r.is_system,
+        is_builtin,
         permissions,
         policy,
     }

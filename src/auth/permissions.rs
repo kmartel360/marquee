@@ -11,6 +11,13 @@ pub const ROLE_MODERATOR: &str = "Moderator";
 pub const ROLE_USER: &str = "User";
 pub const ROLE_VIEWER: &str = "Viewer";
 
+/// Returns `true` for the four built-in roles seeded by Marquee (`Admin`,
+/// `Moderator`, `User`, `Viewer`). Built-in roles cannot be deleted because
+/// user creation and external-provider provisioning rely on them.
+pub fn is_builtin_role(name: &str) -> bool {
+    matches!(name, ROLE_ADMIN | ROLE_MODERATOR | ROLE_USER | ROLE_VIEWER)
+}
+
 /// All 15 canonical permissions across the 5 buckets defined in SPEC.md.
 pub const ALL_PERMISSIONS: &[&str] = &[
     // System & IAM
@@ -80,6 +87,31 @@ pub struct UserPolicyOverrides {
     pub max_content_rating: Option<String>,
 }
 
+/// Expands a single role's permissions into a canonical set of permission
+/// strings (expanding `"*"` and system `Admin` to `ALL_PERMISSIONS`).
+pub fn expand_role_permissions(role: &roles::Model) -> BTreeSet<String> {
+    let mut perms = BTreeSet::new();
+    if role.is_system && role.name == ROLE_ADMIN {
+        for p in ALL_PERMISSIONS {
+            perms.insert((*p).to_string());
+        }
+        return perms;
+    }
+
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&role.permissions) {
+        for entry in list {
+            if entry == "*" {
+                for p in ALL_PERMISSIONS {
+                    perms.insert((*p).to_string());
+                }
+            } else {
+                perms.insert(entry);
+            }
+        }
+    }
+    perms
+}
+
 /// Computes the union of permissions across all assigned roles, then applies
 /// explicit per-user overrides. System `Admin` role always retains all permissions.
 pub fn compute_effective_permissions(
@@ -92,23 +124,8 @@ pub fn compute_effective_permissions(
     for role in assigned_roles {
         if role.is_system && role.name == ROLE_ADMIN {
             is_system_admin = true;
-            for p in ALL_PERMISSIONS {
-                perms.insert((*p).to_string());
-            }
-            continue;
         }
-
-        if let Ok(list) = serde_json::from_str::<Vec<String>>(&role.permissions) {
-            for entry in list {
-                if entry == "*" {
-                    for p in ALL_PERMISSIONS {
-                        perms.insert((*p).to_string());
-                    }
-                } else {
-                    perms.insert(entry);
-                }
-            }
-        }
+        perms.extend(expand_role_permissions(role));
     }
 
     if let Some(ov) = overrides {
@@ -184,6 +201,15 @@ pub async fn count_active_admins(db: &DatabaseConnection) -> Result<usize> {
 /// Guardrail: returns `Err` if removing/disabling/demoting `target_user_id` would
 /// leave zero active `Admin` users.
 pub async fn ensure_not_last_admin(db: &DatabaseConnection, target_user_id: &str) -> Result<()> {
+    let Some(target_user) = users::Entity::find_by_id(target_user_id).one(db).await? else {
+        return Ok(());
+    };
+    // An already-disabled Admin does not contribute to the active admin count,
+    // so deleting or demoting them cannot lock out the system.
+    if target_user.disabled {
+        return Ok(());
+    }
+
     let target_roles = load_user_roles(db, target_user_id).await?;
     let is_admin = target_roles
         .iter()

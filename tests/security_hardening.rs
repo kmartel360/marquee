@@ -803,3 +803,489 @@ async fn hot_reloaded_public_url_updates_auth_status_and_session_cookie_path() {
         "expected Path=/marquee in Set-Cookie, got: {set_cookie}"
     );
 }
+
+#[tokio::test]
+async fn iam_no_privilege_escalation_for_delegated_user_manager() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // Admin creates a second Admin so last-admin guardrails wouldn't mask privilege checks
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "secondadmin",
+                        "password": "Password123!",
+                        "role_names": ["Admin"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let second_admin_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Admin creates a delegated "User Manager" role with only system.users + library.view
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "User Manager",
+                        "description": "Delegated account management",
+                        "permissions": ["system.users", "library.view", "calendar.view"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let mgr_role_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Create delegated manager user & log in as them
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "usermgr",
+                        "password": "Password123!",
+                        "role_names": ["User Manager"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let mgr_user_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "username": "usermgr", "password": "Password123!" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mgr_cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Vector 1: Cannot create a user with Admin role
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "rogueadmin",
+                        "password": "Password123!",
+                        "role_names": ["Admin"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Vector 2a: Cannot promote self to Admin via role_names
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{mgr_user_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(json!({ "role_names": ["Admin"] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Vector 2b: Cannot grant self system.settings via policy_overrides
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{mgr_user_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "policy_overrides": {
+                            "grant_permissions": ["system.settings"],
+                            "deny_permissions": []
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Vector 3: Cannot create a role with wildcard "*" or unheld permission
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "SuperRole",
+                        "permissions": ["*"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Vector 4: Cannot edit own role to add system.settings
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/roles/{mgr_role_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({ "permissions": ["system.users", "system.settings"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Vector 5: Cannot disable or delete an Admin user even when 2 Admins exist
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{second_admin_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(json!({ "disabled": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/iam/users/{second_admin_id}"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Unknown permission string rejected with 400 Bad Request
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "BogusRole",
+                        "permissions": ["not.a.real.perm"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Legitimate delegation: User Manager CAN create a Viewer user
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "regularviewer",
+                        "password": "Password123!",
+                        "role_names": ["Viewer"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn iam_builtin_roles_protected_disabled_admin_deletable_and_transactional_update() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Built-in User role cannot be deleted
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/iam/roles")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let roles_json = body_json(res).await;
+    let user_role = roles_json["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "User")
+        .unwrap();
+    assert_eq!(user_role["is_builtin"], true);
+    let user_role_id = user_role["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/iam/roles/{user_role_id}"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Create a second Admin, disable them, then delete them while 1 active Admin remains
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "secondadmin2",
+                        "password": "Password123!",
+                        "role_names": ["Admin"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let second_admin_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Disable second admin (now 1 active admin remains)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{second_admin_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(json!({ "disabled": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Deleting the already-disabled second admin MUST succeed (1 active admin still exists)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/iam/users/{second_admin_id}"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // 3. Transactional update_user: invalid role_names must NOT leave disabled=true committed
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "txnuser",
+                        "password": "Password123!",
+                        "role_names": ["User"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let txn_user_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{txn_user_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "disabled": true,
+                        "role_names": ["NonExistentRole"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Verify user is still active (disabled == false)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/iam/users")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let users_list = body_json(res).await;
+    let txn_user = users_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == txn_user_id)
+        .unwrap();
+    assert_eq!(txn_user["disabled"], false);
+}

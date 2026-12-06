@@ -103,6 +103,11 @@ pub async fn test_indexer(
 }
 
 /// Execute a Newznab/Torznab search query and parse the returned RSS XML items.
+///
+/// When a structured external-ID search (`tvdbid`/`imdbid`/`tmdbid`) returns 0 releases and a
+/// title `query` is available, automatically falls back to a title-based search (and for TV
+/// season/episode searches, a `t=search` `"Title S01E01"` / `"Title S01"` fallback) so indexers
+/// or Prowlarr proxies that don't index a show under those IDs still return results.
 pub async fn search_indexer(
     http: &HttpClientFactory,
     indexer: &indexers::Model,
@@ -118,11 +123,6 @@ pub async fn search_indexer(
         query.search_type.as_str()
     };
 
-    let mut params: Vec<(&str, String)> = vec![("t", search_type.to_string())];
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        params.push(("apikey", key.to_string()));
-    }
-
     let has_imdb = query.imdb_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
     let has_tmdb = query.tmdb_id.is_some();
     let has_tvdb = query.tvdb_id.is_some();
@@ -132,11 +132,17 @@ pub async fn search_indexer(
         _ => false,
     };
 
+    let cats = resolve_search_categories(indexer, query, search_type);
+    let trimmed_title = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let mut params: Vec<(&str, String)> = vec![("t", search_type.to_string())];
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        params.push(("apikey", key.to_string()));
+    }
+
     // Only send free-text `q` when no structured external ID is available for the search type,
     // because many Newznab/Torznab indexers treat `q` as an extra strict filter alongside IDs.
-    if !has_media_id
-        && let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
+    if !has_media_id && let Some(q) = trimmed_title {
         params.push(("q", q.to_string()));
     }
     if let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -156,31 +162,100 @@ pub async fn search_indexer(
     if let Some(ep) = query.episode {
         params.push(("ep", ep.to_string()));
     }
+    append_common_query_params(&mut params, &cats, query.limit);
 
-    let cats = if !query.categories.is_empty() {
-        query.categories.clone()
-    } else {
-        let configured =
-            serde_json::from_str::<Vec<i32>>(&indexer.categories_json).unwrap_or_default();
-        let filtered: Vec<i32> = match search_type {
-            "movie" => configured
-                .iter()
-                .copied()
-                .filter(|c| (2000..3000).contains(c))
-                .collect(),
-            "tvsearch" => configured
-                .iter()
-                .copied()
-                .filter(|c| (5000..6000).contains(c))
-                .collect(),
-            _ => configured.clone(),
-        };
-        if filtered.is_empty() {
-            configured
-        } else {
-            filtered
+    let releases = execute_indexer_query(&client, &url, indexer, &params, "primary").await?;
+    if !releases.is_empty() {
+        return Ok(releases);
+    }
+
+    // Fallback #1: If an ID-only search returned 0 results and we have a title, retry with `q`.
+    if has_media_id && let Some(title) = trimmed_title {
+        let mut fallback_params: Vec<(&str, String)> = vec![("t", search_type.to_string())];
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            fallback_params.push(("apikey", key.to_string()));
         }
+        fallback_params.push(("q", title.to_string()));
+        if let Some(season) = query.season {
+            fallback_params.push(("season", season.to_string()));
+        }
+        if let Some(ep) = query.episode {
+            fallback_params.push(("ep", ep.to_string()));
+        }
+        append_common_query_params(&mut fallback_params, &cats, query.limit);
+
+        let fallback_releases =
+            execute_indexer_query(&client, &url, indexer, &fallback_params, "title_fallback")
+                .await?;
+        if !fallback_releases.is_empty() {
+            return Ok(fallback_releases);
+        }
+    }
+
+    // Fallback #2: For TV season/episode searches that still returned 0, try generic `t=search`
+    // with `q="<title> S01E01"` or `"<title> S01"` (some Newznab/Torznab indexers only match text).
+    if search_type == "tvsearch"
+        && let (Some(title), Some(season)) = (trimmed_title, query.season)
+    {
+        let text_q = match query.episode {
+            Some(ep) => format!("{title} S{season:02}E{ep:02}"),
+            None => format!("{title} S{season:02}"),
+        };
+        let mut text_params: Vec<(&str, String)> = vec![("t", "search".to_string())];
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            text_params.push(("apikey", key.to_string()));
+        }
+        text_params.push(("q", text_q));
+        append_common_query_params(&mut text_params, &cats, query.limit);
+
+        let text_releases =
+            execute_indexer_query(&client, &url, indexer, &text_params, "tv_text_fallback").await?;
+        if !text_releases.is_empty() {
+            return Ok(text_releases);
+        }
+    }
+
+    Ok(releases)
+}
+
+fn resolve_search_categories(
+    indexer: &indexers::Model,
+    query: &SearchQueryParams,
+    search_type: &str,
+) -> Vec<i32> {
+    if !query.categories.is_empty() {
+        return query.categories.clone();
+    }
+    let configured = serde_json::from_str::<Vec<i32>>(&indexer.categories_json).unwrap_or_default();
+    let filtered: Vec<i32> = match search_type {
+        "movie" => configured
+            .iter()
+            .copied()
+            .filter(|c| (2000..3000).contains(c))
+            .collect(),
+        "tvsearch" => configured
+            .iter()
+            .copied()
+            .filter(|c| (5000..6000).contains(c))
+            .collect(),
+        _ => configured
+            .iter()
+            .copied()
+            .filter(|c| (2000..3000).contains(c) || (5000..6000).contains(c))
+            .collect(),
     };
+    if filtered.is_empty() {
+        configured
+    } else {
+        filtered
+    }
+}
+
+fn append_common_query_params(
+    params: &mut Vec<(&str, String)>,
+    cats: &[i32],
+    limit: Option<usize>,
+) {
     if !cats.is_empty() {
         let joined = cats
             .iter()
@@ -189,13 +264,28 @@ pub async fn search_indexer(
             .join(",");
         params.push(("cat", joined));
     }
-    if let Some(limit) = query.limit {
+    if let Some(limit) = limit {
         params.push(("limit", limit.to_string()));
     }
+}
+
+async fn execute_indexer_query(
+    client: &reqwest::Client,
+    url: &str,
+    indexer: &indexers::Model,
+    params: &[(&str, String)],
+    stage: &'static str,
+) -> Result<Vec<RawRelease>> {
+    let debug_params: String = params
+        .iter()
+        .filter(|(k, _)| *k != "apikey")
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
 
     let res = client
-        .get(&url)
-        .query(&params)
+        .get(url)
+        .query(params)
         .header("User-Agent", "Marquee/0.1")
         .send()
         .await
@@ -212,7 +302,15 @@ pub async fn search_indexer(
         .map_err(|e| e.without_url())
         .with_context(|| format!("Failed to read XML from '{}'", indexer.name))?;
     check_newznab_error(&xml)?;
-    parse_rss_xml(&xml, &indexer.id, &indexer.name, &indexer.protocol)
+    let releases = parse_rss_xml(&xml, &indexer.id, &indexer.name, &indexer.protocol)?;
+    tracing::debug!(
+        indexer = %indexer.name,
+        stage,
+        params = %debug_params,
+        results = releases.len(),
+        "indexer search query completed"
+    );
+    Ok(releases)
 }
 
 /// Detect standard Newznab/Torznab `<error code="..." description="..."/>` responses.

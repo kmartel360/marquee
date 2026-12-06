@@ -403,7 +403,7 @@ pub async fn sync_from_prowlarr(
                 .categories
                 .iter()
                 .map(|c| c.id)
-                .filter(|id| *id > 0)
+                .filter(|id| (2000..3000).contains(id) || (5000..6000).contains(id))
                 .collect();
             categories.sort_unstable();
             categories.dedup();
