@@ -44,13 +44,30 @@ pub fn is_video_file(path: &Path) -> bool {
     !(lower.contains("sample") || lower.ends_with("-trailer") || lower.contains(".trailer"))
 }
 
+/// Strip a leading path and trailing media/archive extension if present, without truncating
+/// dotted scene release titles like `Movie.2024.2160p.BluRay.REMUX-FraMeSToR`.
+fn strip_known_extension(raw_name: &str) -> &str {
+    let trimmed = raw_name.trim();
+    let basename = trimmed
+        .rsplit_once(['/', '\\'])
+        .map(|(_, tail)| tail)
+        .unwrap_or(trimmed);
+    if let Some((head, ext)) = basename.rsplit_once('.')
+        && !head.is_empty()
+        && (VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(ext))
+            || matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "nzb" | "torrent" | "rar" | "zip" | "srt" | "ass" | "ssa" | "sub" | "idx" | "vtt" | "nfo"
+            ))
+    {
+        return head.trim();
+    }
+    basename
+}
+
 /// Fast, zero-dependency release & media filename parser.
 pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
-    let stem = Path::new(raw_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(raw_name)
-        .trim();
+    let stem = strip_known_extension(raw_name);
 
     let upper = stem.to_ascii_uppercase();
 
@@ -274,11 +291,72 @@ fn extract_edition(stem: &str) -> Option<String> {
             }
         }
     }
-    for ed in ["Director's Cut", "Extended", "IMAX", "Unrated", "Theatrical"] {
-        if lower.contains(&ed.to_ascii_lowercase()) {
-            return Some(ed.to_string());
+
+    // Tokenize with apostrophes stripped so "Director's Cut" and "Directors.Cut" normalize identically,
+    // and whole-token matching prevents false positives like "Climax" matching "IMAX".
+    let normalized = stem.replace(['\'', '’'], "");
+    let tokens: Vec<String> = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let has_seq = |seq: &[&str]| -> bool {
+        if seq.is_empty() || tokens.len() < seq.len() {
+            return false;
+        }
+        tokens
+            .windows(seq.len())
+            .any(|w| w.iter().zip(seq.iter()).all(|(a, b)| a == b))
+    };
+
+    const MULTI_WORD_EDITIONS: &[(&[&str], &str)] = &[
+        (&["imax", "enhanced"], "IMAX Enhanced"),
+        (&["directors", "cut"], "Director's Cut"),
+        (&["director", "cut"], "Director's Cut"),
+        (&["extended", "cut"], "Extended Cut"),
+        (&["extended", "edition"], "Extended Edition"),
+        (&["final", "cut"], "Final Cut"),
+        (&["ultimate", "cut"], "Ultimate Cut"),
+        (&["ultimate", "edition"], "Ultimate Edition"),
+        (&["special", "edition"], "Special Edition"),
+        (&["collectors", "edition"], "Collector's Edition"),
+        (&["anniversary", "edition"], "Anniversary Edition"),
+        (&["theatrical", "cut"], "Theatrical"),
+        (&["theatrical", "edition"], "Theatrical"),
+        (&["open", "matte"], "Open Matte"),
+        (&["criterion", "collection"], "Criterion"),
+        (&["criterion", "edition"], "Criterion"),
+        (&["rogue", "cut"], "Rogue Cut"),
+        (&["assembly", "cut"], "Assembly Cut"),
+        (&["unrated", "cut"], "Unrated"),
+        (&["unrated", "edition"], "Unrated"),
+    ];
+
+    for (seq, label) in MULTI_WORD_EDITIONS {
+        if has_seq(seq) {
+            return Some((*label).to_string());
         }
     }
+
+    const SINGLE_TOKEN_EDITIONS: &[(&str, &str)] = &[
+        ("imax", "IMAX"),
+        ("extended", "Extended"),
+        ("unrated", "Unrated"),
+        ("theatrical", "Theatrical"),
+        ("uncut", "Uncut"),
+        ("remastered", "Remastered"),
+        ("redux", "Redux"),
+        ("criterion", "Criterion"),
+        ("hybrid", "Hybrid"),
+    ];
+
+    for (tok, label) in SINGLE_TOKEN_EDITIONS {
+        if tokens.iter().any(|t| t == tok) {
+            return Some((*label).to_string());
+        }
+    }
+
     None
 }
 
@@ -491,4 +569,63 @@ fn find_season_marker(upper: &str) -> Option<usize> {
         return Some(idx);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_common_and_scene_editions() {
+        assert_eq!(
+            parse_release_name("Blade.Runner.1982.Final.Cut.2160p.UHD.BluRay.REMUX-FraMeSToR.mkv")
+                .edition
+                .as_deref(),
+            Some("Final Cut")
+        );
+        assert_eq!(
+            parse_release_name("Kingdom.of.Heaven.2005.Directors.Cut.1080p.BluRay.x264-GROUP.mkv")
+                .edition
+                .as_deref(),
+            Some("Director's Cut")
+        );
+        assert_eq!(
+            parse_release_name("Dune.Part.Two.2024.IMAX.Enhanced.2160p.WEB-DL.mkv")
+                .edition
+                .as_deref(),
+            Some("IMAX Enhanced")
+        );
+        assert_eq!(
+            parse_release_name("Dune.Part.Two.2024.IMAX.2160p.REMUX.mkv")
+                .edition
+                .as_deref(),
+            Some("IMAX")
+        );
+        assert_eq!(
+            parse_release_name("Spider-Man.2002.Open.Matte.1080p.WEB-DL.mkv")
+                .edition
+                .as_deref(),
+            Some("Open Matte")
+        );
+        assert_eq!(
+            parse_release_name("The.Lord.of.the.Rings.2001.Extended.Edition.2160p.mkv")
+                .edition
+                .as_deref(),
+            Some("Extended Edition")
+        );
+        assert_eq!(
+            parse_release_name("Movie (2024) {edition-Custom Super Cut} [Remux-2160p].mkv")
+                .edition
+                .as_deref(),
+            Some("Custom Super Cut")
+        );
+    }
+
+    #[test]
+    fn avoids_substring_edition_false_positives() {
+        assert_eq!(
+            parse_release_name("Climax.2018.1080p.BluRay.x264-GROUP.mkv").edition,
+            None
+        );
+    }
 }

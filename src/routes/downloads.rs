@@ -782,6 +782,8 @@ async fn manual_import_tracked(
             version_target_id: target.id.clone(),
             episode_id: body.episode_id.clone(),
             mode: Some(body.mode.unwrap_or(default_mode)),
+            release_title: (!tracked.release_title.trim().is_empty())
+                .then(|| tracked.release_title.clone()),
         },
     )
     .await

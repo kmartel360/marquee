@@ -477,9 +477,11 @@ pub fn derive_version_label(
 }
 
 /// Check whether a release title matches a target's expected edition string.
-/// Compares normalized alphanumeric tokens case-insensitively.
+/// Compares normalized alphanumeric tokens case-insensitively (ignoring apostrophes so
+/// "Director's Cut" matches "Directors.Cut").
 pub fn release_matches_edition(release_title: &str, expected_edition: &str) -> bool {
-    let expected_tokens: Vec<String> = expected_edition
+    let norm_expected = expected_edition.replace(['\'', '’'], "");
+    let expected_tokens: Vec<String> = norm_expected
         .split(|c: char| !c.is_ascii_alphanumeric())
         .map(|t| t.to_ascii_lowercase())
         .filter(|t| !t.is_empty())
@@ -488,7 +490,8 @@ pub fn release_matches_edition(release_title: &str, expected_edition: &str) -> b
         return true;
     }
 
-    let title_tokens: HashSet<String> = release_title
+    let norm_title = release_title.replace(['\'', '’'], "");
+    let title_tokens: HashSet<String> = norm_title
         .split(|c: char| !c.is_ascii_alphanumeric())
         .map(|t| t.to_ascii_lowercase())
         .filter(|t| !t.is_empty())

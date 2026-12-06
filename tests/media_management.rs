@@ -842,3 +842,251 @@ async fn simple_naming_template_disambiguates_multi_version_imports_and_organize
     assert_eq!(preview["conflicts_count"], 0);
     assert!(!preview["warnings"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn obfuscated_import_and_reorganize_preserves_edition_and_original_filename() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let movies_dir = tmp.path().join("movies");
+    let downloads_dir = tmp.path().join("downloads");
+    fs::create_dir_all(&movies_dir).unwrap();
+    fs::create_dir_all(&downloads_dir).unwrap();
+
+    // Start with a minimal template that omits {edition-{Edition}} and -{Release Group}
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut cfg = body_json(res).await["config"].clone();
+    cfg["movie_folder_format"] = json!("{Movie Title} ({Release Year})");
+    cfg["movie_file_format"] = json!("{Movie Title} ({Release Year})");
+    cfg["use_ffprobe"] = json!(false);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Create library + movie item + standard version target (no edition locked on target)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "2160p",
+                        "root_paths": [movies_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+    let root_id = root_folders::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .id;
+
+    let now = Utc::now().fixed_offset();
+    let item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(item_id.clone()),
+        media_type: Set("movies".into()),
+        tmdb_id: Set(Some(693134)),
+        tvdb_id: Set(None),
+        imdb_id: Set(None),
+        title: Set("Dune: Part Two".into()),
+        sort_title: Set("dune: part two".into()),
+        year: Set(Some(2024)),
+        overview: Set(None),
+        status: Set("released".into()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(Some(166)),
+        genres: Set(None),
+        content_rating: Set(None),
+        original_language: Set(None),
+        in_cinemas_date: Set(None),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".into()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set("standard".into()),
+        use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(None),
+        tvmaze_id: Set(None),
+        tags_json: Set("[]".into()),
+        last_metadata_sync_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let vt_id = Uuid::new_v4().to_string();
+    version_targets::ActiveModel {
+        id: Set(vt_id.clone()),
+        media_item_id: Set(item_id.clone()),
+        library_id: Set(lib_id),
+        root_folder_id: Set(root_id),
+        label: Set("4K".into()),
+        folder_path: Set(movies_dir
+            .join("Dune - Part Two (2024)")
+            .to_string_lossy()
+            .to_string()),
+        quality_profile_id: Set(None),
+        monitored: Set(true),
+        monitor_preset: Set("all".into()),
+        edition: Set(None),
+        minimum_availability: Set(None),
+        tags_json: Set("[]".into()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Import an obfuscated Usenet file with the grabbed release_title
+    let src_file = downloads_dir.join("9a8b7c6d5e4f.mkv");
+    fs::write(&src_file, b"obfuscated-imax-remux").unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/import")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "source_path": src_file.to_string_lossy(),
+                        "version_target_id": vt_id,
+                        "mode": "move",
+                        "release_title": "Dune.Part.Two.2024.IMAX.2160p.UHD.BluRay.REMUX-FraMeSToR"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Detail API exposes both file-level edition and original_filename
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/library/items/{item_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let detail = body_json(res).await;
+    let file_json = &detail["versions"][0]["files"][0];
+    assert_eq!(file_json["edition"], "IMAX");
+    assert_eq!(
+        file_json["original_filename"],
+        "Dune.Part.Two.2024.IMAX.2160p.UHD.BluRay.REMUX-FraMeSToR.mkv"
+    );
+    assert_eq!(file_json["release_group"], "FraMeSToR");
+
+    // Switch template to include {edition-{Edition}} and -{Release Group}, then preview organize
+    cfg["movie_file_format"] =
+        json!("{Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}]-{Release Group}");
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/organize/preview")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "media_item_id": item_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let preview = body_json(res).await;
+    assert_eq!(preview["changes_count"], 1);
+    let target_rel = preview["items"][0]["target_relative_path"].as_str().unwrap();
+    assert!(
+        target_rel.contains("{edition-IMAX}"),
+        "expected {{edition-IMAX}} in target path, got: {target_rel}"
+    );
+    assert!(
+        target_rel.contains("-FraMeSToR.mkv"),
+        "expected -FraMeSToR.mkv in target path, got: {target_rel}"
+    );
+}

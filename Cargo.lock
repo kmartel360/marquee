@@ -1737,6 +1737,7 @@ dependencies = [
  "http-body-util",
  "ipnet",
  "jsonwebtoken",
+ "libc",
  "migration",
  "mime_guess",
  "moka",
@@ -1762,6 +1763,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "windows-sys 0.52.0",
  "wiremock",
 ]
 

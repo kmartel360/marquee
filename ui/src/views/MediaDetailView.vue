@@ -61,6 +61,7 @@ interface MediaFile {
   quality_tier?: string | null
   custom_format_score?: number | null
   edition?: string | null
+  original_filename?: string | null
 }
 
 interface VersionTarget {
@@ -510,6 +511,13 @@ const imdbExternalUrl = computed(() => {
   if (!item.value?.imdb_id) return null
   return `https://www.imdb.com/title/${item.value.imdb_id}`
 })
+
+function originalFilenameDiffers(file: MediaFile): boolean {
+  const orig = file.original_filename?.trim()
+  if (!orig) return false
+  const currentBase = file.relative_path.split(/[\\/]/).pop()?.trim() ?? ''
+  return orig.toLowerCase() !== currentBase.toLowerCase()
+}
 
 function formatSize(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return '—'
@@ -1866,7 +1874,20 @@ watch(activeVersionId, () => {
                         </Button>
                       </div>
                     </div>
+                    <div
+                      v-if="f.original_filename && originalFilenameDiffers(f)"
+                      class="min-w-0 pl-5 text-[11px] text-muted-foreground"
+                    >
+                      Original: <span class="font-mono break-all">{{ f.original_filename }}</span>
+                    </div>
                     <div class="flex flex-wrap gap-1.5 pl-5">
+                      <Badge
+                        v-if="f.edition"
+                        variant="outline"
+                        class="border-amber-500/40 bg-amber-500/10 text-amber-400"
+                      >
+                        {{ f.edition }}
+                      </Badge>
                       <Badge v-if="f.resolution" variant="secondary">{{ f.resolution }}</Badge>
                       <Badge v-if="f.quality_source" variant="outline">{{ f.quality_source }}</Badge>
                       <Badge v-if="f.hdr_format" variant="success">{{ f.hdr_format }}</Badge>

@@ -24,12 +24,18 @@ import { ApiError, apiFetch, getBasePath } from '@/lib/api'
 import {
   formatBytes,
   formatRelativeDate,
+  getCutoffUnmetVersions,
   getItemHdr,
   getItemResolution,
   getItemSizeBytes,
+  getMissingMonitoredVersions,
+  hasMissingMonitoredVersion,
   isItemCutoffUnmet,
   isItemMissing,
+  summarizeRootFolderSpace,
   type LibraryMediaItem,
+  type LibraryRootFolder,
+  type VersionTargetSummary,
 } from '@/lib/libraryView'
 import {
   DASHBOARD_WIDGET_DEFS,
@@ -41,6 +47,7 @@ interface LibraryInfo {
   id: string
   name: string
   media_type: string
+  root_folders?: LibraryRootFolder[]
 }
 
 interface QueueClientStatus {
@@ -120,6 +127,22 @@ const tvContinuingCount = computed(() => tvItems.value.filter((i) => i.status.to
 
 const totalStorageBytes = computed(() => items.value.reduce((s, i) => s + getItemSizeBytes(i), 0))
 
+const diskSummary = computed(() =>
+  summarizeRootFolderSpace(libraries.value.flatMap((lib) => lib.root_folders ?? [])),
+)
+
+function diskUsageTextClass(usedPct: number): string {
+  if (usedPct >= 90) return 'text-destructive'
+  if (usedPct >= 80) return 'text-amber-400'
+  return 'text-emerald-400'
+}
+
+function diskUsageBarClass(usedPct: number): string {
+  if (usedPct >= 90) return 'bg-destructive'
+  if (usedPct >= 80) return 'bg-amber-400'
+  return 'bg-primary'
+}
+
 const activeQueueItems = computed(() =>
   (queue.value?.items ?? []).filter((i) => {
     const s = i.status.toLowerCase()
@@ -179,13 +202,43 @@ const recentlyAdded = computed(() => {
     .slice(0, 14)
 })
 
-const missingItems = computed(() => items.value.filter(isItemMissing).slice(0, 8))
+const missingItems = computed(() =>
+  items.value.filter((i) => isItemMissing(i) || hasMissingMonitoredVersion(i)).slice(0, 8),
+)
 const upgradeItems = computed(() => items.value.filter(isItemCutoffUnmet).slice(0, 8))
 const unmatchedItems = computed(() =>
   items.value
     .filter((i) => i.media_type !== 'movies' && i.versions.some((v) => v.files.some((f) => !f.episode_id)))
     .slice(0, 8),
 )
+
+function formatVersionLabel(v: VersionTargetSummary): string {
+  if (v.edition && !v.label.toLowerCase().includes(v.edition.toLowerCase())) {
+    return `${v.label} (${v.edition})`
+  }
+  return v.label
+}
+
+function triageSubtitle(item: LibraryMediaItem): string {
+  if (triageTab.value === 'upgrades') {
+    const labels = getCutoffUnmetVersions(item).map(formatVersionLabel)
+    return labels.join(' · ') || item.media_type
+  }
+  if (triageTab.value === 'missing') {
+    if (item.media_type !== 'movies' && (item.episode_count ?? 0) > 0) {
+      return `${item.available_episode_count ?? 0}/${item.episode_count} episodes`
+    }
+    const missingMonitored = getMissingMonitoredVersions(item)
+    const missingVersions = missingMonitored.length > 0
+      ? missingMonitored
+      : item.versions.filter((v) => v.files.length === 0)
+    const labels = missingVersions.map(formatVersionLabel)
+    return labels.join(' · ') || item.media_type
+  }
+  const unmatchedVersions = item.versions.filter((v) => v.files.some((f) => !f.episode_id))
+  const labels = unmatchedVersions.map(formatVersionLabel)
+  return labels.join(' · ') || item.media_type
+}
 
 const upcomingItems = computed(() =>
   items.value
@@ -210,6 +263,7 @@ const libraryStorageRows = computed(() => {
       count: libItems.length,
       bytes,
       pct: Math.round((bytes / total) * 100),
+      disk: summarizeRootFolderSpace(lib.root_folders ?? []),
     }
   })
 })
@@ -566,12 +620,24 @@ onBeforeUnmount(() => {
             </RouterLink>
 
             <Card class="p-3.5">
-              <div class="flex items-center justify-between text-xs text-muted-foreground">
-                <span class="flex items-center gap-1.5"><HardDrive class="size-3.5" /> Storage</span>
-                <span class="font-mono">{{ libraries.length }} libs</span>
+              <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span class="flex items-center gap-1.5"><HardDrive class="size-3.5 shrink-0" /> Storage</span>
+                <span
+                  v-if="diskSummary"
+                  class="shrink-0 font-mono"
+                  :class="diskUsageTextClass(diskSummary.usedPct)"
+                >
+                  {{ diskSummary.usedPct }}% used
+                </span>
+                <span v-else class="shrink-0 font-mono">{{ libraries.length }} libs</span>
               </div>
               <div class="mt-1.5 font-mono text-xl font-bold">{{ formatBytes(totalStorageBytes) }}</div>
-              <p class="mt-1 truncate text-xs text-muted-foreground">Indexed media on disk</p>
+              <p class="mt-1 truncate text-xs text-muted-foreground">
+                <template v-if="diskSummary">
+                  {{ formatBytes(diskSummary.freeBytes) }} free · {{ formatBytes(diskSummary.totalBytes) }} total
+                </template>
+                <template v-else>Indexed media on disk</template>
+              </p>
             </Card>
 
             <RouterLink
@@ -764,7 +830,7 @@ onBeforeUnmount(() => {
                     {{ item.title }} <span v-if="item.year" class="text-muted-foreground">({{ item.year }})</span>
                   </p>
                   <p class="truncate text-[11px] text-muted-foreground">
-                    {{ item.versions.map((v) => v.label).join(' · ') || item.media_type }}
+                    {{ triageSubtitle(item) }}
                   </p>
                 </div>
                 <Badge variant="outline" class="shrink-0 text-[10px]">Inspect →</Badge>
@@ -774,11 +840,41 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: STORAGE & LIBRARIES -->
           <Card v-else-if="w.id === 'storage'">
-            <CardHeader class="flex-row items-center justify-between gap-2 space-y-0 pb-3">
+            <CardHeader class="flex flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
               <CardTitle class="text-sm">Storage &amp; Libraries</CardTitle>
-              <span class="font-mono text-xs text-muted-foreground">{{ formatBytes(totalStorageBytes) }}</span>
+              <span class="font-mono text-xs text-muted-foreground">
+                {{ formatBytes(totalStorageBytes) }}
+                <template v-if="diskSummary"> · {{ formatBytes(diskSummary.freeBytes) }} free</template>
+              </span>
             </CardHeader>
             <CardContent class="space-y-3 text-xs">
+              <div
+                v-if="diskSummary"
+                class="space-y-1.5 rounded-md border bg-background/50 p-2.5"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                  <span class="font-medium">
+                    Disk Space
+                    <span v-if="diskSummary.volumeCount > 1" class="font-normal text-muted-foreground">
+                      ({{ diskSummary.volumeCount }} volumes)
+                    </span>
+                  </span>
+                  <span class="font-mono text-muted-foreground">
+                    <span :class="diskUsageTextClass(diskSummary.usedPct)">
+                      {{ formatBytes(diskSummary.freeBytes) }} free
+                    </span>
+                    / {{ formatBytes(diskSummary.totalBytes) }}
+                  </span>
+                </div>
+                <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    class="h-full transition-all"
+                    :class="diskUsageBarClass(diskSummary.usedPct)"
+                    :style="{ width: `${Math.min(100, Math.max(2, diskSummary.usedPct))}%` }"
+                  />
+                </div>
+              </div>
+
               <div v-if="libraryStorageRows.length === 0" class="py-4 text-center text-muted-foreground">
                 No libraries configured yet.
               </div>
@@ -788,10 +884,11 @@ onBeforeUnmount(() => {
                 :to="`/library/${lib.id}`"
                 class="block space-y-1.5 rounded-md p-1.5 transition-colors hover:bg-accent/40"
               >
-                <div class="flex items-center justify-between">
-                  <span class="font-medium">{{ lib.name }}</span>
-                  <span class="font-mono text-muted-foreground">
+                <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                  <span class="min-w-0 truncate font-medium">{{ lib.name }}</span>
+                  <span class="shrink-0 font-mono text-muted-foreground">
                     {{ lib.count }} titles · {{ formatBytes(lib.bytes) }}
+                    <template v-if="lib.disk"> · {{ formatBytes(lib.disk.freeBytes) }} free</template>
                   </span>
                 </div>
                 <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">

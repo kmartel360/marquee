@@ -810,6 +810,8 @@ async fn handle_completed_download(
                 version_target_id: version_target_id.clone(),
                 episode_id: episode_id.clone(),
                 mode: Some(import_mode),
+                release_title: (!importing_row.release_title.trim().is_empty())
+                    .then(|| importing_row.release_title.clone()),
             },
         )
         .await;

@@ -25,7 +25,7 @@ import { useRoute, useRouter } from 'vue-router'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { apiFetch } from '@/lib/api'
+import { apiFetch, getBasePath } from '@/lib/api'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
 
@@ -42,6 +42,26 @@ interface SidebarVirtualLibrary {
   enabled: boolean
 }
 
+interface SidebarQueueItem {
+  status: string
+  progress_pct: number
+  download_speed_bps?: number
+}
+
+interface SidebarQueueResponse {
+  items: SidebarQueueItem[]
+}
+
+function isCompletedQueueItem(item: SidebarQueueItem): boolean {
+  const s = item.status.toLowerCase()
+  return (
+    s === 'completed' ||
+    s === 'seeding' ||
+    s === 'complete' ||
+    (item.progress_pct >= 100 && s !== 'failed' && s !== 'error')
+  )
+}
+
 defineProps<{
   title: string
 }>()
@@ -52,9 +72,32 @@ const route = useRoute()
 const router = useRouter()
 const libraries = ref<SidebarLibrary[]>([])
 const virtualLibraries = ref<SidebarVirtualLibrary[]>([])
+const activeQueueCount = ref(0)
+const isActivelyDownloading = ref(false)
+const hasFailedQueueItem = ref(false)
 const mobileNavOpen = ref(false)
 const userMenuOpen = ref(false)
 const userMenuRef = ref<HTMLElement | null>(null)
+let queueEventSource: EventSource | null = null
+let queuePollTimer: ReturnType<typeof setInterval> | null = null
+
+async function refreshQueueBadge() {
+  try {
+    const res = await apiFetch<SidebarQueueResponse>('/api/v1/downloads/queue')
+    const active = (res?.items ?? []).filter((i) => !isCompletedQueueItem(i))
+    activeQueueCount.value = active.length
+    isActivelyDownloading.value = active.some((i) => {
+      const s = i.status.toLowerCase()
+      return s === 'downloading' || (i.download_speed_bps ?? 0) > 0
+    })
+    hasFailedQueueItem.value = active.some((i) => {
+      const s = i.status.toLowerCase()
+      return s === 'failed' || s === 'error'
+    })
+  } catch {
+    // Gracefully degrade if user lacks download permission or endpoint is unavailable
+  }
+}
 
 const userInitials = computed(() => {
   const name = auth.user?.username?.trim() || '?'
@@ -96,11 +139,34 @@ onMounted(async () => {
   } catch {
     // Sidebar gracefully degrades if user lacks library.view
   }
+  void refreshQueueBadge()
+  if (typeof EventSource !== 'undefined') {
+    queueEventSource = new EventSource(`${getBasePath()}/api/v1/events`)
+    const onQueueChange = () => {
+      void refreshQueueBadge()
+    }
+    queueEventSource.addEventListener('queue_updated', onQueueChange)
+    queueEventSource.addEventListener('download_imported', onQueueChange)
+    queueEventSource.addEventListener('download_failed', onQueueChange)
+  }
+  queuePollTimer = setInterval(() => {
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      void refreshQueueBadge()
+    }
+  }, 15_000)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('click', onDocumentClick)
+  if (queueEventSource) {
+    queueEventSource.close()
+    queueEventSource = null
+  }
+  if (queuePollTimer) {
+    clearInterval(queuePollTimer)
+    queuePollTimer = null
+  }
 })
 
 function iconForType(t: string) {
@@ -223,15 +289,35 @@ async function handleLogout() {
             </p>
             <RouterLink
               to="/queue"
-              class="flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors"
+              class="flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
               :class="
                 route.path === '/queue'
                   ? 'bg-accent text-accent-foreground font-medium'
                   : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
               "
             >
-              <Download class="size-4 shrink-0" />
-              <span>Downloads &amp; Queue</span>
+              <span class="flex min-w-0 items-center gap-2.5">
+                <Download class="size-4 shrink-0" />
+                <span class="truncate">Downloads &amp; Queue</span>
+              </span>
+              <span
+                v-if="activeQueueCount > 0"
+                class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                :class="
+                  isActivelyDownloading
+                    ? 'bg-emerald-500/20 text-emerald-400'
+                    : hasFailedQueueItem
+                      ? 'bg-destructive/20 text-destructive'
+                      : 'bg-primary/15 text-primary'
+                "
+                :aria-label="`${activeQueueCount} active download${activeQueueCount === 1 ? '' : 's'}`"
+              >
+                <span
+                  v-if="isActivelyDownloading"
+                  class="size-1.5 rounded-full bg-emerald-400 animate-pulse"
+                />
+                {{ activeQueueCount }}
+              </span>
             </RouterLink>
           </div>
 
@@ -260,11 +346,22 @@ async function handleLogout() {
           <Button
             variant="ghost"
             size="icon"
-            class="size-8 md:hidden"
+            class="relative size-8 md:hidden"
             aria-label="Open navigation menu"
             @click="mobileNavOpen = true"
           >
             <Menu class="size-4" />
+            <span
+              v-if="activeQueueCount > 0"
+              class="absolute right-1 top-1 size-2 rounded-full"
+              :class="
+                isActivelyDownloading
+                  ? 'bg-emerald-400 animate-pulse'
+                  : hasFailedQueueItem
+                    ? 'bg-destructive'
+                    : 'bg-primary'
+              "
+            />
           </Button>
           <span class="hidden shrink-0 text-sm font-medium sm:inline">{{ title }}</span>
         </div>

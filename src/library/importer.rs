@@ -18,7 +18,7 @@ use crate::library::{
         EpisodeFormatKind, NamingContext, render_episode_filename, render_movie_filename,
         render_movie_folder, render_season_folder, render_series_folder,
     },
-    parser::{is_video_file, parse_release_name},
+    parser::{ParsedRelease, is_video_file, parse_release_name},
 };
 use crate::quality::CustomFormat;
 
@@ -42,6 +42,11 @@ pub struct ImportFileRequest {
     pub episode_id: Option<String>,
     #[serde(default)]
     pub mode: Option<ImportMode>,
+    /// Optional grabbed release/scene title (from download client / tracked download).
+    /// Used to preserve edition, release group, and custom formats when the inner video
+    /// filename is obfuscated or stripped of release tags.
+    #[serde(default)]
+    pub release_title: Option<String>,
 }
 
 const MULTI_VERSION_DISAMBIGUATION_WARNING: &str = "Auto-disambiguated filename to avoid colliding with another version in the same folder. Add {Quality Full} or {edition-{Edition}} to your naming template, or use separate root folders, to customize.";
@@ -157,7 +162,37 @@ pub async fn import_downloaded_file(
         .and_then(|e| e.to_str())
         .unwrap_or("mkv");
 
-    let parsed = parse_release_name(filename);
+    let parsed_file = parse_release_name(filename);
+    let fallback_release_name = req
+        .release_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            source
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let (parsed, effective_original_filename) = if let Some(fb) = fallback_release_name.as_deref() {
+        let parsed_fb = parse_release_name(fb);
+        let fb_is_richer = parsed_metadata_richness(&parsed_fb) > parsed_metadata_richness(&parsed_file)
+            && (req.episode_id.is_none() || parsed_file.episode.is_none() || parsed_fb.episode.is_some());
+        let orig = if fb_is_richer {
+            ensure_filename_extension(fb, ext)
+        } else {
+            filename.to_string()
+        };
+        (merge_parsed_release(parsed_file, parsed_fb), orig)
+    } else {
+        (parsed_file, filename.to_string())
+    };
+
     let probed = if config.use_ffprobe {
         mediainfo::probe_file(&source).await
     } else {
@@ -185,7 +220,16 @@ pub async fn import_downloaded_file(
         .and_then(|p| p.audio_channels.clone())
         .or(parsed.audio_channels.clone());
 
-    let rename_cfs = load_renaming_custom_formats(db, filename).await;
+    let mut cf_candidates: Vec<&str> = vec![effective_original_filename.as_str(), filename];
+    if let Some(fb) = fallback_release_name.as_deref() {
+        cf_candidates.push(fb);
+    }
+    let rename_cfs = load_renaming_custom_formats(db, &cf_candidates).await;
+    let resolved_edition = target
+        .edition
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| parsed.edition.clone());
 
     let ctx = NamingContext {
         title: item.title.clone(),
@@ -193,7 +237,7 @@ pub async fn import_downloaded_file(
         tmdb_id: item.tmdb_id,
         tvdb_id: item.tvdb_id,
         imdb_id: item.imdb_id.clone(),
-        edition: target.edition.clone().or(parsed.edition.clone()),
+        edition: resolved_edition.clone(),
         season: ep.as_ref().map(|e| e.season_number).or(parsed.season),
         episode: ep.as_ref().map(|e| e.episode_number).or(parsed.episode),
         episodes: ep
@@ -215,7 +259,7 @@ pub async fn import_downloaded_file(
         audio_channels: audio_channels.clone(),
         release_group: parsed.release_group.clone(),
         custom_formats: rename_cfs,
-        original_filename: Some(filename.to_string()),
+        original_filename: Some(effective_original_filename.clone()),
     };
 
     let root_path = PathBuf::from(&root.path);
@@ -338,10 +382,6 @@ pub async fn import_downloaded_file(
             resolution.as_deref(),
             parsed.quality_source.as_deref(),
         );
-        let original_name = source
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string);
         let media_info_json = probed
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok());
@@ -356,8 +396,8 @@ pub async fn import_downloaded_file(
         active.release_group = Set(parsed.release_group);
         active.quality_source = Set(parsed.quality_source);
         active.quality_tier = Set(tier);
-        active.edition = Set(parsed.edition);
-        active.original_filename = Set(original_name);
+        active.edition = Set(resolved_edition);
+        active.original_filename = Set(Some(effective_original_filename));
         active.media_info_json = Set(media_info_json);
         active.update(db).await?;
         id
@@ -367,10 +407,6 @@ pub async fn import_downloaded_file(
             resolution.as_deref(),
             parsed.quality_source.as_deref(),
         );
-        let original_name = source
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string);
         let media_info_json = probed
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok());
@@ -389,8 +425,8 @@ pub async fn import_downloaded_file(
             quality_source: Set(parsed.quality_source),
             quality_tier: Set(tier),
             custom_format_score: Set(None),
-            edition: Set(parsed.edition),
-            original_filename: Set(original_name),
+            edition: Set(resolved_edition),
+            original_filename: Set(Some(effective_original_filename)),
             media_info_json: Set(media_info_json),
             discovered_at: Set(Utc::now().fixed_offset()),
         }
@@ -552,18 +588,28 @@ pub async fn preview_organize(
 
         let root_path = PathBuf::from(&root.path);
         let current_full = root_path.join(&file.relative_path);
-        let orig_filename = current_full
+        let current_filename = current_full
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&file.relative_path);
+        let effective_orig_filename = file
+            .original_filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_filename);
         let ext = current_full
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
 
         let ep = file.episode_id.as_deref().and_then(|id| eps_map.get(id));
-        let parsed = parse_release_name(orig_filename);
-        let rename_cfs = load_renaming_custom_formats(db, orig_filename).await;
+        let parsed = merge_parsed_release(
+            parse_release_name(effective_orig_filename),
+            parse_release_name(current_filename),
+        );
+        let rename_cfs =
+            load_renaming_custom_formats(db, &[effective_orig_filename, current_filename]).await;
 
         let ctx = NamingContext {
             title: item.title.clone(),
@@ -571,7 +617,12 @@ pub async fn preview_organize(
             tmdb_id: item.tmdb_id,
             tvdb_id: item.tvdb_id,
             imdb_id: item.imdb_id.clone(),
-            edition: target.edition.clone().or(parsed.edition),
+            edition: target
+                .edition
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| file.edition.clone().filter(|s| !s.trim().is_empty()))
+                .or(parsed.edition),
             season: ep.map(|e| e.season_number).or(parsed.season),
             episode: ep.map(|e| e.episode_number).or(parsed.episode),
             episodes: ep
@@ -591,7 +642,7 @@ pub async fn preview_organize(
             audio_channels: file.audio_channels.clone().or(parsed.audio_channels),
             release_group: file.release_group.clone().or(parsed.release_group),
             custom_formats: rename_cfs,
-            original_filename: Some(orig_filename.to_string()),
+            original_filename: Some(effective_orig_filename.to_string()),
         };
 
         let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
@@ -988,7 +1039,60 @@ fn compute_destination_paths(
     }
 }
 
-async fn load_renaming_custom_formats(db: &DatabaseConnection, filename: &str) -> Vec<String> {
+fn parsed_metadata_richness(p: &ParsedRelease) -> usize {
+    usize::from(p.resolution.is_some())
+        + usize::from(p.quality_source.is_some())
+        + usize::from(p.video_codec.is_some())
+        + usize::from(p.hdr_format.is_some())
+        + usize::from(p.audio_codec.is_some())
+        + usize::from(p.edition.is_some())
+        + usize::from(p.release_group.is_some())
+}
+
+fn merge_parsed_release(primary: ParsedRelease, fallback: ParsedRelease) -> ParsedRelease {
+    ParsedRelease {
+        title: if !primary.title.is_empty() {
+            primary.title
+        } else {
+            fallback.title
+        },
+        year: primary.year.or(fallback.year),
+        season: primary.season.or(fallback.season),
+        episode: primary.episode.or(fallback.episode),
+        absolute_episode: primary.absolute_episode.or(fallback.absolute_episode),
+        resolution: primary.resolution.or(fallback.resolution),
+        quality_source: primary.quality_source.or(fallback.quality_source),
+        video_codec: primary.video_codec.or(fallback.video_codec),
+        hdr_format: primary.hdr_format.or(fallback.hdr_format),
+        audio_codec: primary.audio_codec.or(fallback.audio_codec),
+        audio_channels: primary.audio_channels.or(fallback.audio_channels),
+        edition: primary.edition.or(fallback.edition),
+        release_group: primary.release_group.or(fallback.release_group),
+        languages: if !primary.languages.is_empty() {
+            primary.languages
+        } else {
+            fallback.languages
+        },
+    }
+}
+
+fn ensure_filename_extension(name: &str, ext: &str) -> String {
+    let trimmed = name.trim();
+    if ext.is_empty() {
+        return trimmed.to_string();
+    }
+    let suffix = format!(".{ext}");
+    if trimmed.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+async fn load_renaming_custom_formats(
+    db: &DatabaseConnection,
+    candidates: &[&str],
+) -> Vec<String> {
     let Ok(rows) = custom_formats::Entity::find()
         .filter(custom_formats::Column::IncludeWhenRenaming.eq(true))
         .all(db)
@@ -997,14 +1101,26 @@ async fn load_renaming_custom_formats(db: &DatabaseConnection, filename: &str) -
         return Vec::new();
     };
 
-    let parsed = parse_release_name(filename);
+    let parsed_candidates: Vec<(&str, ParsedRelease)> = candidates
+        .iter()
+        .copied()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| (s, parse_release_name(s)))
+        .collect();
+    if parsed_candidates.is_empty() {
+        return Vec::new();
+    }
+
     let mut matched = Vec::new();
     for row in rows {
         let cf = CustomFormat::from_model(row);
         if cf.conditions.is_empty() {
             continue;
         }
-        if crate::quality::scorer::matches_custom_format(filename, &parsed, &cf) {
+        if parsed_candidates
+            .iter()
+            .any(|(name, parsed)| crate::quality::scorer::matches_custom_format(name, parsed, &cf))
+        {
             matched.push(cf.name);
         }
     }

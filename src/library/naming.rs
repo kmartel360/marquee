@@ -98,6 +98,8 @@ pub fn token_reference() -> Vec<TokenDoc> {
         TokenDoc { token: "{MediaInfo VideoCodec}", category: "media", description: "Video codec", example: "HEVC" },
         TokenDoc { token: "{Release Group}", category: "media", description: "Release group name", example: "FraMeSToR" },
         TokenDoc { token: "{Custom Formats}", category: "media", description: "Matched Custom Formats marked for renaming", example: "IMAX Enhanced" },
+        TokenDoc { token: "{Original Title}", category: "media", description: "Original release/file stem (without extension)", example: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX" },
+        TokenDoc { token: "{Original Filename}", category: "media", description: "Original release/file name (with extension)", example: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.mkv" },
     ]
 }
 

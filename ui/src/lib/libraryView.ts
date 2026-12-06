@@ -120,6 +120,14 @@ export function isItemMonitored(item: LibraryMediaItem): boolean {
   return item.versions.some((v) => v.monitored)
 }
 
+export function getMissingMonitoredVersions(item: LibraryMediaItem): VersionTargetSummary[] {
+  return item.versions.filter((v) => v.monitored && v.files.length === 0)
+}
+
+export function getCutoffUnmetVersions(item: LibraryMediaItem): VersionTargetSummary[] {
+  return item.versions.filter((v) => v.monitored && v.files.length > 0 && v.cutoff_met === false)
+}
+
 export function isItemMissing(item: LibraryMediaItem): boolean {
   if (item.media_type !== 'movies' && (item.episode_count ?? 0) > 0) {
     return (item.available_episode_count ?? 0) < (item.episode_count ?? 0)
@@ -127,8 +135,15 @@ export function isItemMissing(item: LibraryMediaItem): boolean {
   return item.versions.every((v) => v.files.length === 0)
 }
 
+export function hasMissingMonitoredVersion(item: LibraryMediaItem): boolean {
+  if (item.media_type !== 'movies' && (item.episode_count ?? 0) > 0) {
+    return (item.available_episode_count ?? 0) < (item.episode_count ?? 0)
+  }
+  return getMissingMonitoredVersions(item).length > 0
+}
+
 export function isItemCutoffUnmet(item: LibraryMediaItem): boolean {
-  return item.versions.some((v) => v.monitored && v.cutoff_met === false)
+  return getCutoffUnmetVersions(item).length > 0
 }
 
 export function getItemResolution(item: LibraryMediaItem): string | null {
@@ -197,7 +212,7 @@ export function filterLibraryItems(
 
     if (filters.genre && !item.genres.includes(filters.genre)) return false
 
-    if (filters.status === 'missing' && !isItemMissing(item)) return false
+    if (filters.status === 'missing' && !isItemMissing(item) && !hasMissingMonitoredVersion(item)) return false
     if (filters.status === 'available' && isItemMissing(item)) return false
     if (filters.status === 'unmonitored' && isItemMonitored(item)) return false
     if (filters.status === 'cutoff_unmet' && !isItemCutoffUnmet(item)) return false
@@ -404,4 +419,96 @@ export function formatRelativeDate(iso?: string, nowMs: number = Date.now()): st
   if (diffDays < 30) return `${diffDays}d ago`
   if (diffDays < 365) return `${Math.round(diffDays / 30)}mo ago`
   return `${(diffDays / 365).toFixed(1)}y ago`
+}
+
+export interface RootFolderHealth {
+  path: string
+  exists: boolean
+  is_dir: boolean
+  readable: boolean
+  writable: boolean
+  free_bytes: number | null
+  total_bytes: number | null
+  device_id: number | null
+}
+
+export interface LibraryRootFolder {
+  id: string
+  path: string
+  is_default: boolean
+  health: RootFolderHealth
+}
+
+export interface DiskSpaceSummary {
+  freeBytes: number
+  totalBytes: number
+  usedBytes: number
+  usedPct: number
+  volumeCount: number
+}
+
+function volumeKeyForRootFolder(rf: LibraryRootFolder): string {
+  const { health } = rf
+  if (typeof health.device_id === 'number') {
+    return `dev:${health.device_id}`
+  }
+  const rawPath = (health.path || rf.path || '').trim()
+  const winDrive = rawPath.match(/^([A-Za-z]:)[\\/]/)
+  if (winDrive) {
+    return `win:${winDrive[1].toUpperCase()}`
+  }
+  const uncShare = rawPath.match(/^(\\\\[^\\]+\\[^\\]+)/)
+  if (uncShare) {
+    return `unc:${uncShare[1].toLowerCase()}`
+  }
+  return `cap:${health.total_bytes}:${health.free_bytes}`
+}
+
+/**
+ * Aggregates free and total disk space across library root folders, deduplicating
+ * folders that reside on the same filesystem/volume so shared storage is never
+ * double-counted.
+ */
+export function summarizeRootFolderSpace(rootFolders: LibraryRootFolder[]): DiskSpaceSummary | null {
+  const volumes = new Map<string, { freeBytes: number; totalBytes: number }>()
+
+  for (const rf of rootFolders) {
+    const h = rf?.health
+    if (
+      !h ||
+      !h.exists ||
+      typeof h.free_bytes !== 'number' ||
+      typeof h.total_bytes !== 'number' ||
+      h.total_bytes <= 0 ||
+      h.free_bytes < 0
+    ) {
+      continue
+    }
+    const key = volumeKeyForRootFolder(rf)
+    if (!volumes.has(key)) {
+      volumes.set(key, {
+        freeBytes: Math.min(h.free_bytes, h.total_bytes),
+        totalBytes: h.total_bytes,
+      })
+    }
+  }
+
+  if (volumes.size === 0) return null
+
+  let freeBytes = 0
+  let totalBytes = 0
+  for (const vol of volumes.values()) {
+    freeBytes += vol.freeBytes
+    totalBytes += vol.totalBytes
+  }
+  const usedBytes = Math.max(0, totalBytes - freeBytes)
+  const usedPct = Math.min(100, Math.max(0, Math.round((usedBytes / totalBytes) * 100)))
+
+  return {
+    freeBytes,
+    totalBytes,
+    usedBytes,
+    usedPct,
+    volumeCount: volumes.size,
+  }
 }

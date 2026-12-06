@@ -336,6 +336,7 @@ struct MediaFileView {
     quality_tier: Option<String>,
     custom_format_score: Option<i32>,
     edition: Option<String>,
+    original_filename: Option<String>,
     audio_languages: Vec<String>,
 }
 
@@ -3344,6 +3345,7 @@ async fn build_media_item_view(
                 quality_tier: f.quality_tier,
                 custom_format_score: f.custom_format_score,
                 edition: f.edition,
+                original_filename: f.original_filename,
                 audio_languages: extract_audio_languages(f.media_info_json.as_deref()),
             });
         }

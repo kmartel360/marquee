@@ -106,17 +106,114 @@ fn check_writable(dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn stat_filesystem(path: &Path, meta: Option<&std::fs::Metadata>) -> (Option<u64>, Option<u64>, Option<u64>) {
+fn stat_filesystem(
+    path: &Path,
+    meta: Option<&std::fs::Metadata>,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+
     let dev = meta.map(|m| m.dev());
-    // Disk space via `df -B1` avoided to keep zero subprocesses; read via nix/libc if needed.
-    // On Linux/Unix we can call `statvfs` directly through `libc`? We don't depend on `libc` directly,
-    // so we return device_id cleanly (which is what hardlink verification needs!) and free space when available.
-    let _ = path;
-    (None, None, dev)
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return (None, None, dev);
+    };
+
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return (None, None, dev);
+    }
+
+    // Use f_frsize (fundamental block size) when non-zero, falling back to f_bsize.
+    // Use f_bavail (blocks available to unprivileged users) rather than f_bfree so
+    // reported free space matches `df` and reflects what the service can actually write.
+    #[allow(clippy::unnecessary_cast)]
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let free_bytes = (stat.f_bavail as u64).saturating_mul(block_size);
+    #[allow(clippy::unnecessary_cast)]
+    let total_bytes = (stat.f_blocks as u64).saturating_mul(block_size);
+
+    if total_bytes == 0 {
+        return (None, None, dev);
+    }
+
+    (Some(free_bytes), Some(total_bytes), dev)
 }
 
-#[cfg(not(unix))]
-fn stat_filesystem(_path: &Path, _meta: Option<&std::fs::Metadata>) -> (Option<u64>, Option<u64>, Option<u64>) {
+#[cfg(windows)]
+fn stat_filesystem(
+    path: &Path,
+    _meta: Option<&std::fs::Metadata>,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_bytes_available: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free_bytes: u64 = 0;
+
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            &mut total_bytes,
+            &mut total_free_bytes,
+        )
+    };
+    if ok == 0 || total_bytes == 0 {
+        return (None, None, None);
+    }
+
+    (Some(free_bytes_available), Some(total_bytes), None)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stat_filesystem(
+    _path: &Path,
+    _meta: Option<&std::fs::Metadata>,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
     (None, None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_existing_dir_reports_disk_space() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path_str = dir.path().to_string_lossy();
+        let health = inspect_path(&path_str);
+
+        assert!(health.exists);
+        assert!(health.is_dir);
+        assert!(health.readable);
+        let free = health.free_bytes.expect("free_bytes should be populated");
+        let total = health.total_bytes.expect("total_bytes should be populated");
+        assert!(total > 0);
+        assert!(free <= total);
+    }
+
+    #[test]
+    fn inspect_missing_path_reports_no_disk_space() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let missing = dir.path().join("does-not-exist");
+        let health = inspect_path(&missing.to_string_lossy());
+
+        assert!(!health.exists);
+        assert!(health.free_bytes.is_none());
+        assert!(health.total_bytes.is_none());
+        assert!(health.device_id.is_none());
+    }
 }
