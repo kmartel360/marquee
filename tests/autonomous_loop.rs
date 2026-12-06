@@ -1379,7 +1379,16 @@ async fn missing_sweep_respects_opt_in_and_queue_backpressure() {
         .mount(&mock)
         .await;
 
-    // 1. Default config has sweep_enabled = false -> 0 grabs
+    // 1. Explicitly disabled sweep -> 0 grabs
+    let disabled_cfg = AutomationConfig {
+        sweep_enabled: false,
+        upgrade_sweep_enabled: false,
+        ..Default::default()
+    };
+    save_automation_config(&app.state.db, &app.state.secret_key, &disabled_cfg)
+        .await
+        .unwrap();
+
     let info_disabled = app
         .state
         .tasks
@@ -1402,9 +1411,11 @@ async fn missing_sweep_respects_opt_in_and_queue_backpressure() {
         0
     );
 
-    // 2. Enable sweep with max_active_downloads = 1 -> grabs only 1, pauses on 2nd
+    // 2. Default config has sweep_enabled = true (upgrade_sweep_enabled = false).
+    // With max_active_downloads = 1 -> grabs only 1, pauses on 2nd
     let cfg = AutomationConfig {
         sweep_enabled: true,
+        upgrade_sweep_enabled: false,
         sweep_batch_size: 10,
         max_active_downloads: 1,
         max_auto_grabs_per_hour: 20,

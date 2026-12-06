@@ -38,8 +38,10 @@ interface AutomationConfig {
   rss_enabled: boolean
   rss_interval_secs: number
   sweep_enabled: boolean
+  upgrade_sweep_enabled: boolean
   sweep_interval_secs: number
   sweep_batch_size: number
+  sweep_cooldown_hours: number
   max_active_downloads: number
   max_auto_grabs_per_hour: number
   default_seed_ratio_limit: number | null
@@ -336,24 +338,32 @@ function copyText(text: string) {
           <div class="space-y-2 rounded-lg border bg-background/50 p-3">
             <label class="flex cursor-pointer items-center gap-2 font-medium">
               <input v-model="automation.sweep_enabled" type="checkbox" class="accent-primary" />
-              Missing &amp; Upgrade Sweep (Opt-in)
+              Missing Sweep
+            </label>
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <input v-model="automation.upgrade_sweep_enabled" type="checkbox" class="accent-primary" />
+              Upgrade Sweep (Opt-in — hunts higher-quality replacements for existing files)
             </label>
             <div class="grid grid-cols-2 gap-2">
               <div class="space-y-1">
                 <Label class="text-[11px]">Interval (sec)</Label>
-                <Input v-model.number="automation.sweep_interval_secs" type="number" min="300" max="604800" class="h-8 text-xs" />
+                <Input v-model.number="automation.sweep_interval_secs" type="number" min="300" max="604800" class="h-8 text-base sm:text-sm" />
               </div>
               <div class="space-y-1">
                 <Label class="text-[11px]">Batch Size</Label>
-                <Input v-model.number="automation.sweep_batch_size" type="number" min="1" max="100" class="h-8 text-xs" />
+                <Input v-model.number="automation.sweep_batch_size" type="number" min="1" max="100" class="h-8 text-base sm:text-sm" />
+              </div>
+              <div class="space-y-1">
+                <Label class="text-[11px]">Cooldown (hrs)</Label>
+                <Input v-model.number="automation.sweep_cooldown_hours" type="number" min="0" max="168" class="h-8 text-base sm:text-sm" />
               </div>
               <div class="space-y-1">
                 <Label class="text-[11px]">Max Active Queue</Label>
-                <Input v-model.number="automation.max_active_downloads" type="number" min="1" max="500" class="h-8 text-xs" />
+                <Input v-model.number="automation.max_active_downloads" type="number" min="1" max="500" class="h-8 text-base sm:text-sm" />
               </div>
-              <div class="space-y-1">
+              <div class="space-y-1 col-span-2 sm:col-span-1">
                 <Label class="text-[11px]">Max Grabs / Hour</Label>
-                <Input v-model.number="automation.max_auto_grabs_per_hour" type="number" min="1" max="500" class="h-8 text-xs" />
+                <Input v-model.number="automation.max_auto_grabs_per_hour" type="number" min="1" max="500" class="h-8 text-base sm:text-sm" />
               </div>
             </div>
           </div>

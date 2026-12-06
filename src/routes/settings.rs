@@ -529,6 +529,7 @@ async fn update_automation(
     body.rss_interval_secs = body.rss_interval_secs.clamp(60, 86_400);
     body.sweep_interval_secs = body.sweep_interval_secs.clamp(300, 604_800);
     body.sweep_batch_size = body.sweep_batch_size.clamp(1, 100);
+    body.sweep_cooldown_hours = body.sweep_cooldown_hours.clamp(0, 168);
     body.max_active_downloads = body.max_active_downloads.clamp(1, 500);
     body.max_auto_grabs_per_hour = body.max_auto_grabs_per_hour.clamp(1, 500);
     body.default_seed_ratio_limit = body.default_seed_ratio_limit.filter(|r| *r >= 0.0);
@@ -603,6 +604,8 @@ async fn update_automation(
                 "cdh_enabled": body.cdh_enabled,
                 "rss_enabled": body.rss_enabled,
                 "sweep_enabled": body.sweep_enabled,
+                "upgrade_sweep_enabled": body.upgrade_sweep_enabled,
+                "sweep_cooldown_hours": body.sweep_cooldown_hours,
             })),
         },
     )

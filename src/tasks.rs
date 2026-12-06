@@ -142,12 +142,12 @@ impl TaskRegistry {
             TaskInfo {
                 id: "missing_upgrade_sweep".to_string(),
                 name: "Missing & Upgrade Sweep".to_string(),
-                description: "Bounded periodic search for monitored missing or cutoff-unmet library items (opt-in)."
+                description: "Bounded periodic search for monitored missing library items (and opt-in quality upgrades)."
                     .to_string(),
-                interval_secs: 21_600,
+                interval_secs: 3_600,
                 status: TaskStatus::Idle,
                 last_run_at: None,
-                next_run_at: now + Duration::seconds(21_600),
+                next_run_at: now + Duration::seconds(3_600),
                 last_message: None,
             },
         );

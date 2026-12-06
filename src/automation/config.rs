@@ -20,10 +20,12 @@ pub struct AutomationConfig {
     pub rss_enabled: bool,
     pub rss_interval_secs: u64,
 
-    // Missing / Upgrade Sweep (Safely Bounded)
+    // Missing & Upgrade Sweep (Safely Bounded)
     pub sweep_enabled: bool,
+    pub upgrade_sweep_enabled: bool,
     pub sweep_interval_secs: u64,
     pub sweep_batch_size: usize,
+    pub sweep_cooldown_hours: u64,
     pub max_active_downloads: usize,
     pub max_auto_grabs_per_hour: usize,
 
@@ -69,9 +71,11 @@ impl Default for AutomationConfig {
             max_import_retries: 3,
             rss_enabled: true,
             rss_interval_secs: 900,
-            sweep_enabled: false,
-            sweep_interval_secs: 21_600,
+            sweep_enabled: true,
+            upgrade_sweep_enabled: false,
+            sweep_interval_secs: 3_600,
             sweep_batch_size: 10,
+            sweep_cooldown_hours: 24,
             max_active_downloads: 15,
             max_auto_grabs_per_hour: 20,
             default_seed_ratio_limit: None,

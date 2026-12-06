@@ -35,8 +35,10 @@ interface AutomationConfig {
   rss_enabled: boolean
   rss_interval_secs: number
   sweep_enabled: boolean
+  upgrade_sweep_enabled: boolean
   sweep_interval_secs: number
   sweep_batch_size: number
+  sweep_cooldown_hours: number
   max_active_downloads: number
   max_auto_grabs_per_hour: number
   default_seed_ratio_limit: number | null
