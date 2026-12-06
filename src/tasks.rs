@@ -12,7 +12,12 @@ use crate::{
     auth::session::SessionStore,
     config::Config,
     crypto::SecretKey,
-    db::entities::settings,
+    db::entities::{
+        api_keys, custom_formats, delay_profiles, download_clients, indexers, libraries,
+        media_servers, notification_channels, profile_sync_sources, quality_profiles,
+        remote_path_mappings, roles, root_folders, settings, user_identities, user_roles, users,
+        virtual_libraries,
+    },
     events::EventBus,
     http_client::HttpClientFactory,
     indexers::ReleaseTokenStore,
@@ -46,12 +51,71 @@ pub struct BackupFileInfo {
     pub created_at: DateTime<Utc>,
 }
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConfigBackupBundle {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub version: String,
     pub created_at: DateTime<Utc>,
     pub database_engine: String,
     pub settings: Vec<BackupSettingRow>,
+    #[serde(default)]
+    pub roles: Vec<roles::Model>,
+    #[serde(default)]
+    pub users: Vec<users::Model>,
+    #[serde(default)]
+    pub user_roles: Vec<user_roles::Model>,
+    #[serde(default)]
+    pub user_identities: Vec<user_identities::Model>,
+    #[serde(default)]
+    pub api_keys: Vec<api_keys::Model>,
+    #[serde(default)]
+    pub libraries: Vec<libraries::Model>,
+    #[serde(default)]
+    pub root_folders: Vec<root_folders::Model>,
+    #[serde(default)]
+    pub virtual_libraries: Vec<virtual_libraries::Model>,
+    #[serde(default)]
+    pub quality_profiles: Vec<quality_profiles::Model>,
+    #[serde(default)]
+    pub custom_formats: Vec<custom_formats::Model>,
+    #[serde(default)]
+    pub profile_sync_sources: Vec<profile_sync_sources::Model>,
+    #[serde(default)]
+    pub delay_profiles: Vec<delay_profiles::Model>,
+    #[serde(default)]
+    pub download_clients: Vec<download_clients::Model>,
+    #[serde(default)]
+    pub remote_path_mappings: Vec<remote_path_mappings::Model>,
+    #[serde(default)]
+    pub indexers: Vec<indexers::Model>,
+    #[serde(default)]
+    pub media_servers: Vec<media_servers::Model>,
+    #[serde(default)]
+    pub notification_channels: Vec<notification_channels::Model>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupRestoreSummary {
+    pub schema_version: u32,
+    pub restored_settings: usize,
+    pub restored_users: usize,
+    pub restored_roles: usize,
+    pub restored_libraries: usize,
+    pub restored_root_folders: usize,
+    pub restored_virtual_libraries: usize,
+    pub restored_quality_profiles: usize,
+    pub restored_custom_formats: usize,
+    pub restored_delay_profiles: usize,
+    pub restored_download_clients: usize,
+    pub restored_indexers: usize,
+    pub restored_media_servers: usize,
+    pub restored_notifications: usize,
+    pub total_records: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -113,7 +177,21 @@ impl TaskRegistry {
             TaskInfo {
                 id: "config_backup".to_string(),
                 name: "Config Backup".to_string(),
-                description: "Creates an encrypted settings export snapshot in $CONFIG_DIR/backups/."
+                description: "Creates a full configuration backup snapshot (settings, users, libraries, clients, indexers, media servers, and profiles) in $CONFIG_DIR/backups/."
+                    .to_string(),
+                interval_secs: 86_400,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(86_400),
+                last_message: None,
+            },
+        );
+        map.insert(
+            "recycle_bin_cleanup".to_string(),
+            TaskInfo {
+                id: "recycle_bin_cleanup".to_string(),
+                name: "Recycle Bin Cleanup".to_string(),
+                description: "Purges expired files from the configured Media Management Recycle Bin."
                     .to_string(),
                 interval_secs: 86_400,
                 status: TaskStatus::Idle,
@@ -244,6 +322,27 @@ impl TaskRegistry {
                     "config_backup" => create_backup(&deps.db, &deps.config)
                         .await
                         .map(|b| format!("Created backup {} ({} bytes)", b.filename, b.size_bytes)),
+                    "recycle_bin_cleanup" => {
+                        let mm_cfg = crate::library::media_management::load_config(
+                            &deps.db,
+                            &deps.secret_key,
+                        )
+                        .await?;
+                        if mm_cfg.recycle_bin_path.is_none() || mm_cfg.recycle_bin_cleanup_days == 0
+                        {
+                            Ok("Recycle bin cleanup skipped (disabled or path not set)".to_string())
+                        } else {
+                            let days = mm_cfg.recycle_bin_cleanup_days;
+                            let removed = tokio::task::spawn_blocking(move || {
+                                crate::library::importer::cleanup_recycle_bin(&mm_cfg)
+                            })
+                            .await
+                            .map_err(|e| anyhow::anyhow!("recycle bin cleanup panicked: {e}"))??;
+                            Ok(format!(
+                                "Purged {removed} file(s) older than {days} day(s) from recycle bin"
+                            ))
+                        }
+                    }
                     "completed_download_handling" => {
                         crate::automation::cdh::run_completed_download_handling(&deps)
                             .await
@@ -336,8 +435,27 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create backups dir at {}", dir.display()))?;
 
-    let rows = settings::Entity::find().all(db).await?;
+    let setting_rows = settings::Entity::find().all(db).await?;
+    let role_rows = roles::Entity::find().all(db).await?;
+    let user_rows = users::Entity::find().all(db).await?;
+    let user_role_rows = user_roles::Entity::find().all(db).await?;
+    let user_identity_rows = user_identities::Entity::find().all(db).await?;
+    let api_key_rows = api_keys::Entity::find().all(db).await?;
+    let library_rows = libraries::Entity::find().all(db).await?;
+    let root_folder_rows = root_folders::Entity::find().all(db).await?;
+    let virtual_library_rows = virtual_libraries::Entity::find().all(db).await?;
+    let quality_profile_rows = quality_profiles::Entity::find().all(db).await?;
+    let custom_format_rows = custom_formats::Entity::find().all(db).await?;
+    let sync_source_rows = profile_sync_sources::Entity::find().all(db).await?;
+    let delay_profile_rows = delay_profiles::Entity::find().all(db).await?;
+    let download_client_rows = download_clients::Entity::find().all(db).await?;
+    let remote_path_rows = remote_path_mappings::Entity::find().all(db).await?;
+    let indexer_rows = indexers::Entity::find().all(db).await?;
+    let media_server_rows = media_servers::Entity::find().all(db).await?;
+    let notification_rows = notification_channels::Entity::find().all(db).await?;
+
     let bundle = ConfigBackupBundle {
+        schema_version: 2,
         version: env!("CARGO_PKG_VERSION").to_string(),
         created_at: Utc::now(),
         database_engine: if config.is_postgres() {
@@ -345,7 +463,7 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
         } else {
             "sqlite".to_string()
         },
-        settings: rows
+        settings: setting_rows
             .into_iter()
             .map(|r| BackupSettingRow {
                 key: r.key,
@@ -353,6 +471,23 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
                 encrypted: r.encrypted,
             })
             .collect(),
+        roles: role_rows,
+        users: user_rows,
+        user_roles: user_role_rows,
+        user_identities: user_identity_rows,
+        api_keys: api_key_rows,
+        libraries: library_rows,
+        root_folders: root_folder_rows,
+        virtual_libraries: virtual_library_rows,
+        quality_profiles: quality_profile_rows,
+        custom_formats: custom_format_rows,
+        profile_sync_sources: sync_source_rows,
+        delay_profiles: delay_profile_rows,
+        download_clients: download_client_rows,
+        remote_path_mappings: remote_path_rows,
+        indexers: indexer_rows,
+        media_servers: media_server_rows,
+        notification_channels: notification_rows,
     };
 
     let filename = format!(
@@ -451,13 +586,21 @@ pub async fn restore_backup(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
     path: &Path,
-) -> Result<usize> {
+) -> Result<BackupRestoreSummary> {
     let raw = std::fs::read(path)
         .with_context(|| format!("Failed to read backup file {}", path.display()))?;
-    let bundle: ConfigBackupBundle =
-        serde_json::from_slice(&raw).context("Invalid backup JSON format")?;
+    restore_backup_bytes(db, secret_key, &raw).await
+}
 
-    // Verify every encrypted row decrypts with the active secret key BEFORE mutating the DB.
+pub async fn restore_backup_bytes(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    raw: &[u8],
+) -> Result<BackupRestoreSummary> {
+    let bundle: ConfigBackupBundle =
+        serde_json::from_slice(raw).context("Invalid backup JSON format")?;
+
+    // Verify every encrypted value decrypts with the active secret key BEFORE mutating the DB.
     for row in &bundle.settings {
         if row.encrypted {
             secret_key.decrypt(&row.value).with_context(|| {
@@ -468,15 +611,89 @@ pub async fn restore_backup(
             })?;
         }
     }
+    for row in &bundle.download_clients {
+        if let Some(ref enc) = row.secret_enc {
+            secret_key.decrypt(enc).with_context(|| {
+                format!(
+                    "Cannot restore backup: encrypted credential for download client '{}' cannot be decrypted with the current MARQUEE_SECRET_KEY",
+                    row.name
+                )
+            })?;
+        }
+    }
+    for row in &bundle.indexers {
+        if let Some(ref enc) = row.api_key_enc {
+            secret_key.decrypt(enc).with_context(|| {
+                format!(
+                    "Cannot restore backup: encrypted API key for indexer '{}' cannot be decrypted with the current MARQUEE_SECRET_KEY",
+                    row.name
+                )
+            })?;
+        }
+    }
+    for row in &bundle.media_servers {
+        if let Some(ref enc) = row.api_token_enc {
+            secret_key.decrypt(enc).with_context(|| {
+                format!(
+                    "Cannot restore backup: encrypted token for media server '{}' cannot be decrypted with the current MARQUEE_SECRET_KEY",
+                    row.name
+                )
+            })?;
+        }
+    }
+    for row in &bundle.notification_channels {
+        if let Some(ref enc) = row.secret_config_enc {
+            secret_key.decrypt(enc).with_context(|| {
+                format!(
+                    "Cannot restore backup: encrypted config for notification channel '{}' cannot be decrypted with the current MARQUEE_SECRET_KEY",
+                    row.name
+                )
+            })?;
+        }
+    }
+
+    let summary = BackupRestoreSummary {
+        schema_version: bundle.schema_version,
+        restored_settings: bundle.settings.len(),
+        restored_users: bundle.users.len(),
+        restored_roles: bundle.roles.len(),
+        restored_libraries: bundle.libraries.len(),
+        restored_root_folders: bundle.root_folders.len(),
+        restored_virtual_libraries: bundle.virtual_libraries.len(),
+        restored_quality_profiles: bundle.quality_profiles.len(),
+        restored_custom_formats: bundle.custom_formats.len(),
+        restored_delay_profiles: bundle.delay_profiles.len(),
+        restored_download_clients: bundle.download_clients.len(),
+        restored_indexers: bundle.indexers.len(),
+        restored_media_servers: bundle.media_servers.len(),
+        restored_notifications: bundle.notification_channels.len(),
+        total_records: bundle.settings.len()
+            + bundle.roles.len()
+            + bundle.users.len()
+            + bundle.user_roles.len()
+            + bundle.user_identities.len()
+            + bundle.api_keys.len()
+            + bundle.libraries.len()
+            + bundle.root_folders.len()
+            + bundle.virtual_libraries.len()
+            + bundle.quality_profiles.len()
+            + bundle.custom_formats.len()
+            + bundle.profile_sync_sources.len()
+            + bundle.delay_profiles.len()
+            + bundle.download_clients.len()
+            + bundle.remote_path_mappings.len()
+            + bundle.indexers.len()
+            + bundle.media_servers.len()
+            + bundle.notification_channels.len(),
+    };
 
     let now = Utc::now().fixed_offset();
-    let count = bundle.settings.len();
-    let rows = bundle.settings;
 
-    use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set, TransactionTrait};
     db.transaction::<_, (), sea_orm::DbErr>(|txn| {
         Box::pin(async move {
-            for row in rows {
+            // 1. Settings
+            for row in bundle.settings {
                 if let Some(existing) = settings::Entity::find_by_id(&row.key).one(txn).await? {
                     let mut active: settings::ActiveModel = existing.into();
                     active.value = Set(row.value);
@@ -494,11 +711,326 @@ pub async fn restore_backup(
                     .await?;
                 }
             }
+
+            // 2. Roles (clear conflicting seeded role names with different IDs first)
+            for row in bundle.roles {
+                if let Some(conflict) = roles::Entity::find()
+                    .filter(roles::Column::Name.eq(&row.name))
+                    .filter(roles::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    roles::Entity::delete_by_id(conflict.id).exec(txn).await?;
+                }
+                let exists = roles::Entity::find_by_id(&row.id).one(txn).await?.is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 3. Users
+            for row in bundle.users {
+                if let Some(conflict) = users::Entity::find()
+                    .filter(users::Column::Username.eq(&row.username))
+                    .filter(users::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    users::Entity::delete_by_id(conflict.id).exec(txn).await?;
+                }
+                let exists = users::Entity::find_by_id(&row.id).one(txn).await?.is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 4. User Roles
+            for row in bundle.user_roles {
+                let exists = user_roles::Entity::find_by_id((
+                    row.user_id.clone(),
+                    row.role_id.clone(),
+                    row.source.clone(),
+                ))
+                .one(txn)
+                .await?
+                .is_some();
+                if !exists {
+                    let active = row.into_active_model().reset_all();
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 5. User Identities
+            for row in bundle.user_identities {
+                let exists = user_identities::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 6. API Keys
+            for row in bundle.api_keys {
+                let exists = api_keys::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 7. Libraries, Root Folders, Virtual Libraries
+            for row in bundle.libraries {
+                if let Some(conflict) = libraries::Entity::find()
+                    .filter(libraries::Column::Name.eq(&row.name))
+                    .filter(libraries::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    libraries::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
+                let exists = libraries::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            for row in bundle.root_folders {
+                let exists = root_folders::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            for row in bundle.virtual_libraries {
+                if let Some(conflict) = virtual_libraries::Entity::find()
+                    .filter(virtual_libraries::Column::Name.eq(&row.name))
+                    .filter(virtual_libraries::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    virtual_libraries::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
+                let exists = virtual_libraries::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 8. Quality Profiles, Custom Formats, Sync Sources, Delay Profiles
+            for row in bundle.quality_profiles {
+                if let Some(conflict) = quality_profiles::Entity::find()
+                    .filter(quality_profiles::Column::Name.eq(&row.name))
+                    .filter(quality_profiles::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    quality_profiles::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
+                let exists = quality_profiles::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            for row in bundle.custom_formats {
+                if let Some(conflict) = custom_formats::Entity::find()
+                    .filter(custom_formats::Column::Name.eq(&row.name))
+                    .filter(custom_formats::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    custom_formats::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
+                let exists = custom_formats::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            for row in bundle.profile_sync_sources {
+                let exists = profile_sync_sources::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            for row in bundle.delay_profiles {
+                if let Some(conflict) = delay_profiles::Entity::find()
+                    .filter(delay_profiles::Column::Name.eq(&row.name))
+                    .filter(delay_profiles::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    delay_profiles::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
+                let exists = delay_profiles::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 9. Download Clients & Remote Path Mappings (before Indexers due to optional download_client_id FK)
+            for row in bundle.download_clients {
+                let exists = download_clients::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            for row in bundle.remote_path_mappings {
+                let exists = remote_path_mappings::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 10. Indexers
+            for row in bundle.indexers {
+                let exists = indexers::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 11. Media Servers
+            for row in bundle.media_servers {
+                if let Some(conflict) = media_servers::Entity::find()
+                    .filter(media_servers::Column::Name.eq(&row.name))
+                    .filter(media_servers::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    media_servers::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
+                let exists = media_servers::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 12. Notification Channels
+            for row in bundle.notification_channels {
+                if let Some(conflict) = notification_channels::Entity::find()
+                    .filter(notification_channels::Column::Name.eq(&row.name))
+                    .filter(notification_channels::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    notification_channels::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
+                let exists = notification_channels::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
             Ok(())
         })
     })
     .await
     .map_err(|e| anyhow::anyhow!("Backup restore transaction failed: {e}"))?;
 
-    Ok(count)
+    Ok(summary)
 }

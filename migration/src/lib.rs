@@ -15,6 +15,7 @@ mod m20260112_000001_tracked_downloads_and_history;
 mod m20260113_000001_queue_hygiene_and_tracker_rules;
 mod m20260114_000001_delay_profiles_and_airtimes;
 mod m20260115_000001_indexer_parity;
+mod m20260116_000001_library_default_tags;
 
 pub struct Migrator;
 
@@ -37,6 +38,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260113_000001_queue_hygiene_and_tracker_rules::Migration),
             Box::new(m20260114_000001_delay_profiles_and_airtimes::Migration),
             Box::new(m20260115_000001_indexer_parity::Migration),
+            Box::new(m20260116_000001_library_default_tags::Migration),
         ]
     }
 }

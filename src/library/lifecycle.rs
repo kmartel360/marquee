@@ -125,8 +125,7 @@ pub fn parse_tags_json(raw: &str) -> Vec<String> {
 /// Resolve the Quality Profile ID for a version target using strict fallback order:
 /// 1. Explicit profile ID (if present and valid in DB)
 /// 2. Library's `default_quality_profile_id` (if present and valid in DB)
-/// 3. Tier heuristic matching the library's `default_tier` against built-in/existing profiles
-/// 4. First compatible quality profile in DB
+/// 3. `None` (no silent fallback to legacy `default_tier`)
 pub async fn resolve_quality_profile_id(
     db: &DatabaseConnection,
     explicit_profile_id: Option<&str>,
@@ -153,11 +152,7 @@ pub async fn resolve_quality_profile_id(
         return Ok(Some(lib_pid.to_string()));
     }
 
-    Ok(pick_profile_for_tier(
-        &all_profiles,
-        &library.media_type,
-        &library.default_tier,
-    ))
+    Ok(None)
 }
 
 /// Choose the best matching Quality Profile ID for a given media type + tier label.

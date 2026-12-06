@@ -201,6 +201,7 @@ pub async fn refresh_single_server(
             active.last_status = Set(Some("ok".to_string()));
             active.last_error = Set(None);
             let _ = active.update(db).await;
+            crate::notifications::clear_health_issue(&format!("media_server:{}", server.id));
             Ok(MediaServerRefreshResult {
                 server_id: server.id.clone(),
                 server_name: server.name.clone(),
@@ -214,6 +215,19 @@ pub async fn refresh_single_server(
             active.last_status = Set(Some("error".to_string()));
             active.last_error = Set(Some(msg.clone()));
             let _ = active.update(db).await;
+            crate::notifications::dispatch_health_issue(
+                db,
+                secret_key,
+                http,
+                &format!("media_server:{}", server.id),
+                format!("Media server refresh failed: {}", server.name),
+                msg,
+                vec![
+                    ("Server", server.name.clone()),
+                    ("Type", server.server_type.clone()),
+                ],
+            )
+            .await;
             Err(err)
         }
     }

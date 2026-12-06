@@ -56,6 +56,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/tasks", get(list_tasks))
         .route("/tasks/{id}/run", post(run_task_now))
         .route("/backups", get(list_backups).post(create_backup))
+        .route("/backups/restore", post(restore_backup_upload))
         .route("/backups/{filename}/download", get(download_backup))
         .route("/backups/{filename}/restore", post(restore_backup))
         .route("/logs", get(tail_logs))
@@ -188,20 +189,7 @@ async fn download_backup(
     Ok(res)
 }
 
-async fn restore_backup(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    ctx: RequestContext,
-    Path(filename): Path<String>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    auth.require_permission("system.settings")?;
-    let path = tasks::safe_backup_path(&state.config, &filename)
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
-    let count = tasks::restore_backup(&state.db, &state.secret_key, &path)
-        .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
-
-    // Reload in-memory proxy config and automation task intervals so restored settings apply immediately.
+async fn reload_runtime_after_restore(state: &AppState) {
     if let Err(err) = state
         .proxy_config
         .load_overrides(&state.db, &state.secret_key)
@@ -225,6 +213,22 @@ async fn restore_backup(
             .set_interval("missing_upgrade_sweep", auto_cfg.sweep_interval_secs)
             .await;
     }
+}
+
+async fn restore_backup(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Path(filename): Path<String>,
+) -> Result<Json<tasks::BackupRestoreSummary>, AppError> {
+    auth.require_permission("system.settings")?;
+    let path = tasks::safe_backup_path(&state.config, &filename)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let summary = tasks::restore_backup(&state.db, &state.secret_key, &path)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    reload_runtime_after_restore(&state).await;
 
     let ip = ctx.client_ip.to_string();
     record_audit(
@@ -235,12 +239,53 @@ async fn restore_backup(
             provider: None,
             ip_address: Some(&ip),
             user_agent: ctx.user_agent.as_deref(),
-            details: Some(serde_json::json!({ "filename": filename, "restored_settings": count })),
+            details: Some(serde_json::json!({
+                "filename": filename,
+                "restored_settings": summary.restored_settings,
+                "total_records": summary.total_records,
+            })),
         },
     )
     .await;
 
-    Ok(Json(serde_json::json!({ "restored_settings": count })))
+    Ok(Json(summary))
+}
+
+async fn restore_backup_upload(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    body: axum::body::Bytes,
+) -> Result<Json<tasks::BackupRestoreSummary>, AppError> {
+    auth.require_permission("system.settings")?;
+    if body.is_empty() {
+        return Err(AppError::BadRequest("Backup file is empty".to_string()));
+    }
+    let summary = tasks::restore_backup_bytes(&state.db, &state.secret_key, &body)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    reload_runtime_after_restore(&state).await;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "system.backup.restored",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "source": "upload",
+                "restored_settings": summary.restored_settings,
+                "total_records": summary.total_records,
+            })),
+        },
+    )
+    .await;
+
+    Ok(Json(summary))
 }
 
 async fn tail_logs(

@@ -97,7 +97,7 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .await?;
 
     let mut summary = RssSyncSummary::default();
-    let mut new_releases: Vec<(RawRelease, i32, i32, String)> = Vec::new();
+    let mut new_releases: Vec<(RawRelease, i32, i32, String, Vec<String>)> = Vec::new();
 
     for idx in active_indexers {
         if let Some(backoff) = idx.backoff_until
@@ -129,10 +129,22 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         let releases = match res {
             Ok(list) => {
                 let _ = record_success(&deps.db, &idx.id, elapsed_ms).await;
+                crate::notifications::clear_health_issue(&format!("indexer:{}", idx.id));
                 list
             }
             Err(err) => {
-                let _ = record_failure(&deps.db, &idx.id, &err.to_string()).await;
+                let err_msg = err.to_string();
+                let _ = record_failure(&deps.db, &idx.id, &err_msg).await;
+                crate::notifications::dispatch_health_issue(
+                    &deps.db,
+                    &deps.secret_key,
+                    &deps.http_client,
+                    &format!("indexer:{}", idx.id),
+                    format!("Indexer failing: {}", idx.name),
+                    err_msg,
+                    vec![("Indexer", idx.name.clone())],
+                )
+                .await;
                 continue;
             }
         };
@@ -146,6 +158,7 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             .and_then(|r| r.publish_date.as_deref())
             .and_then(parse_pub_date);
 
+        let idx_tags: Vec<String> = serde_json::from_str(&idx.tags_json).unwrap_or_default();
         for rel in releases {
             if last_guid.is_some_and(|g| !g.is_empty() && g == rel.guid) {
                 break;
@@ -157,7 +170,13 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             {
                 break;
             }
-            new_releases.push((rel, idx.priority, idx.minimum_seeders, idx.freeleech_mode.clone()));
+            new_releases.push((
+                rel,
+                idx.priority,
+                idx.minimum_seeders,
+                idx.freeleech_mode.clone(),
+                idx_tags.clone(),
+            ));
         }
 
         // Advance RSS high-water cursor
@@ -179,11 +198,21 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         return Ok(summary);
     }
 
-    // Load library & quality context
-    let targets = version_targets::Entity::find()
+    // Load library & quality context (skip targets in disabled libraries)
+    let enabled_library_ids: HashSet<String> = crate::db::entities::libraries::Entity::find()
+        .filter(crate::db::entities::libraries::Column::Enabled.eq(true))
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
+    let targets: Vec<version_targets::Model> = version_targets::Entity::find()
         .filter(version_targets::Column::Monitored.eq(true))
         .all(&deps.db)
-        .await?;
+        .await?
+        .into_iter()
+        .filter(|t| enabled_library_ids.contains(&t.library_id))
+        .collect();
     if targets.is_empty() {
         return Ok(summary);
     }
@@ -290,23 +319,27 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .await?;
     let has_usenet_client = enabled_clients
         .iter()
-        .any(|c| matches!(c.client_type.as_str(), "sabnzbd" | "nzbget"));
-    let has_torrent_client = enabled_clients
-        .iter()
-        .any(|c| matches!(c.client_type.as_str(), "qbittorrent" | "transmission" | "deluge"));
+        .any(|c| matches!(c.client_type.as_str(), "sabnzbd" | "nzbget" | "usenet_blackhole"));
+    let has_torrent_client = enabled_clients.iter().any(|c| {
+        matches!(
+            c.client_type.as_str(),
+            "qbittorrent" | "transmission" | "deluge" | "rtorrent" | "torrent_blackhole"
+        )
+    });
 
     // Check availability / air date
-    for (rel, indexer_priority, min_seeders, freeleech_mode) in new_releases {
+    for (rel, indexer_priority, min_seeders, freeleech_mode, idx_tags) in new_releases {
         if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
             continue;
         }
-        if rel.protocol == "torznab"
+        let is_torrent = matches!(rel.protocol.as_str(), "torznab" | "torrent_rss");
+        if is_torrent
             && min_seeders > 0
             && rel.seeders.is_some_and(|s| s < min_seeders)
         {
             continue;
         }
-        if rel.protocol == "torznab" && freeleech_mode == "only" && !rel.is_freeleech {
+        if is_torrent && freeleech_mode == "only" && !rel.is_freeleech {
             continue;
         }
 
@@ -362,6 +395,13 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
         // Evaluate against each monitored version_target of this media_item
         for target in targets.iter().filter(|t| t.media_item_id == item.id) {
+            if !idx_tags.is_empty() {
+                let mut combined_tags = item_tags.clone();
+                combined_tags.extend(crate::library::lifecycle::parse_tags_json(&target.tags_json));
+                if !crate::indexers::indexer_matches_tags(&idx_tags, &combined_tags) {
+                    continue;
+                }
+            }
             if item.media_type == "movies"
                 && !super::movie_is_available(
                     item,

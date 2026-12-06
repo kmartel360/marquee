@@ -2,8 +2,10 @@
 import {
   ArrowDown,
   ArrowUp,
+  CircleCheck,
   ChevronLeft,
   ChevronRight,
+  Circle,
   Columns2,
   Download,
   Film,
@@ -13,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Tv,
   X,
@@ -43,6 +46,7 @@ import {
   useDashboardStore,
   type DashboardWidgetId,
 } from '@/stores/dashboard'
+import { useAuthStore } from '@/stores/auth'
 
 interface LibraryInfo {
   id: string
@@ -92,6 +96,105 @@ interface TaskSummary {
 }
 
 const dashboard = useDashboardStore()
+const auth = useAuthStore()
+
+interface OnboardingChecklistResponse {
+  state: {
+    completed: boolean
+    mode: string
+    current_step: string
+    checklist_dismissed: boolean
+  }
+  checklist: {
+    has_tmdb: boolean
+    libraries_count: number
+    download_clients_count: number
+    indexers_count: number
+    media_servers_count: number
+    notifications_count: number
+  }
+}
+
+const onboardingData = ref<OnboardingChecklistResponse | null>(null)
+const dismissingChecklist = ref(false)
+
+const setupChecklistItems = computed(() => {
+  const c = onboardingData.value?.checklist
+  if (!c) return []
+  return [
+    {
+      id: 'tmdb',
+      label: 'TMDB Metadata Key',
+      done: c.has_tmdb,
+      to: '/settings/metadata',
+    },
+    {
+      id: 'libraries',
+      label: 'Media Libraries',
+      done: c.libraries_count > 0,
+      to: '/settings/libraries',
+    },
+    {
+      id: 'downloads',
+      label: 'Download Client',
+      done: c.download_clients_count > 0,
+      to: '/settings/downloads',
+    },
+    {
+      id: 'indexers',
+      label: 'Indexers / Prowlarr',
+      done: c.indexers_count > 0,
+      to: '/settings/indexers',
+    },
+    {
+      id: 'media-servers',
+      label: 'Media Server (Plex / Jellyfin)',
+      done: c.media_servers_count > 0,
+      to: '/settings/media-servers',
+    },
+    {
+      id: 'notifications',
+      label: 'Notifications',
+      done: c.notifications_count > 0,
+      to: '/settings/notifications',
+    },
+  ]
+})
+
+const completedChecklistCount = computed(
+  () => setupChecklistItems.value.filter((item) => item.done).length,
+)
+
+const showSetupChecklist = computed(() => {
+  if (!auth.hasPermission('system.settings')) return false
+  if (!onboardingData.value) return false
+  if (onboardingData.value.state.checklist_dismissed) return false
+  return completedChecklistCount.value < setupChecklistItems.value.length
+})
+
+async function loadOnboardingChecklist() {
+  if (!auth.hasPermission('system.settings')) return
+  try {
+    onboardingData.value = await apiFetch<OnboardingChecklistResponse>('/api/v1/auth/onboarding')
+  } catch {
+    onboardingData.value = null
+  }
+}
+
+async function dismissSetupChecklist() {
+  dismissingChecklist.value = true
+  try {
+    await apiFetch('/api/v1/auth/onboarding', {
+      method: 'PATCH',
+      body: JSON.stringify({ checklist_dismissed: true }),
+    })
+    if (onboardingData.value) {
+      onboardingData.value.state.checklist_dismissed = true
+    }
+  } finally {
+    dismissingChecklist.value = false
+  }
+}
 
 const items = ref<LibraryMediaItem[]>([])
 const libraries = ref<LibraryInfo[]>([])
@@ -425,6 +528,7 @@ watch(recentlyAdded, () => {
 onMounted(() => {
   dashboard.init()
   loadDashboard()
+  loadOnboardingChecklist()
   connectEvents()
 })
 
@@ -471,6 +575,57 @@ onBeforeUnmount(() => {
           </RouterLink>
         </div>
       </div>
+
+      <!-- Dismissible Setup Checklist -->
+      <Card v-if="showSetupChecklist" class="border-primary/30 bg-card/80">
+        <CardHeader class="flex flex-col gap-3 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+              <Sparkles class="size-4 text-primary" />
+              Finish Setting Up Marquee
+              <Badge variant="secondary" class="font-mono text-[11px]">
+                {{ completedChecklistCount }}/{{ setupChecklistItems.length }}
+              </Badge>
+            </CardTitle>
+            <CardDescription class="text-xs">
+              Complete any remaining integrations below, or re-open the guided wizard.
+            </CardDescription>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <RouterLink to="/setup">
+              <Button size="sm" variant="outline" class="h-8 text-xs">Open Setup Wizard</Button>
+            </RouterLink>
+            <Button
+              size="sm"
+              variant="ghost"
+              class="h-8 text-xs text-muted-foreground"
+              :disabled="dismissingChecklist"
+              @click="dismissSetupChecklist"
+            >
+              <X class="size-3.5" />
+              Dismiss
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            <RouterLink
+              v-for="item in setupChecklistItems"
+              :key="item.id"
+              :to="item.to"
+              class="flex min-h-10 items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs transition-colors hover:bg-accent/50"
+              :class="item.done ? 'border-emerald-500/30 bg-emerald-500/5 text-muted-foreground' : 'border-border bg-background'"
+            >
+              <span class="flex items-center gap-2 font-medium" :class="{ 'line-through': item.done }">
+                <CircleCheck v-if="item.done" class="size-4 shrink-0 text-emerald-400" />
+                <Circle v-else class="size-4 shrink-0 text-muted-foreground" />
+                {{ item.label }}
+              </span>
+              <span class="shrink-0 text-[11px] text-primary">{{ item.done ? 'Done' : 'Set up' }}</span>
+            </RouterLink>
+          </div>
+        </CardContent>
+      </Card>
 
       <!-- Customize Widgets Panel -->
       <Card v-if="customizing" class="border-primary/40 bg-card/80">

@@ -155,7 +155,6 @@ const nativeCount = computed(() => indexers.value.length - prowlarrCount.value)
 const modalOpen = ref(false)
 const editingId = ref<string | null>(null)
 const editingHasApiKey = ref(false)
-const editingUseProxy = ref(false)
 const selectedPresetId = ref<string>('newznab')
 const catsExpanded = ref(false)
 const rulesExpanded = ref(false)
@@ -328,7 +327,6 @@ function openAddModal() {
   editingId.value = null
   editingHasApiKey.value = false
   clearApiKey.value = false
-  editingUseProxy.value = false
   catsExpanded.value = false
   rulesExpanded.value = false
   advancedExpanded.value = false
@@ -360,7 +358,6 @@ function openEditModal(idx: IndexerItem) {
   editingId.value = idx.id
   editingHasApiKey.value = idx.has_api_key
   clearApiKey.value = false
-  editingUseProxy.value = Boolean(idx.use_proxy)
   catsExpanded.value = false
   rulesExpanded.value = false
   advancedExpanded.value = false
@@ -468,7 +465,6 @@ async function saveIndexer() {
       priority: Number(priority.value) || 25,
       rate_limit_per_min: Math.max(1, Number(rateLimitPerMin.value) || 30),
       minimum_seeders: isTorrent ? Math.max(0, Number(minSeeders.value) || 0) : 0,
-      use_proxy: editingUseProxy.value,
       tags: parsedTags,
       download_client_id: downloadClientId.value.trim() || null,
       api_path: isRssOnlyProtocol.value ? '/api' : apiPath.value.trim() || '/api',

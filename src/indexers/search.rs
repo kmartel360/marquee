@@ -363,11 +363,15 @@ async fn run_search_internal(
 
     let mut runtime_mins: Option<i32> = None;
     let mut resolved_profile_id = req.quality_profile_id.clone();
+    let mut media_tags: Vec<String> = Vec::new();
+    let mut has_media_context = false;
 
     // Enrich search params from media_item if provided
     if let Some(item_id) = req.media_item_id.as_deref().filter(|s| !s.is_empty())
         && let Some(item) = media_items::Entity::find_by_id(item_id).one(db).await?
     {
+        has_media_context = true;
+        media_tags.extend(crate::library::lifecycle::parse_tags_json(&item.tags_json));
         if params.query.as_deref().unwrap_or("").trim().is_empty() {
             params.query = Some(item.title.clone());
         }
@@ -390,16 +394,19 @@ async fn run_search_internal(
             };
         }
 
-        if resolved_profile_id.is_none() {
-            if let Some(vt_id) = req.version_target_id.as_deref().filter(|s| !s.is_empty())
-                && let Some(vt) = version_targets::Entity::find_by_id(vt_id).one(db).await?
-            {
-                resolved_profile_id = vt.quality_profile_id;
-            } else if let Some(vt) = version_targets::Entity::find()
+        let resolved_vt = if let Some(vt_id) =
+            req.version_target_id.as_deref().filter(|s| !s.is_empty())
+        {
+            version_targets::Entity::find_by_id(vt_id).one(db).await?
+        } else {
+            version_targets::Entity::find()
                 .filter(version_targets::Column::MediaItemId.eq(&item.id))
                 .one(db)
                 .await?
-            {
+        };
+        if let Some(vt) = resolved_vt {
+            media_tags.extend(crate::library::lifecycle::parse_tags_json(&vt.tags_json));
+            if resolved_profile_id.is_none() {
                 resolved_profile_id = vt.quality_profile_id;
             }
         }
@@ -468,6 +475,16 @@ async fn run_search_internal(
     let mut freeleech_mode_by_indexer: HashMap<String, String> = HashMap::new();
 
     for idx in active_indexers {
+        if idx.protocol.eq_ignore_ascii_case("torrent_rss") {
+            continue;
+        }
+        if has_media_context {
+            let idx_tags: Vec<String> = serde_json::from_str(&idx.tags_json).unwrap_or_default();
+            if !super::indexer_matches_tags(&idx_tags, &media_tags) {
+                continue;
+            }
+        }
+
         min_seeders_by_indexer.insert(idx.id.clone(), idx.minimum_seeders);
         priority_by_indexer.insert(idx.id.clone(), idx.priority);
         freeleech_mode_by_indexer.insert(idx.id.clone(), idx.freeleech_mode.clone());

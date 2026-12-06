@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::State,
+    body::Bytes,
+    extract::{Query, State},
     http::StatusCode,
     middleware,
     response::IntoResponse,
@@ -25,20 +26,86 @@ use crate::{
     },
     crypto::{hash_password, verify_password},
     db::{
-        entities::{roles, user_roles, users},
-        settings_store::{SETTING_LOCAL_AUTH_ENABLED, get_bool_setting},
+        entities::{
+            download_clients, indexers, libraries, media_servers, notification_channels, roles,
+            user_roles, users,
+        },
+        settings_store::{
+            SETTING_LOCAL_AUTH_ENABLED, SETTING_ONBOARDING_STATE, get_bool_setting, get_setting,
+            set_setting,
+        },
     },
     error::AppError,
     middleware::{proxy::RequestContext, rate_limit::auth_rate_limit_middleware},
     routes::AppState,
+    tasks::{self, BackupFileInfo, BackupRestoreSummary},
 };
 
 #[derive(Serialize)]
 pub struct AuthStatusResponse {
     pub setup_required: bool,
+    pub onboarding_completed: bool,
     pub local_login_enabled: bool,
     pub base_path: String,
     pub providers: AuthProvidersStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnboardingState {
+    pub completed: bool,
+    /// `"quick"` or `"full"`
+    pub mode: String,
+    /// `"metadata"` | `"libraries"` | `"downloads"` | `"indexers"` | `"media_servers"` | `"finish"`
+    pub current_step: String,
+    pub checklist_dismissed: bool,
+}
+
+impl Default for OnboardingState {
+    fn default() -> Self {
+        Self {
+            completed: false,
+            mode: "quick".to_string(),
+            current_step: "metadata".to_string(),
+            checklist_dismissed: false,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct OnboardingChecklist {
+    pub has_tmdb: bool,
+    pub libraries_count: u64,
+    pub download_clients_count: u64,
+    pub indexers_count: u64,
+    pub media_servers_count: u64,
+    pub notifications_count: u64,
+}
+
+#[derive(Serialize)]
+pub struct OnboardingResponse {
+    pub state: OnboardingState,
+    pub checklist: OnboardingChecklist,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateOnboardingRequest {
+    pub completed: Option<bool>,
+    pub mode: Option<String>,
+    pub current_step: Option<String>,
+    pub checklist_dismissed: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct SetupRestoreQuery {
+    pub filename: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct SetupRestoreResponse {
+    pub summary: BackupRestoreSummary,
+    pub users_restored: bool,
+    /// `"login"` when users were restored, or `"admin"` when a legacy settings-only backup was restored.
+    pub next: String,
 }
 
 #[derive(Serialize)]
@@ -71,6 +138,9 @@ pub struct SetupRequest {
     pub username: String,
     pub email: Option<String>,
     pub password: String,
+    /// Optional wizard mode: `"quick"` (default) or `"full"`.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +212,7 @@ pub struct AuthUserResponse {
 pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     let rate_limited = Router::new()
         .route("/setup", post(setup))
+        .route("/setup/restore", post(setup_restore))
         .route("/login", post(login))
         .route_layer(middleware::from_fn_with_state(
             state.auth_rate_limiter.clone(),
@@ -150,11 +221,50 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
     Router::new()
         .route("/status", get(status))
+        .route("/setup/backups", get(setup_list_backups))
+        .route("/onboarding", get(get_onboarding).patch(update_onboarding))
         .route("/logout", post(logout))
         .route("/me", get(me).patch(update_me))
         .route("/me/preferences", get(get_preferences).patch(update_preferences))
         .merge(rate_limited)
         .merge(crate::routes::providers::router(state))
+}
+
+async fn load_onboarding_state(
+    state: &AppState,
+    user_count: u64,
+) -> Result<OnboardingState, AppError> {
+    let raw = get_setting(&state.db, &state.secret_key, SETTING_ONBOARDING_STATE)
+        .await
+        .map_err(AppError::Internal)?;
+
+    if let Some(json_str) = raw {
+        if let Ok(parsed) = serde_json::from_str::<OnboardingState>(&json_str) {
+            return Ok(parsed);
+        }
+    }
+
+    // Existing instances (with users created prior to onboarding state tracking) are treated as completed.
+    Ok(OnboardingState {
+        completed: user_count > 0,
+        ..OnboardingState::default()
+    })
+}
+
+async fn save_onboarding_state(
+    state: &AppState,
+    onboarding: &OnboardingState,
+) -> Result<(), AppError> {
+    let json_str = serde_json::to_string(onboarding).map_err(|e| AppError::Internal(e.into()))?;
+    set_setting(
+        &state.db,
+        &state.secret_key,
+        SETTING_ONBOARDING_STATE,
+        &json_str,
+        false,
+    )
+    .await
+    .map_err(AppError::Internal)
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Result<Json<AuthStatusResponse>, AppError> {
@@ -185,9 +295,11 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<AuthStatusRes
         .await
         .map_err(AppError::Internal)?;
 
+    let onboarding = load_onboarding_state(&state, user_count).await?;
     let proxy_snap = state.proxy_config.snapshot();
     Ok(Json(AuthStatusResponse {
         setup_required: user_count == 0,
+        onboarding_completed: onboarding.completed,
         local_login_enabled,
         base_path: proxy_snap.base_path.clone(),
         providers: AuthProvidersStatus {
@@ -296,6 +408,21 @@ async fn setup(
     txn.commit()
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    let mode = match body.mode.as_deref() {
+        Some("full") => "full".to_string(),
+        _ => "quick".to_string(),
+    };
+    save_onboarding_state(
+        &state,
+        &OnboardingState {
+            completed: false,
+            mode,
+            current_step: "metadata".to_string(),
+            checklist_dismissed: false,
+        },
+    )
+    .await?;
 
     let ip_str = ctx.client_ip.to_string();
     let (raw_token, _session_id) = state
@@ -696,6 +823,215 @@ async fn update_preferences(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    Ok(Json(current))
+}
+
+async fn setup_list_backups(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<BackupFileInfo>>, AppError> {
+    let user_count = users::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if user_count > 0 {
+        return Err(AppError::Conflict(
+            "Initial setup has already been completed".to_string(),
+        ));
+    }
+    Ok(Json(tasks::list_backups(&state.config)))
+}
+
+async fn setup_restore(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Query(query): Query<SetupRestoreQuery>,
+    body: Bytes,
+) -> Result<Json<SetupRestoreResponse>, AppError> {
+    let user_count = users::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if user_count > 0 {
+        return Err(AppError::Conflict(
+            "Initial setup has already been completed".to_string(),
+        ));
+    }
+
+    let summary = if let Some(filename) = query.filename.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        let path = tasks::safe_backup_path(&state.config, filename)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+        tasks::restore_backup(&state.db, &state.secret_key, &path)
+            .await
+            .map_err(|e| AppError::BadRequest(e.to_string()))?
+    } else {
+        if body.is_empty() {
+            return Err(AppError::BadRequest(
+                "Provide a backup file upload or server backup filename".to_string(),
+            ));
+        }
+        tasks::restore_backup_bytes(&state.db, &state.secret_key, &body)
+            .await
+            .map_err(|e| AppError::BadRequest(e.to_string()))?
+    };
+
+    // Reload in-memory runtime settings so restored proxy/automation settings apply immediately.
+    if let Err(err) = state
+        .proxy_config
+        .load_overrides(&state.db, &state.secret_key)
+        .await
+    {
+        tracing::warn!(error = ?err, "failed to reload proxy_config after setup restore");
+    }
+    if let Ok(auto_cfg) =
+        crate::automation::config::load_automation_config(&state.db, &state.secret_key).await
+    {
+        state
+            .tasks
+            .set_interval("completed_download_handling", auto_cfg.cdh_interval_secs)
+            .await;
+        state
+            .tasks
+            .set_interval("rss_sync", auto_cfg.rss_interval_secs)
+            .await;
+        state
+            .tasks
+            .set_interval("missing_upgrade_sweep", auto_cfg.sweep_interval_secs)
+            .await;
+    }
+
+    let post_user_count = users::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let users_restored = post_user_count > 0;
+
+    if users_restored {
+        // Ensure restored full backups don't re-trap the admin in the first-run wizard.
+        let mut onboarding = load_onboarding_state(&state, post_user_count).await?;
+        onboarding.completed = true;
+        save_onboarding_state(&state, &onboarding).await?;
+    }
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: None,
+            event_type: "auth.setup.restored",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "schema_version": summary.schema_version,
+                "total_records": summary.total_records,
+                "users_restored": users_restored,
+            })),
+        },
+    )
+    .await;
+
+    Ok(Json(SetupRestoreResponse {
+        summary,
+        users_restored,
+        next: if users_restored {
+            "login".to_string()
+        } else {
+            "admin".to_string()
+        },
+    }))
+}
+
+async fn get_onboarding(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthUser,
+) -> Result<Json<OnboardingResponse>, AppError> {
+    let user_count = users::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let onboarding = load_onboarding_state(&state, user_count).await?;
+
+    let has_tmdb = crate::library::tmdb::load_api_key(&state.db, &state.secret_key)
+        .await
+        .map(|k| k.is_some())
+        .unwrap_or(false);
+    let libraries_count = libraries::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let download_clients_count = download_clients::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let indexers_count = indexers::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let media_servers_count = media_servers::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let notifications_count = notification_channels::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(OnboardingResponse {
+        state: onboarding,
+        checklist: OnboardingChecklist {
+            has_tmdb,
+            libraries_count,
+            download_clients_count,
+            indexers_count,
+            media_servers_count,
+            notifications_count,
+        },
+    }))
+}
+
+async fn update_onboarding(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpdateOnboardingRequest>,
+) -> Result<Json<OnboardingState>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    let user_count = users::Entity::find()
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let mut current = load_onboarding_state(&state, user_count).await?;
+
+    if let Some(completed) = body.completed {
+        current.completed = completed;
+    }
+    if let Some(mode) = body.mode {
+        if matches!(mode.as_str(), "quick" | "full") {
+            current.mode = mode;
+        } else {
+            return Err(AppError::BadRequest(format!(
+                "Invalid onboarding mode '{mode}': expected 'quick' or 'full'"
+            )));
+        }
+    }
+    if let Some(step) = body.current_step {
+        if matches!(
+            step.as_str(),
+            "metadata" | "libraries" | "downloads" | "indexers" | "media_servers" | "finish"
+        ) {
+            current.current_step = step;
+        } else {
+            return Err(AppError::BadRequest(format!(
+                "Invalid onboarding step '{step}'"
+            )));
+        }
+    }
+    if let Some(dismissed) = body.checklist_dismissed {
+        current.checklist_dismissed = dismissed;
+    }
+
+    save_onboarding_state(&state, &current).await?;
     Ok(Json(current))
 }
 

@@ -129,14 +129,51 @@ pub async fn scan_library(
 
     for rf in roots {
         let root_path = Path::new(&rf.path);
-        if !root_path.is_dir() || std::fs::read_dir(root_path).is_err() {
+        let folder_health = crate::library::fs::inspect_path(&rf.path);
+        let folder_issue_key = format!("root_folder:{}", rf.id);
+        if !folder_health.exists || !folder_health.readable {
             tracing::warn!(path = %rf.path, "root folder missing or unreadable during scan");
+            crate::notifications::dispatch_health_issue(
+                db,
+                secret_key,
+                http,
+                &folder_issue_key,
+                format!("Library folder unavailable: {}", library.name),
+                format!("Root folder '{}' is missing or unreadable.", rf.path),
+                vec![
+                    ("Library", library.name.clone()),
+                    ("Path", rf.path.clone()),
+                ],
+            )
+            .await;
             continue;
+        } else if !folder_health.writable {
+            tracing::warn!(path = %rf.path, "root folder is not writable during scan");
+            crate::notifications::dispatch_health_issue(
+                db,
+                secret_key,
+                http,
+                &folder_issue_key,
+                format!("Library folder not writable: {}", library.name),
+                format!("Root folder '{}' is readable but not writable.", rf.path),
+                vec![
+                    ("Library", library.name.clone()),
+                    ("Path", rf.path.clone()),
+                ],
+            )
+            .await;
+        } else {
+            crate::notifications::clear_health_issue(&folder_issue_key);
         }
 
         // Reconcile previously indexed files that no longer exist on disk before scanning,
         // so moved/renamed folders can be reused cleanly without leaving ghost file records.
-        summary.files_pruned += prune_missing_files_for_root(db, &rf.id, root_path).await?;
+        let unmonitor_deleted = crate::library::media_management::load_config(db, secret_key)
+            .await
+            .map(|c| c.unmonitor_deleted_media)
+            .unwrap_or(false);
+        summary.files_pruned +=
+            prune_missing_files_for_root(db, &rf.id, root_path, unmonitor_deleted).await?;
 
         match media_type {
             MediaType::Movies => {
@@ -1287,7 +1324,7 @@ async fn upsert_media_item(
         broadcast_type: Set(None),
         network_name: Set(None),
         tvmaze_id: Set(None),
-        tags_json: Set("[]".to_string()),
+        tags_json: Set(library.default_tags_json.clone()),
         last_metadata_sync_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
@@ -1373,7 +1410,7 @@ async fn upsert_version_target(
         monitor_preset: Set(library.default_monitor_preset.clone()),
         edition: Set(edition.map(str::to_string)),
         minimum_availability: Set(None),
-        tags_json: Set("[]".to_string()),
+        tags_json: Set(library.default_tags_json.clone()),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -1388,6 +1425,7 @@ async fn prune_missing_files_for_root(
     db: &DatabaseConnection,
     root_folder_id: &str,
     root_path: &Path,
+    unmonitor_deleted: bool,
 ) -> Result<usize> {
     let targets = version_targets::Entity::find()
         .filter(version_targets::Column::RootFolderId.eq(root_folder_id))
@@ -1404,11 +1442,51 @@ async fn prune_missing_files_for_root(
         .await?;
 
     let mut pruned = 0;
+    let mut pruned_movie_targets: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for f in files {
         let full = root_path.join(&f.relative_path);
         if !full.is_file() {
             media_files::Entity::delete_by_id(&f.id).exec(db).await?;
             pruned += 1;
+            if unmonitor_deleted {
+                if let Some(ep_id) = f.episode_id.as_deref() {
+                    let _ = crate::db::entities::version_target_episodes::Entity::update_many()
+                        .col_expr(
+                            crate::db::entities::version_target_episodes::Column::Monitored,
+                            sea_orm::sea_query::Expr::value(false),
+                        )
+                        .filter(
+                            crate::db::entities::version_target_episodes::Column::VersionTargetId
+                                .eq(&f.version_target_id),
+                        )
+                        .filter(
+                            crate::db::entities::version_target_episodes::Column::EpisodeId
+                                .eq(ep_id),
+                        )
+                        .exec(db)
+                        .await;
+                } else {
+                    pruned_movie_targets.insert(f.version_target_id);
+                }
+            }
+        }
+    }
+
+    if unmonitor_deleted {
+        for vt_id in pruned_movie_targets {
+            let remaining = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.eq(&vt_id))
+                .all(db)
+                .await?;
+            if remaining.is_empty()
+                && let Some(vt) = version_targets::Entity::find_by_id(&vt_id).one(db).await?
+            {
+                let mut active: version_targets::ActiveModel = vt.into();
+                active.monitored = Set(false);
+                active.updated_at = Set(Utc::now().fixed_offset());
+                let _ = active.update(db).await;
+            }
         }
     }
     Ok(pruned)

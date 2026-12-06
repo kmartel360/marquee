@@ -69,6 +69,9 @@ const newFormatDesc = ref('')
 const newFormatType = ref('release_title')
 const newFormatPattern = ref('')
 const newFormatNegate = ref(false)
+const newFormatIncludeWhenRenaming = ref(false)
+const togglingFormatId = ref<string | null>(null)
+const editingLimitsTier = ref<string | null>(null)
 
 const filteredProfiles = computed(() => {
   const q = profileSearch.value.trim().toLowerCase()
@@ -183,10 +186,44 @@ function getFormatScore(cfId: string): number {
   return draft.value?.format_scores[cfId] ?? 0
 }
 
-function tierSizeHint(tierName: string): string {
-  const lim = props.sizeLimits.tiers.find((t) => t.name === tierName)
-  if (!lim) return ''
-  return `${formatSizeFromMbMin(lim.min_mb_per_min, 120)} – ${formatSizeFromMbMin(lim.max_mb_per_min, 120)}`
+function tierSizeHint(tier: QualityProfile['qualities'][number]): {
+  label: string
+  isOverride: boolean
+} {
+  const globalLim = props.sizeLimits.tiers.find((t) => t.name === tier.name)
+  const hasOverride = tier.min_mb_per_min !== null || tier.max_mb_per_min !== null
+  const effMin = tier.min_mb_per_min ?? globalLim?.min_mb_per_min ?? 0
+  const effMax = tier.max_mb_per_min !== null ? tier.max_mb_per_min : (globalLim?.max_mb_per_min ?? null)
+  if (!hasOverride && !globalLim) {
+    return { label: '', isOverride: false }
+  }
+  return {
+    label: `${formatSizeFromMbMin(effMin, 120)} – ${formatSizeFromMbMin(effMax, 120)}`,
+    isOverride: hasOverride,
+  }
+}
+
+function updateTierLimit(idx: number, field: 'min_mb_per_min' | 'max_mb_per_min', raw: string) {
+  if (!draft.value) return
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    draft.value.qualities[idx][field] = null
+  } else {
+    const parsed = Number(trimmed)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      draft.value.qualities[idx][field] = parsed
+    }
+  }
+  dirty.value = true
+  scheduleSimulation()
+}
+
+function resetTierLimits(idx: number) {
+  if (!draft.value) return
+  draft.value.qualities[idx].min_mb_per_min = null
+  draft.value.qualities[idx].max_mb_per_min = null
+  dirty.value = true
+  scheduleSimulation()
 }
 
 const groupedFormats = computed(() => {
@@ -286,7 +323,7 @@ async function createCustomFormat() {
       body: JSON.stringify({
         name: newFormatName.value.trim(),
         description: newFormatDesc.value.trim() || null,
-        include_when_renaming: false,
+        include_when_renaming: newFormatIncludeWhenRenaming.value,
         conditions: [
           {
             name: newFormatName.value.trim(),
@@ -302,6 +339,7 @@ async function createCustomFormat() {
     newFormatDesc.value = ''
     newFormatPattern.value = ''
     newFormatNegate.value = false
+    newFormatIncludeWhenRenaming.value = false
     showNewFormat.value = false
     emit('notify', 'Created custom format.')
     emit('reload')
@@ -309,6 +347,28 @@ async function createCustomFormat() {
     emit('error', err instanceof Error ? err.message : 'Failed to create custom format')
   } finally {
     saving.value = false
+  }
+}
+
+async function toggleFormatIncludeWhenRenaming(cf: CustomFormat) {
+  togglingFormatId.value = cf.id
+  try {
+    const next = !cf.include_when_renaming
+    await apiFetch(`/api/v1/quality/formats/${cf.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: cf.name,
+        description: cf.description,
+        include_when_renaming: next,
+        conditions: cf.conditions,
+      }),
+    })
+    emit('notify', `${next ? 'Enabled' : 'Disabled'} renaming tag for '${cf.name}'.`)
+    emit('reload')
+  } catch (err) {
+    emit('error', err instanceof Error ? err.message : 'Failed to update custom format')
+  } finally {
+    togglingFormatId.value = null
   }
 }
 
@@ -520,44 +580,104 @@ function sourceBadgeLabel(src: string): string {
               <div
                 v-for="(tier, idx) in draft.qualities"
                 :key="tier.name"
-                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors"
+                class="rounded-lg border px-3 py-2 transition-colors space-y-2"
                 :class="
                   tier.allowed
                     ? 'border-border bg-muted/20'
                     : 'border-dashed border-border/70 opacity-60'
                 "
               >
-                <div class="flex items-center gap-2.5 min-w-0">
-                  <input
-                    type="checkbox"
-                    :checked="tier.allowed"
-                    class="accent-primary cursor-pointer"
-                    @change="toggleTierAllowed(idx)"
-                  />
-                  <span class="text-xs font-medium">{{ qualityDisplayLabel(tier.name) }}</span>
-                  <span v-if="showRawScores" class="text-[11px] font-mono text-muted-foreground">
-                    {{ tier.name }}
-                  </span>
-                  <Badge
-                    v-if="tier.allowed && tier.name === draft.cutoff_quality"
-                    class="text-[10px]"
-                  >
-                    ★ Upgrade Target
-                  </Badge>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      :checked="tier.allowed"
+                      class="accent-primary cursor-pointer"
+                      @change="toggleTierAllowed(idx)"
+                    />
+                    <span class="text-xs font-medium">{{ qualityDisplayLabel(tier.name) }}</span>
+                    <span v-if="showRawScores" class="text-[11px] font-mono text-muted-foreground">
+                      {{ tier.name }}
+                    </span>
+                    <Badge
+                      v-if="tier.allowed && tier.name === draft.cutoff_quality"
+                      class="text-[10px]"
+                    >
+                      ★ Upgrade Target
+                    </Badge>
+                    <Badge
+                      v-if="tierSizeHint(tier).isOverride"
+                      variant="outline"
+                      class="text-[10px] border-amber-500/40 text-amber-400"
+                    >
+                      Custom Limits
+                    </Badge>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2 shrink-0">
+                    <span class="text-[11px] text-muted-foreground">
+                      {{ tierSizeHint(tier).label }}
+                    </span>
+                    <Button
+                      v-if="tier.allowed && (showRawScores || tierSizeHint(tier).isOverride)"
+                      size="sm"
+                      variant="ghost"
+                      class="h-6 px-2 text-[11px]"
+                      @click="editingLimitsTier = editingLimitsTier === tier.name ? null : tier.name"
+                    >
+                      {{ editingLimitsTier === tier.name ? 'Hide Limits' : 'Limits' }}
+                    </Button>
+                    <Button
+                      v-if="tier.allowed && tier.name !== draft.cutoff_quality"
+                      size="sm"
+                      variant="outline"
+                      class="h-6 px-2 text-[11px]"
+                      @click="setCutoff(tier.name)"
+                    >
+                      Set Target
+                    </Button>
+                  </div>
                 </div>
-                <div class="flex items-center gap-2 shrink-0">
-                  <span class="text-[11px] text-muted-foreground">
-                    {{ tierSizeHint(tier.name) }}
-                  </span>
-                  <Button
-                    v-if="tier.allowed && tier.name !== draft.cutoff_quality"
-                    size="sm"
-                    variant="outline"
-                    class="h-6 px-2 text-[11px]"
-                    @click="setCutoff(tier.name)"
-                  >
-                    Set Target
-                  </Button>
+
+                <div
+                  v-if="editingLimitsTier === tier.name"
+                  class="grid grid-cols-1 gap-2 border-t border-border/60 pt-2 sm:grid-cols-3"
+                >
+                  <div class="space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">Min MB/min (blank = global)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="1"
+                      :model-value="tier.min_mb_per_min ?? ''"
+                      placeholder="Global default"
+                      class="h-9 sm:h-7 text-base sm:text-xs font-mono"
+                      @update:model-value="updateTierLimit(idx, 'min_mb_per_min', String($event ?? ''))"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">Max MB/min (blank = global)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="1"
+                      :model-value="tier.max_mb_per_min ?? ''"
+                      placeholder="Global default"
+                      class="h-9 sm:h-7 text-base sm:text-xs font-mono"
+                      @update:model-value="updateTierLimit(idx, 'max_mb_per_min', String($event ?? ''))"
+                    />
+                  </div>
+                  <div class="flex items-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-9 sm:h-7 w-full text-xs"
+                      :disabled="!tierSizeHint(tier).isOverride"
+                      @click="resetTierLimits(idx)"
+                    >
+                      Reset to Global
+                    </Button>
+                  </div>
                 </div>
               </div>
             </CardContent>
@@ -650,11 +770,17 @@ function sourceBadgeLabel(src: string): string {
                   placeholder="Regex or token (e.g. \bIMAX\b)"
                   class="h-9 sm:h-8 text-base sm:text-xs font-mono"
                 />
-                <div class="flex items-center justify-between">
-                  <label class="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <input v-model="newFormatNegate" type="checkbox" class="accent-primary" />
-                    Negate (match when NOT present)
-                  </label>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-3">
+                    <label class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+                      <input v-model="newFormatNegate" type="checkbox" class="accent-primary" />
+                      Negate (match when NOT present)
+                    </label>
+                    <label class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+                      <input v-model="newFormatIncludeWhenRenaming" type="checkbox" class="accent-primary" />
+                      Include when renaming
+                    </label>
+                  </div>
                   <Button size="sm" class="h-7 text-xs" :disabled="saving" @click="createCustomFormat">
                     Add Format
                   </Button>
@@ -672,15 +798,34 @@ function sourceBadgeLabel(src: string): string {
                   class="rounded-lg border border-border bg-muted/15 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
                 >
                   <div class="min-w-0">
-                    <div class="text-xs font-medium">{{ cf.name }}</div>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-xs font-medium">{{ cf.name }}</span>
+                      <Badge
+                        v-if="cf.include_when_renaming"
+                        variant="outline"
+                        class="text-[10px] text-muted-foreground"
+                      >
+                        Rename
+                      </Badge>
+                    </div>
                     <div
                       v-if="cf.description && !showRawScores"
                       class="text-[11px] text-muted-foreground truncate"
                     >
                       {{ cf.description }}
                     </div>
-                    <div v-if="showRawScores" class="text-[11px] font-mono text-muted-foreground mt-0.5">
-                      {{ cf.source }} · {{ cf.conditions.length }} condition(s)
+                    <div v-if="showRawScores" class="flex flex-wrap items-center gap-3 text-[11px] font-mono text-muted-foreground mt-0.5">
+                      <span>{{ cf.source }} · {{ cf.conditions.length }} condition(s)</span>
+                      <label class="inline-flex cursor-pointer items-center gap-1 font-sans">
+                        <input
+                          type="checkbox"
+                          class="accent-primary"
+                          :checked="cf.include_when_renaming"
+                          :disabled="togglingFormatId === cf.id"
+                          @change="toggleFormatIncludeWhenRenaming(cf)"
+                        />
+                        <span>Include when renaming</span>
+                      </label>
                     </div>
                   </div>
                   <div class="flex flex-wrap items-center gap-1 shrink-0">

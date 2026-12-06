@@ -311,6 +311,21 @@ pub async fn import_downloaded_file(
     let fs_config = config.clone();
     let (transfer_method, sidecars_imported, size_bytes) =
         tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, i64)> {
+            if fs_config.minimum_free_space_mb > 0 {
+                let min_bytes = fs_config.minimum_free_space_mb.saturating_mul(1024 * 1024);
+                let health = crate::library::fs::inspect_path(&fs_root.to_string_lossy());
+                if let Some(free) = health.free_bytes
+                    && free < min_bytes
+                {
+                    anyhow::bail!(
+                        "Insufficient free disk space on {} ({} MB free, minimum {} MB required)",
+                        fs_root.display(),
+                        free / (1024 * 1024),
+                        fs_config.minimum_free_space_mb
+                    );
+                }
+            }
+
             if let Some(parent) = fs_dest.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("failed to create directory {}", parent.display()))?;
@@ -1215,6 +1230,60 @@ pub fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<
     Ok(())
 }
 
+/// Purge files older than `config.recycle_bin_cleanup_days` from `config.recycle_bin_path`.
+pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
+    if config.recycle_bin_cleanup_days == 0 {
+        return Ok(0);
+    }
+    let Some(bin) = config.recycle_bin_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    let bin_dir = PathBuf::from(bin);
+    if !bin_dir.is_dir() {
+        return Ok(0);
+    }
+
+    let max_age = std::time::Duration::from_secs(u64::from(config.recycle_bin_cleanup_days) * 86_400);
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+
+    fn sweep_dir(
+        dir: &Path,
+        root: &Path,
+        now: std::time::SystemTime,
+        max_age: std::time::Duration,
+        removed: &mut usize,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                sweep_dir(&p, root, now, max_age, removed);
+                if p != root
+                    && std::fs::read_dir(&p)
+                        .map(|mut it| it.next().is_none())
+                        .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(&p);
+                }
+            } else if p.is_file()
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && let Ok(age) = now.duration_since(modified)
+                && age >= max_age
+                && std::fs::remove_file(&p).is_ok()
+            {
+                *removed += 1;
+            }
+        }
+    }
+
+    sweep_dir(&bin_dir, &bin_dir, now, max_age, &mut removed);
+    Ok(removed)
+}
+
 /// Find sidecar files in the same directory matching the video stem (e.g. `Movie.eng.srt`, `Movie.nfo`).
 /// Returns pairs of `(sidecar_path, suffix_after_stem)` such as `".eng.srt"` or `".nfo"`.
 pub fn find_matching_sidecars(video_path: &Path, allowed_exts: &[String]) -> Vec<(PathBuf, String)> {
@@ -1443,7 +1512,7 @@ fn resolve_non_colliding_path(
 }
 
 #[cfg(unix)]
-fn apply_permissions(path: &Path, config: &MediaManagementConfig, is_dir: bool) {
+pub fn apply_permissions(path: &Path, config: &MediaManagementConfig, is_dir: bool) {
     use std::os::unix::fs::PermissionsExt;
     if !config.set_permissions {
         return;

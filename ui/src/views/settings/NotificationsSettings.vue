@@ -147,10 +147,13 @@ function buildPayload() {
     config.priority = Number.isFinite(prioNum) ? prioNum : undefined
     secrets.token = form.value.token.trim() || undefined
   } else if (ct === 'pushover') {
+    config.url = form.value.url.trim() || undefined
+    config.priority = Number.isFinite(prioNum) ? prioNum : undefined
     secrets.token = form.value.token.trim() || undefined
     secrets.user_key = form.value.user_key.trim() || undefined
   } else if (ct === 'telegram') {
     config.chat_id = form.value.chat_id.trim() || undefined
+    config.url = form.value.url.trim() || undefined
     secrets.token = form.value.token.trim() || undefined
   } else if (ct === 'webhook') {
     config.url = form.value.url.trim() || undefined
@@ -435,6 +438,29 @@ onMounted(load)
               :placeholder="editingId ? 'Leave blank to keep stored user key' : 'Pushover user key'"
             />
           </div>
+          <div class="space-y-1.5">
+            <Label for="nf-po-prio">Priority</Label>
+            <select
+              id="nf-po-prio"
+              v-model="form.priority"
+              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+            >
+              <option value="">Normal (0 — Default)</option>
+              <option value="-2">Lowest (-2 — No alert)</option>
+              <option value="-1">Low (-1 — Quiet)</option>
+              <option value="0">Normal (0)</option>
+              <option value="1">High (1 — Bypass quiet hours)</option>
+            </select>
+          </div>
+          <div class="space-y-1.5">
+            <Label for="nf-po-url">Custom API URL (Optional)</Label>
+            <Input
+              id="nf-po-url"
+              v-model="form.url"
+              class="text-base sm:text-sm"
+              placeholder="https://api.pushover.net/1/messages.json"
+            />
+          </div>
         </div>
 
         <!-- Telegram -->
@@ -451,6 +477,15 @@ onMounted(load)
           <div class="space-y-1.5">
             <Label for="nf-tg-chat">Chat ID</Label>
             <Input id="nf-tg-chat" v-model="form.chat_id" placeholder="-1001234567890" />
+          </div>
+          <div class="space-y-1.5 sm:col-span-2">
+            <Label for="nf-tg-url">Custom Bot API Base URL (Optional)</Label>
+            <Input
+              id="nf-tg-url"
+              v-model="form.url"
+              class="text-base sm:text-sm"
+              placeholder="https://api.telegram.org"
+            />
           </div>
         </div>
 

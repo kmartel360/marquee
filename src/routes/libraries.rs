@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{delete, get, patch, post, put},
+    routing::{get, patch, post, put},
 };
 use chrono::Utc;
 use sea_orm::{
@@ -64,7 +64,10 @@ struct LibraryView {
     default_minimum_availability: String,
     default_use_season_folders: bool,
     monitor_on_scan: bool,
+    default_tags: Vec<String>,
     enabled: bool,
+    item_count: usize,
+    total_size_bytes: i64,
     root_folders: Vec<RootFolderView>,
 }
 
@@ -84,6 +87,8 @@ struct CreateLibraryRequest {
     default_use_season_folders: bool,
     #[serde(default)]
     monitor_on_scan: bool,
+    #[serde(default)]
+    default_tags: Vec<String>,
     #[serde(default)]
     root_paths: Vec<String>,
 }
@@ -105,6 +110,8 @@ struct UpdateLibraryRequest {
     #[serde(default)]
     monitor_on_scan: Option<bool>,
     #[serde(default)]
+    default_tags: Option<Vec<String>>,
+    #[serde(default)]
     enabled: Option<bool>,
 }
 
@@ -121,6 +128,12 @@ struct AddRootFolderRequest {
     path: String,
     #[serde(default)]
     is_default: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateRootFolderRequest {
+    #[serde(default)]
+    is_default: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -453,7 +466,10 @@ pub fn libraries_router() -> Router<Arc<AppState>> {
         .route("/scan/status", get(list_scan_jobs))
         .route("/{id}", patch(update_library).delete(delete_library))
         .route("/{id}/root-folders", post(add_root_folder))
-        .route("/{id}/root-folders/{rf_id}", delete(delete_root_folder))
+        .route(
+            "/{id}/root-folders/{rf_id}",
+            patch(update_root_folder).delete(delete_root_folder),
+        )
         .route("/{id}/scan", post(scan_single_library))
 }
 
@@ -519,6 +535,31 @@ async fn list_libraries(
     let profile_names: HashMap<String, String> =
         profiles.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
 
+    let all_targets = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let all_files = media_files::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let mut target_lib_map: HashMap<String, String> = HashMap::with_capacity(all_targets.len());
+    let mut lib_item_sets: HashMap<String, HashSet<String>> = HashMap::new();
+    for t in &all_targets {
+        target_lib_map.insert(t.id.clone(), t.library_id.clone());
+        lib_item_sets
+            .entry(t.library_id.clone())
+            .or_default()
+            .insert(t.media_item_id.clone());
+    }
+    let mut lib_sizes: HashMap<String, i64> = HashMap::new();
+    for f in &all_files {
+        if let Some(lib_id) = target_lib_map.get(&f.version_target_id) {
+            *lib_sizes.entry(lib_id.clone()).or_insert(0) += f.size_bytes;
+        }
+    }
+
     let mut views = Vec::with_capacity(libs.len());
     for lib in libs {
         let rfs = root_folders::Entity::find()
@@ -534,6 +575,9 @@ async fn list_libraries(
         let resolved_pname = resolved_pid
             .as_ref()
             .and_then(|id| profile_names.get(id).cloned());
+        let item_count = lib_item_sets.get(&lib.id).map(HashSet::len).unwrap_or(0);
+        let total_size_bytes = lib_sizes.get(&lib.id).copied().unwrap_or(0);
+        let default_tags = parse_tags_json(&lib.default_tags_json);
 
         views.push(LibraryView {
             id: lib.id,
@@ -546,7 +590,10 @@ async fn list_libraries(
             default_minimum_availability: lib.default_minimum_availability,
             default_use_season_folders: lib.default_use_season_folders,
             monitor_on_scan: lib.monitor_on_scan,
+            default_tags,
             enabled: lib.enabled,
+            item_count,
+            total_size_bytes,
             root_folders: rfs
                 .into_iter()
                 .map(|rf| {
@@ -621,6 +668,8 @@ async fn create_library(
         normalize_monitor_preset(body.default_monitor_preset.as_deref(), "all");
     let default_minimum_availability =
         normalize_min_availability(body.default_minimum_availability.as_deref(), "released");
+    let default_tags = normalize_tags(&body.default_tags);
+    let default_tags_json = serde_json::to_string(&default_tags).unwrap_or_else(|_| "[]".to_string());
 
     let now = Utc::now().fixed_offset();
     let lib_id = Uuid::new_v4().to_string();
@@ -641,6 +690,7 @@ async fn create_library(
         default_minimum_availability: Set(default_minimum_availability),
         default_use_season_folders: Set(body.default_use_season_folders),
         monitor_on_scan: Set(body.monitor_on_scan),
+        default_tags_json: Set(default_tags_json),
         enabled: Set(true),
         created_at: Set(now),
         updated_at: Set(now),
@@ -692,7 +742,10 @@ async fn create_library(
             default_minimum_availability: created.default_minimum_availability,
             default_use_season_folders: created.default_use_season_folders,
             monitor_on_scan: created.monitor_on_scan,
+            default_tags,
             enabled: created.enabled,
+            item_count: 0,
+            total_size_bytes: 0,
             root_folders: rf_views,
         }),
     ))
@@ -758,6 +811,11 @@ async fn update_library(
     if let Some(mos) = body.monitor_on_scan {
         active.monitor_on_scan = Set(mos);
     }
+    if let Some(tags) = body.default_tags {
+        let cleaned = normalize_tags(&tags);
+        active.default_tags_json =
+            Set(serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string()));
+    }
     if let Some(enabled) = body.enabled {
         active.enabled = Set(enabled);
     }
@@ -782,6 +840,31 @@ async fn update_library(
         .as_ref()
         .and_then(|pid| profiles.iter().find(|p| p.id == *pid).map(|p| p.name.clone()));
 
+    let lib_targets = version_targets::Entity::find()
+        .filter(version_targets::Column::LibraryId.eq(&updated.id))
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let item_count = lib_targets
+        .iter()
+        .map(|t| t.media_item_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let target_ids: Vec<String> = lib_targets.iter().map(|t| t.id.clone()).collect();
+    let total_size_bytes = if target_ids.is_empty() {
+        0
+    } else {
+        media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .iter()
+            .map(|f| f.size_bytes)
+            .sum()
+    };
+    let default_tags = parse_tags_json(&updated.default_tags_json);
+
     Ok(Json(LibraryView {
         id: updated.id,
         name: updated.name,
@@ -793,7 +876,10 @@ async fn update_library(
         default_minimum_availability: updated.default_minimum_availability,
         default_use_season_folders: updated.default_use_season_folders,
         monitor_on_scan: updated.monitor_on_scan,
+        default_tags,
         enabled: updated.enabled,
+        item_count,
+        total_size_bytes,
         root_folders: rfs
             .into_iter()
             .map(|rf| {
@@ -891,6 +977,60 @@ async fn add_root_folder(
             health,
         }),
     ))
+}
+
+async fn update_root_folder(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path((library_id, rf_id)): Path<(String, String)>,
+    Json(body): Json<UpdateRootFolderRequest>,
+) -> Result<Json<RootFolderView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let Some(existing) = root_folders::Entity::find_by_id(&rf_id)
+        .filter(root_folders::Column::LibraryId.eq(&library_id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let updated = if body.is_default == Some(true) {
+        let txn = state
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        root_folders::Entity::update_many()
+            .col_expr(
+                root_folders::Column::IsDefault,
+                sea_orm::sea_query::Expr::value(false),
+            )
+            .filter(root_folders::Column::LibraryId.eq(&library_id))
+            .exec(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let mut active: root_folders::ActiveModel = existing.into();
+        active.is_default = Set(true);
+        let row = active
+            .update(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        txn.commit()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        row
+    } else {
+        existing
+    };
+
+    let health = inspect_path(&updated.path);
+    Ok(Json(RootFolderView {
+        id: updated.id,
+        path: updated.path,
+        is_default: updated.is_default,
+        health,
+    }))
 }
 
 async fn delete_root_folder(
@@ -1543,7 +1683,9 @@ async fn create_version_target_for_item(
         .minimum_availability
         .as_deref()
         .map(|v| normalize_min_availability(Some(v), &lib.default_minimum_availability));
-    let tags = normalize_tags(&input.tags);
+    let mut merged_tags = parse_tags_json(&lib.default_tags_json);
+    merged_tags.extend(input.tags.iter().cloned());
+    let tags = normalize_tags(&merged_tags);
     let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
     let now = Utc::now().fixed_offset();
 
@@ -1570,6 +1712,15 @@ async fn create_version_target_for_item(
     if item.media_type != "movies" {
         let _ = apply_monitor_preset_to_target(&state.db, &item.id, &created.id, &monitor_preset)
             .await;
+    }
+
+    if let Ok(mm_cfg) = load_media_management_config(&state.db, &state.secret_key).await
+        && mm_cfg.create_empty_folders
+    {
+        let target_dir = FsPath::new(&created.folder_path);
+        if std::fs::create_dir_all(target_dir).is_ok() {
+            crate::library::importer::apply_permissions(target_dir, &mm_cfg, true);
+        }
     }
 
     Ok(created)
@@ -1693,7 +1844,12 @@ async fn add_media_item(
             .map(|l| l.default_use_season_folders)
             .unwrap_or(true)
     });
-    let tags = normalize_tags(&body.tags);
+    let mut merged_item_tags = first_lib
+        .as_ref()
+        .map(|l| parse_tags_json(&l.default_tags_json))
+        .unwrap_or_default();
+    merged_item_tags.extend(body.tags.iter().cloned());
+    let tags = normalize_tags(&merged_item_tags);
     let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
 
     // Reuse existing unified media_item if already present.

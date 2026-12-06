@@ -20,8 +20,22 @@ interface BrowsePayload {
     is_dir: boolean
     readable: boolean
     writable: boolean
+    free_bytes: number | null
+    total_bytes: number | null
   }
   directories: FsEntry[]
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (bytes == null || bytes < 0) return ''
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let v = bytes
+  let idx = 0
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024
+    idx += 1
+  }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[idx]}`
 }
 
 const props = defineProps<{
@@ -65,7 +79,7 @@ onMounted(() => load(currentPath.value))
       <Input
         v-model="manualPath"
         placeholder="/data/media/movies"
-        class="font-mono text-xs"
+        class="h-9 sm:h-8 font-mono text-base sm:text-xs"
         @keyup.enter="load(manualPath)"
       />
       <Button size="sm" variant="outline" :disabled="loading" @click="load(manualPath)">
@@ -84,12 +98,25 @@ onMounted(() => load(currentPath.value))
 
     <div v-if="error" class="text-xs text-destructive">{{ error }}</div>
 
-    <div v-if="data" class="flex items-center gap-2 text-xs">
+    <div v-if="data" class="flex flex-wrap items-center gap-2 text-xs">
       <Badge :variant="data.health.exists && data.health.readable ? 'success' : 'destructive'">
         {{ data.health.exists && data.health.readable ? 'Readable' : 'Unavailable' }}
       </Badge>
       <Badge v-if="data.health.writable" variant="outline">Writable</Badge>
-      <span class="truncate font-mono text-muted-foreground">{{ data.current_path }}</span>
+      <Badge
+        v-else-if="data.health.exists && data.health.readable"
+        variant="outline"
+        class="border-amber-500/40 bg-amber-500/10 text-amber-300"
+      >
+        Read-Only
+      </Badge>
+      <span
+        v-if="data.health.free_bytes != null && data.health.total_bytes != null"
+        class="font-mono text-[11px] text-muted-foreground"
+      >
+        {{ formatBytes(data.health.free_bytes) }} free / {{ formatBytes(data.health.total_bytes) }}
+      </span>
+      <span class="min-w-0 truncate font-mono text-muted-foreground">{{ data.current_path }}</span>
     </div>
 
     <div class="max-h-48 overflow-y-auto rounded-md border divide-y text-xs">

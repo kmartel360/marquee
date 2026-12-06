@@ -69,6 +69,8 @@ pub struct MediaManagementConfig {
     pub chmod_file: String,
     pub create_empty_folders: bool,
     pub delete_empty_folders: bool,
+    pub minimum_free_space_mb: u64,
+    pub unmonitor_deleted_media: bool,
 }
 
 impl Default for MediaManagementConfig {
@@ -113,6 +115,8 @@ impl MediaManagementConfig {
             chmod_file: "644".to_string(),
             create_empty_folders: false,
             delete_empty_folders: true,
+            minimum_free_space_mb: 100,
+            unmonitor_deleted_media: false,
         }
     }
 

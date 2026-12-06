@@ -14,6 +14,7 @@ pub struct Model {
     pub default_minimum_availability: String,
     pub default_use_season_folders: bool,
     pub monitor_on_scan: bool,
+    pub default_tags_json: String,
     pub enabled: bool,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,

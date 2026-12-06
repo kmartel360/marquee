@@ -28,7 +28,10 @@ use crate::{
         parser::{is_video_file, parse_release_name},
     },
     media_servers::notify_media_servers_on_import,
-    notifications::{NotificationEvent, NotificationPayload, dispatch_notification},
+    notifications::{
+        NotificationEvent, NotificationPayload, clear_health_issue, dispatch_health_issue,
+        dispatch_notification,
+    },
     tasks::TaskDeps,
 };
 
@@ -87,6 +90,28 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
 
     let queue = fetch_all_queues(&deps.db, &deps.secret_key, &deps.http_client).await?;
     summary.polled_clients = queue.clients.len();
+
+    for c in &queue.clients {
+        let key = format!("download_client:{}", c.client_id);
+        if c.ok {
+            clear_health_issue(&key);
+        } else {
+            let err_msg = c
+                .error
+                .clone()
+                .unwrap_or_else(|| "Download client unreachable".to_string());
+            dispatch_health_issue(
+                &deps.db,
+                &deps.secret_key,
+                &deps.http_client,
+                &key,
+                format!("Download client offline: {}", c.client_name),
+                err_msg,
+                vec![("Client", c.client_name.clone())],
+            )
+            .await;
+        }
+    }
 
     let client_health: HashMap<String, bool> = queue
         .clients

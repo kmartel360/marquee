@@ -338,7 +338,10 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
 
     let v0 = &movie["versions"][0];
     let v1 = &movie["versions"][1];
-    assert_eq!(v0["quality_profile_id"], profile_1080);
+    assert!(
+        v0["quality_profile_id"].is_null(),
+        "target without explicit profile in a library with no default profile must stay None (no silent default_tier fallback)"
+    );
     assert_eq!(v1["quality_profile_id"], profile_4k);
     assert_eq!(v1["edition"], "IMAX");
     // Folder path must be sanitized (no colon from "Mission: Impossible")

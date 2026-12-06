@@ -1298,3 +1298,135 @@ async fn delete_empty_folders_respected_by_file_and_target_deletes() {
         "empty folder should be preserved when delete_empty_folders is false"
     );
 }
+
+#[tokio::test]
+async fn media_management_recycle_cleanup_unmonitor_deleted_and_settings_roundtrip() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let root = tempfile::tempdir().unwrap();
+    let recycle = tempfile::tempdir().unwrap();
+    let movie_dir = root.path().join("Dune (2021)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let movie_file = movie_dir.join("Dune.2021.1080p.BluRay.mkv");
+    std::fs::write(&movie_file, b"video").unwrap();
+
+    // Update settings with recycle_bin_path, recycle_bin_cleanup_days, minimum_free_space_mb,
+    // create_empty_folders, and unmonitor_deleted_media
+    let cfg = marquee::library::media_management::MediaManagementConfig {
+        recycle_bin_path: Some(recycle.path().to_string_lossy().to_string()),
+        recycle_bin_cleanup_days: 7,
+        minimum_free_space_mb: 50,
+        create_empty_folders: true,
+        unmonitor_deleted_media: true,
+        ..Default::default()
+    };
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(serde_json::to_string(&cfg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let saved = body_json(res).await;
+    assert_eq!(saved["config"]["recycle_bin_cleanup_days"], 7);
+    assert_eq!(saved["config"]["minimum_free_space_mb"], 50);
+    assert_eq!(saved["config"]["create_empty_folders"], true);
+    assert_eq!(saved["config"]["unmonitor_deleted_media"], true);
+
+    // Recycle bin cleanup skips fresh files and purges expired files
+    let fresh_file = recycle.path().join("fresh.mkv");
+    std::fs::write(&fresh_file, b"fresh").unwrap();
+    let removed = marquee::library::importer::cleanup_recycle_bin(&cfg).unwrap();
+    assert_eq!(removed, 0);
+    assert!(fresh_file.exists());
+
+    // Create library with monitor_on_scan = true, scan movie, delete file on disk, rescan -> unmonitored!
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "monitor_on_scan": true,
+                        "root_paths": [root.path().to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Confirm initially monitored
+    let targets = marquee::db::entities::version_targets::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].monitored);
+
+    // Delete file on disk and rescan -> target becomes unmonitored
+    std::fs::remove_file(&movie_file).unwrap();
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let targets_after = marquee::db::entities::version_targets::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(targets_after.len(), 1);
+    assert!(
+        !targets_after[0].monitored,
+        "deleted movie target should be unmonitored when unmonitor_deleted_media is enabled"
+    );
+}

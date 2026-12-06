@@ -150,7 +150,7 @@ router.beforeEach(async (to) => {
     return true
   }
 
-  // Allow authenticated admins finishing Steps 2-4 of the First-Run Wizard on /setup,
+  // Allow authenticated admins on /setup (either resuming onboarding or re-running the wizard),
   // but redirect unauthenticated guests to /login.
   if (to.name === 'setup' && !auth.user) {
     return { name: 'login' }
@@ -158,6 +158,16 @@ router.beforeEach(async (to) => {
 
   if (to.meta.requiresAuth && !auth.user) {
     return { name: 'login' }
+  }
+
+  // Resume incomplete first-run wizard for admins who refreshed mid-setup.
+  if (
+    auth.user &&
+    !auth.onboardingCompleted &&
+    auth.hasPermission('system.settings') &&
+    to.name !== 'setup'
+  ) {
+    return { name: 'setup' }
   }
 
   if (

@@ -146,6 +146,36 @@ pub struct IndexerCategory {
     pub name: String,
 }
 
+/// Returns `true` if an indexer with `indexer_tags` is eligible for a media item/target
+/// whose combined tags are `media_tags`.
+/// Untagged indexers (`indexer_tags.is_empty()`) match all media.
+/// Tagged indexers match only when at least one tag overlaps (case-insensitive).
+pub fn indexer_matches_tags(indexer_tags: &[String], media_tags: &[String]) -> bool {
+    if indexer_tags.is_empty() {
+        return true;
+    }
+    indexer_tags
+        .iter()
+        .any(|it| media_tags.iter().any(|mt| mt.eq_ignore_ascii_case(it)))
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::indexer_matches_tags;
+
+    #[test]
+    fn untagged_indexer_matches_everything_and_tagged_requires_overlap() {
+        assert!(indexer_matches_tags(&[], &[]));
+        assert!(indexer_matches_tags(&[], &["4k".into()]));
+        assert!(!indexer_matches_tags(&["anime".into()], &[]));
+        assert!(!indexer_matches_tags(&["anime".into()], &["4k".into()]));
+        assert!(indexer_matches_tags(
+            &["anime".into(), "4k".into()],
+            &["4K".into()]
+        ));
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexerCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]

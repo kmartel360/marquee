@@ -23,6 +23,7 @@ export interface AuthProvidersStatus {
 
 export interface AuthStatus {
   setup_required: boolean
+  onboarding_completed: boolean
   local_login_enabled: boolean
   base_path: string
   providers?: AuthProvidersStatus
@@ -47,6 +48,7 @@ export interface PlexPin {
 export const useAuthStore = defineStore('auth', () => {
   const initialized = ref(false)
   const setupRequired = ref(false)
+  const onboardingCompleted = ref(true)
   const localLoginEnabled = ref(true)
   const providers = ref<AuthProvidersStatus>({
     oidc: { enabled: false, button_label: 'Sign in with SSO' },
@@ -66,6 +68,7 @@ export const useAuthStore = defineStore('auth', () => {
   async function refreshStatus() {
     const status = await apiFetch<AuthStatus>('/api/v1/auth/status')
     setupRequired.value = status.setup_required
+    onboardingCompleted.value = status.onboarding_completed ?? !status.setup_required
     localLoginEnabled.value = status.local_login_enabled
     if (status.providers) {
       providers.value = status.providers
@@ -92,18 +95,29 @@ export const useAuthStore = defineStore('auth', () => {
     initialized.value = true
   }
 
-  async function setup(username: string, email: string, password: string) {
+  async function setup(
+    username: string,
+    email: string,
+    password: string,
+    mode: 'quick' | 'full' = 'quick',
+  ) {
     const created = await apiFetch<AuthUser>('/api/v1/auth/setup', {
       method: 'POST',
       body: JSON.stringify({
         username,
         email: email.trim() || null,
         password,
+        mode,
       }),
     })
     setupRequired.value = false
+    onboardingCompleted.value = false
     applyUser(created)
     return created
+  }
+
+  function setOnboardingCompleted(completed: boolean) {
+    onboardingCompleted.value = completed
   }
 
   async function login(username: string, password: string) {
@@ -153,6 +167,7 @@ export const useAuthStore = defineStore('auth', () => {
   return {
     initialized,
     setupRequired,
+    onboardingCompleted,
     localLoginEnabled,
     providers,
     user,
@@ -160,6 +175,7 @@ export const useAuthStore = defineStore('auth', () => {
     refreshStatus,
     bootstrap,
     setup,
+    setOnboardingCompleted,
     login,
     loginJellyfin,
     createPlexPin,

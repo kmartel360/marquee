@@ -6,8 +6,10 @@ import {
   KeyRound,
   Lock,
   Play,
+  Plus,
   ShieldAlert,
   Tv,
+  X,
 } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
@@ -82,7 +84,37 @@ const clearOidcSecret = ref(false)
 const availableRoles = ref<string[]>(['Admin', 'Moderator', 'User', 'Viewer'])
 const showOidcAdvanced = ref(false)
 const showJellyfinAdvanced = ref(false)
+const newOidcGroup = ref('')
+const newOidcRole = ref('User')
+const newFaGroup = ref('')
+const newFaRole = ref('User')
 const statusMessage = ref<string | null>(null)
+
+function addGroupRoleMapping(provider: 'oidc' | 'forward_auth') {
+  if (!settings.value) return
+  const groupInput = provider === 'oidc' ? newOidcGroup : newFaGroup
+  const roleInput = provider === 'oidc' ? newOidcRole : newFaRole
+  const group = groupInput.value.trim()
+  if (!group) return
+  const map = settings.value[provider].group_role_map ?? {}
+  settings.value[provider].group_role_map = { ...map, [group]: roleInput.value || 'User' }
+  groupInput.value = ''
+}
+
+function updateGroupRoleMapping(provider: 'oidc' | 'forward_auth', group: string, role: string) {
+  if (!settings.value) return
+  settings.value[provider].group_role_map = {
+    ...(settings.value[provider].group_role_map ?? {}),
+    [group]: role,
+  }
+}
+
+function removeGroupRoleMapping(provider: 'oidc' | 'forward_auth', group: string) {
+  if (!settings.value) return
+  const next = { ...(settings.value[provider].group_role_map ?? {}) }
+  delete next[group]
+  settings.value[provider].group_role_map = next
+}
 const error = ref<string | null>(null)
 const discoveryResult = ref<string | null>(null)
 const jellyfinResult = ref<string | null>(null)
@@ -415,6 +447,70 @@ async function saveForwardAuth() {
               <Label>Group Claim</Label>
               <Input v-model="settings.oidc.group_claim" placeholder="groups" />
             </div>
+            <div class="space-y-2 border-t pt-3 sm:col-span-2">
+              <div>
+                <Label class="text-xs">Group → Role Mapping</Label>
+                <p class="text-[11px] text-muted-foreground">
+                  Map OIDC group claim values to Marquee roles (case-insensitive). Unmatched users fall back to the Default Role.
+                </p>
+              </div>
+              <div
+                v-if="Object.keys(settings.oidc.group_role_map || {}).length > 0"
+                class="space-y-1.5"
+              >
+                <div
+                  v-for="(roleName, groupName) in settings.oidc.group_role_map"
+                  :key="groupName"
+                  class="flex flex-wrap items-center gap-2 rounded-md border bg-background px-2.5 py-1.5 text-xs"
+                >
+                  <code class="min-w-0 flex-1 break-all font-mono">{{ groupName }}</code>
+                  <select
+                    :value="roleName"
+                    aria-label="Mapped Marquee role"
+                    class="h-9 sm:h-7 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+                    @change="updateGroupRoleMapping('oidc', String(groupName), ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+                  </select>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    class="size-8 sm:size-7 shrink-0"
+                    :aria-label="`Remove OIDC group mapping ${groupName}`"
+                    @click="removeGroupRoleMapping('oidc', String(groupName))"
+                  >
+                    <X class="size-3.5 text-destructive" />
+                  </Button>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <Input
+                  v-model="newOidcGroup"
+                  placeholder="Group name (e.g. marquee-admins)"
+                  class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
+                  @keyup.enter.prevent="addGroupRoleMapping('oidc')"
+                />
+                <select
+                  v-model="newOidcRole"
+                  aria-label="Role for new OIDC group mapping"
+                  class="h-10 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+                >
+                  <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+                </select>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-8 shrink-0"
+                  :disabled="!newOidcGroup.trim()"
+                  @click="addGroupRoleMapping('oidc')"
+                >
+                  <Plus class="size-3.5" />
+                  Add
+                </Button>
+              </div>
+            </div>
             <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:col-span-2">
               <input v-model="settings.oidc.allow_insecure_tls" type="checkbox" class="size-4 rounded" />
               Allow self-signed / insecure TLS certificates for this provider
@@ -726,6 +822,18 @@ async function saveForwardAuth() {
             <Label>Application Audience (AUD) Tag</Label>
             <Input v-model="settings.forward_auth.cf_audience_tag" />
           </div>
+          <div class="space-y-2 sm:col-span-2">
+            <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
+              <input v-model="settings.forward_auth.cf_verify_jwt" type="checkbox" class="size-4 rounded accent-primary" />
+              <span>Verify <code class="font-mono text-xs">Cf-Access-Jwt-Assertion</code> signature against Cloudflare JWKS (recommended)</span>
+            </label>
+            <div
+              v-if="!settings.forward_auth.cf_verify_jwt"
+              class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-300"
+            >
+              Warning: Disabling JWKS verification trusts the raw Cloudflare email header from <code>TRUSTED_PROXIES</code> without cryptographic signature validation. Only disable if your proxy already verifies Cloudflare Access JWTs.
+            </div>
+          </div>
         </div>
 
         <div v-if="settings.forward_auth.preset === 'custom'" class="grid gap-4 sm:grid-cols-2">
@@ -744,6 +852,71 @@ async function saveForwardAuth() {
           <div class="space-y-1.5">
             <Label>Group Delimiter</Label>
             <Input v-model="settings.forward_auth.group_delimiter" placeholder="," />
+          </div>
+        </div>
+
+        <div class="space-y-2 rounded-md border bg-background/50 p-3">
+          <div>
+            <Label class="text-xs">Group → Role Mapping</Label>
+            <p class="text-[11px] text-muted-foreground">
+              Map incoming groups header values to Marquee roles (case-insensitive). Unmatched users fall back to the Default Role.
+            </p>
+          </div>
+          <div
+            v-if="Object.keys(settings.forward_auth.group_role_map || {}).length > 0"
+            class="space-y-1.5"
+          >
+            <div
+              v-for="(roleName, groupName) in settings.forward_auth.group_role_map"
+              :key="groupName"
+              class="flex flex-wrap items-center gap-2 rounded-md border bg-background px-2.5 py-1.5 text-xs"
+            >
+              <code class="min-w-0 flex-1 break-all font-mono">{{ groupName }}</code>
+              <select
+                :value="roleName"
+                aria-label="Mapped Marquee role"
+                class="h-9 sm:h-7 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+                @change="updateGroupRoleMapping('forward_auth', String(groupName), ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+              </select>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                class="size-8 sm:size-7 shrink-0"
+                :aria-label="`Remove Forward-Auth group mapping ${groupName}`"
+                @click="removeGroupRoleMapping('forward_auth', String(groupName))"
+              >
+                <X class="size-3.5 text-destructive" />
+              </Button>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Input
+              v-model="newFaGroup"
+              placeholder="Group name (e.g. admins)"
+              class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
+              @keyup.enter.prevent="addGroupRoleMapping('forward_auth')"
+            />
+            <select
+              v-model="newFaRole"
+              aria-label="Role for new Forward-Auth group mapping"
+              class="h-10 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+            >
+              <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+            </select>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              class="h-10 sm:h-8 shrink-0"
+              :disabled="!newFaGroup.trim()"
+              @click="addGroupRoleMapping('forward_auth')"
+            >
+              <Plus class="size-3.5" />
+              Add
+            </Button>
           </div>
         </div>
 

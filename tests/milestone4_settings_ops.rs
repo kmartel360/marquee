@@ -414,3 +414,246 @@ async fn system_tasks_backups_diagnostics_and_sse_headers() {
             .contains("text/event-stream")
     );
 }
+
+#[tokio::test]
+async fn onboarding_state_and_checklist_lifecycle() {
+    let app = TestApp::new().await;
+
+    // Fresh install: setup_required = true, onboarding_completed = false
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let st = body_json(res).await;
+    assert_eq!(st["setup_required"], true);
+    assert_eq!(st["onboarding_completed"], false);
+
+    // Create admin with mode = "full"
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "wizardadmin",
+                        "email": "admin@example.com",
+                        "password": "SuperStrongPassword123!",
+                        "mode": "full"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let cookie = res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| s.split(';').next().map(str::to_string))
+        .expect("session cookie");
+
+    // Status now has setup_required = false, onboarding_completed = false
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st = body_json(res).await;
+    assert_eq!(st["setup_required"], false);
+    assert_eq!(st["onboarding_completed"], false);
+
+    // Fetch onboarding state & checklist
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/onboarding")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ob = body_json(res).await;
+    assert_eq!(ob["state"]["mode"], "full");
+    assert_eq!(ob["state"]["current_step"], "metadata");
+    assert_eq!(ob["state"]["completed"], false);
+    assert_eq!(ob["checklist"]["libraries_count"], 0);
+
+    // Update step and complete onboarding
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v1/auth/onboarding")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "current_step": "finish",
+                        "completed": true,
+                        "checklist_dismissed": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated = body_json(res).await;
+    assert_eq!(updated["completed"], true);
+    assert_eq!(updated["checklist_dismissed"], true);
+
+    // Status now reflects onboarding_completed = true
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st = body_json(res).await;
+    assert_eq!(st["onboarding_completed"], true);
+}
+
+#[tokio::test]
+async fn full_backup_and_setup_restore_boundary() {
+    let app = TestApp::new().await;
+    let (_id, cookie) = setup_admin(&app).await;
+
+    // Create a library so the full backup captures non-settings tables too
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // Create full backup
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let backup_info = body_json(res).await;
+    let filename = backup_info["filename"].as_str().unwrap().to_string();
+
+    // Download backup and verify v2 schema includes users & libraries
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/system/backups/{filename}/download"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let raw_bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let bundle: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap();
+    assert_eq!(bundle["schema_version"], 2);
+    assert_eq!(bundle["users"].as_array().unwrap().len(), 1);
+    assert_eq!(bundle["libraries"].as_array().unwrap().len(), 1);
+
+    // Upload restore via authenticated endpoint succeeds and reports full summary
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups/restore")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(raw_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary = body_json(res).await;
+    assert_eq!(summary["schema_version"], 2);
+    assert_eq!(summary["restored_users"], 1);
+    assert_eq!(summary["restored_libraries"], 1);
+
+    // Pre-auth setup restore MUST be rejected with 409 once any user exists
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup/restore")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(raw_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+}

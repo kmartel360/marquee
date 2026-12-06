@@ -8,6 +8,7 @@ use crate::db::entities::settings;
 pub const SETTING_LOCAL_AUTH_ENABLED: &str = "auth.local.enabled";
 pub const SETTING_FORWARD_AUTH_ENABLED: &str = "auth.forward_auth.enabled";
 pub const SETTING_OIDC_ENABLED: &str = "auth.oidc.enabled";
+pub const SETTING_ONBOARDING_STATE: &str = "onboarding.state";
 
 pub async fn get_setting(
     db: &DatabaseConnection,

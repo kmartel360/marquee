@@ -1643,7 +1643,7 @@ watch(activeVersionId, () => {
                         @change="onNewVerLibraryChange"
                       >
                         <option v-for="lib in matchingLibraries" :key="lib.id" :value="lib.id">
-                          {{ lib.name }} ({{ lib.default_tier }})
+                          {{ lib.default_quality_profile_name ? `${lib.name} (${lib.default_quality_profile_name})` : lib.name }}
                         </option>
                       </select>
                     </div>

@@ -46,6 +46,8 @@ interface MediaManagementConfig {
   chmod_file: string
   create_empty_folders: boolean
   delete_empty_folders: boolean
+  minimum_free_space_mb: number
+  unmonitor_deleted_media: boolean
 }
 
 interface NamingPreviewSet {
@@ -126,6 +128,19 @@ const showTokens = ref(false)
 const saving = ref(false)
 const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
+const savedSnapshot = ref('')
+
+type TemplateFieldKey =
+  | 'movie_folder_format'
+  | 'movie_file_format'
+  | 'series_folder_format'
+  | 'season_folder_format'
+  | 'specials_folder_format'
+  | 'standard_episode_format'
+  | 'daily_episode_format'
+  | 'anime_episode_format'
+
+const activeTemplateField = ref<TemplateFieldKey>('movie_file_format')
 
 // Bulk organize state
 const libraries = ref<LibraryOption[]>([])
@@ -133,17 +148,45 @@ const selectedLibraryId = ref('')
 const organizePreview = ref<OrganizePreview | null>(null)
 const previewingOrganize = ref(false)
 const applyingOrganize = ref(false)
+const confirmOrganizeOpen = ref(false)
 
 // Import exclusions state
 const exclusions = ref<ImportExclusionItem[]>([])
+const exclusionSearch = ref('')
 const newExclType = ref<'movies' | 'tv' | 'anime'>('movies')
 const newExclTmdbId = ref('')
 const newExclTitle = ref('')
 const newExclYear = ref('')
 const addingExclusion = ref(false)
 const deletingExclusionId = ref<string | null>(null)
+const confirmExclusion = ref<ImportExclusionItem | null>(null)
 
 let previewTimer: ReturnType<typeof setTimeout> | null = null
+
+const isDirty = computed(() => {
+  const payload = buildPayload()
+  if (!payload || !savedSnapshot.value) return false
+  return JSON.stringify(payload) !== savedSnapshot.value
+})
+
+const filteredExclusions = computed(() => {
+  const q = exclusionSearch.value.trim().toLowerCase()
+  if (!q) return exclusions.value
+  return exclusions.value.filter(
+    (e) =>
+      e.title.toLowerCase().includes(q) ||
+      String(e.tmdb_id).includes(q) ||
+      e.media_type.toLowerCase().includes(q),
+  )
+})
+
+function insertToken(token: string) {
+  if (!config.value) return
+  const key = activeTemplateField.value
+  const current = config.value[key] ?? ''
+  const sep = current.length > 0 && !current.endsWith(' ') && !current.endsWith('[') && !current.endsWith('-') ? ' ' : ''
+  config.value[key] = `${current}${sep}${token}`
+}
 
 const changedPlans = computed(() =>
   (organizePreview.value?.items ?? []).filter((i) => i.status !== 'unchanged'),
@@ -176,6 +219,7 @@ async function load() {
     ffprobeAvailable.value = data.ffprobe_available
     extraExtsText.value = data.config.extra_file_extensions.join(', ')
     recyclePath.value = data.config.recycle_bin_path ?? ''
+    savedSnapshot.value = JSON.stringify(buildPayload())
     libraries.value = libs
     exclusions.value = excls
     if (libs.length > 0 && !selectedLibraryId.value) {
@@ -307,6 +351,7 @@ async function save() {
     previews.value = res.previews
     extraExtsText.value = res.config.extra_file_extensions.join(', ')
     recyclePath.value = res.config.recycle_bin_path ?? ''
+    savedSnapshot.value = JSON.stringify(buildPayload())
     notice.value = 'Media management settings saved.'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save settings'
@@ -339,6 +384,7 @@ async function runOrganizePreview(preserveBanner = false) {
 
 async function applyOrganize() {
   if (!selectedLibraryId.value) return
+  confirmOrganizeOpen.value = false
   applyingOrganize.value = true
   error.value = null
   notice.value = null
@@ -419,6 +465,13 @@ onMounted(load)
               </Button>
               <Button size="sm" variant="outline" @click="applyPreset('plex')">Plex Preset</Button>
               <Button size="sm" variant="outline" @click="applyPreset('jellyfin')">Jellyfin Preset</Button>
+              <Badge
+                v-if="isDirty"
+                variant="outline"
+                class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+              >
+                Unsaved changes
+              </Badge>
               <Button size="sm" :disabled="saving" @click="save">
                 <Save class="size-3.5" />
                 {{ saving ? 'Saving…' : 'Save Settings' }}
@@ -485,11 +538,19 @@ onMounted(load)
             <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Movies</h3>
             <div class="space-y-1.5">
               <Label>Movie Folder Format</Label>
-              <Input v-model="config.movie_folder_format" class="font-mono text-base sm:text-xs" />
+              <Input
+                v-model="config.movie_folder_format"
+                class="font-mono text-base sm:text-xs"
+                @focus="activeTemplateField = 'movie_folder_format'"
+              />
             </div>
             <div class="space-y-1.5">
               <Label>Movie File Format</Label>
-              <Input v-model="config.movie_file_format" class="font-mono text-base sm:text-xs" />
+              <Input
+                v-model="config.movie_file_format"
+                class="font-mono text-base sm:text-xs"
+                @focus="activeTemplateField = 'movie_file_format'"
+              />
               <p
                 v-if="movieMultiVersionHint"
                 class="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
@@ -507,28 +568,52 @@ onMounted(load)
             <div class="grid gap-3 sm:grid-cols-3">
               <div class="space-y-1.5 sm:col-span-1">
                 <Label>Series Folder Format</Label>
-                <Input v-model="config.series_folder_format" class="font-mono text-base sm:text-xs" />
+                <Input
+                  v-model="config.series_folder_format"
+                  class="font-mono text-base sm:text-xs"
+                  @focus="activeTemplateField = 'series_folder_format'"
+                />
               </div>
               <div class="space-y-1.5">
                 <Label>Season Folder Format</Label>
-                <Input v-model="config.season_folder_format" class="font-mono text-base sm:text-xs" />
+                <Input
+                  v-model="config.season_folder_format"
+                  class="font-mono text-base sm:text-xs"
+                  @focus="activeTemplateField = 'season_folder_format'"
+                />
               </div>
               <div class="space-y-1.5">
                 <Label>Specials Folder Format</Label>
-                <Input v-model="config.specials_folder_format" class="font-mono text-base sm:text-xs" />
+                <Input
+                  v-model="config.specials_folder_format"
+                  class="font-mono text-base sm:text-xs"
+                  @focus="activeTemplateField = 'specials_folder_format'"
+                />
               </div>
             </div>
             <div class="space-y-1.5">
               <Label>Standard Episode Format</Label>
-              <Input v-model="config.standard_episode_format" class="font-mono text-base sm:text-xs" />
+              <Input
+                v-model="config.standard_episode_format"
+                class="font-mono text-base sm:text-xs"
+                @focus="activeTemplateField = 'standard_episode_format'"
+              />
             </div>
             <div class="space-y-1.5">
               <Label>Daily Episode Format</Label>
-              <Input v-model="config.daily_episode_format" class="font-mono text-base sm:text-xs" />
+              <Input
+                v-model="config.daily_episode_format"
+                class="font-mono text-base sm:text-xs"
+                @focus="activeTemplateField = 'daily_episode_format'"
+              />
             </div>
             <div class="space-y-1.5">
               <Label>Anime Episode Format</Label>
-              <Input v-model="config.anime_episode_format" class="font-mono text-base sm:text-xs" />
+              <Input
+                v-model="config.anime_episode_format"
+                class="font-mono text-base sm:text-xs"
+                @focus="activeTemplateField = 'anime_episode_format'"
+              />
             </div>
           </div>
 
@@ -565,16 +650,21 @@ onMounted(load)
           </div>
 
           <!-- Token Reference Drawer -->
-          <div v-if="showTokens" class="rounded-lg border p-3">
+          <div v-if="showTokens" class="space-y-2 rounded-lg border p-3">
+            <p class="text-[11px] text-muted-foreground">
+              Click any token to insert it into <span class="font-mono text-foreground">{{ activeTemplateField }}</span>:
+            </p>
             <div class="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-              <div
+              <button
                 v-for="t in tokens"
                 :key="t.token"
-                class="rounded border bg-muted/30 px-2 py-1.5"
+                type="button"
+                class="rounded border bg-muted/30 px-2 py-1.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/60 cursor-pointer"
+                @click="insertToken(t.token)"
               >
                 <div class="font-mono text-[11px] font-medium text-foreground">{{ t.token }}</div>
                 <div class="text-[11px] text-muted-foreground">{{ t.description }} ({{ t.example }})</div>
-              </div>
+              </button>
             </div>
           </div>
         </CardContent>
@@ -633,7 +723,27 @@ onMounted(load)
               <div>
                 <div class="font-medium">Delete Empty Folders</div>
                 <div class="text-xs text-muted-foreground">
-                  Clean up empty old movie/season directories after organizing or moving files.
+                  Clean up empty old movie/season directories after organizing or deleting files.
+                </div>
+              </div>
+            </label>
+
+            <label class="flex items-start gap-2.5 rounded-md border p-3 text-sm">
+              <input v-model="config.create_empty_folders" type="checkbox" class="mt-0.5 size-4 accent-primary" />
+              <div>
+                <div class="font-medium">Create Empty Media Folders</div>
+                <div class="text-xs text-muted-foreground">
+                  Pre-create the target movie/series folder on disk when adding a new title to a library.
+                </div>
+              </div>
+            </label>
+
+            <label class="flex items-start gap-2.5 rounded-md border p-3 text-sm">
+              <input v-model="config.unmonitor_deleted_media" type="checkbox" class="mt-0.5 size-4 accent-primary" />
+              <div>
+                <div class="font-medium">Unmonitor Deleted Media</div>
+                <div class="text-xs text-muted-foreground">
+                  Automatically unmonitor movies or episodes when their files are removed from disk and pruned on scan.
                 </div>
               </div>
             </label>
@@ -651,6 +761,22 @@ onMounted(load)
             </div>
 
             <div class="space-y-1.5">
+              <Label>Minimum Free Space (MB)</Label>
+              <Input
+                v-model.number="config.minimum_free_space_mb"
+                type="number"
+                min="0"
+                placeholder="100"
+                class="font-mono text-base sm:text-xs"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                Prevent imports when the destination drive has less free space than this threshold (0 disables).
+              </p>
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-3">
+            <div class="space-y-1.5 sm:col-span-2">
               <Label>Recycling Bin Path (optional)</Label>
               <div class="flex gap-2">
                 <Input
@@ -662,6 +788,21 @@ onMounted(load)
                   Browse
                 </Button>
               </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <Label>Recycle Bin Cleanup (Days)</Label>
+              <Input
+                v-model.number="config.recycle_bin_cleanup_days"
+                type="number"
+                min="0"
+                :disabled="!recyclePath.trim()"
+                placeholder="7"
+                class="font-mono text-base sm:text-xs"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                0 keeps recycled files indefinitely.
+              </p>
             </div>
           </div>
 
@@ -695,7 +836,14 @@ onMounted(load)
             </div>
           </div>
 
-          <div class="flex justify-end">
+          <div class="flex items-center justify-end gap-2">
+            <Badge
+              v-if="isDirty"
+              variant="outline"
+              class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+            >
+              Unsaved changes
+            </Badge>
             <Button size="sm" :disabled="saving" @click="save">
               <Save class="size-3.5" />
               {{ saving ? 'Saving…' : 'Save Settings' }}
@@ -705,7 +853,7 @@ onMounted(load)
       </Card>
 
       <!-- Bulk Organize / Rename -->
-      <Card v-else>
+      <Card v-else-if="activeTab === 'organize'">
         <CardHeader>
           <CardTitle class="flex items-center gap-2">
             <FolderSync class="size-4" />
@@ -738,7 +886,7 @@ onMounted(load)
               v-if="organizePreview && organizePreview.changes_count > 0"
               size="sm"
               :disabled="applyingOrganize"
-              @click="applyOrganize"
+              @click="confirmOrganizeOpen = true"
             >
               {{ applyingOrganize ? 'Renaming…' : `Apply ${organizePreview.changes_count} Rename(s)` }}
             </Button>
@@ -811,7 +959,7 @@ onMounted(load)
       </Card>
 
       <!-- Tab 4: Import Exclusions -->
-      <Card v-if="activeTab === 'exclusions'">
+      <Card v-else-if="activeTab === 'exclusions'">
         <CardHeader class="p-4 sm:p-6">
           <CardTitle class="flex items-center gap-2 text-base">
             <Ban class="size-4" />
@@ -876,36 +1024,46 @@ onMounted(load)
             </div>
           </div>
 
-          <div v-if="exclusions.length > 0" class="divide-y rounded-md border">
-            <div
-              v-for="excl in exclusions"
-              :key="excl.id"
-              class="flex flex-wrap items-center justify-between gap-3 p-3"
-            >
-              <div class="min-w-0 flex-1 space-y-0.5">
-                <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
-                  <span class="truncate">
-                    {{ excl.title }}<span v-if="excl.year" class="text-muted-foreground"> ({{ excl.year }})</span>
-                  </span>
-                  <Badge variant="secondary" class="text-[10px] uppercase">{{ excl.media_type }}</Badge>
-                  <Badge variant="outline" class="font-mono text-[10px]">TMDB #{{ excl.tmdb_id }}</Badge>
-                </div>
-                <p class="text-[11px] text-muted-foreground">
-                  Excluded {{ new Date(excl.created_at).toLocaleDateString() }}
-                </p>
-              </div>
-              <Button
-                size="sm"
-                variant="ghost"
-                class="shrink-0 text-destructive hover:text-destructive"
-                :aria-label="`Remove exclusion for ${excl.title}`"
-                :disabled="deletingExclusionId === excl.id"
-                @click="removeExclusion(excl)"
+          <div v-if="exclusions.length > 0" class="space-y-2.5">
+            <Input
+              v-model="exclusionSearch"
+              placeholder="Filter exclusions by title, TMDB ID, or media type…"
+              class="h-10 text-base sm:h-8 sm:text-sm"
+            />
+            <div v-if="filteredExclusions.length > 0" class="divide-y rounded-md border">
+              <div
+                v-for="excl in filteredExclusions"
+                :key="excl.id"
+                class="flex flex-wrap items-center justify-between gap-3 p-3"
               >
-                <Trash2 class="size-4" />
-                Remove
-              </Button>
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
+                    <span class="truncate">
+                      {{ excl.title }}<span v-if="excl.year" class="text-muted-foreground"> ({{ excl.year }})</span>
+                    </span>
+                    <Badge variant="secondary" class="text-[10px] uppercase">{{ excl.media_type }}</Badge>
+                    <Badge variant="outline" class="font-mono text-[10px]">TMDB #{{ excl.tmdb_id }}</Badge>
+                  </div>
+                  <p class="text-[11px] text-muted-foreground">
+                    Excluded {{ new Date(excl.created_at).toLocaleDateString() }}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  class="shrink-0 text-destructive hover:text-destructive"
+                  :aria-label="`Remove exclusion for ${excl.title}`"
+                  :disabled="deletingExclusionId === excl.id"
+                  @click="confirmExclusion = excl"
+                >
+                  <Trash2 class="size-4" />
+                  Remove
+                </Button>
+              </div>
             </div>
+            <p v-else class="rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground">
+              No exclusions match "{{ exclusionSearch }}".
+            </p>
           </div>
 
           <p v-else class="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
@@ -913,6 +1071,55 @@ onMounted(load)
           </p>
         </CardContent>
       </Card>
+
+      <!-- Confirm Bulk Organize Modal -->
+      <div
+        v-if="confirmOrganizeOpen && organizePreview"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+        @click.self="confirmOrganizeOpen = false"
+      >
+        <Card class="w-full max-w-md shadow-2xl">
+          <CardHeader class="p-4 sm:p-6">
+            <CardTitle class="text-base">Apply {{ organizePreview.changes_count }} Rename(s)?</CardTitle>
+            <CardDescription>
+              This will rename and move {{ organizePreview.changes_count }} media file(s) (and any matching sidecars) on disk according to your saved naming templates.
+            </CardDescription>
+          </CardHeader>
+          <div class="flex justify-end gap-2 border-t p-4 sm:px-6">
+            <Button size="sm" variant="ghost" @click="confirmOrganizeOpen = false">Cancel</Button>
+            <Button size="sm" :disabled="applyingOrganize" @click="applyOrganize">
+              {{ applyingOrganize ? 'Renaming…' : 'Confirm Rename' }}
+            </Button>
+          </div>
+        </Card>
+      </div>
+
+      <!-- Confirm Remove Exclusion Modal -->
+      <div
+        v-if="confirmExclusion"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+        @click.self="confirmExclusion = null"
+      >
+        <Card class="w-full max-w-md shadow-2xl">
+          <CardHeader class="p-4 sm:p-6">
+            <CardTitle class="text-base text-destructive">Remove Import Exclusion?</CardTitle>
+            <CardDescription>
+              Remove <span class="font-medium text-foreground">{{ confirmExclusion.title }}</span> (TMDB #{{ confirmExclusion.tmdb_id }}) from Import Exclusions? It will be allowed in future scans and Discover adds.
+            </CardDescription>
+          </CardHeader>
+          <div class="flex justify-end gap-2 border-t p-4 sm:px-6">
+            <Button size="sm" variant="ghost" @click="confirmExclusion = null">Cancel</Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              :disabled="deletingExclusionId === confirmExclusion.id"
+              @click="async () => { const target = confirmExclusion; confirmExclusion = null; if (target) await removeExclusion(target) }"
+            >
+              Remove
+            </Button>
+          </div>
+        </Card>
+      </div>
     </template>
   </div>
 </template>

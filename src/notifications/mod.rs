@@ -1,6 +1,9 @@
 pub mod client;
 
-use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use chrono::{DateTime, Duration, Utc};
 use futures::future::join_all;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
@@ -343,6 +346,61 @@ pub async fn dispatch_notification(
     join_all(futures).await;
 }
 
+const HEALTH_ISSUE_COOLDOWN_HOURS: i64 = 6;
+
+fn health_issue_cooldowns() -> &'static Mutex<HashMap<String, DateTime<Utc>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, DateTime<Utc>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn should_emit_health_issue(issue_key: &str, now: DateTime<Utc>) -> bool {
+    let mut guard = health_issue_cooldowns()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = guard.get(issue_key)
+        && now - *last < Duration::hours(HEALTH_ISSUE_COOLDOWN_HOURS)
+    {
+        return false;
+    }
+    guard.insert(issue_key.to_string(), now);
+    true
+}
+
+/// Clear a deduplication entry when the underlying subsystem recovers, so a future outage alerts immediately.
+pub fn clear_health_issue(issue_key: &str) {
+    let mut guard = health_issue_cooldowns()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(issue_key);
+}
+
+/// Dispatch a deduplicated `HealthIssue` notification (at most once per 6 hours per `issue_key`
+/// until `clear_health_issue(issue_key)` is called on recovery).
+pub async fn dispatch_health_issue(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http: &HttpClientFactory,
+    issue_key: &str,
+    title: impl Into<String>,
+    message: impl Into<String>,
+    fields: Vec<(&str, String)>,
+) {
+    if !should_emit_health_issue(issue_key, Utc::now()) {
+        return;
+    }
+    let details = if fields.is_empty() {
+        None
+    } else {
+        let mut map = serde_json::Map::new();
+        for (k, v) in fields {
+            map.insert(k.to_string(), Value::String(v));
+        }
+        Some(Value::Object(map))
+    };
+    let payload = NotificationPayload::new(NotificationEvent::HealthIssue, title, message, details);
+    dispatch_notification(db, secret_key, http, payload).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +413,21 @@ mod tests {
             hmac_sha256_hex(key, data),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn health_issue_cooldown_deduplicates_and_resets_on_clear() {
+        let key = "test:health_issue_dedup";
+        clear_health_issue(key);
+        let t0 = Utc::now();
+        assert!(should_emit_health_issue(key, t0));
+        // Second call within 6h cooldown is suppressed
+        assert!(!should_emit_health_issue(key, t0 + Duration::minutes(30)));
+        // After cooldown expires, it emits again
+        assert!(should_emit_health_issue(key, t0 + Duration::hours(7)));
+        // Clearing on recovery allows immediate re-alert
+        clear_health_issue(key);
+        assert!(should_emit_health_issue(key, t0 + Duration::hours(7)));
+        clear_health_issue(key);
     }
 }

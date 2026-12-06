@@ -62,7 +62,7 @@ Incoming HTTP Request
 | `src/http_client.rs` | Shared `reqwest` (`rustls`) client factory with outbound HTTP/SOCKS5 proxy + `$CONFIG_DIR/certs/` custom CA loading |
 | `src/logging.rs` | `tracing` setup (pretty/JSON), rolling log files, and runtime log-level reload handle |
 | `src/events.rs` | `EventBus` (`AppEvent` broadcast) and `ScanJobStore` (in-memory scan progress tracking) |
-| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`) with `TaskDeps` & concurrency guard + backup bundle export/restore |
+| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`) with `TaskDeps` & concurrency guard + full v2 config backup bundle export/restore (settings, users/roles, libraries, clients, indexers, media servers, notifications, quality/delay profiles) |
 | `src/automation/` | Autonomous media pipeline: `config.rs` (`automation.config` + encrypted Cross-Seed key), `delay.rs` (Delay Profiles, Paid NZB priority, Usenet propagation buffer, TVMaze pre-air guard, due-grab processor), `hygiene.rs` (malware/blocked-extension & `.rar`-safe archive inspection), `cdh.rs` (Completed/Failed Download Handling, mid-download malware kill, stalled cleanup, optional Cache → Array torrent relocation, hardlink-first import, post-seed cleanup, Cross-Seed webhook, 1× fallback search), `rss.rs` (RSS Sync with high-water cursors & Delay Profiles), and `sweep.rs` (bounded opt-in Missing/Upgrade Sweep with queue backpressure) |
 | `src/diagnostics.rs` | Live proxy & auth diagnostic payload |
 | `src/auth/` | `extractor.rs`, `permissions.rs`, `session.rs`, `oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`, `provisioning.rs`, `audit.rs`, `recovery.rs` |
@@ -95,6 +95,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 13. `m20260113_000001_queue_hygiene_and_tracker_rules` — `tracked_downloads` (`files_checked`, `stalled_since`) and `indexers` (`season_pack_seed_time_mins`, `freeleech_mode`, `skip_stalled_strikes`)
 14. `m20260114_000001_delay_profiles_and_airtimes` — `delay_profiles`, `pending_delayed_grabs`, TVMaze `broadcast_type`/`network_name`/`tvmaze_id` on `media_items`, and `air_timestamp` on `episodes`
 15. `m20260115_000001_indexer_parity` — `indexers` (`download_client_id`, `api_path`, `additional_params`, `retention_days`, `allow_insecure_tls`)
+16. `m20260116_000001_library_default_tags` — `libraries` (`default_tags_json`)
 
 ### Frontend (`ui/src/`)
 
@@ -125,7 +126,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | :--- | :--- | :--- |
 | `/healthz`, `/api/v1/health` | `routes/mod.rs` | Health check + DB engine status |
 | `/api/v1/events` | `routes/system.rs` | SSE stream (`scan_started`, `scan_progress`, `scan_completed`, `scan_failed`, `media_updated`, `queue_updated`, `download_imported`, `download_failed`) |
-| `/api/v1/auth/*` | `routes/auth.rs`, `routes/providers.rs` | Setup, login/logout, session bootstrap, self-service profile, OIDC, Plex PIN, Jellyfin/Emby, Forward-Auth, user preferences |
+| `/api/v1/auth/*` | `routes/auth.rs`, `routes/providers.rs` | Setup (Quick/Full first-run wizard + pre-auth backup restore), persisted onboarding state & checklist (`/onboarding`), login/logout, session bootstrap, self-service profile, OIDC, Plex PIN, Jellyfin/Emby, Forward-Auth, user preferences |
 | `/api/v1/iam/*` | `routes/iam.rs` | Users, roles, permissions, policy overrides |
 | `/api/v1/security/*` | `routes/security.rs` | Active sessions, API keys, audit logs |
 | `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), delay profiles (`/settings/delay-profiles`), metadata (TMDB) settings |

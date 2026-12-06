@@ -693,3 +693,138 @@ async fn tv_nxnn_scan_manual_file_match_and_delete() {
     assert!(!extra_file_path.exists(), "deleted file should be removed from disk");
     assert!(ep_file_path.exists(), "other file should remain untouched");
 }
+
+#[tokio::test]
+async fn library_default_tags_root_folder_switch_and_stats_work() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let movie_dir = dir1.path().join("Arrival (2016)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    std::fs::write(
+        movie_dir.join("Arrival.2016.2160p.BluRay.x265.mkv"),
+        vec![0u8; 4096],
+    )
+    .unwrap();
+
+    // Create library with default_tags and 2 root folders
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "4K Movies",
+                        "media_type": "movies",
+                        "default_tags": ["4K", "HDR", "4k"],
+                        "root_paths": [
+                            dir1.path().to_string_lossy(),
+                            dir2.path().to_string_lossy()
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib = body_json(res).await;
+    let lib_id = lib["id"].as_str().unwrap().to_string();
+    assert_eq!(lib["default_tags"], json!(["4k", "hdr"]));
+    let rfs = lib["root_folders"].as_array().unwrap();
+    assert_eq!(rfs.len(), 2);
+    assert_eq!(rfs[0]["is_default"], true);
+    assert_eq!(rfs[1]["is_default"], false);
+    let rf2_id = rfs[1]["id"].as_str().unwrap().to_string();
+
+    // Switch default root folder to rf2
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/libraries/{lib_id}/root-folders/{rf2_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "is_default": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["is_default"], true);
+
+    // Scan library synchronously
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+
+    // Verify scanned item inherited library default_tags
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/library/items")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let items = body_json(res).await;
+    let item = items.as_array().unwrap().first().expect("scanned movie");
+    assert_eq!(item["tags"], json!(["4k", "hdr"]));
+    assert_eq!(item["versions"][0]["tags"], json!(["4k", "hdr"]));
+
+    // Verify GET /api/v1/libraries reports item_count, total_size_bytes, switched default folder, and disk space
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let libs = body_json(res).await;
+    let listed = libs.as_array().unwrap().first().unwrap();
+    assert_eq!(listed["item_count"], 1);
+    assert_eq!(listed["total_size_bytes"], 4096);
+    assert_eq!(listed["default_tags"], json!(["4k", "hdr"]));
+    let listed_rfs = listed["root_folders"].as_array().unwrap();
+    let rf2_listed = listed_rfs
+        .iter()
+        .find(|r| r["id"] == rf2_id)
+        .expect("rf2 present");
+    assert_eq!(rf2_listed["is_default"], true);
+    assert!(rf2_listed["health"]["free_bytes"].is_u64());
+}

@@ -112,12 +112,22 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
         }
     }
 
-    // Load monitored version targets ordered fairly by least-recently-updated
-    let targets = version_targets::Entity::find()
+    // Load monitored version targets belonging to enabled libraries, ordered fairly by least-recently-updated
+    let enabled_library_ids: HashSet<String> = crate::db::entities::libraries::Entity::find()
+        .filter(crate::db::entities::libraries::Column::Enabled.eq(true))
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
+    let targets: Vec<version_targets::Model> = version_targets::Entity::find()
         .filter(version_targets::Column::Monitored.eq(true))
         .order_by_asc(version_targets::Column::UpdatedAt)
         .all(&deps.db)
-        .await?;
+        .await?
+        .into_iter()
+        .filter(|t| enabled_library_ids.contains(&t.library_id))
+        .collect();
 
     if targets.is_empty() {
         return Ok(SweepSummary::default());

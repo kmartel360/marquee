@@ -131,19 +131,19 @@ High-impact inconsistencies where users configure a setting in the UI and expect
 - **Recommended Action:** **Wire or Relabel** — Add a periodic sync task in `tasks.rs` that honors `enabled`, or remove `enabled` and relabel the UI to "Saved Sync Sources" (manual).
 - **Decision:** **Wire + Add UI** — Added `run_all_enabled_sync_sources()` in `src/quality/sync.rs`, registered a daily `profile_sync` scheduled task in `src/tasks.rs` (also triggerable on-demand from System Tasks), added `PATCH /api/v1/quality/sync/sources/{id}` to toggle `enabled`, and added a Pause/Enable button + `Paused` badge in `CommunitySyncTab.vue`.
 
-### - [ ] P1.8 — Libraries: `libraries.default_tier`
-- **Where:** `routes/libraries.rs`, `lifecycle.rs`
-- **Current Status:** Backend fallback, no UI.
+### - [x] P1.8 — Libraries: `libraries.default_tier`
+- **Where:** `library/lifecycle.rs`, `routes/libraries.rs`, `MediaDetailView.vue`
+- **Current Status:** Resolved.
 - **Impact:** Hardcoded `"1080p"` default silently assigns `HD-1080p` on Discover add when profile is `"None"`, surprising users who explicitly chose no profile.
 - **Recommended Action:** **Fix or Prune** — Remove the silent fallback when profile is `"None"` (or expose `default_tier` in library settings if it's meant to be user-configurable).
-- **Decision:** _TBD_
+- **Decision:** **Fix (Make `default_quality_profile_id` the single source of truth)** — Removed the silent `default_tier` fallback in `resolve_quality_profile_id()` so `"None"` genuinely leaves `quality_profile_id` unset, and updated `MediaDetailView.vue` to display `default_quality_profile_name` instead of stale `default_tier`.
 
-### - [ ] P1.9 — Notifications: `on_health_issue`
-- **Where:** `cdh.rs`
-- **Current Status:** Partially wired.
+### - [x] P1.9 — Notifications: `on_health_issue`
+- **Where:** `notifications/mod.rs`, `automation/cdh.rs`, `automation/rss.rs`, `media_servers/mod.rs`, `library/scanner.rs`
+- **Current Status:** Resolved.
 - **Impact:** Only fires on download failure/blocklist — never fires for actual health issues (offline download clients, failing indexers, unwritable folders, failed media server refreshes).
 - **Recommended Action:** **Wire** — Hook `on_health_issue` into the health check / system diagnostics layer (with deduplication/cooldown so it doesn't spam) so it matches its name.
-- **Decision:** _TBD_
+- **Decision:** **Wire** — Added `dispatch_health_issue()` (with 6h per-issue cooldown) and `clear_health_issue()` (resets on recovery) in `notifications/mod.rs`, and hooked them into offline download clients (`cdh.rs`), failing indexers (`rss.rs`), failed media server refreshes (`media_servers/mod.rs`), and missing/unreadable/unwritable library root folders (`scanner.rs`).
 
 ---
 
@@ -151,54 +151,54 @@ High-impact inconsistencies where users configure a setting in the UI and expect
 
 The backend already supports these settings. Most are quick UI additions — or quick prunes if you decide they aren't worth the UI complexity.
 
-### - [ ] P2.1 — Security: API key `scopes`
+### - [x] P2.1 — Security: API key `scopes`
 - **Where:** `security.rs`, `SecuritySettings.vue`
-- **Current Status:** Backend wired, no UI.
+- **Current Status:** Resolved.
 - **Impact:** Backend validates and enforces scopes, but UI hardcodes `scopes: null` (full access) and never displays scopes on existing keys.
 - **Recommended Action:** **Add UI** — Expose scope selection on API key creation and display active scopes in the key table (high security value).
-- **Decision:** _TBD_
+- **Decision:** **Add UI** — Added Full access vs. Restricted scopes selector (grouped by permission prefix + Read-Only preset) on API key creation and rendered `Full access` / per-scope badges on existing keys in `SecuritySettings.vue`.
 
-### - [ ] P2.2 — Auth: `group_role_map` (OIDC & Forward-Auth)
-- **Where:** `oidc.rs`, `forward_auth.rs`
-- **Current Status:** Backend wired, no UI.
+### - [x] P2.2 — Auth: `group_role_map` (OIDC & Forward-Auth)
+- **Where:** `oidc.rs`, `forward_auth.rs`, `AuthSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** UI exposes `group_claim` / `groups_header`, which appear broken/useless because `group_role_map` stays `{}` unless edited directly via API.
 - **Recommended Action:** **Add UI** — Add a key-value group → role mapping editor in `AuthSettings.vue` for OIDC and Forward-Auth.
-- **Decision:** _TBD_
+- **Decision:** **Add UI** — Added inline Group → Role mapping editors (add, update role, remove) for both OIDC (under Advanced OIDC options) and Forward-Auth in `AuthSettings.vue`.
 
-### - [ ] P2.3 — Auth: `cf_verify_jwt`
+### - [x] P2.3 — Auth: `cf_verify_jwt`
 - **Where:** `forward_auth.rs`, `AuthSettings.vue`
-- **Current Status:** Backend wired, no UI.
+- **Current Status:** Resolved.
 - **Impact:** Defaults safely to `true`, but cannot be viewed or toggled in the Cloudflare Access preset form.
 - **Recommended Action:** **Add UI** — Add a toggle (defaulting to `true`, with a security warning if disabled) in the Cloudflare preset section of `AuthSettings.vue`.
-- **Decision:** _TBD_
+- **Decision:** **Add UI** — Added the `cf_verify_jwt` checkbox with an amber security warning when unchecked in the Cloudflare Access preset section of `AuthSettings.vue`.
 
-### - [ ] P2.4 — Quality: Per-profile `min_mb_per_min` / `max_mb_per_min`
+### - [x] P2.4 — Quality: Per-profile `min_mb_per_min` / `max_mb_per_min`
 - **Where:** `FileSizeLimitsTab.vue`, `QualityProfilesTab.vue`
-- **Current Status:** Backend wired, no UI.
+- **Current Status:** Resolved.
 - **Impact:** Populated by Profilarr YAML imports and actively scored by the backend, but invisible in the UI; hints misleadingly show global limits.
 - **Recommended Action:** **Add UI** — Display and allow editing per-profile size limits in `QualityProfilesTab.vue` and clarify global vs. per-profile override hints.
-- **Decision:** _TBD_
+- **Decision:** **Add UI** — Updated `tierSizeHint()` in `QualityProfilesTab.vue` to compute effective per-profile vs. global limits, added a `Custom Limits` badge and collapsible Min/Max MB/min editor (with Reset to Global) on tier rows.
 
-### - [ ] P2.5 — Quality: `CustomFormat.include_when_renaming`
+### - [x] P2.5 — Quality: `CustomFormat.include_when_renaming`
 - **Where:** `QualityProfilesTab.vue`
-- **Current Status:** Backend wired, no UI.
+- **Current Status:** Resolved.
 - **Impact:** Hardcoded `false` on UI create with no toggle to enable/edit.
 - **Recommended Action:** **Add UI** — Add an "Include when renaming" toggle to the Custom Format editor in `QualityProfilesTab.vue`.
-- **Decision:** _TBD_
+- **Decision:** **Add UI** — Added an "Include when renaming" checkbox to the Create Custom Format form, a `Rename` badge on enabled custom formats, and an inline toggle in Advanced mode in `QualityProfilesTab.vue`.
 
-### - [ ] P2.6 — Libraries: `libraries.enabled`
-- **Where:** `libraries.rs`, `routes/libraries.rs`
-- **Current Status:** Partially wired, no UI.
+### - [x] P2.6 — Libraries: `libraries.enabled`
+- **Where:** `libraries.rs`, `routes/libraries.rs`, `automation/rss.rs`, `automation/sweep.rs`, `LibrariesSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Only checked by `scan_all_libraries`; ignored by single library scan, RSS, and sweep. No UI toggle.
 - **Recommended Action:** **Wire + Add UI, or Prune** — If disabling a library is a desired feature, enforce `enabled` in single scan, RSS, and sweep + add a UI toggle. Otherwise prune the column.
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Added inline Enable/Disable toggle and Edit modal checkbox in `LibrariesSettings.vue`, filtered disabled libraries out of `shell.libraries`, and enforced `libraries.enabled == true` in `automation/rss.rs` and `automation/sweep.rs` (in addition to `scan_all_libraries`).
 
-### - [ ] P2.7 — Notifications: Pushover `priority` & custom `url` override (Pushover/Telegram)
-- **Where:** `notifications/client.rs`
-- **Current Status:** Backend wired, no UI.
+### - [x] P2.7 — Notifications: Pushover `priority` & custom `url` override (Pushover/Telegram)
+- **Where:** `notifications/client.rs`, `NotificationsSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Supported by the delivery client, but not exposed in `NotificationsSettings.vue`.
 - **Recommended Action:** **Add UI (or Prune)** — Low-effort optional inputs in `NotificationsSettings.vue` (Pushover priority select + optional custom URL override).
-- **Decision:** _TBD_
+- **Decision:** **Add UI** — Exposed Pushover priority select (`-2`..`1`) and optional custom API URL override for both Pushover and Telegram in `NotificationsSettings.vue`.
 
 ---
 
@@ -206,12 +206,12 @@ The backend already supports these settings. Most are quick UI additions — or 
 
 Completely dead code/columns today. Decide for each whether it belongs on the roadmap (**Defer**), should be built now (**Wire**), or should be deleted (**Prune**).
 
-### - [ ] P3.1 — Media Mgmt: `recycle_bin_cleanup_days`
-- **Where:** `media_management.rs`
-- **Current Status:** Dead.
+### - [x] P3.1 — Media Mgmt: `recycle_bin_cleanup_days`
+- **Where:** `media_management.rs`, `importer.rs`, `tasks.rs`, `MediaManagementSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Default `7`; no UI, never read, no cleanup task in `tasks.rs` (recycle bin grows unbounded if used).
 - **Recommended Action:** **Wire + Add UI** (if recycle bin is actively used) or **Prune**.
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Added `importer::cleanup_recycle_bin()` purging files older than `recycle_bin_cleanup_days` (with `0` disabling auto-purge), registered a daily `recycle_bin_cleanup` task in `src/tasks.rs`, and exposed the numeric input in `MediaManagementSettings.vue`.
 
 ### - [ ] P3.2 — Quality: `media_files.custom_format_score`
 - **Where:** `scanner.rs`, `importer.rs`
@@ -220,33 +220,33 @@ Completely dead code/columns today. Decide for each whether it belongs on the ro
 - **Recommended Action:** **Wire or Prune** — Wire if you want persisted CF scores for UI display/upgrade decisions without re-parsing filenames; otherwise prune in a cleanup migration.
 - **Decision:** _TBD_
 
-### - [ ] P3.3 — Indexers: `rate_limit_per_min`
-- **Where:** `entities/indexers.rs`
-- **Current Status:** Dead.
+### - [x] P3.3 — Indexers: `rate_limit_per_min`
+- **Where:** `entities/indexers.rs`, `indexers/client.rs`, `IndexersSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Persisted in DB & API, never enforced in client/search/RSS, no UI.
 - **Recommended Action:** **Wire or Prune** — Useful for protecting private trackers/indexers from rate-limit bans, or prune if Prowlarr handles rate limiting upstream.
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Enforced per-indexer sliding-window rate limiting (`INDEXER_RATE_LIMITER`) in `src/indexers/client.rs` and exposed the Rate Limit (req/min) input under Routing & Advanced in `IndexersSettings.vue`.
 
-### - [ ] P3.4 — Indexers: `use_proxy`
-- **Where:** `entities/indexers.rs`, `indexers/client.rs`
-- **Current Status:** Dead.
+### - [x] P3.4 — Indexers: `use_proxy`
+- **Where:** `entities/indexers.rs`, `indexers/client.rs`, `IndexersSettings.vue`
+- **Current Status:** Deferred (hidden from UI).
 - **Impact:** Persisted in DB, ignored by HTTP client (`default_client()`), no UI and no proxy URL setting exists anywhere.
 - **Recommended Action:** **Prune or Defer** — Wiring requires a full proxy configuration subsystem. Strong candidate to prune until proxy support is explicitly designed.
-- **Decision:** _TBD_
+- **Decision:** **Defer** — Removed unused `editingUseProxy` state from `IndexersSettings.vue` so no misleading toggle is exposed; DB column kept dormant until an explicit Outbound Proxy settings subsystem is designed.
 
-### - [ ] P3.5 — Indexers: `tags` (`tags_json`)
-- **Where:** `entities/indexers.rs`
-- **Current Status:** Dead.
+### - [x] P3.5 — Indexers: `tags` (`tags_json`)
+- **Where:** `entities/indexers.rs`, `indexers/mod.rs`, `indexers/search.rs`, `automation/rss.rs`, `IndexersSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Populated by API/Prowlarr sync, never read by search, RSS, or delay profiles; no UI.
 - **Recommended Action:** **Prune or Defer** — Unless tag-based indexer routing/filtering is planned soon, prune or document as deferred.
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Added `indexer_matches_tags()` (untagged indexers match all media; tagged indexers require at least one overlapping tag with the item or version target), enforced it in `indexers/search.rs` and `automation/rss.rs`, and exposed tag editing/chips in `IndexersSettings.vue`.
 
-### - [ ] P3.6 — Media Mgmt: `create_empty_folders`
-- **Where:** `media_management.rs`
-- **Current Status:** Dead.
+### - [x] P3.6 — Media Mgmt: `create_empty_folders`
+- **Where:** `media_management.rs`, `routes/libraries.rs`, `MediaManagementSettings.vue`
+- **Current Status:** Resolved.
 - **Impact:** Default `false`; no UI, never read anywhere in `src/`.
 - **Recommended Action:** **Prune** — Legacy *arr setting with minimal practical value.
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Wired `create_empty_folders` in `create_version_target_for_item()` (pre-creating the rendered target folder on disk with configured `chmod_folder` permissions) and exposed the checkbox in `MediaManagementSettings.vue`.
 
 ### - [ ] P3.7 — `RolePolicy.*` (`allowed_profile_ids`, `auto_approve_profile_ids`, `movie_quota`, `tv_quota`, `watchlist_sync`, `max_content_rating`)
 - **Where:** `permissions.rs`, `seed.rs`

@@ -10,6 +10,8 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
+  Upload,
 } from 'lucide-vue-next'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
@@ -85,6 +87,7 @@ const diag = ref<DiagnosticsPayload | null>(null)
 const sseStatus = ref<'idle' | 'connected' | 'error'>('idle')
 const confirmRestoreFilename = ref<string | null>(null)
 const restoringBackup = ref(false)
+const uploadInputEl = ref<HTMLInputElement | null>(null)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
@@ -173,17 +176,42 @@ async function restoreBackup(filename: string) {
   error.value = null
   restoringBackup.value = true
   try {
-    const res = await apiFetch<{ restored_settings: number }>(
+    const res = await apiFetch<{ restored_settings: number; total_records?: number }>(
       `/api/v1/system/backups/${encodeURIComponent(filename)}/restore`,
       { method: 'POST' },
     )
     confirmRestoreFilename.value = null
-    notice.value = `Restored ${res.restored_settings} setting(s) from ${filename}.`
+    const total = res.total_records ?? res.restored_settings
+    notice.value = `Restored ${total} record(s) (${res.restored_settings} settings) from ${filename}.`
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Backup restore failed'
   } finally {
     restoringBackup.value = false
+  }
+}
+
+async function onUploadBackupFile(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  notice.value = null
+  error.value = null
+  restoringBackup.value = true
+  try {
+    const text = await file.text()
+    const res = await apiFetch<{ restored_settings: number; total_records?: number }>(
+      '/api/v1/system/backups/restore',
+      { method: 'POST', body: text },
+    )
+    const total = res.total_records ?? res.restored_settings
+    notice.value = `Restored ${total} record(s) (${res.restored_settings} settings) from ${file.name}.`
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Backup upload restore failed'
+  } finally {
+    restoringBackup.value = false
+    input.value = ''
   }
 }
 
@@ -445,17 +473,35 @@ function copyText(text: string) {
 
     <!-- Backups -->
     <Card>
-      <CardHeader class="flex-row items-center justify-between">
-        <div>
+      <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+        <div class="min-w-0 space-y-1">
           <CardTitle class="flex items-center gap-2">
             <Archive class="size-4" />
-            Config Backups
+            Full Config Backups
           </CardTitle>
           <CardDescription>
-            JSON settings snapshots stored in <code>$CONFIG_DIR/backups/</code> (encrypted secrets remain ciphertext; restore merges keys from the snapshot).
+            Full JSON snapshots (settings, users, roles, libraries, download clients, indexers, media servers, notifications, and quality profiles) stored in <code>$CONFIG_DIR/backups/</code>.
           </CardDescription>
         </div>
-        <Button size="sm" @click="createBackup">Create Backup</Button>
+        <div class="flex shrink-0 flex-wrap gap-2">
+          <input
+            ref="uploadInputEl"
+            type="file"
+            accept=".json,application/json"
+            class="hidden"
+            @change="onUploadBackupFile"
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            :disabled="restoringBackup"
+            @click="uploadInputEl?.click()"
+          >
+            <Upload class="size-3.5" />
+            Upload &amp; Restore
+          </Button>
+          <Button size="sm" @click="createBackup">Create Backup</Button>
+        </div>
       </CardHeader>
       <CardContent class="divide-y text-sm">
         <div v-for="b in backups" :key="b.filename" class="space-y-2 py-2.5">
@@ -491,7 +537,7 @@ function copyText(text: string) {
             v-if="confirmRestoreFilename === b.filename"
             class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-300"
           >
-            <span>Restore settings from <code>{{ b.filename }}</code>? Existing settings present in this snapshot will be overwritten.</span>
+            <span>Restore configuration from <code>{{ b.filename }}</code>? Existing records present in this snapshot will be overwritten.</span>
             <div class="flex shrink-0 gap-2">
               <Button size="sm" variant="ghost" :disabled="restoringBackup" @click="confirmRestoreFilename = null">
                 Cancel
@@ -506,6 +552,24 @@ function copyText(text: string) {
           No backups yet. Click "Create Backup" to generate one.
         </p>
       </CardContent>
+    </Card>
+
+    <!-- Setup Wizard Re-launch -->
+    <Card>
+      <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="flex items-center gap-2">
+            <Sparkles class="size-4" />
+            First-Run Setup Wizard
+          </CardTitle>
+          <CardDescription>
+            Re-open the guided Quick or Full setup wizard anytime to configure TMDB, libraries, download clients, indexers, or media servers.
+          </CardDescription>
+        </div>
+        <RouterLink to="/setup" class="shrink-0">
+          <Button size="sm" variant="outline">Launch Setup Wizard</Button>
+        </RouterLink>
+      </CardHeader>
     </Card>
 
     <!-- Live Logs -->

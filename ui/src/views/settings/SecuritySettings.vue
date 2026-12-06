@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Copy, Key, LogOut, Shield, Trash2 } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -46,8 +46,36 @@ const apiKeys = ref<ApiKeyItem[]>([])
 const auditLogs = ref<AuditItem[]>([])
 const auditError = ref<string | null>(null)
 const newKeyName = ref('')
+const keyScopeMode = ref<'full' | 'restricted'>('full')
+const selectedScopes = ref<string[]>([])
 const createdRawKey = ref<string | null>(null)
 const error = ref<string | null>(null)
+
+const availableScopes = computed(() => [...(auth.user?.permissions ?? [])].sort())
+
+const groupedScopes = computed(() => {
+  const groups: Record<string, string[]> = {}
+  for (const perm of availableScopes.value) {
+    const prefix = perm.split('.')[0] || 'other'
+    if (!groups[prefix]) groups[prefix] = []
+    groups[prefix].push(perm)
+  }
+  return Object.entries(groups).map(([group, permissions]) => ({ group, permissions }))
+})
+
+function toggleScope(perm: string) {
+  if (selectedScopes.value.includes(perm)) {
+    selectedScopes.value = selectedScopes.value.filter((p) => p !== perm)
+  } else {
+    selectedScopes.value = [...selectedScopes.value, perm]
+  }
+}
+
+function applyReadOnlyPreset() {
+  keyScopeMode.value = 'restricted'
+  const readOnly = ['library.view', 'queue.view', 'calendar.view']
+  selectedScopes.value = availableScopes.value.filter((p) => readOnly.includes(p))
+}
 
 async function load() {
   error.value = null
@@ -105,13 +133,20 @@ async function logoutAllDevices() {
 async function createKey() {
   error.value = null
   if (!newKeyName.value.trim()) return
+  if (keyScopeMode.value === 'restricted' && selectedScopes.value.length === 0) {
+    error.value = 'Select at least one permission scope, or switch to Full access.'
+    return
+  }
   try {
+    const scopes = keyScopeMode.value === 'restricted' ? [...selectedScopes.value] : null
     const res = await apiFetch<{ key: ApiKeyItem; raw_key: string }>('/api/v1/security/api-keys', {
       method: 'POST',
-      body: JSON.stringify({ name: newKeyName.value.trim(), scopes: null }),
+      body: JSON.stringify({ name: newKeyName.value.trim(), scopes }),
     })
     createdRawKey.value = res.raw_key
     newKeyName.value = ''
+    keyScopeMode.value = 'full'
+    selectedScopes.value = []
     await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to create API key'
@@ -208,18 +243,91 @@ function copyText(text: string) {
           </Button>
         </div>
 
-        <form class="flex gap-2" @submit.prevent="createKey">
-          <Input v-model="newKeyName" placeholder="Key name (e.g. Homepage Widget)" required />
-          <Button type="submit" size="sm">Create Key</Button>
+        <form class="space-y-3" @submit.prevent="createKey">
+          <div class="flex flex-wrap gap-2">
+            <Input
+              v-model="newKeyName"
+              class="min-w-0 flex-1 text-base sm:text-sm"
+              placeholder="Key name (e.g. Homepage Widget)"
+              required
+            />
+            <Button type="submit" size="sm" class="shrink-0">Create Key</Button>
+          </div>
+
+          <div class="space-y-2 rounded-md border bg-muted/20 p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-3 text-xs">
+                <label class="flex min-h-10 cursor-pointer items-center gap-1.5 sm:min-h-0">
+                  <input v-model="keyScopeMode" type="radio" value="full" class="accent-primary" />
+                  <span>Full access (all my permissions)</span>
+                </label>
+                <label class="flex min-h-10 cursor-pointer items-center gap-1.5 sm:min-h-0">
+                  <input v-model="keyScopeMode" type="radio" value="restricted" class="accent-primary" />
+                  <span>Restricted scopes</span>
+                </label>
+              </div>
+              <Button
+                v-if="availableScopes.length > 0"
+                type="button"
+                size="sm"
+                variant="outline"
+                class="h-7 text-xs"
+                @click="applyReadOnlyPreset"
+              >
+                Read-Only Preset
+              </Button>
+            </div>
+
+            <div v-if="keyScopeMode === 'restricted'" class="space-y-2.5 border-t pt-2.5">
+              <p class="text-[11px] text-muted-foreground">
+                Select the specific permissions this API key is allowed to exercise.
+              </p>
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <div v-for="grp in groupedScopes" :key="grp.group" class="space-y-1">
+                  <div class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {{ grp.group }}
+                  </div>
+                  <label
+                    v-for="perm in grp.permissions"
+                    :key="perm"
+                    class="flex min-h-9 cursor-pointer items-center gap-2 text-xs sm:min-h-6"
+                  >
+                    <input
+                      type="checkbox"
+                      class="accent-primary shrink-0"
+                      :checked="selectedScopes.includes(perm)"
+                      @change="toggleScope(perm)"
+                    />
+                    <span class="font-mono break-all">{{ perm }}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
         </form>
 
         <div class="divide-y text-sm">
-          <div v-for="k in apiKeys" :key="k.id" class="flex items-center justify-between gap-3 py-2.5">
-            <div class="min-w-0">
-              <div class="font-medium truncate">{{ k.name }}</div>
+          <div v-for="k in apiKeys" :key="k.id" class="flex items-start justify-between gap-3 py-2.5">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium truncate">{{ k.name }}</span>
+                <Badge v-if="!k.scopes" variant="secondary" class="text-[10px]">
+                  Full access
+                </Badge>
+              </div>
               <div class="font-mono text-xs text-muted-foreground break-all">
                 {{ k.key_prefix }}•••••••• · Created {{ new Date(k.created_at).toLocaleDateString() }}
                 · {{ k.last_used_at ? `Last used ${new Date(k.last_used_at).toLocaleDateString()}` : 'Never used' }}
+              </div>
+              <div v-if="k.scopes && k.scopes.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+                <Badge
+                  v-for="scope in k.scopes"
+                  :key="scope"
+                  variant="outline"
+                  class="font-mono text-[10px]"
+                >
+                  {{ scope }}
+                </Badge>
               </div>
             </div>
             <Button size="icon" variant="ghost" class="shrink-0" aria-label="Delete API key" @click="deleteKey(k.id)">
