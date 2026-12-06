@@ -490,6 +490,13 @@ async fn torrent_happy_path_seed_limits_hardlink_import_and_post_seed_cleanup() 
         0,
         "torrent must NOT be deleted while still seeding"
     );
+    // Media server refresh is dispatched asynchronously in the background; wait briefly for delivery.
+    for _ in 0..100 {
+        if plex_refreshes.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(plex_refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(webhook_calls.load(Ordering::SeqCst), 2); // Grab + Import
 
