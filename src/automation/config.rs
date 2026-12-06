@@ -1,10 +1,11 @@
 use anyhow::Result;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, EntityTrait};
 use serde::{Deserialize, Serialize};
 
-use crate::{crypto::SecretKey, db::settings_store};
+use crate::{crypto::SecretKey, db::entities::settings, db::settings_store};
 
 pub const SETTING_AUTOMATION_CONFIG: &str = "automation.config";
+pub const SETTING_CROSS_SEED_API_KEY: &str = "automation.cross_seed_api_key";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,6 +44,10 @@ pub struct AutomationConfig {
 
     // Hybrid Protocol Preference (`score_only` | `usenet_first` | `torrent_first`)
     pub protocol_preference: String,
+
+    // Stage 4: Pre-Air Guard & Cross-Seed Webhook
+    pub broadcast_pre_air_guard_enabled: bool,
+    pub cross_seed_webhook_url: Option<String>,
 }
 
 pub fn default_blocked_extensions() -> Vec<String> {
@@ -79,6 +84,8 @@ impl Default for AutomationConfig {
             max_stalled_mins: 120,
             max_metadata_mins: 20,
             protocol_preference: "score_only".to_string(),
+            broadcast_pre_air_guard_enabled: true,
+            cross_seed_webhook_url: None,
         }
     }
 }
@@ -100,4 +107,45 @@ pub async fn save_automation_config(
 ) -> Result<()> {
     let raw = serde_json::to_string(cfg)?;
     settings_store::set_setting(db, secret_key, SETTING_AUTOMATION_CONFIG, &raw, false).await
+}
+
+pub async fn load_cross_seed_api_key(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Result<Option<String>> {
+    Ok(
+        settings_store::get_setting(db, secret_key, SETTING_CROSS_SEED_API_KEY)
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    )
+}
+
+pub async fn has_cross_seed_api_key(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Result<bool> {
+    Ok(load_cross_seed_api_key(db, secret_key).await?.is_some())
+}
+
+/// Update the encrypted Cross-Seed API key:
+/// - `None`: leave existing stored key untouched
+/// - `Some("")`: clear stored key
+/// - `Some(non_empty)`: encrypt and persist under `automation.cross_seed_api_key`
+pub async fn save_cross_seed_api_key(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let Some(raw) = api_key else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let _ = settings::Entity::delete_by_id(SETTING_CROSS_SEED_API_KEY)
+            .exec(db)
+            .await;
+        return Ok(());
+    }
+    settings_store::set_setting(db, secret_key, SETTING_CROSS_SEED_API_KEY, trimmed, true).await
 }

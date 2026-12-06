@@ -226,7 +226,7 @@ For Unraid/Docker users with a dedicated NVMe download pool separate from their 
 
 ---
 
-## 5. Stage 3 Handoff — Queue Hygiene, Mid-Download Malware Blocker & Private Tracker Protection
+## 5. Stage 3 Handoff — Queue Hygiene, Mid-Download Malware Blocker & Private Tracker Protection ✅ Implemented
 
 > **Scope for Coding Agent (PR 3):** Built-in Cleanuparr-style mid-download malware/extension blocking (at 0%+ downloaded via torrent client file-list APIs), pre-import disk safety check, `.rar`-safe archive detection, optional stalled/metadata-stuck cleanup with private-tracker protection, per-indexer private tracker rules (`season_pack_seed_time_mins`, `freeleech_only` / `prefer_freeleech`, `skip_stalled_strikes`), hybrid protocol preference (`usenet_first` / `torrent_first` / `score_only`), UI controls, and `wiremock` integration tests.
 
@@ -310,11 +310,99 @@ Create `src/automation/hygiene.rs` with pure, unit-tested inspection helpers:
 
 ---
 
-## 6. Stage 4 (Future Roadmap — Do Not Build in Stage 3)
+## 6. Stage 4 Handoff — Human-Friendly Delay Profiles, Paid NZB Priority, TVMaze Pre-Air Guard & Cross-Seed Webhook
 
-- Native `.rar`/`.zip` temporary extraction before import (eliminating Unpackerr while keeping torrent `.rar` files untouched for seeding).
-- Tag-based Delay Profiles (configurable per-tag Usenet-vs-Torrent wait windows on RSS).
-- Cross-seed webhook integration.
+> **Scope for Coding Agent (PR 4):** Tag-based Delay Profiles with human-friendly presets & live plain-English summary, Paid NZB (Usenet) priority with fallback wait window, Usenet propagation age buffer, TVMaze broadcast `airstamp` vs. streaming `webChannel` pre-air guard, Queue "Delayed · Waiting" UI with one-click Grab Now / Cancel, optional Cross-Seed webhook in Torrent Settings, and `wiremock` integration tests. *(Note: Native `.rar` extraction / Unpackerr is intentionally NOT part of Stage 4.)*
+
+### 4.1 Migration: `migration/src/m20260114_000001_delay_profiles_and_airtimes.rs`
+*(Dual SQLite + PostgreSQL compatible. Register in `migration/src/lib.rs` and add/update SeaORM entities in `src/db/entities/`.)*
+
+- **New Table: `delay_profiles`**
+  - `id` (`String` UUID PK), `name` (`String`), `priority` (`i32`), `enabled` (`bool`, default `true`), `is_default` (`bool`, default `false`)
+  - `preferred_protocol` (`String` — `"usenet"` | `"torrent"` | `"none"`, default `"usenet"`)
+  - `usenet_delay_mins` (`i32`, default `0` — quality patience wait for Usenet releases below cutoff)
+  - `torrent_delay_mins` (`i32`, default `0` — quality patience wait for Torrent releases below cutoff)
+  - `fallback_protocol_delay_mins` (`i32`, default `60` — wait window before falling back from preferred protocol to non-preferred protocol, e.g., hold Torrent 60m for Paid NZB)
+  - `min_usenet_age_mins` (`i32`, default `15` — Usenet propagation & anti-spam buffer measured from `published_at`)
+  - `bypass_if_highest_quality` (`bool`, default `true` — skip quality wait when release meets target's cutoff quality & CF cutoff score)
+  - `bypass_if_above_cf_score` (`Option<i32>` — optional CF score threshold to skip quality wait)
+  - `tags_json` (`String`, default `"[]"` — empty = default fallback profile; non-empty = applies to `media_items` matching any tag)
+  - `created_at`, `updated_at` (`DateTimeWithTimeZone`)
+  - Seed 1 default profile in `src/db/seed.rs` if `delay_profiles` is empty (`name = "Default"`, `is_default = true`, `preferred_protocol = "usenet"`, `usenet_delay_mins = 0`, `torrent_delay_mins = 0`, `fallback_protocol_delay_mins = 60`, `min_usenet_age_mins = 15`, `bypass_if_highest_quality = true`).
+- **New Table: `pending_delayed_grabs`**
+  - `id` (`String` UUID PK), `delay_profile_id` (`Option<String>`)
+  - `media_item_id` (`String` indexed), `version_target_id` (`String` indexed), `episode_ids_json` (`String`)
+  - `indexer_id` (`Option<String>`), `indexer_name` (`Option<String>`), `protocol` (`String`)
+  - `release_title` (`String`), `download_url_enc` (`String` — **MUST be ChaCha20-Poly1305 encrypted via `SecretKey`** since Newznab/Torznab URLs contain indexer API keys!)
+  - `quality` (`Option<String>`), `custom_format_score` (`Option<i32>`), `size_bytes` (`Option<i64>`)
+  - `reason` (`String` — human-readable reason shown in Queue UI, e.g. `"Waiting for 1080p WEB-DL"`, `"Waiting for Paid NZB"`, `"Usenet propagation buffer"`)
+  - `published_at` (`DateTimeWithTimeZone`), `grab_after_at` (`DateTimeWithTimeZone` indexed)
+  - `state` (`String` indexed — `"pending"` | `"grabbed"` | `"superseded"` | `"cancelled"`)
+  - `created_at`, `updated_at` (`DateTimeWithTimeZone`)
+- **Column Additions:**
+  - On `media_items`: `broadcast_type: Option<String>` (`"broadcast"` | `"streaming"`), `network_name: Option<String>`, `tvmaze_id: Option<i64>`
+  - On `episodes`: `air_timestamp: Option<DateTimeWithTimeZone>`, `runtime_mins: Option<i32>`
+
+### 4.2 `AutomationConfig` & Secret Storage (`src/automation/config.rs`)
+- Add `#[serde(default)]` fields to `AutomationConfig`:
+  - `broadcast_pre_air_guard_enabled: bool` (default `true`)
+  - `cross_seed_webhook_url: Option<String>` (default `None`)
+- Store optional Cross-Seed API key encrypted in `settings` under `automation.cross_seed_api_key` (`encrypted = true` via `settings_store::set_setting`) — never store plaintext API keys inside `automation.config` JSON! Expose `has_cross_seed_api_key: bool` in the GET response and allow updating/clearing it on PUT.
+
+### 4.3 TVMaze Broadcast vs. Streaming Enrichment (`src/library/tvmaze.rs`)
+- Lightweight, zero-API-key client using `HttpClientFactory` (configurable base URL for `wiremock` tests, defaulting to `https://api.tvmaze.com`):
+  - Look up show by IMDb ID (`/lookup/shows?imdb=...`) or TVDB ID (`/lookup/shows?thetvdb=...`), falling back to `/singlesearch/shows?q=...`.
+  - Classify `broadcast_type`:
+    - If `network` is present → `"broadcast"`, `network_name = network.name`.
+    - Else if `webChannel` is present → `"streaming"`, `network_name = webChannel.name`.
+  - Fetch `/shows/{tvmaze_id}/episodes` and populate `episodes.air_timestamp` (from `airstamp`) and `episodes.runtime_mins` (from `runtime`) for matching `(season, episode)`.
+  - Run best-effort/non-blocking during TV metadata refresh/scan so TVMaze outages never block library scans.
+
+### 4.4 Delay Profile Engine (`src/automation/delay.rs`) & RSS/CDH Integration
+Create `src/automation/delay.rs` with pure, unit-tested decision logic:
+- `evaluate_delay(candidate, target_ctx, profile, cfg, now) -> DelayDecision`:
+  - `RejectPreAir { reason }` | `GrabNow` | `Hold { grab_after_at, reason }`
+  - **Rule 1 (Broadcast Pre-Air Guard):** If `cfg.broadcast_pre_air_guard_enabled` AND `media_item.broadcast_type == Some("broadcast")` AND target episode has `air_timestamp` AND `now < air_timestamp` (or `air_timestamp + runtime_mins`, configurable or `air_timestamp`): return `RejectPreAir`. *(Automatically skipped for `broadcast_type == "streaming"` like Netflix/Hulu/Apple TV+, or when `air_timestamp` is unknown.)*
+  - **Rule 2 (Usenet Propagation Buffer):** If `protocol == "usenet"` and `profile.min_usenet_age_mins > 0`: compute `prop_ready_at = published_at + min_usenet_age_mins`.
+  - **Rule 3 (Protocol Priority Delay):** If `profile.preferred_protocol != "none"` and `protocol != profile.preferred_protocol` and `profile.fallback_protocol_delay_mins > 0`: compute `proto_ready_at = published_at + fallback_protocol_delay_mins`.
+  - **Rule 4 (Quality Patience Delay):** Let `qual_delay = if usenet { usenet_delay_mins } else { torrent_delay_mins }`. If `qual_delay > 0` AND NOT bypassed (`bypass_if_highest_quality && meets_cutoff` OR `bypass_if_above_cf_score.is_some_and(|t| cf_score >= t)`): compute `qual_ready_at = published_at + qual_delay`.
+  - Take `grab_after_at = max(prop_ready_at, proto_ready_at, qual_ready_at)`. If `grab_after_at > now` → `Hold { grab_after_at, reason }`; else → `GrabNow`.
+- **Important:** Delay Profiles apply **only** to passive **RSS Sync** (`src/automation/rss.rs`) — manual interactive/auto searches always grab immediately!
+- **RSS Sync Integration (`src/automation/rss.rs`):**
+  - On `RejectPreAir`: skip candidate (log debug reason).
+  - On `Hold`: upsert into `pending_delayed_grabs` (encrypting `download_url_enc`); if an existing `pending` row for the same `(version_target_id, episode_ids_json)` is worse (lower protocol priority / quality / CF score), mark the old one `superseded` and insert the better one.
+  - On `GrabNow`: call `grab_release(...)` and mark any `pending` rows for the same `(version_target_id, episode_ids_json)` as `superseded`.
+- **CDH Integration (`src/automation/cdh.rs`):**
+  - On every 60s CDH tick, call `delay::process_due_delayed_grabs(...)`: find `pending_delayed_grabs` where `state == "pending"` AND `grab_after_at <= now`, skip/cancel if target is already satisfied/downloading/blocklisted, decrypt `download_url_enc`, call `grab_release(...)`, and mark `state = "grabbed"`.
+  - **Cross-Seed Webhook:** After a torrent import succeeds in CDH, if `cfg.cross_seed_webhook_url` is set, send a best-effort `POST` to that URL with `{ "infoHash": external_id, "path": mapped_output_path }` (and optional `X-Api-Key` header if encrypted key is stored) without blocking or failing the import on webhook errors.
+
+### 4.5 API Endpoints (`src/routes/settings.rs`, `src/routes/downloads.rs`)
+- `GET /api/v1/settings/delay-profiles` (`system.settings`)
+- `POST /api/v1/settings/delay-profiles` (`system.settings`)
+- `PUT /api/v1/settings/delay-profiles/{id}` (`system.settings`)
+- `DELETE /api/v1/settings/delay-profiles/{id}` (`system.settings` — refuse deleting `is_default == true`)
+- `GET /api/v1/downloads/delayed` (`queue.view`) — list `pending` delayed grabs (never return `download_url_enc`)
+- `POST /api/v1/downloads/delayed/{id}/grab-now` (`queue.manage`) — immediately decrypt & call `grab_release`, mark `grabbed`
+- `DELETE /api/v1/downloads/delayed/{id}` (`queue.manage`) — mark `cancelled`
+
+### 4.6 Frontend UI (`ui/src/views/` — follow `ui/UI_GUIDELINES.md`)
+- **Delay Profiles & Source Priority UI** (in `DownloadClientsSettings.vue` or `SystemSettings.vue` Automation tab):
+  - Clean, human-friendly editor matching the approved mockup:
+    - **Source Priority** cards: `Prefer Paid NZB (Usenet)` | `Prefer Torrents` | `Best Score Wins` (with progressive-disclosure fallback wait selector)
+    - **Quality Patience** presets: `Immediate (0m)` | `Short Wait (1h)` | `Balanced (3h)` | `Overnight Wait (6h)` | `Custom`
+    - **Instant-Grab Cutoff Bypass** toggle + optional CF score threshold
+    - **Broadcast Pre-Air Guard (TVMaze)** toggle + **Minimum Usenet Age** slider (`0–60 min`)
+    - **Live Plain-English Behavior** preview sentence that updates dynamically as settings change
+    - Tag-scoped profile support (plus locked Default profile)
+  - **Cross-Seed Webhook** URL + masked API key inputs inside the **Torrent & Seeding Settings** section.
+- **`QueueView.vue`:**
+  - Display `pending` delayed grabs with a `Delayed · Waiting` badge, countdown (`grab_after_at`), human-readable `reason`, and one-click **Grab Now** + **Cancel** buttons.
+
+### 4.7 Stage 4 Integration Tests (`tests/autonomous_loop.rs` + unit tests in `src/automation/delay.rs`)
+1. **9:00 PM ABC Broadcast Scenario:** Mock TVMaze returns `network: ABC`, `airstamp` in future → pre-air RSS release is rejected → advance/set `airstamp` past → `1080p HDTV` is held in `pending_delayed_grabs` (6h) → `1080p WEB-DL` arrives → bypasses delay (after 15m age), grabs immediately, and marks held HDTV `superseded`.
+2. **2:00 AM Netflix Streaming Drop:** Mock TVMaze returns `webChannel: Netflix`, `network: null` → skips clock-time pre-air guard, waits 15m Usenet propagation, grabs immediately once due.
+3. **Paid NZB Priority & Torrent Fallback:** Torrent hits RSS first → held 1h for Paid NZB → Paid NZB hits RSS 15m later → NZB wins & Torrent `superseded` (plus test case where timer expires and Torrent is auto-grabbed on CDH tick).
+4. **Manual Grab Now Override & Cross-Seed Webhook:** Call `POST /api/v1/downloads/delayed/{id}/grab-now` → assert immediate grab; on torrent import completion → assert mock Cross-Seed webhook receives `POST` with `infoHash` + `X-Api-Key`.
 
 ---
 

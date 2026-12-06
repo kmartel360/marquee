@@ -12,13 +12,15 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    auth::extractor::AuthUser,
+    auth::{extractor::AuthUser, plex::PlexPinResponse},
     db::entities::media_servers,
     error::AppError,
     http_client::reject_cloud_metadata_url,
     media_servers::{
         MediaServerRefreshResult, MediaServerTestResult, MediaServerType, MediaServerView,
-        PathMapping, client, refresh_single_server,
+        PathMapping, client,
+        plex_discovery::{self, PlexDiscoveryPollResponse},
+        refresh_single_server,
     },
     routes::AppState,
 };
@@ -31,6 +33,10 @@ struct UpsertMediaServerRequest {
     base_url: String,
     #[serde(default)]
     api_token: Option<String>,
+    #[serde(default)]
+    plex_discovery_token: Option<String>,
+    #[serde(default)]
+    plex_machine_id: Option<String>,
     #[serde(default)]
     allow_insecure_tls: bool,
     #[serde(default = "default_true")]
@@ -58,6 +64,10 @@ struct TestMediaServerRequest {
     #[serde(default)]
     api_token: Option<String>,
     #[serde(default)]
+    plex_discovery_token: Option<String>,
+    #[serde(default)]
+    plex_machine_id: Option<String>,
+    #[serde(default)]
     allow_insecure_tls: Option<bool>,
 }
 
@@ -75,6 +85,65 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/{id}", put(update_media_server).delete(delete_media_server))
         .route("/{id}/refresh", post(trigger_refresh))
         .route("/test", post(test_media_server))
+        .route("/plex/pin", post(create_plex_discovery_pin))
+        .route("/plex/pin/{pin_id}", get(poll_plex_discovery_pin))
+}
+
+async fn create_plex_discovery_pin(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<PlexPinResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    let pin = plex_discovery::create_discovery_pin(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        &state.plex_discovery,
+        &auth.user.id,
+    )
+    .await?;
+    Ok(Json(pin))
+}
+
+async fn poll_plex_discovery_pin(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(pin_id): Path<i64>,
+) -> Result<Json<PlexDiscoveryPollResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = plex_discovery::poll_discovery_pin(
+        &state.http_client,
+        &state.plex_discovery,
+        &auth.user.id,
+        pin_id,
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+async fn resolve_incoming_token(
+    state: &AppState,
+    user_id: &str,
+    manual_token: Option<&str>,
+    plex_discovery_token: Option<&str>,
+    plex_machine_id: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    if let Some(raw) = manual_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(raw.to_string()));
+    }
+    if let Some(dt) = plex_discovery_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = state
+            .plex_discovery
+            .resolve_token(user_id, dt, plex_machine_id)
+            .await
+            .ok_or_else(|| {
+                AppError::BadRequest(
+                    "Plex sign-in session expired. Please sign in with Plex again.".to_string(),
+                )
+            })?;
+        return Ok(Some(resolved));
+    }
+    Ok(None)
 }
 
 async fn list_media_servers(
@@ -100,13 +169,17 @@ async fn create_media_server(
     auth.require_permission("system.settings")?;
     let server_type = validate_input(&body)?;
 
-    let api_token_enc = match body
-        .api_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(state.secret_key.encrypt(raw).map_err(AppError::Internal)?),
+    let resolved_token = resolve_incoming_token(
+        &state,
+        &auth.user.id,
+        body.api_token.as_deref(),
+        body.plex_discovery_token.as_deref(),
+        body.plex_machine_id.as_deref(),
+    )
+    .await?;
+
+    let api_token_enc = match resolved_token {
+        Some(raw) => Some(state.secret_key.encrypt(&raw).map_err(AppError::Internal)?),
         None => None,
     };
 
@@ -173,18 +246,22 @@ async fn update_media_server(
         .filter(|m| !m.local_prefix.trim().is_empty() && !m.remote_prefix.trim().is_empty())
         .collect();
 
+    let resolved_token = resolve_incoming_token(
+        &state,
+        &auth.user.id,
+        body.api_token.as_deref(),
+        body.plex_discovery_token.as_deref(),
+        body.plex_machine_id.as_deref(),
+    )
+    .await?;
+
     let mut active: media_servers::ActiveModel = existing.into();
     active.name = Set(body.name.trim().to_string());
     active.server_type = Set(server_type.as_str().to_string());
     active.base_url = Set(body.base_url.trim().trim_end_matches('/').to_string());
-    if let Some(raw) = body
-        .api_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw) = resolved_token {
         active.api_token_enc = Set(Some(
-            state.secret_key.encrypt(raw).map_err(AppError::Internal)?,
+            state.secret_key.encrypt(&raw).map_err(AppError::Internal)?,
         ));
     }
     active.allow_insecure_tls = Set(body.allow_insecure_tls);
@@ -250,13 +327,16 @@ async fn test_media_server(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&existing.base_url)
                 .to_string();
-            let token = match body
-                .api_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(raw) => raw.to_string(),
+            let resolved_incoming = resolve_incoming_token(
+                &state,
+                &auth.user.id,
+                body.api_token.as_deref(),
+                body.plex_discovery_token.as_deref(),
+                body.plex_machine_id.as_deref(),
+            )
+            .await?;
+            let token = match resolved_incoming {
+                Some(raw) => raw,
                 None => existing
                     .api_token_enc
                     .as_deref()
@@ -280,7 +360,15 @@ async fn test_media_server(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::BadRequest("Server URL is required".to_string()))?
                 .to_string();
-            let token = body.api_token.unwrap_or_default();
+            let token = resolve_incoming_token(
+                &state,
+                &auth.user.id,
+                body.api_token.as_deref(),
+                body.plex_discovery_token.as_deref(),
+                body.plex_machine_id.as_deref(),
+            )
+            .await?
+            .unwrap_or_default();
             let insecure = body.allow_insecure_tls.unwrap_or(false);
             (None, st, url, token, insecure)
         };

@@ -1,6 +1,18 @@
 <script setup lang="ts">
-import { CircleCheck, CircleX, Pencil, Plus, RefreshCw, Trash2, Tv } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import {
+  Check,
+  CircleCheck,
+  CircleX,
+  ExternalLink,
+  KeyRound,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Server,
+  Trash2,
+  Tv,
+} from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -52,6 +64,35 @@ interface RefreshResult {
   detail: string
 }
 
+interface PlexPinResponse {
+  pin_id: number
+  code: string
+  auth_url: string
+}
+
+interface DiscoveredPlexConnection {
+  uri: string
+  local: boolean
+  relay: boolean
+  protocol: string
+}
+
+interface DiscoveredPlexServer {
+  name: string
+  machine_id: string
+  product_version: string
+  owned: boolean
+  connections: DiscoveredPlexConnection[]
+}
+
+type PlexDiscoveryPollResponse =
+  | { status: 'pending' }
+  | {
+      status: 'authenticated'
+      discovery_token: string
+      servers: DiscoveredPlexServer[]
+    }
+
 const servers = ref<MediaServer[]>([])
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -63,6 +104,16 @@ const saving = ref(false)
 const testing = ref(false)
 const refreshingId = ref<string | null>(null)
 const testResult = ref<TestResult | null>(null)
+
+// Plex OAuth PIN discovery state
+const plexPolling = ref(false)
+const plexAuthUrl = ref<string | null>(null)
+const plexDiscoveryToken = ref<string | null>(null)
+const plexServers = ref<DiscoveredPlexServer[]>([])
+const selectedPlexMachineId = ref<string | null>(null)
+const showManualPlexToken = ref(false)
+let lastAutoFilledPlexName = ''
+let plexTimer: ReturnType<typeof setInterval> | null = null
 
 const form = ref({
   name: '',
@@ -76,6 +127,12 @@ const form = ref({
   path_mappings: [] as PathMapping[],
 })
 
+const isPlex = computed(() => form.value.server_type === 'plex')
+
+const selectedPlexServer = computed(
+  () => plexServers.value.find((s) => s.machine_id === selectedPlexMachineId.value) ?? null,
+)
+
 const tokenLabel = computed(() =>
   form.value.server_type === 'plex' ? 'X-Plex-Token' : 'API Key',
 )
@@ -83,6 +140,38 @@ const tokenLabel = computed(() =>
 const urlPlaceholder = computed(() =>
   form.value.server_type === 'plex' ? 'http://plex:32400' : 'http://jellyfin:8096',
 )
+
+function stopPlexPolling() {
+  if (plexTimer) {
+    clearInterval(plexTimer)
+    plexTimer = null
+  }
+  plexPolling.value = false
+  plexAuthUrl.value = null
+}
+
+function resetPlexDiscovery() {
+  stopPlexPolling()
+  plexDiscoveryToken.value = null
+  plexServers.value = []
+  selectedPlexMachineId.value = null
+  showManualPlexToken.value = false
+  lastAutoFilledPlexName = ''
+}
+
+watch(
+  () => form.value.server_type,
+  (nextType) => {
+    testResult.value = null
+    if (nextType !== 'plex') {
+      resetPlexDiscovery()
+    }
+  },
+)
+
+onBeforeUnmount(() => {
+  stopPlexPolling()
+})
 
 async function load() {
   loading.value = true
@@ -99,6 +188,9 @@ async function load() {
 function openCreate() {
   editingId.value = null
   testResult.value = null
+  error.value = null
+  notice.value = null
+  resetPlexDiscovery()
   form.value = {
     name: '',
     server_type: 'plex',
@@ -116,6 +208,9 @@ function openCreate() {
 function openEdit(srv: MediaServer) {
   editingId.value = srv.id
   testResult.value = null
+  error.value = null
+  notice.value = null
+  resetPlexDiscovery()
   form.value = {
     name: srv.name,
     server_type: srv.server_type,
@@ -128,6 +223,84 @@ function openEdit(srv: MediaServer) {
     path_mappings: srv.path_mappings.map((m) => ({ ...m })),
   }
   showForm.value = true
+}
+
+function closeForm() {
+  stopPlexPolling()
+  showForm.value = false
+}
+
+function selectDiscoveredPlexServer(srv: DiscoveredPlexServer) {
+  selectedPlexMachineId.value = srv.machine_id
+  testResult.value = null
+  if (!form.value.name.trim() || form.value.name === lastAutoFilledPlexName) {
+    form.value.name = srv.name
+    lastAutoFilledPlexName = srv.name
+  }
+  if (srv.connections.length > 0 && srv.connections[0]) {
+    form.value.base_url = srv.connections[0].uri
+  }
+}
+
+function selectPlexConnection(conn: DiscoveredPlexConnection) {
+  form.value.base_url = conn.uri
+  testResult.value = null
+}
+
+function connectionBadgeLabel(conn: DiscoveredPlexConnection): string {
+  if (conn.relay) return 'Relay'
+  return conn.local ? 'Local' : 'Remote'
+}
+
+async function startPlexSignIn() {
+  error.value = null
+  notice.value = null
+  stopPlexPolling()
+  plexPolling.value = true
+
+  try {
+    const pin = await apiFetch<PlexPinResponse>('/api/v1/media-servers/plex/pin', {
+      method: 'POST',
+    })
+    plexAuthUrl.value = pin.auth_url
+    window.open(pin.auth_url, '_blank', 'noopener,noreferrer')
+
+    let attempts = 0
+    plexTimer = setInterval(async () => {
+      attempts += 1
+      if (attempts > 90) {
+        stopPlexPolling()
+        error.value = 'Plex sign-in timed out. Please try again.'
+        return
+      }
+      try {
+        const res = await apiFetch<PlexDiscoveryPollResponse>(
+          `/api/v1/media-servers/plex/pin/${pin.pin_id}`,
+        )
+        if (res.status === 'authenticated') {
+          stopPlexPolling()
+          plexDiscoveryToken.value = res.discovery_token
+          plexServers.value = res.servers
+          showManualPlexToken.value = false
+          form.value.api_token = ''
+
+          if (res.servers.length > 0 && res.servers[0]) {
+            selectDiscoveredPlexServer(res.servers[0])
+            notice.value = `Signed in to Plex — found ${res.servers.length} server(s).`
+          } else {
+            notice.value =
+              'Signed in to Plex, but no Plex Media Servers were advertised on your account. You can still enter your Server URL manually.'
+          }
+        }
+      } catch (err) {
+        stopPlexPolling()
+        error.value = err instanceof ApiError ? err.displayMessage() : 'Plex sign-in failed'
+      }
+    }, 2000)
+  } catch (err) {
+    stopPlexPolling()
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to start Plex sign-in'
+  }
 }
 
 function addMapping() {
@@ -151,6 +324,8 @@ async function testFormConnection() {
         server_type: form.value.server_type,
         base_url: form.value.base_url,
         api_token: form.value.api_token || null,
+        plex_discovery_token: isPlex.value ? plexDiscoveryToken.value : null,
+        plex_machine_id: isPlex.value ? selectedPlexMachineId.value : null,
         allow_insecure_tls: form.value.allow_insecure_tls,
       }),
     })
@@ -173,6 +348,8 @@ async function saveServer() {
       server_type: form.value.server_type,
       base_url: form.value.base_url,
       api_token: form.value.api_token || null,
+      plex_discovery_token: isPlex.value ? plexDiscoveryToken.value : null,
+      plex_machine_id: isPlex.value ? selectedPlexMachineId.value : null,
       allow_insecure_tls: form.value.allow_insecure_tls,
       enabled: form.value.enabled,
       notify_on_import: form.value.notify_on_import,
@@ -192,7 +369,7 @@ async function saveServer() {
       })
       notice.value = `Added "${form.value.name}".`
     }
-    showForm.value = false
+    closeForm()
     await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save media server'
@@ -245,13 +422,12 @@ onMounted(load)
 <template>
   <div class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-lg font-semibold tracking-tight">Media Servers</h2>
+      <div class="min-w-0">
         <p class="text-sm text-muted-foreground">
           Connect Plex, Jellyfin, or Emby to automatically trigger targeted library scans after imports and upgrades.
         </p>
       </div>
-      <Button size="sm" @click="openCreate">
+      <Button size="sm" class="shrink-0" @click="openCreate">
         <Plus class="size-4" />
         Add Media Server
       </Button>
@@ -272,7 +448,7 @@ onMounted(load)
 
     <!-- Add / Edit Form -->
     <Card v-if="showForm">
-      <CardHeader>
+      <CardHeader class="p-4 sm:p-6">
         <CardTitle class="text-base">
           {{ editingId ? 'Edit Media Server' : 'Add Media Server' }}
         </CardTitle>
@@ -280,37 +456,190 @@ onMounted(load)
           API tokens are encrypted at rest with ChaCha20-Poly1305 and sent only via request headers.
         </CardDescription>
       </CardHeader>
-      <CardContent class="space-y-4">
-        <div class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label for="ms-name">Display Name</Label>
-            <Input id="ms-name" v-model="form.name" placeholder="Living Room Plex" />
-          </div>
+      <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div class="space-y-1.5">
             <Label for="ms-type">Server Type</Label>
             <select
               id="ms-type"
               v-model="form.server_type"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-1 text-base shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:h-9 sm:text-sm"
             >
               <option value="plex">Plex Media Server</option>
               <option value="jellyfin">Jellyfin</option>
               <option value="emby">Emby</option>
             </select>
           </div>
+          <div class="space-y-1.5">
+            <Label for="ms-name">Display Name</Label>
+            <Input
+              id="ms-name"
+              v-model="form.name"
+              class="text-base sm:text-sm"
+              placeholder="Living Room Plex"
+            />
+          </div>
         </div>
 
-        <div class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label for="ms-url">Server URL</Label>
-            <Input id="ms-url" v-model="form.base_url" :placeholder="urlPlaceholder" />
+        <!-- Plex Sign-In & Server Discovery Panel -->
+        <div
+          v-if="isPlex"
+          class="space-y-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-3.5"
+        >
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <p class="text-sm font-medium">Plex Account Sign-In</p>
+                <Badge v-if="plexDiscoveryToken" variant="success">
+                  <Check class="mr-1 size-3" />
+                  Signed In
+                </Badge>
+              </div>
+              <p class="text-xs text-muted-foreground">
+                Sign in with your Plex.tv account to authenticate automatically and discover your servers.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                v-if="!plexPolling"
+                type="button"
+                size="sm"
+                :variant="plexDiscoveryToken ? 'outline' : 'default'"
+                @click="startPlexSignIn"
+              >
+                <ExternalLink class="size-3.5" />
+                {{ plexDiscoveryToken || editingId ? 'Re-authenticate with Plex' : 'Sign in with Plex' }}
+              </Button>
+              <Button
+                v-else
+                type="button"
+                size="sm"
+                variant="outline"
+                @click="stopPlexPolling"
+              >
+                Cancel
+              </Button>
+            </div>
           </div>
-          <div class="space-y-1.5">
+
+          <!-- Waiting for Plex OAuth popup -->
+          <div
+            v-if="plexPolling"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/60 px-3 py-2.5 text-xs"
+          >
+            <div class="flex items-center gap-2 text-muted-foreground">
+              <RefreshCw class="size-3.5 animate-spin text-foreground" />
+              <span>Waiting for Plex authorization in the opened tab…</span>
+            </div>
+            <a
+              v-if="plexAuthUrl"
+              :href="plexAuthUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
+            >
+              Open Plex sign-in page
+              <ExternalLink class="size-3" />
+            </a>
+          </div>
+
+          <!-- Discovered Servers List -->
+          <div v-if="plexServers.length > 0" class="space-y-2">
+            <p class="text-xs font-medium text-muted-foreground">Discovered Plex Servers</p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                v-for="srv in plexServers"
+                :key="srv.machine_id"
+                type="button"
+                class="flex items-start justify-between gap-2 rounded-md border p-2.5 text-left transition-colors"
+                :class="
+                  selectedPlexMachineId === srv.machine_id
+                    ? 'border-primary bg-primary/10'
+                    : 'border-border bg-background/60 hover:bg-muted/40'
+                "
+                @click="selectDiscoveredPlexServer(srv)"
+              >
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <Server class="size-3.5 shrink-0 text-muted-foreground" />
+                    <span class="truncate text-sm font-medium">{{ srv.name }}</span>
+                  </div>
+                  <p v-if="srv.product_version" class="text-xs text-muted-foreground">
+                    v{{ srv.product_version }}
+                  </p>
+                </div>
+                <Badge :variant="srv.owned ? 'secondary' : 'outline'" class="shrink-0">
+                  {{ srv.owned ? 'Owned' : 'Shared' }}
+                </Badge>
+              </button>
+            </div>
+          </div>
+
+          <!-- Discovered Connection Endpoints for Selected Server -->
+          <div
+            v-if="selectedPlexServer && selectedPlexServer.connections.length > 0"
+            class="space-y-2"
+          >
+            <p class="text-xs font-medium text-muted-foreground">
+              Connection Endpoints (or edit Server URL below for Docker networks)
+            </p>
+            <div class="flex flex-col gap-1.5">
+              <button
+                v-for="conn in selectedPlexServer.connections"
+                :key="conn.uri"
+                type="button"
+                class="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left text-xs transition-colors"
+                :class="
+                  form.base_url === conn.uri
+                    ? 'border-primary bg-primary/10'
+                    : 'border-border bg-background/60 hover:bg-muted/40'
+                "
+                @click="selectPlexConnection(conn)"
+              >
+                <span class="min-w-0 flex-1 break-all font-mono">{{ conn.uri }}</span>
+                <Badge
+                  :variant="conn.local && !conn.relay ? 'secondary' : 'outline'"
+                  class="shrink-0"
+                >
+                  {{ connectionBadgeLabel(conn) }}
+                </Badge>
+              </button>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between pt-0.5">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              @click="showManualPlexToken = !showManualPlexToken"
+            >
+              <KeyRound class="size-3" />
+              {{ showManualPlexToken ? 'Hide manual X-Plex-Token' : 'Enter X-Plex-Token manually instead' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div class="space-y-1.5" :class="{ 'sm:col-span-2': isPlex && !showManualPlexToken }">
+            <Label for="ms-url">Server URL</Label>
+            <Input
+              id="ms-url"
+              v-model="form.base_url"
+              class="text-base sm:text-sm"
+              :placeholder="urlPlaceholder"
+            />
+            <p v-if="isPlex" class="text-xs text-muted-foreground">
+              Pick a discovered endpoint above or override with your internal URL (e.g.
+              <code class="font-mono">http://plex:32400</code>).
+            </p>
+          </div>
+          <div v-if="!isPlex || showManualPlexToken" class="space-y-1.5">
             <Label for="ms-token">{{ tokenLabel }}</Label>
             <Input
               id="ms-token"
               v-model="form.api_token"
               type="password"
+              class="text-base sm:text-sm"
               :placeholder="editingId ? 'Leave blank to keep stored token' : 'Paste token'"
             />
           </div>
@@ -337,14 +666,14 @@ onMounted(load)
 
         <!-- Optional Path Mappings -->
         <div class="space-y-2 rounded-md border bg-muted/20 p-3">
-          <div class="flex items-center justify-between gap-2">
-            <div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0">
               <p class="text-xs font-medium">Path Mappings (Optional)</p>
               <p class="text-xs text-muted-foreground">
                 Map Marquee's local path prefix to the mount path inside Plex/Jellyfin for targeted partial scans.
               </p>
             </div>
-            <Button size="sm" variant="outline" type="button" @click="addMapping">
+            <Button size="sm" variant="outline" type="button" class="shrink-0" @click="addMapping">
               <Plus class="size-3.5" />
               Add Mapping
             </Button>
@@ -352,11 +681,25 @@ onMounted(load)
           <div
             v-for="(mapping, idx) in form.path_mappings"
             :key="idx"
-            class="grid items-center gap-2 sm:grid-cols-[1fr_1fr_auto]"
+            class="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_1fr_auto]"
           >
-            <Input v-model="mapping.local_prefix" placeholder="Marquee path (e.g. /data/movies)" />
-            <Input v-model="mapping.remote_prefix" placeholder="Server path (e.g. /movies)" />
-            <Button size="sm" variant="ghost" type="button" @click="removeMapping(idx)">
+            <Input
+              v-model="mapping.local_prefix"
+              class="text-base sm:text-sm"
+              placeholder="Marquee path (e.g. /data/movies)"
+            />
+            <Input
+              v-model="mapping.remote_prefix"
+              class="text-base sm:text-sm"
+              placeholder="Server path (e.g. /movies)"
+            />
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              aria-label="Remove path mapping"
+              @click="removeMapping(idx)"
+            >
               <Trash2 class="size-3.5 text-muted-foreground" />
             </Button>
           </div>
@@ -381,7 +724,7 @@ onMounted(load)
           <Button variant="outline" size="sm" :disabled="testing" @click="testFormConnection">
             {{ testing ? 'Testing…' : 'Test Connection' }}
           </Button>
-          <Button variant="ghost" size="sm" @click="showForm = false">Cancel</Button>
+          <Button variant="ghost" size="sm" @click="closeForm">Cancel</Button>
           <Button size="sm" :disabled="saving" @click="saveServer">
             {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Add Server' }}
           </Button>
@@ -391,13 +734,13 @@ onMounted(load)
 
     <!-- Configured Servers List -->
     <Card>
-      <CardHeader>
+      <CardHeader class="p-4 sm:p-6">
         <CardTitle class="text-base">Connected Media Servers</CardTitle>
         <CardDescription>
           When a file is imported or renamed, Marquee notifies enabled servers in the background.
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
         <p v-if="loading" class="text-sm text-muted-foreground">Loading media servers…</p>
         <div
           v-else-if="servers.length === 0"
@@ -415,7 +758,7 @@ onMounted(load)
             :key="srv.id"
             class="flex flex-wrap items-center justify-between gap-3 p-3.5"
           >
-            <div class="min-w-0 space-y-1">
+            <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-medium text-sm">{{ srv.name }}</span>
                 <Badge variant="outline">{{ serverLabel(srv.server_type) }}</Badge>
@@ -429,7 +772,7 @@ onMounted(load)
                   Error
                 </Badge>
               </div>
-              <p class="truncate font-mono text-xs text-muted-foreground">{{ srv.base_url }}</p>
+              <p class="break-all font-mono text-xs text-muted-foreground">{{ srv.base_url }}</p>
               <div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                 <span v-if="srv.server_name">
                   {{ srv.server_name }}<template v-if="srv.server_version"> v{{ srv.server_version }}</template>
@@ -442,7 +785,7 @@ onMounted(load)
               </div>
               <p v-if="srv.last_error" class="text-xs text-destructive">{{ srv.last_error }}</p>
             </div>
-            <div class="flex items-center gap-1.5">
+            <div class="flex items-center gap-1.5 shrink-0">
               <Button
                 size="sm"
                 variant="outline"
@@ -452,10 +795,20 @@ onMounted(load)
                 <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingId === srv.id }" />
                 Refresh
               </Button>
-              <Button size="sm" variant="ghost" @click="openEdit(srv)">
+              <Button
+                size="sm"
+                variant="ghost"
+                :aria-label="`Edit ${srv.name}`"
+                @click="openEdit(srv)"
+              >
                 <Pencil class="size-3.5" />
               </Button>
-              <Button size="sm" variant="ghost" @click="deleteServer(srv)">
+              <Button
+                size="sm"
+                variant="ghost"
+                :aria-label="`Delete ${srv.name}`"
+                @click="deleteServer(srv)"
+              >
                 <Trash2 class="size-3.5 text-destructive" />
               </Button>
             </div>

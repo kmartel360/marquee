@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::{
     automation::{
-        config::{AutomationConfig, load_automation_config},
+        config::{AutomationConfig, load_automation_config, load_cross_seed_api_key},
+        delay::process_due_delayed_grabs,
         hygiene::{HygieneVerdict, inspect_file_paths},
     },
     db::entities::{
@@ -36,6 +37,7 @@ pub struct CdhSummary {
     pub disabled: bool,
     pub polled_clients: usize,
     pub tracked_checked: usize,
+    pub delayed_grabbed: usize,
     pub relocating: usize,
     pub imported: usize,
     pub seeding_cleaned: usize,
@@ -50,10 +52,11 @@ impl CdhSummary {
             return "Completed Download Handling is disabled in settings.".to_string();
         }
         format!(
-            "Checked {} tracked download(s) across {} client(s): {} imported, {} relocating, {} seed(s) cleaned, {} failed ({} fallback grabbed), {} manual.",
+            "Checked {} tracked download(s) across {} client(s): {} imported, {} delayed grabbed, {} relocating, {} seed(s) cleaned, {} failed ({} fallback grabbed), {} manual.",
             self.tracked_checked,
             self.polled_clients,
             self.imported,
+            self.delayed_grabbed,
             self.relocating,
             self.seeding_cleaned,
             self.failed,
@@ -75,11 +78,16 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
         });
     }
 
+    let mut summary = CdhSummary::default();
+
+    // 0. Grab any pending delayed releases whose wait window has expired
+    match process_due_delayed_grabs(deps).await {
+        Ok(n) => summary.delayed_grabbed = n,
+        Err(err) => tracing::warn!(error = ?err, "failed processing due delayed grabs"),
+    }
+
     let queue = fetch_all_queues(&deps.db, &deps.secret_key, &deps.http_client).await?;
-    let mut summary = CdhSummary {
-        polled_clients: queue.clients.len(),
-        ..Default::default()
-    };
+    summary.polled_clients = queue.clients.len();
 
     let client_health: HashMap<String, bool> = queue
         .clients
@@ -907,15 +915,55 @@ async fn handle_completed_download(
         "imported"
     };
 
-    let mut active: tracked_downloads::ActiveModel = importing_row.into();
+    let mut active: tracked_downloads::ActiveModel = importing_row.clone().into();
     active.state = Set(final_state.to_string());
     active.status_message = Set(copy_warning);
     active.imported_at = Set(Some(now));
     active.updated_at = Set(now);
     active.update(&deps.db).await?;
 
+    // Optional Cross-Seed webhook notification (best-effort after torrent import)
+    if importing_row.protocol == "torrent"
+        && let Some(cs_url) = cfg
+            .cross_seed_webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        dispatch_cross_seed_webhook(deps, cs_url, &q_item.external_id, local_path_str).await;
+    }
+
     deps.events.publish(AppEvent::QueueUpdated);
     Ok(ImportOutcome::Imported)
+}
+
+async fn dispatch_cross_seed_webhook(
+    deps: &TaskDeps,
+    webhook_url: &str,
+    info_hash: &str,
+    local_path: &str,
+) {
+    let Ok(client) = deps.http_client.default_client() else {
+        return;
+    };
+    let api_key = load_cross_seed_api_key(&deps.db, &deps.secret_key)
+        .await
+        .ok()
+        .flatten();
+    let mut req = client.post(webhook_url).json(&serde_json::json!({
+        "infoHash": info_hash,
+        "path": local_path,
+    }));
+    if let Some(key) = api_key {
+        req = req.header("X-Api-Key", key);
+    }
+    if let Err(err) = req.send().await {
+        tracing::warn!(
+            info_hash,
+            error = %err.without_url(),
+            "cross-seed webhook delivery failed (non-fatal)"
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

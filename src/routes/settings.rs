@@ -2,10 +2,14 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
+    http::StatusCode,
     routing::{get, put},
 };
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     auth::{
@@ -16,9 +20,15 @@ use crate::{
         oidc::{self, OidcConfig},
         plex::{self, PlexConfig},
     },
-    automation::config::{AutomationConfig, load_automation_config, save_automation_config},
+    automation::config::{
+        AutomationConfig, has_cross_seed_api_key, load_automation_config, save_automation_config,
+        save_cross_seed_api_key,
+    },
     crypto::SecretKeySource,
-    db::settings_store::{SETTING_LOCAL_AUTH_ENABLED, get_bool_setting, set_setting},
+    db::{
+        entities::delay_profiles,
+        settings_store::{SETTING_LOCAL_AUTH_ENABLED, get_bool_setting, set_setting},
+    },
     error::AppError,
     middleware::proxy::RequestContext,
     routes::AppState,
@@ -86,6 +96,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/auth/jellyfin", put(update_jellyfin))
         .route("/auth/forward-auth", put(update_forward_auth))
         .route("/automation", get(get_automation).put(update_automation))
+        .route("/delay-profiles", get(list_delay_profiles).post(create_delay_profile))
+        .route("/delay-profiles/{id}", put(update_delay_profile).delete(delete_delay_profile))
 }
 
 async fn get_general(
@@ -400,24 +412,47 @@ async fn update_forward_auth(
     Ok(Json(serde_json::json!({ "saved": true })))
 }
 
+#[derive(Serialize)]
+struct AutomationSettingsView {
+    #[serde(flatten)]
+    config: AutomationConfig,
+    has_cross_seed_api_key: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateAutomationRequest {
+    #[serde(flatten)]
+    config: AutomationConfig,
+    /// `None` = keep existing, `Some("")` = clear, `Some(val)` = encrypt & save.
+    #[serde(default)]
+    cross_seed_api_key: Option<String>,
+}
+
 async fn get_automation(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<Json<AutomationConfig>, AppError> {
+) -> Result<Json<AutomationSettingsView>, AppError> {
     auth.require_permission("system.settings")?;
-    let cfg = load_automation_config(&state.db, &state.secret_key)
+    let config = load_automation_config(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?;
-    Ok(Json(cfg))
+    let has_cross_seed_api_key = has_cross_seed_api_key(&state.db, &state.secret_key)
+        .await
+        .unwrap_or(false);
+    Ok(Json(AutomationSettingsView {
+        config,
+        has_cross_seed_api_key,
+    }))
 }
 
 async fn update_automation(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     ctx: RequestContext,
-    Json(mut body): Json<AutomationConfig>,
-) -> Result<Json<AutomationConfig>, AppError> {
+    Json(req): Json<UpdateAutomationRequest>,
+) -> Result<Json<AutomationSettingsView>, AppError> {
     auth.require_permission("system.settings")?;
+    let mut body = req.config;
 
     // Clamp operational bounds
     body.cdh_interval_secs = body.cdh_interval_secs.clamp(15, 3600);
@@ -436,6 +471,16 @@ async fn update_automation(
         "torrent_first" => "torrent_first".to_string(),
         _ => "score_only".to_string(),
     };
+    body.cross_seed_webhook_url = body
+        .cross_seed_webhook_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref url) = body.cross_seed_webhook_url {
+        crate::http_client::reject_cloud_metadata_url(url)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
     body.blocked_extensions = body
         .blocked_extensions
         .into_iter()
@@ -455,6 +500,13 @@ async fn update_automation(
     save_automation_config(&state.db, &state.secret_key, &body)
         .await
         .map_err(AppError::Internal)?;
+    save_cross_seed_api_key(
+        &state.db,
+        &state.secret_key,
+        req.cross_seed_api_key.as_deref(),
+    )
+    .await
+    .map_err(AppError::Internal)?;
 
     state
         .tasks
@@ -487,5 +539,235 @@ async fn update_automation(
     )
     .await;
 
-    Ok(Json(body))
+    let has_cross_seed_api_key = has_cross_seed_api_key(&state.db, &state.secret_key)
+        .await
+        .unwrap_or(false);
+    Ok(Json(AutomationSettingsView {
+        config: body,
+        has_cross_seed_api_key,
+    }))
+}
+
+#[derive(Serialize)]
+struct DelayProfileView {
+    id: String,
+    name: String,
+    priority: i32,
+    enabled: bool,
+    is_default: bool,
+    preferred_protocol: String,
+    usenet_delay_mins: i32,
+    torrent_delay_mins: i32,
+    fallback_protocol_delay_mins: i32,
+    min_usenet_age_mins: i32,
+    bypass_if_highest_quality: bool,
+    bypass_if_above_cf_score: Option<i32>,
+    tags: Vec<String>,
+}
+
+impl From<delay_profiles::Model> for DelayProfileView {
+    fn from(m: delay_profiles::Model) -> Self {
+        let tags: Vec<String> = serde_json::from_str(&m.tags_json).unwrap_or_default();
+        Self {
+            id: m.id,
+            name: m.name,
+            priority: m.priority,
+            enabled: m.enabled,
+            is_default: m.is_default,
+            preferred_protocol: m.preferred_protocol,
+            usenet_delay_mins: m.usenet_delay_mins,
+            torrent_delay_mins: m.torrent_delay_mins,
+            fallback_protocol_delay_mins: m.fallback_protocol_delay_mins,
+            min_usenet_age_mins: m.min_usenet_age_mins,
+            bypass_if_highest_quality: m.bypass_if_highest_quality,
+            bypass_if_above_cf_score: m.bypass_if_above_cf_score,
+            tags,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UpsertDelayProfileRequest {
+    name: String,
+    #[serde(default = "default_dp_priority")]
+    priority: i32,
+    #[serde(default = "default_dp_true")]
+    enabled: bool,
+    #[serde(default = "default_dp_protocol")]
+    preferred_protocol: String,
+    #[serde(default)]
+    usenet_delay_mins: i32,
+    #[serde(default)]
+    torrent_delay_mins: i32,
+    #[serde(default = "default_dp_fallback")]
+    fallback_protocol_delay_mins: i32,
+    #[serde(default = "default_dp_usenet_age")]
+    min_usenet_age_mins: i32,
+    #[serde(default = "default_dp_true")]
+    bypass_if_highest_quality: bool,
+    #[serde(default)]
+    bypass_if_above_cf_score: Option<i32>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+fn default_dp_priority() -> i32 {
+    10
+}
+fn default_dp_true() -> bool {
+    true
+}
+fn default_dp_protocol() -> String {
+    "usenet".to_string()
+}
+fn default_dp_fallback() -> i32 {
+    60
+}
+fn default_dp_usenet_age() -> i32 {
+    15
+}
+
+fn normalize_dp_protocol(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "usenet" => "usenet".to_string(),
+        "torrent" => "torrent".to_string(),
+        _ => "none".to_string(),
+    }
+}
+
+fn clean_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = tags
+        .into_iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+async fn list_delay_profiles(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<DelayProfileView>>, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = delay_profiles::Entity::find()
+        .order_by_asc(delay_profiles::Column::IsDefault)
+        .order_by_asc(delay_profiles::Column::Priority)
+        .order_by_asc(delay_profiles::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(rows.into_iter().map(DelayProfileView::from).collect()))
+}
+
+async fn create_delay_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpsertDelayProfileRequest>,
+) -> Result<(StatusCode, Json<DelayProfileView>), AppError> {
+    auth.require_permission("system.settings")?;
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::BadRequest(
+            "Delay profile name is required".to_string(),
+        ));
+    }
+    let now = Utc::now().fixed_offset();
+    let tags = clean_tags(body.tags);
+    let inserted = delay_profiles::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(name),
+        priority: Set(body.priority.clamp(1, 1000)),
+        enabled: Set(body.enabled),
+        is_default: Set(false),
+        preferred_protocol: Set(normalize_dp_protocol(&body.preferred_protocol)),
+        usenet_delay_mins: Set(body.usenet_delay_mins.clamp(0, 10_080)),
+        torrent_delay_mins: Set(body.torrent_delay_mins.clamp(0, 10_080)),
+        fallback_protocol_delay_mins: Set(body.fallback_protocol_delay_mins.clamp(0, 10_080)),
+        min_usenet_age_mins: Set(body.min_usenet_age_mins.clamp(0, 1440)),
+        bypass_if_highest_quality: Set(body.bypass_if_highest_quality),
+        bypass_if_above_cf_score: Set(body.bypass_if_above_cf_score),
+        tags_json: Set(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok((StatusCode::CREATED, Json(DelayProfileView::from(inserted))))
+}
+
+async fn update_delay_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertDelayProfileRequest>,
+) -> Result<Json<DelayProfileView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let Some(existing) = delay_profiles::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::BadRequest(
+            "Delay profile name is required".to_string(),
+        ));
+    }
+    let is_default = existing.is_default;
+    let tags = if is_default {
+        Vec::new()
+    } else {
+        clean_tags(body.tags)
+    };
+
+    let mut active: delay_profiles::ActiveModel = existing.into();
+    active.name = Set(name);
+    active.priority = Set(body.priority.clamp(1, 1000));
+    active.enabled = Set(body.enabled);
+    active.preferred_protocol = Set(normalize_dp_protocol(&body.preferred_protocol));
+    active.usenet_delay_mins = Set(body.usenet_delay_mins.clamp(0, 10_080));
+    active.torrent_delay_mins = Set(body.torrent_delay_mins.clamp(0, 10_080));
+    active.fallback_protocol_delay_mins = Set(body.fallback_protocol_delay_mins.clamp(0, 10_080));
+    active.min_usenet_age_mins = Set(body.min_usenet_age_mins.clamp(0, 1440));
+    active.bypass_if_highest_quality = Set(body.bypass_if_highest_quality);
+    active.bypass_if_above_cf_score = Set(body.bypass_if_above_cf_score);
+    active.tags_json = Set(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string()));
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(DelayProfileView::from(updated)))
+}
+
+async fn delete_delay_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let Some(existing) = delay_profiles::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    if existing.is_default {
+        return Err(AppError::BadRequest(
+            "Cannot delete the Default delay profile".to_string(),
+        ));
+    }
+    delay_profiles::Entity::delete_by_id(&id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(StatusCode::NO_CONTENT)
 }

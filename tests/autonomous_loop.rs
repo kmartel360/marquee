@@ -6,26 +6,35 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
 use chrono::Utc;
-use common::TestApp;
+use common::{TestApp, extract_cookie_pair};
 use marquee::{
-    automation::config::{AutomationConfig, save_automation_config},
+    automation::config::{AutomationConfig, save_automation_config, save_cross_seed_api_key},
     db::entities::{
-        activity_history, download_blocklist, download_clients, indexers, libraries, media_files,
-        media_items, media_servers, notification_channels, root_folders, tracked_downloads,
+        activity_history, delay_profiles, download_blocklist, download_clients, episodes,
+        indexers, libraries, media_files, media_items, media_servers, notification_channels,
+        pending_delayed_grabs, quality_profiles, root_folders, seasons, tracked_downloads,
         version_targets,
     },
     downloads::manager::{GrabReleaseRequest, grab_release},
     indexers::search::{InteractiveSearchRequest, run_automatic_search, run_interactive_search},
-    library::media_management::{MediaManagementConfig, save_config as save_mm_config},
+    library::{
+        media_management::{MediaManagementConfig, save_config as save_mm_config},
+        tvmaze,
+    },
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::json;
 use tempfile::TempDir;
+use tower::ServiceExt;
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate,
-    matchers::{body_string_contains, method, path, query_param},
+    matchers::{body_string_contains, header as header_matcher, method, path, query_param},
 };
 
 struct MovieFixture {
@@ -107,6 +116,9 @@ async fn create_movie_fixture(app: &TestApp, title: &str, year: i32) -> MovieFix
         collection_name: Set(None),
         series_type: Set("standard".to_string()),
         use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(None),
+        tvmaze_id: Set(None),
         tags_json: Set("[]".to_string()),
         last_metadata_sync_at: Set(None),
         created_at: Set(now),
@@ -1129,6 +1141,7 @@ async fn rss_sync_matches_monitored_movie_grabs_and_advances_cursor() {
       <title>Dune.Part.Two.2024.2160p.WEB-DL-RSS1</title>
       <guid>rss-guid-newest</guid>
       <link>magnet:?xt=urn:btih:rsshash1</link>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
       <size>4000000000</size>
       <torznab:attr name="tmdbid" value="693134"/>
       <torznab:attr name="seeders" value="42"/>
@@ -1137,6 +1150,7 @@ async fn rss_sync_matches_monitored_movie_grabs_and_advances_cursor() {
       <title>Some.Unrelated.Movie.2025.1080p.WEB-DL</title>
       <guid>rss-guid-older</guid>
       <link>magnet:?xt=urn:btih:rsshash2</link>
+      <pubDate>Sun, 31 Dec 2023 00:00:00 +0000</pubDate>
       <size>2000000000</size>
       <torznab:attr name="tmdbid" value="999999"/>
       <torznab:attr name="seeders" value="15"/>
@@ -1913,4 +1927,799 @@ async fn freeleech_only_and_usenet_first_protocol_preference() {
             .iter()
             .any(|r| r.contains("Freeleech Only"))
     );
+}
+
+async fn insert_newznab_indexer(app: &TestApp, base_url: &str) -> String {
+    let now = Utc::now().fixed_offset();
+    let id = Uuid::new_v4().to_string();
+    indexers::ActiveModel {
+        id: Set(id.clone()),
+        name: Set(format!("PaidNZB {}", &id[..6])),
+        protocol: Set("newznab".to_string()),
+        base_url: Set(base_url.to_string()),
+        api_key_enc: Set(None),
+        categories_json: Set("[2000,5000]".to_string()),
+        enabled: Set(true),
+        enable_rss: Set(true),
+        enable_interactive_search: Set(true),
+        enable_automatic_search: Set(true),
+        priority: Set(1),
+        rate_limit_per_min: Set(60),
+        minimum_seeders: Set(0),
+        use_proxy: Set(false),
+        tags_json: Set("[]".to_string()),
+        total_queries: Set(0),
+        total_failures: Set(0),
+        consecutive_failures: Set(0),
+        avg_response_ms: Set(0),
+        last_error: Set(None),
+        backoff_until: Set(None),
+        last_checked_at: Set(None),
+        seed_ratio_limit: Set(None),
+        seed_time_limit_mins: Set(None),
+        season_pack_seed_time_mins: Set(None),
+        freeleech_mode: Set("none".to_string()),
+        skip_stalled_strikes: Set(false),
+        last_rss_guid: Set(None),
+        last_rss_pub_date: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert newznab indexer");
+    id
+}
+
+struct TvFixture {
+    _root_dir: TempDir,
+    media_item_id: String,
+    _version_target_id: String,
+    episode_id: String,
+}
+
+async fn create_tv_fixture(
+    app: &TestApp,
+    title: &str,
+    imdb_id: &str,
+    quality_profile_id: Option<String>,
+) -> TvFixture {
+    let root_dir = TempDir::new().expect("create tv root");
+    let root_path = root_dir.path().to_path_buf();
+    let now = Utc::now().fixed_offset();
+
+    let lib_id = Uuid::new_v4().to_string();
+    libraries::ActiveModel {
+        id: Set(lib_id.clone()),
+        name: Set(format!("TV {}", &lib_id[..6])),
+        media_type: Set("tv".to_string()),
+        default_tier: Set("1080p".to_string()),
+        default_quality_profile_id: Set(quality_profile_id.clone()),
+        default_monitor_preset: Set("all".to_string()),
+        default_minimum_availability: Set("released".to_string()),
+        default_use_season_folders: Set(true),
+        monitor_on_scan: Set(false),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let root_id = Uuid::new_v4().to_string();
+    root_folders::ActiveModel {
+        id: Set(root_id.clone()),
+        library_id: Set(lib_id.clone()),
+        path: Set(root_path.to_string_lossy().to_string()),
+        is_default: Set(true),
+        created_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let media_item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(media_item_id.clone()),
+        media_type: Set("tv".to_string()),
+        tmdb_id: Set(None),
+        tvdb_id: Set(None),
+        imdb_id: Set(Some(imdb_id.to_string())),
+        title: Set(title.to_string()),
+        sort_title: Set(title.to_ascii_lowercase()),
+        year: Set(Some(2025)),
+        overview: Set(None),
+        status: Set("returning".to_string()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(Some(45)),
+        genres: Set(None),
+        content_rating: Set(None),
+        original_language: Set(None),
+        in_cinemas_date: Set(None),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".to_string()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set("standard".to_string()),
+        use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(None),
+        tvmaze_id: Set(None),
+        tags_json: Set("[]".to_string()),
+        last_metadata_sync_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let season_id = Uuid::new_v4().to_string();
+    seasons::ActiveModel {
+        id: Set(season_id.clone()),
+        media_item_id: Set(media_item_id.clone()),
+        season_number: Set(1),
+        name: Set(Some("Season 1".to_string())),
+        overview: Set(None),
+        poster_url: Set(None),
+        air_date: Set(None),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let episode_id = Uuid::new_v4().to_string();
+    episodes::ActiveModel {
+        id: Set(episode_id.clone()),
+        media_item_id: Set(media_item_id.clone()),
+        season_id: Set(season_id),
+        season_number: Set(1),
+        episode_number: Set(1),
+        absolute_number: Set(None),
+        title: Set(Some("Pilot".to_string())),
+        overview: Set(None),
+        air_date: Set(Some("2025-01-01".to_string())),
+        air_timestamp: Set(None),
+        runtime_mins: Set(Some(45)),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let version_target_id = Uuid::new_v4().to_string();
+    version_targets::ActiveModel {
+        id: Set(version_target_id.clone()),
+        media_item_id: Set(media_item_id.clone()),
+        library_id: Set(lib_id),
+        root_folder_id: Set(root_id),
+        label: Set("Default".to_string()),
+        folder_path: Set(root_path.to_string_lossy().to_string()),
+        quality_profile_id: Set(quality_profile_id),
+        monitored: Set(true),
+        monitor_preset: Set("all".to_string()),
+        edition: Set(None),
+        minimum_availability: Set(None),
+        tags_json: Set("[]".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    TvFixture {
+        _root_dir: root_dir,
+        media_item_id,
+        _version_target_id: version_target_id,
+        episode_id,
+    }
+}
+
+struct DynamicXmlResponder {
+    xml: Arc<std::sync::RwLock<String>>,
+}
+
+impl Respond for DynamicXmlResponder {
+    fn respond(&self, _request: &WireRequest) -> ResponseTemplate {
+        let body = self.xml.read().unwrap().clone();
+        ResponseTemplate::new(200).set_body_string(body)
+    }
+}
+
+#[tokio::test]
+async fn stage4_broadcast_abc_pre_air_guard_quality_delay_and_webdl_bypass() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+
+    // Create a QualityProfile where WEBDL-1080p is cutoff and HDTV-1080p is allowed below cutoff
+    let now = Utc::now().fixed_offset();
+    let prof_id = Uuid::new_v4().to_string();
+    quality_profiles::ActiveModel {
+        id: Set(prof_id.clone()),
+        name: Set("TV 1080p WEB-DL".to_string()),
+        media_type: Set("tv".to_string()),
+        upgrade_allowed: Set(true),
+        cutoff_quality: Set("WEBDL-1080p".to_string()),
+        cutoff_format_score: Set(0),
+        min_format_score: Set(0),
+        min_upgrade_increment: Set(1),
+        qualities_json: Set(json!([
+            { "name": "WEBDL-1080p", "allowed": true },
+            { "name": "HDTV-1080p", "allowed": true }
+        ])
+        .to_string()),
+        format_scores_json: Set("{}".to_string()),
+        source: Set("user".to_string()),
+        external_id: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Update default delay profile to wait 6h (360m) for higher quality
+    let dp = delay_profiles::Entity::find()
+        .filter(delay_profiles::Column::IsDefault.eq(true))
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut dp_active: delay_profiles::ActiveModel = dp.into();
+    dp_active.usenet_delay_mins = Set(360);
+    dp_active.min_usenet_age_mins = Set(15);
+    dp_active.bypass_if_highest_quality = Set(true);
+    dp_active.update(&app.state.db).await.unwrap();
+
+    let tv = create_tv_fixture(&app, "Abbott Elementary", "tt14218830", Some(prof_id)).await;
+    let _sab_id = insert_sab_client(&app, &format!("{}/sab", mock.uri())).await;
+    let _nzb_idx = insert_newznab_indexer(&app, &format!("{}/nzb", mock.uri())).await;
+
+    // Mock TVMaze returning network: ABC with future airstamp
+    let future_air = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    Mock::given(method("GET"))
+        .and(path("/lookup/shows"))
+        .and(query_param("imdb", "tt14218830"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 55101,
+            "network": { "name": "ABC" },
+            "webChannel": null
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shows/55101/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "season": 1,
+                "number": 1,
+                "airstamp": future_air,
+                "runtime": 30
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let enriched = tvmaze::enrich_tv_item(
+        &app.state.db,
+        &app.state.http_client,
+        &tv.media_item_id,
+        Some(&mock.uri()),
+    )
+    .await
+    .unwrap();
+    assert!(enriched);
+    let item = media_items::Entity::find_by_id(&tv.media_item_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.broadcast_type.as_deref(), Some("broadcast"));
+    assert_eq!(item.network_name.as_deref(), Some("ABC"));
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "addurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["nzo-abc-1"]
+        })))
+        .mount(&mock)
+        .await;
+
+    let pub_20m_ago = (Utc::now() - chrono::Duration::minutes(20)).to_rfc2822();
+    let rss_state = Arc::new(std::sync::RwLock::new(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Abbott.Elementary.S01E01.1080p.HDTV.x264-PREAIR</title>
+      <guid>abc-guid-1</guid>
+      <link>https://nzb.example/abc-hdtv.nzb</link>
+      <pubDate>{pub_20m_ago}</pubDate>
+      <size>1500000000</size>
+      <newznab:attr name="imdb" value="tt14218830"/>
+    </item>
+  </channel>
+</rss>"#
+    )));
+    Mock::given(method("GET"))
+        .and(path("/nzb/api"))
+        .respond_with(DynamicXmlResponder {
+            xml: rss_state.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    // 1. Before airstamp -> pre-air guard rejects HDTV release
+    app.state.tasks.run_now("rss_sync").await.unwrap();
+    assert_eq!(
+        pending_delayed_grabs::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        tracked_downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 2. Advance airstamp to 1h ago & reset RSS cursor -> HDTV is held in pending_delayed_grabs (6h)
+    let ep_row = episodes::Entity::find_by_id(&tv.episode_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ep_active: episodes::ActiveModel = ep_row.into();
+    ep_active.air_timestamp = Set(Some((Utc::now() - chrono::Duration::hours(1)).fixed_offset()));
+    ep_active.update(&app.state.db).await.unwrap();
+
+    let pub_19m_ago = (Utc::now() - chrono::Duration::minutes(19)).to_rfc2822();
+    *rss_state.write().unwrap() = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Abbott.Elementary.S01E01.1080p.HDTV.x264-GRP</title>
+      <guid>abc-guid-2</guid>
+      <link>https://nzb.example/abc-hdtv2.nzb</link>
+      <pubDate>{pub_19m_ago}</pubDate>
+      <size>1500000000</size>
+      <newznab:attr name="imdb" value="tt14218830"/>
+    </item>
+  </channel>
+</rss>"#
+    );
+    app.state.tasks.run_now("rss_sync").await.unwrap();
+
+    let pending = pending_delayed_grabs::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, "pending");
+    assert!(pending[0].reason.contains("WEBDL-1080p"));
+
+    // 3. WEBDL-1080p arrives (published 20m ago, past 15m age & meets cutoff) -> bypasses delay, grabs immediately, supersedes HDTV!
+    let pub_18m_ago = (Utc::now() - chrono::Duration::minutes(18)).to_rfc2822();
+    *rss_state.write().unwrap() = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Abbott.Elementary.S01E01.1080p.WEB-DL.DDP5.1.H264-NTb</title>
+      <guid>abc-guid-3</guid>
+      <link>https://nzb.example/abc-webdl.nzb</link>
+      <pubDate>{pub_18m_ago}</pubDate>
+      <size>2000000000</size>
+      <newznab:attr name="imdb" value="tt14218830"/>
+    </item>
+  </channel>
+</rss>"#
+    );
+    app.state.tasks.run_now("rss_sync").await.unwrap();
+
+    let tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(tracked.len(), 1);
+    assert!(tracked[0].release_title.contains("WEB-DL"));
+
+    let old_pending = pending_delayed_grabs::Entity::find_by_id(&pending[0].id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_pending.state, "superseded");
+}
+
+#[tokio::test]
+async fn stage4_netflix_streaming_drop_skips_pre_air_guard_and_waits_propagation() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+
+    let tv = create_tv_fixture(&app, "Severance Drop", "tt99001122", None).await;
+    let _sab_id = insert_sab_client(&app, &format!("{}/sab", mock.uri())).await;
+    let _nzb_idx = insert_newznab_indexer(&app, &format!("{}/nzb", mock.uri())).await;
+
+    let future_air = (Utc::now() + chrono::Duration::hours(4)).to_rfc3339();
+    Mock::given(method("GET"))
+        .and(path("/lookup/shows"))
+        .and(query_param("imdb", "tt99001122"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 77202,
+            "network": null,
+            "webChannel": { "name": "Netflix" }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shows/77202/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "season": 1,
+                "number": 1,
+                "airstamp": future_air,
+                "runtime": 55
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    tvmaze::enrich_tv_item(
+        &app.state.db,
+        &app.state.http_client,
+        &tv.media_item_id,
+        Some(&mock.uri()),
+    )
+    .await
+    .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "addurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["nzo-nf-1"]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "queue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "queue": { "kbpersec": "0", "slots": [] }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "history": { "slots": [] }
+        })))
+        .mount(&mock)
+        .await;
+
+    // Fresh release published 5m ago (needs 15m Usenet propagation buffer)
+    let pub_5m_ago = (Utc::now() - chrono::Duration::minutes(5)).to_rfc2822();
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Severance.Drop.S01E01.1080p.NF.WEB-DL-GRP</title>
+      <guid>nf-guid-1</guid>
+      <link>https://nzb.example/nf.nzb</link>
+      <pubDate>{pub_5m_ago}</pubDate>
+      <size>2500000000</size>
+      <newznab:attr name="imdb" value="tt99001122"/>
+    </item>
+  </channel>
+</rss>"#
+    );
+    Mock::given(method("GET"))
+        .and(path("/nzb/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml))
+        .mount(&mock)
+        .await;
+
+    // 1. Streaming drop skips pre-air guard and is held for Usenet propagation buffer
+    app.state.tasks.run_now("rss_sync").await.unwrap();
+    let pending = pending_delayed_grabs::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].reason.contains("propagation"));
+
+    // 2. Expire grab_after_at and run CDH -> auto-grabs!
+    let mut active: pending_delayed_grabs::ActiveModel = pending[0].clone().into();
+    active.grab_after_at = Set((Utc::now() - chrono::Duration::minutes(1)).fixed_offset());
+    active.update(&app.state.db).await.unwrap();
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tracked_downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let after = pending_delayed_grabs::Entity::find_by_id(&pending[0].id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, "grabbed");
+}
+
+#[tokio::test]
+async fn stage4_paid_nzb_priority_and_torrent_fallback() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let _movie = create_movie_fixture(&app, "Dune Part Two", 2024).await;
+
+    let _qbit_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let _sab_id = insert_sab_client(&app, &format!("{}/sab", mock.uri())).await;
+    let _tor_idx = insert_torznab_indexer(&app, &format!("{}/tor", mock.uri()), None, None).await;
+    let _nzb_idx = insert_newznab_indexer(&app, &format!("{}/nzb", mock.uri())).await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "addurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["nzo-priority-1"]
+        })))
+        .mount(&mock)
+        .await;
+
+    let pub_5m_ago = (Utc::now() - chrono::Duration::minutes(5)).to_rfc2822();
+    let tor_xml = Arc::new(std::sync::RwLock::new(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Dune.Part.Two.2024.1080p.WEB-DL-TOR</title>
+      <guid>tor-prio-1</guid>
+      <link>magnet:?xt=urn:btih:torprio1</link>
+      <pubDate>{pub_5m_ago}</pubDate>
+      <size>4000000000</size>
+      <torznab:attr name="tmdbid" value="693134"/>
+      <torznab:attr name="seeders" value="100"/>
+    </item>
+  </channel>
+</rss>"#
+    )));
+    let nzb_xml = Arc::new(std::sync::RwLock::new(
+        r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"#
+            .to_string(),
+    ));
+
+    Mock::given(method("GET"))
+        .and(path("/tor/api"))
+        .respond_with(DynamicXmlResponder { xml: tor_xml })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/nzb/api"))
+        .respond_with(DynamicXmlResponder {
+            xml: nzb_xml.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    // 1. Torrent lands first -> held 60m waiting for Paid NZB
+    app.state.tasks.run_now("rss_sync").await.unwrap();
+    let pending = pending_delayed_grabs::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].protocol, "torrent");
+    assert_eq!(pending[0].reason, "Waiting for Paid NZB");
+
+    // 2. Paid NZB arrives (past 15m age) -> grabs NZB immediately & supersedes Torrent!
+    let pub_20m_ago = (Utc::now() - chrono::Duration::minutes(20)).to_rfc2822();
+    *nzb_xml.write().unwrap() = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Dune.Part.Two.2024.1080p.WEB-DL-PAIDNZB</title>
+      <guid>nzb-prio-1</guid>
+      <link>https://nzb.example/dune.nzb</link>
+      <pubDate>{pub_20m_ago}</pubDate>
+      <size>4000000000</size>
+      <newznab:attr name="tmdbid" value="693134"/>
+    </item>
+  </channel>
+</rss>"#
+    );
+    app.state.tasks.run_now("rss_sync").await.unwrap();
+
+    let tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].protocol, "usenet");
+
+    let tor_pending = pending_delayed_grabs::Entity::find_by_id(&pending[0].id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tor_pending.state, "superseded");
+}
+
+#[tokio::test]
+async fn stage4_manual_grab_now_override_and_cross_seed_webhook() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+
+    // Bootstrap admin session for HTTP API call
+    let setup_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "supersecurepassword" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup_res.status(), StatusCode::CREATED);
+    let cookie = extract_cookie_pair(&setup_res);
+
+    let fixture = create_movie_fixture(&app, "Ex Machina", 2014).await;
+    let dl_dir = fixture.root_path.join("_cs_dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let release_title = "Ex.Machina.2014.1080p.BluRay-CS";
+    let src_file = dl_dir.join(format!("{release_title}.mkv"));
+    std::fs::write(&src_file, b"fake-mkv-cross-seed").unwrap();
+
+    let _client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+
+    // Configure Cross-Seed webhook URL + encrypted API key
+    let cfg = AutomationConfig {
+        cross_seed_webhook_url: Some(format!("{}/cross-seed/webhook", mock.uri())),
+        ..Default::default()
+    };
+    save_automation_config(&app.state.db, &app.state.secret_key, &cfg)
+        .await
+        .unwrap();
+    save_cross_seed_api_key(&app.state.db, &app.state.secret_key, Some("cs-secret-key"))
+        .await
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "cshash999",
+                "name": release_title,
+                "category": "marquee-movies",
+                "state": "uploading",
+                "size": 1024,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "eta": 0,
+                "content_path": src_file.to_string_lossy().to_string()
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let cs_hits = Arc::new(AtomicUsize::new(0));
+    let cs_hits_clone = cs_hits.clone();
+    Mock::given(method("POST"))
+        .and(path("/cross-seed/webhook"))
+        .and(header_matcher("X-Api-Key", "cs-secret-key"))
+        .and(body_string_contains("cshash999"))
+        .respond_with(move |_req: &WireRequest| {
+            cs_hits_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(204)
+        })
+        .mount(&mock)
+        .await;
+
+    // Insert a pending delayed grab (held 60m in the future)
+    let now = Utc::now().fixed_offset();
+    let delayed_id = Uuid::new_v4().to_string();
+    let enc_url = app
+        .state
+        .secret_key
+        .encrypt("magnet:?xt=urn:btih:cshash999")
+        .unwrap();
+    pending_delayed_grabs::ActiveModel {
+        id: Set(delayed_id.clone()),
+        delay_profile_id: Set(None),
+        media_item_id: Set(fixture.media_item_id.clone()),
+        version_target_id: Set(fixture.version_target_id.clone()),
+        episode_ids_json: Set("[]".to_string()),
+        indexer_id: Set(None),
+        indexer_name: Set(Some("PrivateTracker".to_string())),
+        protocol: Set("torrent".to_string()),
+        release_title: Set(release_title.to_string()),
+        download_url_enc: Set(enc_url),
+        quality: Set(Some("Bluray-1080p".to_string())),
+        custom_format_score: Set(Some(50)),
+        size_bytes: Set(Some(1024)),
+        reason: Set("Waiting for Paid NZB".to_string()),
+        published_at: Set(now),
+        grab_after_at: Set((Utc::now() + chrono::Duration::minutes(60)).fixed_offset()),
+        state: Set("pending".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // 1. Call POST /api/v1/downloads/delayed/{id}/grab-now
+    let grab_now_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/downloads/delayed/{delayed_id}/grab-now"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grab_now_res.status(), StatusCode::OK);
+
+    let delayed_after = pending_delayed_grabs::Entity::find_by_id(&delayed_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delayed_after.state, "grabbed");
+
+    // 2. Run CDH to import the completed torrent -> assert Cross-Seed webhook fires with X-Api-Key + infoHash!
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .unwrap();
+    assert_eq!(cs_hits.load(Ordering::SeqCst), 1);
 }

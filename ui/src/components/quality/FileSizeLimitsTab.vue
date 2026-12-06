@@ -203,7 +203,11 @@ const PRESETS = [
   },
 ] as const
 
-const draft = ref<GlobalSizeLimits>(structuredClone(props.sizeLimits))
+function cloneLimits(val: GlobalSizeLimits): GlobalSizeLimits {
+  return JSON.parse(JSON.stringify(val)) as GlobalSizeLimits
+}
+
+const draft = ref<GlobalSizeLimits>(cloneLimits(props.sizeLimits))
 const dirty = ref(false)
 const saving = ref(false)
 const runtimeId = ref<'movie' | 'drama' | 'sitcom'>('movie')
@@ -213,7 +217,7 @@ const showMbMin = ref(false)
 watch(
   () => props.sizeLimits,
   (val) => {
-    draft.value = structuredClone(val)
+    draft.value = cloneLimits(val)
     dirty.value = false
   },
   { deep: true },

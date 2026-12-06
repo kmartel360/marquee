@@ -5,12 +5,20 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 
 use crate::{
-    automation::config::load_automation_config,
+    automation::{
+        config::load_automation_config,
+        delay::{
+            DelayCandidate, DelayDecision, DelayTargetContext, HoldGrabInput, evaluate_delay,
+            resolve_delay_profile, supersede_pending_for_slot, upsert_pending_delayed_grab,
+        },
+    },
     db::entities::{
-        custom_formats, download_blocklist, episodes, indexers, media_files, media_items,
-        quality_profiles, tracked_downloads, version_target_episodes, version_targets,
+        custom_formats, delay_profiles, download_blocklist, episodes, indexers, media_files,
+        media_items, quality_profiles, tracked_downloads, version_target_episodes,
+        version_targets,
     },
     downloads::manager::{GrabReleaseRequest, grab_release},
+    events::AppEvent,
     indexers::{RawRelease, SearchQueryParams, client, record_failure, record_success},
     library::{lifecycle::release_matches_edition, parser::parse_release_name},
     quality::{
@@ -27,6 +35,7 @@ pub struct RssSyncSummary {
     pub indexers_polled: usize,
     pub releases_seen: usize,
     pub matched: usize,
+    pub delayed: usize,
     pub grabbed: usize,
     pub skipped_backpressure: bool,
 }
@@ -42,8 +51,8 @@ impl RssSyncSummary {
             ""
         };
         format!(
-            "Polled {} indexer(s): {} new release(s), {} matched, {} grabbed{bp}.",
-            self.indexers_polled, self.releases_seen, self.matched, self.grabbed
+            "Polled {} indexer(s): {} new release(s), {} matched, {} grabbed, {} delayed{bp}.",
+            self.indexers_polled, self.releases_seen, self.matched, self.grabbed, self.delayed
         )
     }
 }
@@ -56,9 +65,15 @@ struct CandidateGrab {
     episode_id: Option<String>,
     quality: String,
     quality_rank: usize,
+    meets_cutoff: bool,
+    cutoff_quality_name: Option<String>,
     custom_format_score: i32,
     prefer_freeleech_bonus: bool,
     indexer_priority: i32,
+    broadcast_type: Option<String>,
+    episode_air_timestamp: Option<DateTime<Utc>>,
+    item_tags: Vec<String>,
+    published_at: DateTime<Utc>,
 }
 
 pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
@@ -262,6 +277,8 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .await?
         .len();
 
+    let all_delay_profiles = delay_profiles::Entity::find().all(&deps.db).await?;
+
     let today_str = now.format("%Y-%m-%d").to_string();
 
     // Group best candidate per (version_target_id, episode_id)
@@ -287,34 +304,46 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         };
 
         // Check availability / air date
-        let matched_episode_id: Option<String> = if item.media_type == "movies" {
-            if !movie_is_available(item, &today_str) {
-                continue;
-            }
-            None
-        } else {
-            let Some(item_eps) = episodes_by_item.get(&item.id) else {
-                continue;
-            };
-            let ep = if let (Some(s), Some(e)) = (parsed.season, parsed.episode) {
-                item_eps
-                    .iter()
-                    .find(|ep| ep.season_number == s && ep.episode_number == e)
-            } else if let Some(abs) = parsed.absolute_episode {
-                item_eps.iter().find(|ep| ep.absolute_number == Some(abs))
+        let (matched_episode_id, matched_episode_air_ts): (Option<String>, Option<DateTime<Utc>>) =
+            if item.media_type == "movies" {
+                if !movie_is_available(item, &today_str) {
+                    continue;
+                }
+                (None, None)
             } else {
-                None
+                let Some(item_eps) = episodes_by_item.get(&item.id) else {
+                    continue;
+                };
+                let ep = if let (Some(s), Some(e)) = (parsed.season, parsed.episode) {
+                    item_eps
+                        .iter()
+                        .find(|ep| ep.season_number == s && ep.episode_number == e)
+                } else if let Some(abs) = parsed.absolute_episode {
+                    item_eps.iter().find(|ep| ep.absolute_number == Some(abs))
+                } else {
+                    None
+                };
+                let Some(ep) = ep else {
+                    continue;
+                };
+                let air_ts = ep.air_timestamp.map(|d| d.with_timezone(&Utc));
+                // If no exact air_timestamp and not streaming, fall back to air_date lexical check
+                if air_ts.is_none()
+                    && item.broadcast_type.as_deref() != Some("streaming")
+                    && let Some(air) = ep.air_date.as_deref().filter(|s| !s.is_empty())
+                    && air > today_str.as_str()
+                {
+                    continue;
+                }
+                (Some(ep.id.clone()), air_ts)
             };
-            let Some(ep) = ep else {
-                continue;
-            };
-            if let Some(air) = ep.air_date.as_deref().filter(|s| !s.is_empty())
-                && air > today_str.as_str()
-            {
-                continue;
-            }
-            Some(ep.id.clone())
-        };
+
+        let item_tags: Vec<String> = serde_json::from_str(&item.tags_json).unwrap_or_default();
+        let published_at = rel
+            .publish_date
+            .as_deref()
+            .and_then(parse_pub_date)
+            .unwrap_or(now);
 
         // Evaluate against each monitored version_target of this media_item
         for target in targets.iter().filter(|t| t.media_item_id == item.id) {
@@ -342,43 +371,54 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 .as_deref()
                 .and_then(|pid| profiles.get(pid));
 
-            let (quality, quality_rank, cf_score) = if let Some(prof) = profile {
-                let cand_eval =
-                    score_release(&rel.title, rel.size_bytes, item.runtime_mins, prof, &formats);
-                if !cand_eval.accepted {
-                    continue;
-                }
-
-                if let Some(existing_file) = files_by_slot.get(&slot_key) {
-                    let existing_name = existing_file
-                        .original_filename
-                        .as_deref()
-                        .unwrap_or(&existing_file.relative_path);
-                    let cur_eval = score_release(
-                        existing_name,
-                        Some(existing_file.size_bytes.max(0) as u64),
-                        item.runtime_mins,
-                        prof,
-                        &formats,
-                    );
-                    let decision = is_upgrade(&cur_eval, &cand_eval, prof);
-                    if !decision.should_upgrade {
+            let (quality, quality_rank, cf_score, meets_cutoff, cutoff_quality_name) =
+                if let Some(prof) = profile {
+                    let cand_eval =
+                        score_release(&rel.title, rel.size_bytes, item.runtime_mins, prof, &formats);
+                    if !cand_eval.accepted {
                         continue;
                     }
-                }
 
-                (
-                    cand_eval.quality,
-                    cand_eval.quality_rank.unwrap_or(usize::MAX),
-                    cand_eval.custom_format_score,
-                )
-            } else {
-                // Without a quality profile, only grab if missing (don't blindly upgrade)
-                if files_by_slot.contains_key(&slot_key) {
-                    continue;
-                }
-                (resolve_quality_name(&parsed), usize::MAX, 0)
-            };
+                    if let Some(existing_file) = files_by_slot.get(&slot_key) {
+                        let existing_name = existing_file
+                            .original_filename
+                            .as_deref()
+                            .unwrap_or(&existing_file.relative_path);
+                        let cur_eval = score_release(
+                            existing_name,
+                            Some(existing_file.size_bytes.max(0) as u64),
+                            item.runtime_mins,
+                            prof,
+                            &formats,
+                        );
+                        let decision = is_upgrade(&cur_eval, &cand_eval, prof);
+                        if !decision.should_upgrade {
+                            continue;
+                        }
+                    }
+
+                    let cutoff_rank = prof
+                        .qualities
+                        .iter()
+                        .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
+                    let cand_rank = cand_eval.quality_rank.unwrap_or(usize::MAX);
+                    let meets_q = cutoff_rank.is_some_and(|c| cand_rank <= c);
+                    let meets_cf = cand_eval.custom_format_score >= prof.cutoff_format_score;
+
+                    (
+                        cand_eval.quality,
+                        cand_rank,
+                        cand_eval.custom_format_score,
+                        meets_q && meets_cf,
+                        Some(prof.cutoff_quality.clone()),
+                    )
+                } else {
+                    // Without a quality profile, only grab if missing (don't blindly upgrade)
+                    if files_by_slot.contains_key(&slot_key) {
+                        continue;
+                    }
+                    (resolve_quality_name(&parsed), usize::MAX, 0, true, None)
+                };
 
             summary.matched += 1;
 
@@ -390,9 +430,15 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 episode_id: matched_episode_id.clone(),
                 quality,
                 quality_rank,
+                meets_cutoff,
+                cutoff_quality_name,
                 custom_format_score: cf_score,
                 prefer_freeleech_bonus: freeleech_mode == "prefer" && rel.is_freeleech,
                 indexer_priority,
+                broadcast_type: item.broadcast_type.clone(),
+                episode_air_timestamp: matched_episode_air_ts,
+                item_tags: item_tags.clone(),
+                published_at,
             };
 
             let replace = match best_by_slot.get(&slot_key) {
@@ -405,14 +451,83 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         }
     }
 
-    // Grab the best eligible candidate per slot, respecting backpressure caps
+    // Evaluate delay profiles and grab (or hold) the best eligible candidate per slot
     for (slot_key, cand) in best_by_slot {
         if active_count >= cfg.max_active_downloads || recent_grabs >= cfg.max_auto_grabs_per_hour {
             summary.skipped_backpressure = true;
             break;
         }
 
-        let episode_ids = cand.episode_id.into_iter().collect();
+        let episode_ids: Vec<String> = cand.episode_id.clone().into_iter().collect();
+        let episode_ids_json =
+            serde_json::to_string(&episode_ids).unwrap_or_else(|_| "[]".to_string());
+
+        if let Some(delay_profile) = resolve_delay_profile(&cand.item_tags, &all_delay_profiles) {
+            let decision = evaluate_delay(
+                &DelayCandidate {
+                    protocol: &cand.release.protocol,
+                    quality: &cand.quality,
+                    meets_cutoff: cand.meets_cutoff,
+                    custom_format_score: cand.custom_format_score,
+                    published_at: cand.published_at,
+                },
+                &DelayTargetContext {
+                    broadcast_type: cand.broadcast_type.as_deref(),
+                    episode_air_timestamp: cand.episode_air_timestamp,
+                    cutoff_quality_name: cand.cutoff_quality_name.as_deref(),
+                },
+                delay_profile,
+                &cfg,
+                now,
+            );
+
+            match decision {
+                DelayDecision::RejectPreAir { reason } => {
+                    tracing::debug!(
+                        title = %cand.release.title,
+                        reason = %reason,
+                        "RSS candidate rejected by broadcast pre-air guard"
+                    );
+                    continue;
+                }
+                DelayDecision::Hold {
+                    grab_after_at,
+                    reason,
+                } => {
+                    if let Ok(inserted) = upsert_pending_delayed_grab(
+                        &deps.db,
+                        &deps.secret_key,
+                        HoldGrabInput {
+                            delay_profile_id: Some(delay_profile.id.clone()),
+                            preferred_protocol: delay_profile.preferred_protocol.clone(),
+                            media_item_id: cand.media_item_id.clone(),
+                            version_target_id: cand.version_target_id.clone(),
+                            episode_ids_json,
+                            indexer_id: Some(cand.release.indexer_id.clone()),
+                            indexer_name: Some(cand.release.indexer_name.clone()),
+                            protocol: cand.release.protocol.clone(),
+                            release_title: cand.release.title.clone(),
+                            raw_download_url: cand.release.download_url.clone(),
+                            quality: Some(cand.quality.clone()),
+                            custom_format_score: Some(cand.custom_format_score),
+                            size_bytes: cand.release.size_bytes.map(|s| s as i64),
+                            reason,
+                            published_at: cand.published_at,
+                            grab_after_at,
+                        },
+                    )
+                    .await
+                        && inserted
+                    {
+                        summary.delayed += 1;
+                        deps.events.publish(AppEvent::QueueUpdated);
+                    }
+                    continue;
+                }
+                DelayDecision::GrabNow => {}
+            }
+        }
+
         match grab_release(
             &deps.db,
             &deps.secret_key,
@@ -426,7 +541,7 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 media_type: Some(cand.media_type),
                 client_id: None,
                 media_item_id: Some(cand.media_item_id),
-                version_target_id: Some(cand.version_target_id),
+                version_target_id: Some(cand.version_target_id.clone()),
                 episode_ids,
                 indexer_id: Some(cand.release.indexer_id),
                 indexer_name: Some(cand.release.indexer_name),
@@ -438,6 +553,12 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .await
         {
             Ok(_) => {
+                let _ = supersede_pending_for_slot(
+                    &deps.db,
+                    &cand.version_target_id,
+                    &episode_ids_json,
+                )
+                .await;
                 summary.grabbed += 1;
                 active_count += 1;
                 recent_grabs += 1;

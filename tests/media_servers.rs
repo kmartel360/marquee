@@ -335,3 +335,296 @@ async fn plex_and_jellyfin_connections_test_path_mapping_and_refresh() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn plex_pin_oauth_discovery_test_and_save() {
+    let mock_plex_tv = MockServer::start().await;
+    let mock_pms = MockServer::start().await;
+
+    // 1. Mock Plex.tv PIN creation
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .and(query_param("strong", "true"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 987654,
+            "code": "ABCD-1234",
+            "authToken": null
+        })))
+        .expect(1)
+        .mount(&mock_plex_tv)
+        .await;
+
+    // 2. First poll returns pending (authToken: null)
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/987654"))
+        .and(query_param("code", "ABCD-1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 987654,
+            "code": "ABCD-1234",
+            "authToken": null
+        })))
+        .up_to_n_times(1)
+        .mount(&mock_plex_tv)
+        .await;
+
+    // 3. Second poll returns authorized account token
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/987654"))
+        .and(query_param("code", "ABCD-1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 987654,
+            "code": "ABCD-1234",
+            "authToken": "plex-account-token-xyz"
+        })))
+        .mount(&mock_plex_tv)
+        .await;
+
+    // 4. Mock Plex.tv resources discovery (owned server, shared server, and a non-server client)
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .and(match_header("x-plex-token", "plex-account-token-xyz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "name": "Friend Plex",
+                "clientIdentifier": "machine-shared",
+                "provides": "server",
+                "productVersion": "1.40.0",
+                "owned": false,
+                "accessToken": "shared-token-999",
+                "connections": [
+                    { "uri": "https://remote.example.com:32400", "local": false, "relay": false, "protocol": "https" }
+                ]
+            },
+            {
+                "name": "Living Room Apple TV",
+                "clientIdentifier": "client-atv",
+                "provides": "client,player",
+                "productVersion": "8.0",
+                "owned": true,
+                "connections": []
+            },
+            {
+                "name": "Home Plex",
+                "clientIdentifier": "machine-owned",
+                "provides": "server",
+                "productVersion": "1.41.2",
+                "owned": true,
+                "accessToken": "owned-server-token-secret",
+                "connections": [
+                    { "uri": "https://relay.plex.direct:443", "local": false, "relay": true, "protocol": "https" },
+                    { "uri": "https://remote.plex.direct:32400", "local": false, "relay": false, "protocol": "https" },
+                    { "uri": mock_pms.uri(), "local": true, "relay": false, "protocol": "http" }
+                ]
+            }
+        ])))
+        .expect(1)
+        .mount(&mock_plex_tv)
+        .await;
+
+    // 5. Mock local Plex Media Server endpoints verifying the server-specific token is used
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(match_header("x-plex-token", "owned-server-token-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "friendlyName": "Home Plex",
+                "version": "1.41.2"
+            }
+        })))
+        .mount(&mock_pms)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/library/sections"))
+        .and(match_header("x-plex-token", "owned-server-token-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "Directory": [
+                    {
+                        "key": "1",
+                        "title": "Movies",
+                        "type": "movie",
+                        "Location": [{ "path": "/movies" }]
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_pms)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/library/sections/all/refresh"))
+        .and(match_header("x-plex-token", "owned-server-token-secret"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock_pms)
+        .await;
+
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // Point Plex API base URL to mock_plex_tv while keeping Plex login auth disabled
+    let cfg = marquee::auth::plex::PlexConfig {
+        enabled: false,
+        api_base_url: mock_plex_tv.uri(),
+        ..Default::default()
+    };
+    marquee::auth::plex::save_config(&app.state.db, &app.state.secret_key, &cfg)
+        .await
+        .unwrap();
+
+    // Start Plex discovery PIN
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-servers/plex/pin")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let pin_body = body_json(res).await;
+    assert_eq!(pin_body["pin_id"], 987654);
+    assert_eq!(pin_body["code"], "ABCD-1234");
+    assert!(
+        pin_body["auth_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://app.plex.tv/auth#?")
+    );
+
+    // First poll -> pending
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/media-servers/plex/pin/987654")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["status"], "pending");
+
+    // Second poll -> authenticated + discovered servers (no raw tokens leaked)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/media-servers/plex/pin/987654")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let poll_body = body_json(res).await;
+    let poll_raw = poll_body.to_string();
+    assert!(!poll_raw.contains("plex-account-token-xyz"));
+    assert!(!poll_raw.contains("owned-server-token-secret"));
+    assert!(!poll_raw.contains("shared-token-999"));
+
+    assert_eq!(poll_body["status"], "authenticated");
+    let discovery_token = poll_body["discovery_token"].as_str().unwrap().to_string();
+    let servers = poll_body["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    // Owned server sorted first
+    assert_eq!(servers[0]["name"], "Home Plex");
+    assert_eq!(servers[0]["machine_id"], "machine-owned");
+    assert_eq!(servers[0]["owned"], true);
+    // Local non-relay connection sorted first, relay last
+    let conns = servers[0]["connections"].as_array().unwrap();
+    assert_eq!(conns[0]["uri"], mock_pms.uri());
+    assert_eq!(conns[0]["local"], true);
+    assert_eq!(conns[2]["relay"], true);
+
+    // Test connection using discovery_token + machine_id (no manual api_token)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-servers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "server_type": "plex",
+                        "base_url": mock_pms.uri(),
+                        "plex_discovery_token": discovery_token,
+                        "plex_machine_id": "machine-owned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["server_name"], "Home Plex");
+
+    // Save server using discovery_token + machine_id
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-servers")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Home Plex",
+                        "server_type": "plex",
+                        "base_url": mock_pms.uri(),
+                        "plex_discovery_token": discovery_token,
+                        "plex_machine_id": "machine-owned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = body_json(res).await;
+    assert_eq!(created["has_api_token"], true);
+    assert!(!created.to_string().contains("owned-server-token-secret"));
+    let created_id = created["id"].as_str().unwrap().to_string();
+
+    // Trigger refresh using the persisted encrypted token
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/media-servers/{created_id}/refresh"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["status"], "ok");
+}

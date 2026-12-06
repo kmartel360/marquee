@@ -78,6 +78,10 @@ const filteredProfiles = computed(() => {
   )
 })
 
+function cloneProfile(p: QualityProfile): QualityProfile {
+  return JSON.parse(JSON.stringify(p)) as QualityProfile
+}
+
 watch(
   () => props.profiles,
   (list) => {
@@ -90,7 +94,7 @@ watch(
     const target = existing ?? list[0]
     selectedId.value = target.id
     if (!dirty.value) {
-      draft.value = structuredClone(target)
+      draft.value = cloneProfile(target)
       void runSimulation()
     }
   },
@@ -99,7 +103,7 @@ watch(
 
 function selectProfile(p: QualityProfile) {
   selectedId.value = p.id
-  draft.value = structuredClone(p)
+  draft.value = cloneProfile(p)
   dirty.value = false
   void runSimulation()
 }

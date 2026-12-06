@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { Ban, Download, FolderSync, HardDrive, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { Ban, Clock, Download, FolderSync, HardDrive, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -49,6 +49,25 @@ interface AutomationConfig {
   max_stalled_mins: number
   max_metadata_mins: number
   protocol_preference: string
+  broadcast_pre_air_guard_enabled: boolean
+  cross_seed_webhook_url: string | null
+  has_cross_seed_api_key?: boolean
+}
+
+interface DelayProfileItem {
+  id: string
+  name: string
+  priority: number
+  enabled: boolean
+  is_default: boolean
+  preferred_protocol: 'usenet' | 'torrent' | 'none'
+  usenet_delay_mins: number
+  torrent_delay_mins: number
+  fallback_protocol_delay_mins: number
+  min_usenet_age_mins: number
+  bypass_if_highest_quality: boolean
+  bypass_if_above_cf_score: number | null
+  tags: string[]
 }
 
 interface RemoteMapping {
@@ -96,12 +115,13 @@ interface QueueResponse {
   items: QueueItem[]
 }
 
-const activeTab = ref<'clients' | 'seeding' | 'queue' | 'mappings'>('clients')
+const activeTab = ref<'clients' | 'seeding' | 'delay' | 'queue' | 'mappings'>('clients')
 const clients = ref<DownloadClientItem[]>([])
 const mappings = ref<RemoteMapping[]>([])
 const blocklist = ref<BlocklistItem[]>([])
 const queue = ref<QueueResponse | null>(null)
 const automationCfg = ref<AutomationConfig | null>(null)
+const delayProfiles = ref<DelayProfileItem[]>([])
 const savingSeeding = ref(false)
 const defaultSeedRatio = ref<string>('')
 const defaultSeedTimeMins = ref<string>('')
@@ -114,6 +134,176 @@ const stalledCleanupEnabled = ref(false)
 const maxStalledMins = ref(120)
 const maxMetadataMins = ref(20)
 const protocolPreference = ref<'score_only' | 'usenet_first' | 'torrent_first'>('score_only')
+const broadcastPreAirGuard = ref(true)
+const crossSeedWebhookUrl = ref('')
+const crossSeedApiKey = ref('')
+const hasCrossSeedApiKey = ref(false)
+
+// Delay Profile Editor State
+const editingDelayId = ref<string | null>(null)
+const editingDelayIsDefault = ref(false)
+const dpName = ref('Default')
+const dpPriority = ref(10)
+const dpEnabled = ref(true)
+const dpPreferredProtocol = ref<'usenet' | 'torrent' | 'none'>('usenet')
+const dpFallbackDelayMins = ref(60)
+const dpQualityPreset = ref<'0' | '60' | '180' | '360' | 'custom'>('0')
+const dpUsenetDelayMins = ref(0)
+const dpTorrentDelayMins = ref(0)
+const dpMinUsenetAgeMins = ref(15)
+const dpBypassHighest = ref(true)
+const dpBypassCfScore = ref('')
+const dpTagsText = ref('')
+const savingDelay = ref(false)
+
+const liveDelaySummary = computed(() => {
+  const parts: string[] = []
+  if (dpPreferredProtocol.value === 'usenet') {
+    parts.push(
+      dpFallbackDelayMins.value > 0
+        ? `Prefer Paid NZB (Usenet); hold Torrents for ${dpFallbackDelayMins.value}m before falling back.`
+        : 'Prefer Paid NZB (Usenet) with no fallback delay.',
+    )
+  } else if (dpPreferredProtocol.value === 'torrent') {
+    parts.push(
+      dpFallbackDelayMins.value > 0
+        ? `Prefer Torrents; hold Usenet for ${dpFallbackDelayMins.value}m before falling back.`
+        : 'Prefer Torrents with no fallback delay.',
+    )
+  } else {
+    parts.push('Best quality & custom format score wins regardless of protocol.')
+  }
+  const maxQual = Math.max(dpUsenetDelayMins.value || 0, dpTorrentDelayMins.value || 0)
+  if (maxQual > 0) {
+    const bypassNote = dpBypassHighest.value ? ' (instantly bypassed once quality meets cutoff)' : ''
+    parts.push(`Wait up to ${maxQual}m for a better quality release${bypassNote}.`)
+  } else {
+    parts.push('Grab eligible releases immediately without waiting for upgrades.')
+  }
+  if (dpMinUsenetAgeMins.value > 0) {
+    parts.push(`Wait ${dpMinUsenetAgeMins.value}m after publish for Usenet propagation.`)
+  }
+  if (broadcastPreAirGuard.value) {
+    parts.push('Block pre-air broadcast TV releases until TVMaze airstamp passes (streaming drops unaffected).')
+  }
+  return parts.join(' ')
+})
+
+function selectDelayProfile(p: DelayProfileItem) {
+  editingDelayId.value = p.id
+  editingDelayIsDefault.value = p.is_default
+  dpName.value = p.name
+  dpPriority.value = p.priority
+  dpEnabled.value = p.enabled
+  dpPreferredProtocol.value = p.preferred_protocol
+  dpFallbackDelayMins.value = p.fallback_protocol_delay_mins
+  dpUsenetDelayMins.value = p.usenet_delay_mins
+  dpTorrentDelayMins.value = p.torrent_delay_mins
+  dpMinUsenetAgeMins.value = p.min_usenet_age_mins
+  dpBypassHighest.value = p.bypass_if_highest_quality
+  dpBypassCfScore.value = p.bypass_if_above_cf_score != null ? String(p.bypass_if_above_cf_score) : ''
+  dpTagsText.value = p.tags.join(', ')
+  if (p.usenet_delay_mins === p.torrent_delay_mins && [0, 60, 180, 360].includes(p.usenet_delay_mins)) {
+    dpQualityPreset.value = String(p.usenet_delay_mins) as '0' | '60' | '180' | '360'
+  } else {
+    dpQualityPreset.value = 'custom'
+  }
+}
+
+function startNewDelayProfile() {
+  editingDelayId.value = null
+  editingDelayIsDefault.value = false
+  dpName.value = ''
+  dpPriority.value = 10
+  dpEnabled.value = true
+  dpPreferredProtocol.value = 'usenet'
+  dpFallbackDelayMins.value = 60
+  dpQualityPreset.value = '180'
+  dpUsenetDelayMins.value = 180
+  dpTorrentDelayMins.value = 180
+  dpMinUsenetAgeMins.value = 15
+  dpBypassHighest.value = true
+  dpBypassCfScore.value = ''
+  dpTagsText.value = ''
+}
+
+function applyQualityPreset(preset: '0' | '60' | '180' | '360' | 'custom') {
+  dpQualityPreset.value = preset
+  if (preset !== 'custom') {
+    const mins = Number.parseInt(preset, 10)
+    dpUsenetDelayMins.value = mins
+    dpTorrentDelayMins.value = mins
+  }
+}
+
+async function saveDelayProfile() {
+  savingDelay.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const tags = editingDelayIsDefault.value
+      ? []
+      : dpTagsText.value
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean)
+    const cfThresh =
+      dpBypassCfScore.value.trim() === '' ? null : Number.parseInt(dpBypassCfScore.value, 10)
+    const payload = {
+      name: dpName.value.trim() || 'Delay Profile',
+      priority: Number(dpPriority.value) || 10,
+      enabled: dpEnabled.value,
+      preferred_protocol: dpPreferredProtocol.value,
+      usenet_delay_mins: Number(dpUsenetDelayMins.value) || 0,
+      torrent_delay_mins: Number(dpTorrentDelayMins.value) || 0,
+      fallback_protocol_delay_mins: Number(dpFallbackDelayMins.value) || 0,
+      min_usenet_age_mins: Number(dpMinUsenetAgeMins.value) || 0,
+      bypass_if_highest_quality: dpBypassHighest.value,
+      bypass_if_above_cf_score: cfThresh !== null && Number.isFinite(cfThresh) ? cfThresh : null,
+      tags,
+    }
+    const isEdit = Boolean(editingDelayId.value)
+    const saved = await apiFetch<DelayProfileItem>(
+      isEdit
+        ? `/api/v1/settings/delay-profiles/${encodeURIComponent(editingDelayId.value!)}`
+        : '/api/v1/settings/delay-profiles',
+      {
+        method: isEdit ? 'PUT' : 'POST',
+        body: JSON.stringify(payload),
+      },
+    )
+    // Also persist broadcast_pre_air_guard_enabled if automation config is loaded
+    if (automationCfg.value && automationCfg.value.broadcast_pre_air_guard_enabled !== broadcastPreAirGuard.value) {
+      automationCfg.value = await apiFetch<AutomationConfig>('/api/v1/settings/automation', {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...automationCfg.value,
+          broadcast_pre_air_guard_enabled: broadcastPreAirGuard.value,
+        }),
+      })
+    }
+    notice.value = isEdit ? `Delay profile "${saved.name}" updated.` : `Delay profile "${saved.name}" created.`
+    await loadAll()
+    selectDelayProfile(saved)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save delay profile'
+  } finally {
+    savingDelay.value = false
+  }
+}
+
+async function deleteDelayProfile(p: DelayProfileItem) {
+  if (p.is_default) return
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/settings/delay-profiles/${encodeURIComponent(p.id)}`, { method: 'DELETE' })
+    notice.value = `Deleted delay profile "${p.name}".`
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete delay profile'
+  }
+}
 const loadingQueue = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
@@ -229,17 +419,23 @@ function onKeydown(e: KeyboardEvent) {
 async function loadAll() {
   error.value = null
   try {
-    const [c, m, b, pw, autoCfg] = await Promise.all([
+    const [c, m, b, pw, autoCfg, dps] = await Promise.all([
       apiFetch<DownloadClientItem[]>('/api/v1/downloads/clients'),
       apiFetch<RemoteMapping[]>('/api/v1/downloads/mappings'),
       apiFetch<BlocklistItem[]>('/api/v1/downloads/blocklist'),
       apiFetch<{ base_url: string; has_api_key: boolean }>('/api/v1/indexers/prowlarr').catch(() => null),
       apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
+      apiFetch<DelayProfileItem[]>('/api/v1/settings/delay-profiles').catch(() => []),
     ])
     clients.value = c
     mappings.value = m
     blocklist.value = b
     prowlarrConfigured.value = Boolean(pw?.base_url && pw?.has_api_key)
+    delayProfiles.value = dps
+    if (dps.length > 0 && !editingDelayId.value) {
+      const def = dps.find((d) => d.is_default) ?? dps[0]
+      selectDelayProfile(def)
+    }
     if (autoCfg) {
       automationCfg.value = autoCfg
       defaultSeedRatio.value = autoCfg.default_seed_ratio_limit != null ? String(autoCfg.default_seed_ratio_limit) : ''
@@ -251,6 +447,9 @@ async function loadAll() {
       stalledCleanupEnabled.value = autoCfg.stalled_cleanup_enabled
       maxStalledMins.value = autoCfg.max_stalled_mins
       maxMetadataMins.value = autoCfg.max_metadata_mins
+      broadcastPreAirGuard.value = autoCfg.broadcast_pre_air_guard_enabled
+      crossSeedWebhookUrl.value = autoCfg.cross_seed_webhook_url ?? ''
+      hasCrossSeedApiKey.value = Boolean(autoCfg.has_cross_seed_api_key)
       protocolPreference.value =
         autoCfg.protocol_preference === 'usenet_first' || autoCfg.protocol_preference === 'torrent_first'
           ? autoCfg.protocol_preference
@@ -485,11 +684,16 @@ async function saveSeedingDefaults() {
         max_stalled_mins: Number(maxStalledMins.value) || 120,
         max_metadata_mins: Number(maxMetadataMins.value) || 20,
         protocol_preference: protocolPreference.value,
+        broadcast_pre_air_guard_enabled: broadcastPreAirGuard.value,
+        cross_seed_webhook_url: crossSeedWebhookUrl.value.trim() || null,
+        cross_seed_api_key: crossSeedApiKey.value.trim() ? crossSeedApiKey.value.trim() : null,
       }),
     })
     automationCfg.value = updated
     blockedExtensions.value = [...updated.blocked_extensions]
-    notice.value = 'Torrent, seeding & queue hygiene settings saved.'
+    hasCrossSeedApiKey.value = Boolean(updated.has_cross_seed_api_key)
+    crossSeedApiKey.value = ''
+    notice.value = 'Torrent, seeding, hygiene & cross-seed settings saved.'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save seeding settings'
   } finally {
@@ -537,6 +741,14 @@ function formatSpeed(bps: number): string {
         >
           <HardDrive class="mr-1.5 size-3.5" />
           Torrent &amp; Seeding
+        </Button>
+        <Button
+          size="sm"
+          :variant="activeTab === 'delay' ? 'default' : 'outline'"
+          @click="activeTab = 'delay'"
+        >
+          <Clock class="mr-1.5 size-3.5" />
+          Delay Profiles ({{ delayProfiles.length }})
         </Button>
         <Button
           size="sm"
@@ -933,6 +1145,216 @@ function formatSpeed(bps: number): string {
           >
             No torrent download clients configured yet.
           </p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle class="text-base">Cross-Seed Webhook (Optional)</CardTitle>
+          <CardDescription>
+            Notify an external cross-seed instance with <code>infoHash</code> and <code>path</code> immediately after a torrent import succeeds.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-4">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label>Webhook URL</Label>
+              <Input
+                v-model="crossSeedWebhookUrl"
+                class="text-base sm:text-sm"
+                placeholder="http://cross-seed:2468/api/webhook"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label>API Key (Optional)</Label>
+              <Input
+                v-model="crossSeedApiKey"
+                type="password"
+                class="text-base sm:text-sm"
+                :placeholder="hasCrossSeedApiKey ? 'Encrypted key saved (leave blank to keep)' : 'Sent via X-Api-Key header'"
+              />
+            </div>
+          </div>
+          <div class="flex justify-end">
+            <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
+              {{ savingSeeding ? 'Saving…' : 'Save Cross-Seed Settings' }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+
+    <!-- TAB 1.75: DELAY PROFILES -->
+    <div v-if="activeTab === 'delay'" class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap gap-1.5">
+          <Button
+            v-for="p in delayProfiles"
+            :key="p.id"
+            size="sm"
+            :variant="editingDelayId === p.id ? 'default' : 'outline'"
+            @click="selectDelayProfile(p)"
+          >
+            {{ p.name }}
+            <Badge v-if="p.is_default" variant="secondary" class="ml-1.5 text-[10px]">Default</Badge>
+          </Button>
+        </div>
+        <Button size="sm" variant="outline" @click="startNewDelayProfile">
+          <Plus class="mr-1.5 size-3.5" />
+          New Tag Profile
+        </Button>
+      </div>
+
+      <Card>
+        <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between space-y-0">
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="text-base">
+              {{ editingDelayId ? `Edit Delay Profile: ${dpName}` : 'Create Tag-Scoped Delay Profile' }}
+            </CardTitle>
+            <CardDescription>
+              Applied automatically during RSS Sync. Manual interactive and automatic searches always grab immediately.
+            </CardDescription>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <Button
+              v-if="editingDelayId && !editingDelayIsDefault"
+              size="sm"
+              variant="outline"
+              class="text-destructive"
+              @click="deleteDelayProfile(delayProfiles.find((d) => d.id === editingDelayId)!)"
+            >
+              <Trash2 class="mr-1.5 size-3.5" />
+              Delete
+            </Button>
+            <Button size="sm" :disabled="savingDelay" @click="saveDelayProfile">
+              {{ savingDelay ? 'Saving…' : 'Save Delay Profile' }}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent class="space-y-5">
+          <!-- Live Plain-English Summary -->
+          <div class="rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs text-foreground">
+            <span class="font-semibold text-primary">Behavior: </span>
+            {{ liveDelaySummary }}
+          </div>
+
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label>Profile Name</Label>
+              <Input v-model="dpName" class="text-base sm:text-sm" placeholder="e.g. Primetime Broadcast TV" />
+            </div>
+            <div v-if="!editingDelayIsDefault" class="space-y-1.5">
+              <Label>Tags (comma-separated)</Label>
+              <Input v-model="dpTagsText" class="text-base sm:text-sm" placeholder="e.g. broadcast, anime, 4k" />
+            </div>
+          </div>
+
+          <!-- Source Priority Cards -->
+          <div class="space-y-2">
+            <Label>Source Priority</Label>
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              <button
+                type="button"
+                class="min-h-10 cursor-pointer rounded-lg border p-3 text-left text-xs transition-colors"
+                :class="dpPreferredProtocol === 'usenet' ? 'border-primary bg-primary/10' : 'bg-card hover:bg-accent/50'"
+                @click="dpPreferredProtocol = 'usenet'"
+              >
+                <div class="font-semibold">Prefer Paid NZB (Usenet)</div>
+                <p class="mt-0.5 text-muted-foreground">Hold torrents briefly so Usenet can land first.</p>
+              </button>
+              <button
+                type="button"
+                class="min-h-10 cursor-pointer rounded-lg border p-3 text-left text-xs transition-colors"
+                :class="dpPreferredProtocol === 'torrent' ? 'border-primary bg-primary/10' : 'bg-card hover:bg-accent/50'"
+                @click="dpPreferredProtocol = 'torrent'"
+              >
+                <div class="font-semibold">Prefer Torrents</div>
+                <p class="mt-0.5 text-muted-foreground">Hold Usenet briefly so private trackers can land first.</p>
+              </button>
+              <button
+                type="button"
+                class="min-h-10 cursor-pointer rounded-lg border p-3 text-left text-xs transition-colors"
+                :class="dpPreferredProtocol === 'none' ? 'border-primary bg-primary/10' : 'bg-card hover:bg-accent/50'"
+                @click="dpPreferredProtocol = 'none'"
+              >
+                <div class="font-semibold">Best Score Wins</div>
+                <p class="mt-0.5 text-muted-foreground">No protocol wait; quality &amp; CF score decide.</p>
+              </button>
+            </div>
+            <div v-if="dpPreferredProtocol !== 'none'" class="max-w-xs space-y-1.5 pt-1">
+              <Label class="text-xs">Fallback Protocol Wait Window (minutes)</Label>
+              <Input v-model.number="dpFallbackDelayMins" type="number" min="0" max="10080" class="text-base sm:text-sm" />
+            </div>
+          </div>
+
+          <!-- Quality Patience Presets -->
+          <div class="space-y-2 border-t pt-4">
+            <Label>Quality Patience (Wait for Higher Quality)</Label>
+            <div class="flex flex-wrap gap-1.5">
+              <Button
+                v-for="opt in [
+                  { k: '0', label: 'Immediate (0m)' },
+                  { k: '60', label: 'Short Wait (1h)' },
+                  { k: '180', label: 'Balanced (3h)' },
+                  { k: '360', label: 'Overnight Wait (6h)' },
+                  { k: 'custom', label: 'Custom' },
+                ] as const"
+                :key="opt.k"
+                size="sm"
+                :variant="dpQualityPreset === opt.k ? 'default' : 'outline'"
+                @click="applyQualityPreset(opt.k)"
+              >
+                {{ opt.label }}
+              </Button>
+            </div>
+            <div v-if="dpQualityPreset === 'custom'" class="grid grid-cols-1 gap-3 pt-2 sm:grid-cols-2">
+              <div class="space-y-1.5">
+                <Label class="text-xs">Usenet Quality Wait (minutes)</Label>
+                <Input v-model.number="dpUsenetDelayMins" type="number" min="0" max="10080" class="text-base sm:text-sm" />
+              </div>
+              <div class="space-y-1.5">
+                <Label class="text-xs">Torrent Quality Wait (minutes)</Label>
+                <Input v-model.number="dpTorrentDelayMins" type="number" min="0" max="10080" class="text-base sm:text-sm" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Cutoff Bypass, Usenet Propagation & TVMaze Pre-Air Guard -->
+          <div class="grid grid-cols-1 gap-4 border-t pt-4 sm:grid-cols-2">
+            <div class="space-y-2.5">
+              <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
+                <input v-model="dpBypassHighest" type="checkbox" class="accent-primary" />
+                <span>Instant-grab bypass when release meets quality &amp; CF cutoff</span>
+              </label>
+              <div class="space-y-1.5">
+                <Label class="text-xs">Optional CF Score Bypass Threshold</Label>
+                <Input
+                  v-model="dpBypassCfScore"
+                  type="number"
+                  class="text-base sm:text-sm"
+                  placeholder="Leave blank to disable"
+                />
+              </div>
+            </div>
+
+            <div class="space-y-2.5">
+              <div class="space-y-1.5">
+                <Label class="text-xs">Minimum Usenet Propagation Age: {{ dpMinUsenetAgeMins }} min</Label>
+                <input
+                  v-model.number="dpMinUsenetAgeMins"
+                  type="range"
+                  min="0"
+                  max="60"
+                  step="5"
+                  class="w-full accent-primary"
+                />
+              </div>
+              <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
+                <input v-model="broadcastPreAirGuard" type="checkbox" class="accent-primary" />
+                <span>Broadcast Pre-Air Guard (TVMaze) — block broadcast TV before airstamp</span>
+              </label>
+            </div>
+          </div>
         </CardContent>
       </Card>
     </div>

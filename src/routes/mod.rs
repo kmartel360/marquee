@@ -46,6 +46,7 @@ use crate::{
     http_client::HttpClientFactory,
     indexers::ReleaseTokenStore,
     logging::LogReloadHandle,
+    media_servers::PlexDiscoveryStore,
     middleware::{
         proxy::proxy_context_middleware,
         rate_limit::IpRateLimiter,
@@ -72,6 +73,7 @@ pub struct AppState {
     pub http_client: HttpClientFactory,
     pub oidc_flows: OidcFlowStore,
     pub plex_pins: PlexPinStore,
+    pub plex_discovery: PlexDiscoveryStore,
     pub jwks_cache: JwksCache,
     pub tasks: TaskRegistry,
     pub log_reload: LogReloadHandle,

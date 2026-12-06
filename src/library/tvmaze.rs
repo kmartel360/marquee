@@ -1,0 +1,213 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use serde::Deserialize;
+
+use crate::{
+    db::entities::{episodes, media_items},
+    http_client::HttpClientFactory,
+};
+
+pub const DEFAULT_TVMAZE_BASE_URL: &str = "https://api.tvmaze.com";
+
+#[derive(Debug, Clone)]
+pub struct TvMazeShowMeta {
+    pub tvmaze_id: i64,
+    pub broadcast_type: Option<String>,
+    pub network_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TvMazeEpisodeAir {
+    pub season: i32,
+    pub episode: i32,
+    pub air_timestamp: Option<DateTime<Utc>>,
+    pub runtime_mins: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeChannel {
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeShowResponse {
+    id: i64,
+    network: Option<TvMazeChannel>,
+    #[serde(rename = "webChannel")]
+    web_channel: Option<TvMazeChannel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeEpisodeResponse {
+    season: Option<i32>,
+    number: Option<i32>,
+    airstamp: Option<String>,
+    runtime: Option<i32>,
+}
+
+/// Fetch TVMaze show classification (`broadcast` vs `streaming`) and per-episode exact `airstamp`.
+pub async fn fetch_show_and_episodes(
+    http: &HttpClientFactory,
+    base_url: &str,
+    imdb_id: Option<&str>,
+    tvdb_id: Option<i32>,
+    title: &str,
+) -> Result<Option<(TvMazeShowMeta, Vec<TvMazeEpisodeAir>)>> {
+    let client = http.default_client()?;
+    let base = base_url.trim().trim_end_matches('/');
+
+    let mut show: Option<TvMazeShowResponse> = None;
+
+    // 1. Lookup by IMDb ID
+    if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let url = format!("{base}/lookup/shows");
+        if let Ok(res) = client.get(&url).query(&[("imdb", imdb)]).send().await
+            && res.status().is_success()
+            && let Ok(parsed) = res.json::<TvMazeShowResponse>().await
+        {
+            show = Some(parsed);
+        }
+    }
+
+    // 2. Lookup by TVDB ID
+    if show.is_none()
+        && let Some(tvdb) = tvdb_id
+    {
+        let url = format!("{base}/lookup/shows");
+        if let Ok(res) = client
+            .get(&url)
+            .query(&[("thetvdb", tvdb.to_string())])
+            .send()
+            .await
+            && res.status().is_success()
+            && let Ok(parsed) = res.json::<TvMazeShowResponse>().await
+        {
+            show = Some(parsed);
+        }
+    }
+
+    // 3. Fallback: singlesearch by title
+    if show.is_none() && !title.trim().is_empty() {
+        let url = format!("{base}/singlesearch/shows");
+        if let Ok(res) = client
+            .get(&url)
+            .query(&[("q", title.trim())])
+            .send()
+            .await
+            && res.status().is_success()
+            && let Ok(parsed) = res.json::<TvMazeShowResponse>().await
+        {
+            show = Some(parsed);
+        }
+    }
+
+    let Some(show) = show else {
+        return Ok(None);
+    };
+
+    let (broadcast_type, network_name) = if let Some(net) = show.network {
+        (Some("broadcast".to_string()), net.name)
+    } else if let Some(web) = show.web_channel {
+        (Some("streaming".to_string()), web.name)
+    } else {
+        (None, None)
+    };
+
+    let meta = TvMazeShowMeta {
+        tvmaze_id: show.id,
+        broadcast_type,
+        network_name,
+    };
+
+    let ep_url = format!("{base}/shows/{}/episodes", show.id);
+    let mut eps_out = Vec::new();
+    if let Ok(res) = client.get(&ep_url).send().await
+        && res.status().is_success()
+        && let Ok(raw_eps) = res.json::<Vec<TvMazeEpisodeResponse>>().await
+    {
+        for ep in raw_eps {
+            let (Some(season), Some(episode)) = (ep.season, ep.number) else {
+                continue;
+            };
+            let air_timestamp = ep
+                .airstamp
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            eps_out.push(TvMazeEpisodeAir {
+                season,
+                episode,
+                air_timestamp,
+                runtime_mins: ep.runtime,
+            });
+        }
+    }
+
+    Ok(Some((meta, eps_out)))
+}
+
+/// Best-effort enrichment of a TV/Anime `media_items` row and its `episodes` with TVMaze
+/// broadcast/streaming classification and exact `air_timestamp`.
+pub async fn enrich_tv_item(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    media_item_id: &str,
+    base_url_override: Option<&str>,
+) -> Result<bool> {
+    let Some(item) = media_items::Entity::find_by_id(media_item_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
+
+    if !matches!(item.media_type.as_str(), "tv" | "anime") {
+        return Ok(false);
+    }
+
+    let base_url = base_url_override.unwrap_or(DEFAULT_TVMAZE_BASE_URL);
+    let Some((meta, tvmaze_eps)) = fetch_show_and_episodes(
+        http,
+        base_url,
+        item.imdb_id.as_deref(),
+        item.tvdb_id,
+        &item.title,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+
+    let mut active_item: media_items::ActiveModel = item.into();
+    active_item.tvmaze_id = Set(Some(meta.tvmaze_id));
+    active_item.broadcast_type = Set(meta.broadcast_type);
+    active_item.network_name = Set(meta.network_name);
+    active_item.updated_at = Set(Utc::now().fixed_offset());
+    active_item.update(db).await?;
+
+    if !tvmaze_eps.is_empty() {
+        let existing_eps = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(media_item_id))
+            .all(db)
+            .await?;
+
+        for ep_row in existing_eps {
+            if let Some(tm) = tvmaze_eps
+                .iter()
+                .find(|e| e.season == ep_row.season_number && e.episode == ep_row.episode_number)
+            {
+                let mut active_ep: episodes::ActiveModel = ep_row.into();
+                if let Some(ts) = tm.air_timestamp {
+                    active_ep.air_timestamp = Set(Some(ts.fixed_offset()));
+                }
+                if let Some(rt) = tm.runtime_mins {
+                    active_ep.runtime_mins = Set(Some(rt));
+                }
+                let _ = active_ep.update(db).await;
+            }
+        }
+    }
+
+    Ok(true)
+}

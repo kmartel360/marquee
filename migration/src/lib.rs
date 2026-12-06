@@ -13,6 +13,7 @@ mod m20260110_000001_virtual_libraries;
 mod m20260111_000001_user_preferences;
 mod m20260112_000001_tracked_downloads_and_history;
 mod m20260113_000001_queue_hygiene_and_tracker_rules;
+mod m20260114_000001_delay_profiles_and_airtimes;
 
 pub struct Migrator;
 
@@ -33,6 +34,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260111_000001_user_preferences::Migration),
             Box::new(m20260112_000001_tracked_downloads_and_history::Migration),
             Box::new(m20260113_000001_queue_hygiene_and_tracker_rules::Migration),
+            Box::new(m20260114_000001_delay_profiles_and_airtimes::Migration),
         ]
     }
 }

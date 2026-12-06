@@ -7,6 +7,7 @@ pub mod naming;
 pub mod parser;
 pub mod scanner;
 pub mod tmdb;
+pub mod tvmaze;
 
 use serde::{Deserialize, Serialize};
 

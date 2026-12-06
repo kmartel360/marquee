@@ -16,7 +16,7 @@ use crate::{
     auth::extractor::AuthUser,
     db::entities::{
         activity_history, download_blocklist, download_clients, media_files, media_items,
-        remote_path_mappings, tracked_downloads, version_targets,
+        pending_delayed_grabs, remote_path_mappings, tracked_downloads, version_targets,
     },
     downloads::{
         ClientConnection, ClientTestResult, ClientType, DownloadClientView,
@@ -140,6 +140,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/tracked", get(list_tracked))
         .route("/tracked/{id}/retry-import", post(retry_tracked_import))
         .route("/tracked/{id}/manual-import", post(manual_import_tracked))
+        .route("/delayed", get(list_delayed_grabs))
+        .route("/delayed/{id}/grab-now", post(grab_delayed_now))
+        .route("/delayed/{id}", delete(cancel_delayed_grab))
         .route("/history", get(list_history))
         .route("/blocklist", get(list_blocklist))
         .route("/blocklist/{id}", delete(delete_blocklist_entry))
@@ -921,6 +924,180 @@ async fn list_history(
         .collect();
 
     Ok(Json(out))
+}
+
+#[derive(Serialize)]
+struct PendingDelayedGrabView {
+    id: String,
+    delay_profile_id: Option<String>,
+    media_item_id: String,
+    media_title: Option<String>,
+    version_target_id: String,
+    episode_ids: Vec<String>,
+    indexer_name: Option<String>,
+    protocol: String,
+    release_title: String,
+    quality: Option<String>,
+    custom_format_score: Option<i32>,
+    size_bytes: Option<i64>,
+    reason: String,
+    published_at: DateTime<Utc>,
+    grab_after_at: DateTime<Utc>,
+    state: String,
+    created_at: DateTime<Utc>,
+}
+
+async fn list_delayed_grabs(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<PendingDelayedGrabView>>, AppError> {
+    auth.require_permission("queue.view")?;
+    let rows = pending_delayed_grabs::Entity::find()
+        .filter(pending_delayed_grabs::Column::State.eq("pending"))
+        .order_by_asc(pending_delayed_grabs::Column::GrabAfterAt)
+        .limit(100)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let media_ids: Vec<String> = rows.iter().map(|r| r.media_item_id.clone()).collect();
+    let media_map: HashMap<String, String> = if media_ids.is_empty() {
+        HashMap::new()
+    } else {
+        media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(media_ids))
+            .all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.id, m.title))
+            .collect()
+    };
+
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let media_title = media_map.get(&r.media_item_id).cloned();
+            let episode_ids: Vec<String> =
+                serde_json::from_str(&r.episode_ids_json).unwrap_or_default();
+            PendingDelayedGrabView {
+                id: r.id,
+                delay_profile_id: r.delay_profile_id,
+                media_item_id: r.media_item_id,
+                media_title,
+                version_target_id: r.version_target_id,
+                episode_ids,
+                indexer_name: r.indexer_name,
+                protocol: r.protocol,
+                release_title: r.release_title,
+                quality: r.quality,
+                custom_format_score: r.custom_format_score,
+                size_bytes: r.size_bytes,
+                reason: r.reason,
+                published_at: r.published_at.with_timezone(&Utc),
+                grab_after_at: r.grab_after_at.with_timezone(&Utc),
+                state: r.state,
+                created_at: r.created_at.with_timezone(&Utc),
+            }
+        })
+        .collect();
+
+    Ok(Json(out))
+}
+
+async fn grab_delayed_now(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<GrabReleaseResponse>, AppError> {
+    auth.require_permission("queue.manage")?;
+    let Some(row) = pending_delayed_grabs::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    if row.state != "pending" {
+        return Err(AppError::BadRequest(format!(
+            "Delayed grab is no longer pending (current state: {})",
+            row.state
+        )));
+    }
+
+    let raw_url = state
+        .secret_key
+        .decrypt(&row.download_url_enc)
+        .map_err(AppError::Internal)?;
+    let episode_ids: Vec<String> =
+        serde_json::from_str(&row.episode_ids_json).unwrap_or_default();
+    let media_type = media_items::Entity::find_by_id(&row.media_item_id)
+        .one(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.media_type)
+        .unwrap_or_else(|| "movies".to_string());
+
+    let res = grab_release(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        Some(&state.events),
+        GrabReleaseRequest {
+            protocol: row.protocol.clone(),
+            release_token: None,
+            download_url: raw_url,
+            title: row.release_title.clone(),
+            media_type: Some(media_type),
+            client_id: None,
+            media_item_id: Some(row.media_item_id.clone()),
+            version_target_id: Some(row.version_target_id.clone()),
+            episode_ids,
+            indexer_id: row.indexer_id.clone(),
+            indexer_name: row.indexer_name.clone(),
+            quality: row.quality.clone(),
+            custom_format_score: row.custom_format_score,
+            size_bytes: row.size_bytes,
+        },
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    let vt_id = row.version_target_id.clone();
+    let ep_json = row.episode_ids_json.clone();
+    let mut active: pending_delayed_grabs::ActiveModel = row.into();
+    active.state = Set("grabbed".to_string());
+    active.updated_at = Set(Utc::now().fixed_offset());
+    let _ = active.update(&state.db).await;
+
+    let _ = crate::automation::delay::supersede_pending_for_slot(&state.db, &vt_id, &ep_json).await;
+
+    Ok(Json(res))
+}
+
+async fn cancel_delayed_grab(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("queue.manage")?;
+    let Some(row) = pending_delayed_grabs::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    let mut active: pending_delayed_grabs::ActiveModel = row.into();
+    active.state = Set("cancelled".to_string());
+    active.updated_at = Set(Utc::now().fixed_offset());
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    state.events.publish(AppEvent::QueueUpdated);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn validate_client_input(body: &UpsertClientRequest) -> Result<ClientType, AppError> {

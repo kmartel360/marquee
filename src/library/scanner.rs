@@ -1017,6 +1017,7 @@ async fn upsert_episode(
         title: Set(ep.title.clone()),
         overview: Set(ep.overview.clone()),
         air_date: Set(ep.air_date.clone()),
+        air_timestamp: Set(None),
         runtime_mins: Set(ep.runtime_mins),
     }
     .insert(db)
@@ -1080,6 +1081,7 @@ async fn ensure_season_and_episode(
         title: Set(Some(format!("Episode {episode_number}"))),
         overview: Set(None),
         air_date: Set(None),
+        air_timestamp: Set(None),
         runtime_mins: Set(None),
     }
     .insert(db)
@@ -1174,6 +1176,9 @@ async fn upsert_media_item(
         collection_name: Set(None),
         series_type: Set(series_type),
         use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(None),
+        tvmaze_id: Set(None),
         tags_json: Set("[]".to_string()),
         last_metadata_sync_at: Set(None),
         created_at: Set(now),

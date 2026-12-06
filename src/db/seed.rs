@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::auth::permissions::{
     QuotaLimit, ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER, RolePolicy,
 };
-use crate::db::entities::roles;
+use crate::db::entities::{delay_profiles, roles};
 
 struct BuiltInRoleSpec {
     name: &'static str,
@@ -131,5 +131,36 @@ pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+pub async fn seed_default_delay_profile(db: &DatabaseConnection) -> Result<()> {
+    let existing = delay_profiles::Entity::find().one(db).await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    let now = Utc::now().fixed_offset();
+    delay_profiles::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set("Default".to_string()),
+        priority: Set(100),
+        enabled: Set(true),
+        is_default: Set(true),
+        preferred_protocol: Set("usenet".to_string()),
+        usenet_delay_mins: Set(0),
+        torrent_delay_mins: Set(0),
+        fallback_protocol_delay_mins: Set(60),
+        min_usenet_age_mins: Set(15),
+        bypass_if_highest_quality: Set(true),
+        bypass_if_above_cf_score: Set(None),
+        tags_json: Set("[]".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await?;
+
+    tracing::debug!("seeded default delay profile");
     Ok(())
 }

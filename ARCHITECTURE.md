@@ -63,16 +63,16 @@ Incoming HTTP Request
 | `src/logging.rs` | `tracing` setup (pretty/JSON), rolling log files, and runtime log-level reload handle |
 | `src/events.rs` | `EventBus` (`AppEvent` broadcast) and `ScanJobStore` (in-memory scan progress tracking) |
 | `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`) with `TaskDeps` & concurrency guard + backup bundle export/restore |
-| `src/automation/` | Autonomous media pipeline: `config.rs` (`automation.config` settings), `hygiene.rs` (malware/blocked-extension & `.rar`-safe archive inspection), `cdh.rs` (Completed/Failed Download Handling, mid-download malware kill, stalled cleanup, optional Cache → Array torrent relocation, hardlink-first import, post-seed cleanup, 1× fallback search), `rss.rs` (RSS Sync with high-water cursors), and `sweep.rs` (bounded opt-in Missing/Upgrade Sweep with queue backpressure) |
+| `src/automation/` | Autonomous media pipeline: `config.rs` (`automation.config` + encrypted Cross-Seed key), `delay.rs` (Delay Profiles, Paid NZB priority, Usenet propagation buffer, TVMaze pre-air guard, due-grab processor), `hygiene.rs` (malware/blocked-extension & `.rar`-safe archive inspection), `cdh.rs` (Completed/Failed Download Handling, mid-download malware kill, stalled cleanup, optional Cache → Array torrent relocation, hardlink-first import, post-seed cleanup, Cross-Seed webhook, 1× fallback search), `rss.rs` (RSS Sync with high-water cursors & Delay Profiles), and `sweep.rs` (bounded opt-in Missing/Upgrade Sweep with queue backpressure) |
 | `src/diagnostics.rs` | Live proxy & auth diagnostic payload |
 | `src/auth/` | `extractor.rs`, `permissions.rs`, `session.rs`, `oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`, `provisioning.rs`, `audit.rs`, `recovery.rs` |
 | `src/middleware/` | `proxy.rs`, `security.rs`, `rate_limit.rs`, `request_id.rs` |
-| `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/defaults), `settings_store.rs`, `entities/` (29 SeaORM entity modules) |
-| `src/library/` | `scanner.rs`, `parser.rs`, `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs`, `fs.rs` |
+| `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/default delay profile), `settings_store.rs`, `entities/` (31 SeaORM entity modules) |
+| `src/library/` | `scanner.rs`, `parser.rs`, `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs`, `tvmaze.rs`, `fs.rs` |
 | `src/quality/` | `mod.rs`, `scorer.rs` (custom format & quality scoring), `sync.rs` (TRaSH-style profile/format sync) |
 | `src/indexers/` | `client.rs` (Newznab/Torznab), `prowlarr.rs`, `search.rs`, `ReleaseTokenStore` |
 | `src/downloads/` | `manager.rs` + `clients/` (`qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`) |
-| `src/media_servers/` | Media server integration client (library refresh / connectivity) |
+| `src/media_servers/` | Media server integration client (`client.rs`) for library refresh / connectivity, plus `plex_discovery.rs` (`PlexDiscoveryStore`) for Plex.tv PIN OAuth & server discovery |
 | `src/notifications/` | Notification channel delivery client |
 | `src/routes/` | Axum route handlers mounted in `src/routes/mod.rs` (see Section 4) |
 
@@ -93,6 +93,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 11. `m20260111_000001_user_preferences` — user UI/appearance preferences
 12. `m20260112_000001_tracked_downloads_and_history` — `tracked_downloads`, `activity_history`, indexer seeding/RSS columns, and download client `seed_relocate_path`
 13. `m20260113_000001_queue_hygiene_and_tracker_rules` — `tracked_downloads` (`files_checked`, `stalled_since`) and `indexers` (`season_pack_seed_time_mins`, `freeleech_mode`, `skip_stalled_strikes`)
+14. `m20260114_000001_delay_profiles_and_airtimes` — `delay_profiles`, `pending_delayed_grabs`, TVMaze `broadcast_type`/`network_name`/`tvmaze_id` on `media_items`, and `air_timestamp` on `episodes`
 
 ### Frontend (`ui/src/`)
 
@@ -126,14 +127,14 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/auth/*` | `routes/auth.rs`, `routes/providers.rs` | Setup, login/logout, session bootstrap, OIDC, Plex PIN, Jellyfin/Emby, Forward-Auth, user preferences |
 | `/api/v1/iam/*` | `routes/iam.rs` | Users, roles, permissions, policy overrides |
 | `/api/v1/security/*` | `routes/security.rs` | Active sessions, API keys, audit logs |
-| `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), metadata (TMDB) settings |
+| `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), delay profiles (`/settings/delay-profiles`), metadata (TMDB) settings |
 | `/api/v1/system/*`, `/api/v1/logs/*` | `routes/system.rs`, `routes/logs.rs` | Tasks, backups, diagnostics, live logs & client log ingestion |
 | `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes |
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
 | `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles, custom formats, profile sync sources, global size limits |
 | `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync, release search & grab |
-| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/retry-import`, `/manual-import`), activity history (`/history`), remote path mappings, blocklist |
-| `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections & library refresh |
+| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/retry-import`, `/manual-import`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
+| `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections, Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |
 | `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & test delivery |
 | `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs` | Sonarr/Radarr v3 compatibility layer for external sync tools (Recyclarr, Profilarr, etc.) |
 

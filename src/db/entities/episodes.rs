@@ -14,6 +14,7 @@ pub struct Model {
     pub title: Option<String>,
     pub overview: Option<String>,
     pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTimeWithTimeZone>,
     pub runtime_mins: Option<i32>,
 }
 

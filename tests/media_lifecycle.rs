@@ -493,6 +493,7 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
             title: Set(Some(format!("S{}E01", s.season_number))),
             overview: Set(None),
             air_date: Set(Some("2020-01-01".to_string())),
+            air_timestamp: Set(None),
             runtime_mins: Set(Some(50)),
         }
         .insert(&app.state.db)

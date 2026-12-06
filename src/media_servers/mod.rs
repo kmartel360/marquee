@@ -1,4 +1,7 @@
 pub mod client;
+pub mod plex_discovery;
+
+pub use plex_discovery::PlexDiscoveryStore;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};

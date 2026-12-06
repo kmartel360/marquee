@@ -3,10 +3,12 @@ import {
   TriangleAlert,
   Ban,
   CircleCheck,
+  Clock,
   Download,
   ExternalLink,
   FolderInput,
   History,
+  Play,
   RefreshCw,
   RotateCcw,
   Search,
@@ -107,9 +109,28 @@ interface ActivityHistoryItem {
   created_at: string
 }
 
+interface PendingDelayedGrabItem {
+  id: string
+  media_item_id: string
+  media_title: string | null
+  version_target_id: string
+  episode_ids: string[]
+  indexer_name: string | null
+  protocol: string
+  release_title: string
+  quality: string | null
+  custom_format_score: number | null
+  size_bytes: number | null
+  reason: string
+  published_at: string
+  grab_after_at: string
+  state: string
+}
+
 const activeTab = ref<'active' | 'completed' | 'history' | 'blocklist'>('active')
 const queue = ref<QueueResponse | null>(null)
 const tracked = ref<TrackedDownloadItem[]>([])
+const delayed = ref<PendingDelayedGrabItem[]>([])
 const history = ref<ActivityHistoryItem[]>([])
 const blocklist = ref<BlocklistItem[]>([])
 const loading = ref(false)
@@ -274,18 +295,64 @@ function statusBadgeClass(status: string): string {
   return 'bg-primary/15 text-primary'
 }
 
+function formatCountdown(iso: string): string {
+  const diffMs = new Date(iso).getTime() - Date.now()
+  if (diffMs <= 0) return 'Due now'
+  const mins = Math.ceil(diffMs / 60000)
+  if (mins < 60) return `in ${mins}m`
+  const hrs = Math.floor(mins / 60)
+  const rem = mins % 60
+  return rem > 0 ? `in ${hrs}h ${rem}m` : `in ${hrs}h`
+}
+
+async function grabDelayedNow(item: PendingDelayedGrabItem) {
+  busyKey.value = item.id
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/downloads/delayed/${encodeURIComponent(item.id)}/grab-now`, {
+      method: 'POST',
+    })
+    notice.value = `Grabbed "${item.release_title}" immediately.`
+    await loadAll(true)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab delayed release'
+  } finally {
+    busyKey.value = null
+  }
+}
+
+async function cancelDelayed(item: PendingDelayedGrabItem) {
+  busyKey.value = item.id
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/downloads/delayed/${encodeURIComponent(item.id)}`, {
+      method: 'DELETE',
+    })
+    delayed.value = delayed.value.filter((d) => d.id !== item.id)
+    notice.value = `Cancelled delayed grab "${item.release_title}".`
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to cancel delayed release'
+  } finally {
+    busyKey.value = null
+  }
+}
+
 async function loadAll(silent = false) {
   if (!silent) loading.value = true
   error.value = null
   try {
-    const [qRes, tRes, hRes, blRes] = await Promise.all([
+    const [qRes, tRes, dRes, hRes, blRes] = await Promise.all([
       apiFetch<QueueResponse>('/api/v1/downloads/queue'),
       apiFetch<TrackedDownloadItem[]>('/api/v1/downloads/tracked').catch(() => []),
+      apiFetch<PendingDelayedGrabItem[]>('/api/v1/downloads/delayed').catch(() => []),
       apiFetch<ActivityHistoryItem[]>('/api/v1/downloads/history?limit=150').catch(() => []),
       apiFetch<BlocklistItem[]>('/api/v1/downloads/blocklist').catch(() => []),
     ])
     queue.value = qRes
     tracked.value = tRes
+    delayed.value = dRes
     history.value = hRes
     blocklist.value = blRes
   } catch (err) {
@@ -557,6 +624,64 @@ onBeforeUnmount(() => {
         class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
       >
         {{ notice }}
+      </div>
+
+      <!-- Delayed · Waiting Releases -->
+      <div
+        v-if="delayed.length > 0 && activeTab === 'active'"
+        class="space-y-2 rounded-lg border border-sky-500/35 bg-sky-500/5 p-3.5 text-xs"
+      >
+        <div class="flex items-center gap-2 font-medium text-sky-400">
+          <Clock class="size-4" />
+          {{ delayed.length }} release(s) delayed by Delay Profile
+        </div>
+        <div
+          v-for="d in delayed"
+          :key="d.id"
+          class="flex flex-wrap items-center justify-between gap-2 rounded border border-sky-500/25 bg-background/70 px-3 py-2"
+        >
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <Badge variant="secondary" class="bg-sky-500/15 text-[10px] text-sky-400">
+                Delayed · Waiting
+              </Badge>
+              <span class="break-all font-medium">{{ d.release_title }}</span>
+              <Badge variant="outline" class="text-[10px] uppercase">{{ d.protocol }}</Badge>
+              <Badge v-if="d.quality" variant="secondary" class="text-[10px]">{{ d.quality }}</Badge>
+              <RouterLink
+                :to="`/media/${d.media_item_id}`"
+                class="inline-flex items-center gap-1 text-primary hover:underline"
+              >
+                {{ d.media_title || 'View Media' }}
+                <ExternalLink class="size-3" />
+              </RouterLink>
+            </div>
+            <p class="text-muted-foreground">
+              {{ d.reason }} · Grabs {{ formatCountdown(d.grab_after_at) }}
+              <span v-if="d.indexer_name"> · {{ d.indexer_name }}</span>
+            </p>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="sm"
+              class="h-8 text-[11px] sm:h-7"
+              :disabled="busyKey === d.id"
+              @click="grabDelayedNow(d)"
+            >
+              <Play class="size-3" />
+              Grab Now
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-8 text-[11px] text-destructive sm:h-7"
+              :disabled="busyKey === d.id"
+              @click="cancelDelayed(d)"
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
       </div>
 
       <!-- Needs Manual Import Attention Strip -->

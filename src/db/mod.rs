@@ -85,6 +85,10 @@ pub async fn connect_and_migrate(config: &Config) -> Result<DatabaseConnection> 
         .await
         .context("Failed to seed built-in roles")?;
 
+    seed::seed_default_delay_profile(&db)
+        .await
+        .context("Failed to seed default delay profile")?;
+
     crate::quality::seed_defaults(&db)
         .await
         .context("Failed to seed built-in quality profiles")?;

@@ -47,6 +47,7 @@ cargo test
 4. **No External Runtime Dependencies:** Do not introduce Redis, separate Node servers, or external proxies as hard runtime requirements.
 5. **Frontend Build Performance:** Keep `lucide-vue-next` and `reka-ui` imports compatible with the direct-import transforms in `ui/vite.config.ts`.
 6. **Subpath Routing (`PUBLIC_URL`):** Frontend API calls must go through `ui/src/lib/api.ts` (respecting `getBasePath()` and sending `X-Requested-With: Marquee`).
+7. **Responsive & Mobile-First UI:** Before creating or modifying any view or component in `ui/src/`, read [`ui/UI_GUIDELINES.md`](./ui/UI_GUIDELINES.md). Key non-negotiables: zero horizontal overflow at `390px` (phone) and `768px` (tablet), `text-base sm:text-sm` on form inputs/selects (no iOS Safari auto-zoom), `dvh` instead of `vh`, `min-w-0` + `break-all`/`truncate` on long strings, no hover-only actions, and never pass Vue reactive proxies to `structuredClone()`.
 
 ---
 
