@@ -628,3 +628,282 @@ async fn plex_pin_oauth_discovery_test_and_save() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(body_json(res).await["status"], "ok");
 }
+
+#[tokio::test]
+async fn media_server_triggers_refresh_all_case_insensitive_plex_and_stale_health_reset() {
+    let mock_plex = MockServer::start().await;
+    let mock_jf = MockServer::start().await;
+
+    // Plex server with Windows-style mixed-case location
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(match_header("x-plex-token", "plex-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "friendlyName": "WinPlex",
+                "version": "1.42.0"
+            }
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/library/sections"))
+        .and(match_header("x-plex-token", "plex-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "Directory": [
+                    {
+                        "key": "3",
+                        "title": "Movies",
+                        "type": "movie",
+                        "Location": [{ "path": "D:\\Movies" }]
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/library/sections/3/refresh"))
+        .and(query_param("path", "d:/movies/Alien (1979)"))
+        .and(match_header("x-plex-token", "plex-tok"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/library/sections/all/refresh"))
+        .and(match_header("x-plex-token", "plex-tok"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock_plex)
+        .await;
+
+    // Jellyfin server expecting UpdateType = "Deleted"
+    Mock::given(method("POST"))
+        .and(path("/Library/Media/Updated"))
+        .and(match_header("x-emby-token", "jf-tok"))
+        .and(wiremock::matchers::body_json(json!({
+            "Updates": [
+                {
+                    "Path": "/media/movies/Alien (1979)/Alien.mkv",
+                    "UpdateType": "Deleted"
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_jf)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/Library/Refresh"))
+        .and(match_header("x-emby-token", "jf-tok"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_jf)
+        .await;
+
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // Create Plex server with notify_on_rename=false, notify_on_delete=true
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-servers")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Win Plex",
+                        "server_type": "plex",
+                        "base_url": mock_plex.uri(),
+                        "api_token": "plex-tok",
+                        "notify_on_rename": false,
+                        "notify_on_delete": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let plex = body_json(res).await;
+    assert_eq!(plex["notify_on_rename"], false);
+    assert_eq!(plex["notify_on_delete"], true);
+    let plex_id = plex["id"].as_str().unwrap().to_string();
+
+    // Test with explicit matching fields still persists server_name & server_version
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-servers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "id": plex_id,
+                        "server_type": "plex",
+                        "base_url": mock_plex.uri(),
+                        "allow_insecure_tls": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Verify server_name & last_status persisted in list
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/media-servers")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list = body_json(res).await;
+    assert_eq!(list[0]["server_name"], "WinPlex");
+    assert_eq!(list[0]["server_version"], "1.42.0");
+    assert_eq!(list[0]["last_status"], "ok");
+
+    // Case-insensitive Plex targeted refresh (D:\Movies vs d:/movies/Alien (1979)/Alien.mkv)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/media-servers/{plex_id}/refresh"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "path": "d:/movies/Alien (1979)/Alien.mkv" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Create Jellyfin server and trigger delete event refresh
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-servers")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "JF Server",
+                        "server_type": "jellyfin",
+                        "base_url": mock_jf.uri(),
+                        "api_token": "jf-tok"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let jf_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/media-servers/{jf_id}/refresh"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "path": "/media/movies/Alien (1979)/Alien.mkv",
+                        "event": "delete"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Refresh All hits both enabled servers
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-servers/refresh-all")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let all_out = body_json(res).await;
+    assert_eq!(all_out.as_array().unwrap().len(), 2);
+
+    // Updating base_url clears stale server_name & last_status
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/v1/media-servers/{plex_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Win Plex",
+                        "server_type": "plex",
+                        "base_url": "http://127.0.0.1:32400",
+                        "notify_on_rename": true,
+                        "notify_on_delete": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated = body_json(res).await;
+    assert!(updated["server_name"].is_null());
+    assert!(updated["last_status"].is_null());
+    assert_eq!(updated["notify_on_rename"], true);
+}

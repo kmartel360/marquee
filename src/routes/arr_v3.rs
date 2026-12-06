@@ -143,6 +143,7 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             "/customformat",
             get(list_custom_formats).post(create_custom_format),
         )
+        .route("/customformat/schema", get(custom_format_schema))
         .route(
             "/customformat/{id}",
             get(get_custom_format)
@@ -183,6 +184,89 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             get(get_quality_definition).put(update_quality_definition),
         )
         .fallback(arr_v3_not_found)
+}
+
+/// Standard Radarr/Sonarr `/api` version discovery payload.
+pub async fn api_version_info() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "current": "v3",
+        "deprecated": []
+    }))
+}
+
+async fn custom_format_schema(
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("library.view")?;
+    Ok(Json(serde_json::json!([
+        {
+            "name": "Release Title",
+            "implementation": "ReleaseTitleSpecification",
+            "implementationName": "Release Title",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "label": "Regular Expression", "type": "textbox", "value": "" }]
+        },
+        {
+            "name": "Release Group",
+            "implementation": "ReleaseGroupSpecification",
+            "implementationName": "Release Group",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "label": "Regular Expression", "type": "textbox", "value": "" }]
+        },
+        {
+            "name": "Source",
+            "implementation": "SourceSpecification",
+            "implementationName": "Source",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "label": "Source", "type": "select", "value": 0 }]
+        },
+        {
+            "name": "Resolution",
+            "implementation": "ResolutionSpecification",
+            "implementationName": "Resolution",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "label": "Resolution", "type": "select", "value": 1080 }]
+        },
+        {
+            "name": "Quality Modifier",
+            "implementation": "QualityModifierSpecification",
+            "implementationName": "Quality Modifier",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "label": "Quality Modifier", "type": "select", "value": 0 }]
+        },
+        {
+            "name": "Language",
+            "implementation": "LanguageSpecification",
+            "implementationName": "Language",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "label": "Language", "type": "select", "value": 1 }]
+        },
+        {
+            "name": "Indexer Flag",
+            "implementation": "IndexerFlagSpecification",
+            "implementationName": "Indexer Flag",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "label": "Flag", "type": "select", "value": 0 }]
+        },
+        {
+            "name": "Size",
+            "implementation": "SizeSpecification",
+            "implementationName": "Size",
+            "negate": false,
+            "required": false,
+            "fields": [
+                { "order": 0, "name": "min", "label": "Minimum Size", "type": "number", "value": 0 },
+                { "order": 1, "name": "max", "label": "Maximum Size", "type": "number", "value": 100 }
+            ]
+        }
+    ])))
 }
 
 async fn arr_v3_not_found() -> (StatusCode, Json<serde_json::Value>) {

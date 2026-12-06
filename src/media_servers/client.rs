@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 
 use crate::http_client::HttpClientFactory;
 
-use super::{MediaServerTestResult, MediaServerType, RemoteLibraryInfo};
+use super::{MediaServerEvent, MediaServerTestResult, MediaServerType, RemoteLibraryInfo};
+
+const PLEX_PRODUCT: &str = "Marquee";
+const PLEX_CLIENT_ID: &str = "marquee-media-server-client";
 
 /// Test connectivity and credentials against a Plex, Jellyfin, or Emby server
 /// and return server info plus discovered libraries.
@@ -40,7 +43,7 @@ pub async fn refresh_library(
     api_token: &str,
     allow_insecure_tls: bool,
     mapped_path: Option<&str>,
-    is_upgrade: bool,
+    event: MediaServerEvent,
 ) -> Result<String> {
     let token = api_token.trim();
     if token.is_empty() {
@@ -53,7 +56,7 @@ pub async fn refresh_library(
     match server_type {
         MediaServerType::Plex => refresh_plex(&client, base, token, mapped_path).await,
         MediaServerType::Jellyfin | MediaServerType::Emby => {
-            refresh_jellyfin_emby(&client, base, token, mapped_path, is_upgrade).await
+            refresh_jellyfin_emby(&client, base, token, mapped_path, event).await
         }
     }
 }
@@ -71,6 +74,9 @@ async fn test_plex(
         .get(format!("{base}/"))
         .header("Accept", "application/json")
         .header("X-Plex-Token", token)
+        .header("X-Plex-Product", PLEX_PRODUCT)
+        .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+        .header("X-Plex-Client-Identifier", PLEX_CLIENT_ID)
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -116,6 +122,9 @@ async fn fetch_plex_sections(
         .get(format!("{base}/library/sections"))
         .header("Accept", "application/json")
         .header("X-Plex-Token", token)
+        .header("X-Plex-Product", PLEX_PRODUCT)
+        .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+        .header("X-Plex-Client-Identifier", PLEX_CLIENT_ID)
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -184,14 +193,17 @@ async fn refresh_plex(
 ) -> Result<String> {
     if let Some(raw_path) = mapped_path.map(str::trim).filter(|s| !s.is_empty()) {
         let scan_dir = directory_for_plex_scan(raw_path);
+        let scan_dir_lower = scan_dir.to_ascii_lowercase();
         let sections = fetch_plex_sections(client, base, token).await?;
         let matched: Vec<&RemoteLibraryInfo> = sections
             .iter()
             .filter(|sec| {
                 sec.locations.iter().any(|loc| {
                     let norm_loc = loc.replace('\\', "/");
-                    let loc_trim = norm_loc.trim_end_matches('/');
-                    scan_dir == loc_trim || scan_dir.starts_with(&format!("{loc_trim}/"))
+                    let loc_trim = norm_loc.trim_end_matches('/').to_ascii_lowercase();
+                    !loc_trim.is_empty()
+                        && (scan_dir_lower == loc_trim
+                            || scan_dir_lower.starts_with(&format!("{loc_trim}/")))
                 })
             })
             .collect();
@@ -202,6 +214,9 @@ async fn refresh_plex(
                     .get(format!("{base}/library/sections/{}/refresh", sec.id))
                     .query(&[("path", scan_dir.as_str())])
                     .header("X-Plex-Token", token)
+                    .header("X-Plex-Product", PLEX_PRODUCT)
+                    .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+                    .header("X-Plex-Client-Identifier", PLEX_CLIENT_ID)
                     .send()
                     .await
                     .map_err(|e| e.without_url())
@@ -227,6 +242,9 @@ async fn refresh_plex(
     let res = client
         .get(format!("{base}/library/sections/all/refresh"))
         .header("X-Plex-Token", token)
+        .header("X-Plex-Product", PLEX_PRODUCT)
+        .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+        .header("X-Plex-Client-Identifier", PLEX_CLIENT_ID)
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -355,10 +373,14 @@ async fn refresh_jellyfin_emby(
     base: &str,
     token: &str,
     mapped_path: Option<&str>,
-    is_upgrade: bool,
+    event: MediaServerEvent,
 ) -> Result<String> {
     if let Some(raw_path) = mapped_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let update_type = if is_upgrade { "Modified" } else { "Created" };
+        let update_type = match event {
+            MediaServerEvent::Import => "Created",
+            MediaServerEvent::Upgrade | MediaServerEvent::Rename => "Modified",
+            MediaServerEvent::Delete => "Deleted",
+        };
         let payload = json!({
             "Updates": [
                 {

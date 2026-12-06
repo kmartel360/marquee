@@ -42,6 +42,15 @@ impl MediaServerType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaServerEvent {
+    Import,
+    Upgrade,
+    Rename,
+    Delete,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PathMapping {
     pub local_prefix: String,
@@ -83,6 +92,8 @@ pub struct MediaServerView {
     pub enabled: bool,
     pub notify_on_import: bool,
     pub notify_on_upgrade: bool,
+    pub notify_on_rename: bool,
+    pub notify_on_delete: bool,
     pub path_mappings: Vec<PathMapping>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
@@ -105,6 +116,8 @@ impl MediaServerView {
             enabled: m.enabled,
             notify_on_import: m.notify_on_import,
             notify_on_upgrade: m.notify_on_upgrade,
+            notify_on_rename: m.notify_on_rename,
+            notify_on_delete: m.notify_on_delete,
             path_mappings,
             server_name: m.server_name,
             server_version: m.server_version,
@@ -155,41 +168,45 @@ pub async fn refresh_single_server(
     http: &HttpClientFactory,
     server: &media_servers::Model,
     local_path: Option<&str>,
-    is_upgrade: bool,
+    event: MediaServerEvent,
 ) -> Result<MediaServerRefreshResult> {
     let server_type = MediaServerType::parse(&server.server_type)
         .ok_or_else(|| anyhow::anyhow!("Unsupported media server type: {}", server.server_type))?;
 
-    let token = match server.api_token_enc.as_deref() {
-        Some(enc) => match secret_key.decrypt(enc) {
-            Ok(raw) => raw,
-            Err(err) => {
-                tracing::warn!(
-                    server_id = %server.id,
-                    server_name = %server.name,
-                    error = %err,
-                    "failed to decrypt media server API token — re-enter credentials in Settings → Media Servers"
-                );
-                String::new()
-            }
-        },
-        None => String::new(),
+    let token_res: Result<String> = match server.api_token_enc.as_deref() {
+        Some(enc) => secret_key.decrypt(enc).map_err(|err| {
+            tracing::warn!(
+                server_id = %server.id,
+                server_name = %server.name,
+                error = %err,
+                "failed to decrypt media server API token — re-enter credentials in Settings → Media Servers"
+            );
+            anyhow::anyhow!(
+                "Failed to decrypt stored API token — re-enter credentials in Settings → Media Servers"
+            )
+        }),
+        None => Ok(String::new()),
     };
 
     let mappings: Vec<PathMapping> =
         serde_json::from_str(&server.path_mappings_json).unwrap_or_default();
     let mapped_path = local_path.map(|p| apply_path_mappings(p, &mappings));
 
-    let res = client::refresh_library(
-        http,
-        server_type,
-        &server.base_url,
-        &token,
-        server.allow_insecure_tls,
-        mapped_path.as_deref(),
-        is_upgrade,
-    )
-    .await;
+    let res = match token_res {
+        Ok(token) => {
+            client::refresh_library(
+                http,
+                server_type,
+                &server.base_url,
+                &token,
+                server.allow_insecure_tls,
+                mapped_path.as_deref(),
+                event,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
 
     let now = Utc::now().fixed_offset();
     let mut active: media_servers::ActiveModel = server.clone().into();
@@ -234,19 +251,20 @@ pub async fn refresh_single_server(
 }
 
 /// Fan out library refresh notifications to all enabled media servers matching the event type.
-/// Designed to run asynchronously after import/upgrade/organize without blocking the caller.
-pub async fn notify_media_servers_on_import(
+/// Designed to run asynchronously after import/upgrade/rename/delete without blocking the caller.
+pub async fn notify_media_servers_on_event(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
     http: &HttpClientFactory,
     local_path: Option<&str>,
-    is_upgrade: bool,
+    event: MediaServerEvent,
 ) -> Vec<MediaServerRefreshResult> {
     let mut query = media_servers::Entity::find().filter(media_servers::Column::Enabled.eq(true));
-    query = if is_upgrade {
-        query.filter(media_servers::Column::NotifyOnUpgrade.eq(true))
-    } else {
-        query.filter(media_servers::Column::NotifyOnImport.eq(true))
+    query = match event {
+        MediaServerEvent::Import => query.filter(media_servers::Column::NotifyOnImport.eq(true)),
+        MediaServerEvent::Upgrade => query.filter(media_servers::Column::NotifyOnUpgrade.eq(true)),
+        MediaServerEvent::Rename => query.filter(media_servers::Column::NotifyOnRename.eq(true)),
+        MediaServerEvent::Delete => query.filter(media_servers::Column::NotifyOnDelete.eq(true)),
     };
 
     let Ok(servers) = query.all(db).await else {
@@ -257,7 +275,7 @@ pub async fn notify_media_servers_on_import(
     }
 
     let futures = servers.into_iter().map(|srv| async move {
-        match refresh_single_server(db, secret_key, http, &srv, local_path, is_upgrade).await {
+        match refresh_single_server(db, secret_key, http, &srv, local_path, event).await {
             Ok(outcome) => outcome,
             Err(err) => {
                 tracing::warn!(
@@ -274,6 +292,57 @@ pub async fn notify_media_servers_on_import(
                     detail: err.to_string(),
                 }
             }
+        }
+    });
+
+    join_all(futures).await
+}
+
+/// Convenience wrapper for import/upgrade callers.
+pub async fn notify_media_servers_on_import(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http: &HttpClientFactory,
+    local_path: Option<&str>,
+    is_upgrade: bool,
+) -> Vec<MediaServerRefreshResult> {
+    let event = if is_upgrade {
+        MediaServerEvent::Upgrade
+    } else {
+        MediaServerEvent::Import
+    };
+    notify_media_servers_on_event(db, secret_key, http, local_path, event).await
+}
+
+/// Trigger a full library refresh on every enabled media server.
+pub async fn refresh_all_enabled_servers(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http: &HttpClientFactory,
+) -> Vec<MediaServerRefreshResult> {
+    let Ok(servers) = media_servers::Entity::find()
+        .filter(media_servers::Column::Enabled.eq(true))
+        .all(db)
+        .await
+    else {
+        return Vec::new();
+    };
+    if servers.is_empty() {
+        return Vec::new();
+    }
+
+    let futures = servers.into_iter().map(|srv| async move {
+        match refresh_single_server(db, secret_key, http, &srv, None, MediaServerEvent::Import)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => MediaServerRefreshResult {
+                server_id: srv.id,
+                server_name: srv.name,
+                server_type: srv.server_type,
+                status: "error".to_string(),
+                detail: err.to_string(),
+            },
         }
     });
 

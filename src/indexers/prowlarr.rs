@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -22,6 +22,8 @@ const KEY_PROWLARR_API_KEY: &str = "prowlarr.api_key";
 const KEY_PROWLARR_SYNC_INDEXERS: &str = "prowlarr.sync_indexers";
 const KEY_PROWLARR_SYNC_CLIENTS: &str = "prowlarr.sync_download_clients";
 const KEY_PROWLARR_ALLOW_INSECURE_TLS: &str = "prowlarr.allow_insecure_tls";
+const KEY_PROWLARR_AUTO_SYNC: &str = "prowlarr.auto_sync";
+const KEY_PROWLARR_PRUNE_REMOVED: &str = "prowlarr.prune_removed_indexers";
 const KEY_PROWLARR_LAST_SYNC_AT: &str = "prowlarr.last_sync_at";
 const KEY_PROWLARR_LAST_SYNC_SUMMARY: &str = "prowlarr.last_sync_summary";
 
@@ -32,6 +34,8 @@ pub struct ProwlarrConfigView {
     pub sync_indexers: bool,
     pub sync_download_clients: bool,
     pub allow_insecure_tls: bool,
+    pub auto_sync: bool,
+    pub prune_removed_indexers: bool,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub last_sync_summary: Option<String>,
 }
@@ -47,6 +51,10 @@ pub struct SaveProwlarrConfigRequest {
     pub sync_download_clients: bool,
     #[serde(default)]
     pub allow_insecure_tls: bool,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default)]
+    pub prune_removed_indexers: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -65,6 +73,10 @@ pub struct SyncProwlarrRequest {
     pub sync_indexers: Option<bool>,
     #[serde(default)]
     pub sync_download_clients: Option<bool>,
+    #[serde(default)]
+    pub allow_insecure_tls: Option<bool>,
+    #[serde(default)]
+    pub prune_removed_indexers: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,6 +93,7 @@ pub struct ProwlarrTestResult {
 pub struct ProwlarrSyncResult {
     pub indexers_created: usize,
     pub indexers_updated: usize,
+    pub indexers_removed: usize,
     pub indexers_skipped: usize,
     pub clients_created: usize,
     pub clients_updated: usize,
@@ -194,6 +207,9 @@ pub async fn load_config(
         get_bool_setting(db, secret_key, KEY_PROWLARR_SYNC_CLIENTS, true).await?;
     let allow_insecure_tls =
         get_bool_setting(db, secret_key, KEY_PROWLARR_ALLOW_INSECURE_TLS, false).await?;
+    let auto_sync = get_bool_setting(db, secret_key, KEY_PROWLARR_AUTO_SYNC, false).await?;
+    let prune_removed_indexers =
+        get_bool_setting(db, secret_key, KEY_PROWLARR_PRUNE_REMOVED, false).await?;
     let last_sync_at = get_setting(db, secret_key, KEY_PROWLARR_LAST_SYNC_AT)
         .await?
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
@@ -206,6 +222,8 @@ pub async fn load_config(
         sync_indexers,
         sync_download_clients,
         allow_insecure_tls,
+        auto_sync,
+        prune_removed_indexers,
         last_sync_at,
         last_sync_summary,
     })
@@ -253,6 +271,26 @@ pub async fn save_config(
         secret_key,
         KEY_PROWLARR_ALLOW_INSECURE_TLS,
         if req.allow_insecure_tls { "true" } else { "false" },
+        false,
+    )
+    .await?;
+    set_setting(
+        db,
+        secret_key,
+        KEY_PROWLARR_AUTO_SYNC,
+        if req.auto_sync { "true" } else { "false" },
+        false,
+    )
+    .await?;
+    set_setting(
+        db,
+        secret_key,
+        KEY_PROWLARR_PRUNE_REMOVED,
+        if req.prune_removed_indexers {
+            "true"
+        } else {
+            "false"
+        },
         false,
     )
     .await?;
@@ -315,6 +353,8 @@ pub async fn delete_config(
         KEY_PROWLARR_SYNC_INDEXERS,
         KEY_PROWLARR_SYNC_CLIENTS,
         KEY_PROWLARR_ALLOW_INSECURE_TLS,
+        KEY_PROWLARR_AUTO_SYNC,
+        KEY_PROWLARR_PRUNE_REMOVED,
         KEY_PROWLARR_LAST_SYNC_AT,
         KEY_PROWLARR_LAST_SYNC_SUMMARY,
     ] {
@@ -471,8 +511,14 @@ pub async fn sync_from_prowlarr(
         Some(v) => v,
         None => get_bool_setting(db, secret_key, KEY_PROWLARR_SYNC_CLIENTS, true).await?,
     };
-    let allow_insecure_tls =
-        get_bool_setting(db, secret_key, KEY_PROWLARR_ALLOW_INSECURE_TLS, false).await?;
+    let allow_insecure_tls = match req.allow_insecure_tls {
+        Some(v) => v,
+        None => get_bool_setting(db, secret_key, KEY_PROWLARR_ALLOW_INSECURE_TLS, false).await?,
+    };
+    let do_prune = match req.prune_removed_indexers {
+        Some(v) => v,
+        None => get_bool_setting(db, secret_key, KEY_PROWLARR_PRUNE_REMOVED, false).await?,
+    };
 
     let tags_map: HashMap<i64, String> = prowlarr_get_json::<Vec<ProwlarrTag>>(
         http,
@@ -490,6 +536,7 @@ pub async fn sync_from_prowlarr(
     let mut warnings = Vec::new();
     let mut indexers_created = 0;
     let mut indexers_updated = 0;
+    let mut indexers_removed = 0;
     let mut indexers_skipped = 0;
     let mut clients_created = 0;
     let mut clients_updated = 0;
@@ -509,6 +556,7 @@ pub async fn sync_from_prowlarr(
         .await?;
         let existing_indexers = indexers::Entity::find().all(db).await?;
         let encrypted_key = secret_key.encrypt(&api_key)?;
+        let mut seen_indexer_ids: HashSet<String> = HashSet::new();
 
         for remote in remote_indexers {
             let protocol = match remote.protocol.to_ascii_lowercase().as_str() {
@@ -561,6 +609,7 @@ pub async fn sync_from_prowlarr(
                 });
 
             if let Some(existing) = matched {
+                seen_indexer_ids.insert(existing.id.clone());
                 let mut active: indexers::ActiveModel = existing.clone().into();
                 active.name = Set(remote.name.trim().to_string());
                 active.protocol = Set(protocol.to_string());
@@ -570,6 +619,7 @@ pub async fn sync_from_prowlarr(
                 active.enabled = Set(remote.enable);
                 active.priority = Set(remote.priority.clamp(1, 50));
                 active.minimum_seeders = Set(min_seeders);
+                active.allow_insecure_tls = Set(allow_insecure_tls);
                 active.tags_json = Set(serde_json::to_string(&tags)?);
                 active.updated_at = Set(now_fixed);
                 match active.update(db).await {
@@ -622,7 +672,10 @@ pub async fn sync_from_prowlarr(
                     updated_at: Set(now_fixed),
                 };
                 match model.insert(db).await {
-                    Ok(_) => indexers_created += 1,
+                    Ok(inserted) => {
+                        seen_indexer_ids.insert(inserted.id);
+                        indexers_created += 1;
+                    }
                     Err(err) => {
                         indexers_skipped += 1;
                         warnings.push(format!(
@@ -630,6 +683,19 @@ pub async fn sync_from_prowlarr(
                             remote.name
                         ));
                     }
+                }
+            }
+        }
+
+        if do_prune {
+            for existing in &existing_indexers {
+                if !seen_indexer_ids.contains(&existing.id)
+                    && is_prowlarr_synced_indexer(existing, Some(&base_url))
+                {
+                    let res = indexers::Entity::delete_by_id(&existing.id)
+                        .exec(db)
+                        .await?;
+                    indexers_removed += res.rows_affected as usize;
                 }
             }
         }
@@ -757,6 +823,7 @@ pub async fn sync_from_prowlarr(
                 active.priority = Set(remote.priority.clamp(1, 50));
                 active.enabled = Set(remote.enable);
                 active.add_paused = Set(add_paused);
+                active.ignore_tls_errors = Set(allow_insecure_tls);
                 active.updated_at = Set(now_fixed);
                 match active.update(db).await {
                     Ok(_) => clients_updated += 1,
@@ -797,7 +864,7 @@ pub async fn sync_from_prowlarr(
                     remove_completed: Set(true),
                     remove_failed: Set(true),
                     add_paused: Set(add_paused),
-                    ignore_tls_errors: Set(false),
+                    ignore_tls_errors: Set(allow_insecure_tls),
                     seed_relocate_path: Set(None),
                     last_error: Set(None),
                     last_checked_at: Set(None),
@@ -821,7 +888,12 @@ pub async fn sync_from_prowlarr(
     let mut parts = Vec::new();
     if do_indexers {
         parts.push(format!(
-            "Indexers: {indexers_created} added, {indexers_updated} updated{}",
+            "Indexers: {indexers_created} added, {indexers_updated} updated{}{}",
+            if indexers_removed > 0 {
+                format!(", {indexers_removed} removed")
+            } else {
+                String::new()
+            },
             if indexers_skipped > 0 {
                 format!(", {indexers_skipped} skipped")
             } else {
@@ -851,6 +923,7 @@ pub async fn sync_from_prowlarr(
     Ok(ProwlarrSyncResult {
         indexers_created,
         indexers_updated,
+        indexers_removed,
         indexers_skipped,
         clients_created,
         clients_updated,
@@ -859,6 +932,20 @@ pub async fn sync_from_prowlarr(
         summary,
         synced_at: now,
     })
+}
+
+/// Entry point for the scheduled `prowlarr_sync` background task.
+pub async fn run_scheduled_sync(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http: &HttpClientFactory,
+) -> Result<String> {
+    let cfg = load_config(db, secret_key).await?;
+    if !cfg.auto_sync || cfg.base_url.trim().is_empty() || !cfg.has_api_key {
+        return Ok("Skipped (Prowlarr auto-sync is disabled or not configured).".to_string());
+    }
+    let result = sync_from_prowlarr(db, secret_key, http, SyncProwlarrRequest::default()).await?;
+    Ok(result.summary)
 }
 
 fn map_prowlarr_client_type(implementation: &str) -> Option<ClientType> {

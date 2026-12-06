@@ -2415,6 +2415,7 @@ async fn delete_media_item(
         return Err(AppError::NotFound);
     };
 
+    let mut deleted_paths: Vec<String> = Vec::new();
     if query.delete_files {
         let targets = version_targets::Entity::find()
             .filter(version_targets::Column::MediaItemId.eq(&item.id))
@@ -2423,6 +2424,17 @@ async fn delete_media_item(
             .map_err(|e| AppError::Internal(e.into()))?;
         let deleting_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
         for t in &targets {
+            if let Ok(Some(rf)) = root_folders::Entity::find_by_id(&t.root_folder_id)
+                .one(&state.db)
+                .await
+            {
+                let p = if !t.folder_path.trim().is_empty() {
+                    FsPath::new(&rf.path).join(&t.folder_path)
+                } else {
+                    FsPath::new(&rf.path).to_path_buf()
+                };
+                deleted_paths.push(p.to_string_lossy().into_owned());
+            }
             delete_target_files_on_disk(&state.db, &state.secret_key, t, &deleting_ids).await;
         }
     }
@@ -2454,6 +2466,43 @@ async fn delete_media_item(
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    if query.delete_files {
+        let db = state.db.clone();
+        let secret_key = state.secret_key.clone();
+        let http = state.http_client.clone();
+        let item_title = item.title.clone();
+        tokio::spawn(async move {
+            if deleted_paths.is_empty() {
+                crate::media_servers::notify_media_servers_on_event(
+                    &db,
+                    &secret_key,
+                    &http,
+                    None,
+                    crate::media_servers::MediaServerEvent::Delete,
+                )
+                .await;
+            } else {
+                for p in deleted_paths {
+                    crate::media_servers::notify_media_servers_on_event(
+                        &db,
+                        &secret_key,
+                        &http,
+                        Some(&p),
+                        crate::media_servers::MediaServerEvent::Delete,
+                    )
+                    .await;
+                }
+            }
+            let payload = crate::notifications::NotificationPayload::new(
+                crate::notifications::NotificationEvent::Delete,
+                format!("Media Deleted: {item_title}"),
+                format!("Removed \"{item_title}\" and deleted its media files from disk."),
+                Some(serde_json::json!({ "title": item_title })),
+            );
+            crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
+        });
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2861,7 +2910,19 @@ async fn delete_version_target(
         return Err(AppError::NotFound);
     };
 
+    let mut deleted_path: Option<String> = None;
     if query.delete_files {
+        if let Ok(Some(rf)) = root_folders::Entity::find_by_id(&target.root_folder_id)
+            .one(&state.db)
+            .await
+        {
+            let p = if !target.folder_path.trim().is_empty() {
+                FsPath::new(&rf.path).join(&target.folder_path)
+            } else {
+                FsPath::new(&rf.path).to_path_buf()
+            };
+            deleted_path = Some(p.to_string_lossy().into_owned());
+        }
         delete_target_files_on_disk(
             &state.db,
             &state.secret_key,
@@ -2875,6 +2936,22 @@ async fn delete_version_target(
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    if query.delete_files {
+        let db = state.db.clone();
+        let secret_key = state.secret_key.clone();
+        let http = state.http_client.clone();
+        tokio::spawn(async move {
+            crate::media_servers::notify_media_servers_on_event(
+                &db,
+                &secret_key,
+                &http,
+                deleted_path.as_deref(),
+                crate::media_servers::MediaServerEvent::Delete,
+            )
+            .await;
+        });
+    }
 
     let remaining = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(&item.id))
@@ -2990,12 +3067,14 @@ async fn delete_media_file(
         return Err(AppError::NotFound);
     };
 
+    let mut deleted_file_path: Option<String> = None;
     if let Some(rf) = root_folders::Entity::find_by_id(&target.root_folder_id)
         .one(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?
     {
         let full = FsPath::new(&rf.path).join(&file.relative_path);
+        deleted_file_path = Some(full.to_string_lossy().into_owned());
         if full.exists() {
             let root_canon = std::fs::canonicalize(&rf.path)
                 .map_err(|e| AppError::Internal(e.into()))?;
@@ -3022,6 +3101,31 @@ async fn delete_media_file(
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    {
+        let db = state.db.clone();
+        let secret_key = state.secret_key.clone();
+        let http = state.http_client.clone();
+        let item_title = item.title.clone();
+        let rel_path = file.relative_path.clone();
+        tokio::spawn(async move {
+            crate::media_servers::notify_media_servers_on_event(
+                &db,
+                &secret_key,
+                &http,
+                deleted_file_path.as_deref(),
+                crate::media_servers::MediaServerEvent::Delete,
+            )
+            .await;
+            let payload = crate::notifications::NotificationPayload::new(
+                crate::notifications::NotificationEvent::Delete,
+                format!("File Deleted: {item_title}"),
+                format!("Deleted media file for \"{item_title}\"."),
+                Some(serde_json::json!({ "relative_path": rel_path })),
+            );
+            crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
+        });
+    }
 
     Ok(Json(build_media_item_view(&state, item, true).await?))
 }

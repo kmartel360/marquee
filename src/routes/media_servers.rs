@@ -17,10 +17,10 @@ use crate::{
     error::AppError,
     http_client::reject_cloud_metadata_url,
     media_servers::{
-        MediaServerRefreshResult, MediaServerTestResult, MediaServerType, MediaServerView,
-        PathMapping, client,
+        MediaServerEvent, MediaServerRefreshResult, MediaServerTestResult, MediaServerType,
+        MediaServerView, PathMapping, client,
         plex_discovery::{self, PlexDiscoveryPollResponse},
-        refresh_single_server,
+        refresh_all_enabled_servers, refresh_single_server,
     },
     routes::AppState,
 };
@@ -45,6 +45,10 @@ struct UpsertMediaServerRequest {
     notify_on_import: bool,
     #[serde(default = "default_true")]
     notify_on_upgrade: bool,
+    #[serde(default = "default_true")]
+    notify_on_rename: bool,
+    #[serde(default = "default_true")]
+    notify_on_delete: bool,
     #[serde(default)]
     path_mappings: Vec<PathMapping>,
 }
@@ -77,11 +81,14 @@ struct RefreshMediaServerRequest {
     path: Option<String>,
     #[serde(default)]
     is_upgrade: bool,
+    #[serde(default)]
+    event: Option<MediaServerEvent>,
 }
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_media_servers).post(create_media_server))
+        .route("/refresh-all", post(trigger_refresh_all))
         .route("/{id}", put(update_media_server).delete(delete_media_server))
         .route("/{id}/refresh", post(trigger_refresh))
         .route("/test", post(test_media_server))
@@ -204,6 +211,8 @@ async fn create_media_server(
         enabled: Set(body.enabled),
         notify_on_import: Set(body.notify_on_import),
         notify_on_upgrade: Set(body.notify_on_upgrade),
+        notify_on_rename: Set(body.notify_on_rename),
+        notify_on_delete: Set(body.notify_on_delete),
         path_mappings_json: Set(
             serde_json::to_string(&clean_mappings).map_err(|e| AppError::Internal(e.into()))?,
         ),
@@ -259,11 +268,13 @@ async fn update_media_server(
     )
     .await?;
 
+    let normalized_url = body.base_url.trim().trim_end_matches('/').to_string();
     let type_changed = existing.server_type != server_type.as_str();
+    let url_changed = existing.base_url != normalized_url;
     let mut active: media_servers::ActiveModel = existing.into();
     active.name = Set(body.name.trim().to_string());
     active.server_type = Set(server_type.as_str().to_string());
-    active.base_url = Set(body.base_url.trim().trim_end_matches('/').to_string());
+    active.base_url = Set(normalized_url);
     if let Some(raw) = resolved_token {
         active.api_token_enc = Set(Some(
             state.secret_key.encrypt(&raw).map_err(AppError::Internal)?,
@@ -273,10 +284,18 @@ async fn update_media_server(
             "A new API token is required when changing media server type".to_string(),
         ));
     }
+    if type_changed || url_changed {
+        active.server_name = Set(None);
+        active.server_version = Set(None);
+        active.last_status = Set(None);
+        active.last_error = Set(None);
+    }
     active.allow_insecure_tls = Set(body.allow_insecure_tls);
     active.enabled = Set(body.enabled);
     active.notify_on_import = Set(body.notify_on_import);
     active.notify_on_upgrade = Set(body.notify_on_upgrade);
+    active.notify_on_rename = Set(body.notify_on_rename);
+    active.notify_on_delete = Set(body.notify_on_delete);
     active.path_mappings_json = Set(
         serde_json::to_string(&clean_mappings).map_err(|e| AppError::Internal(e.into()))?,
     );
@@ -353,14 +372,22 @@ async fn test_media_server(
                     .unwrap_or_default(),
                 None => String::new(),
             };
-            let is_unsaved_override = body.server_type.is_some()
-                || body.base_url.is_some()
-                || body.api_token.is_some()
-                || body.plex_discovery_token.is_some()
-                || body.allow_insecure_tls.is_some();
+            let normalized_url = url.trim_end_matches('/').to_string();
             let insecure = body.allow_insecure_tls.unwrap_or(existing.allow_insecure_tls);
-            let persist_target = if is_unsaved_override { None } else { Some(existing) };
-            (persist_target, st, url, token, insecure)
+            let is_unsaved_override = st.as_str() != existing.server_type
+                || normalized_url != existing.base_url
+                || body.api_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || body
+                    .plex_discovery_token
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || insecure != existing.allow_insecure_tls;
+            let persist_target = if is_unsaved_override {
+                None
+            } else {
+                Some(existing)
+            };
+            (persist_target, st, normalized_url, token, insecure)
         } else {
             let st = body
                 .server_type
@@ -391,7 +418,7 @@ async fn test_media_server(
 
     reject_cloud_metadata_url(&base_url).map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    let result = client::test_connection(
+    let result = match client::test_connection(
         &state.http_client,
         server_type,
         &base_url,
@@ -399,7 +426,20 @@ async fn test_media_server(
         allow_insecure_tls,
     )
     .await
-    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(existing) = existing_opt {
+                let msg: String = e.to_string().chars().take(500).collect();
+                let mut active: media_servers::ActiveModel = existing.into();
+                active.last_status = Set(Some("error".to_string()));
+                active.last_error = Set(Some(msg));
+                active.updated_at = Set(Utc::now().fixed_offset());
+                let _ = active.update(&state.db).await;
+            }
+            return Err(AppError::BadRequest(e.to_string()));
+        }
+    };
 
     if let Some(existing) = existing_opt {
         let mut active: media_servers::ActiveModel = existing.into();
@@ -420,7 +460,9 @@ async fn trigger_refresh(
     Path(id): Path<String>,
     body: Option<Json<RefreshMediaServerRequest>>,
 ) -> Result<Json<MediaServerRefreshResult>, AppError> {
-    auth.require_permission("library.manage")?;
+    if !auth.has_permission("system.settings") {
+        auth.require_permission("library.manage")?;
+    }
 
     let Some(server) = media_servers::Entity::find_by_id(&id)
         .one(&state.db)
@@ -431,18 +473,36 @@ async fn trigger_refresh(
     };
 
     let req = body.map(|Json(b)| b).unwrap_or_default();
+    let event = req.event.unwrap_or(if req.is_upgrade {
+        MediaServerEvent::Upgrade
+    } else {
+        MediaServerEvent::Import
+    });
     let outcome = refresh_single_server(
         &state.db,
         &state.secret_key,
         &state.http_client,
         &server,
         req.path.as_deref(),
-        req.is_upgrade,
+        event,
     )
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     Ok(Json(outcome))
+}
+
+async fn trigger_refresh_all(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<MediaServerRefreshResult>>, AppError> {
+    if !auth.has_permission("system.settings") {
+        auth.require_permission("library.manage")?;
+    }
+
+    let outcomes =
+        refresh_all_enabled_servers(&state.db, &state.secret_key, &state.http_client).await;
+    Ok(Json(outcomes))
 }
 
 fn validate_input(body: &UpsertMediaServerRequest) -> Result<MediaServerType, AppError> {

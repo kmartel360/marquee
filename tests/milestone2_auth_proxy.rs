@@ -418,7 +418,6 @@ fn rbac_multi_role_union_and_overrides() {
     let overrides = UserPolicyOverrides {
         grant_permissions: vec!["queue.view".to_string()],
         deny_permissions: vec!["calendar.view".to_string()],
-        ..Default::default()
     };
 
     let perms = compute_effective_permissions(&[user_role, vip_role], Some(&overrides));

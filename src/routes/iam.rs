@@ -19,7 +19,7 @@ use crate::{
         audit::{AuditEvent, record_audit},
         extractor::AuthUser,
         permissions::{
-            ALL_PERMISSIONS, ROLE_ADMIN, RolePolicy, UserPolicyOverrides,
+            ALL_PERMISSIONS, ROLE_ADMIN, UserPolicyOverrides,
             compute_effective_permissions, ensure_not_last_admin, expand_role_permissions,
             is_builtin_role, load_user_roles,
         },
@@ -50,7 +50,6 @@ struct RoleView {
     is_system: bool,
     is_builtin: bool,
     permissions: Vec<String>,
-    policy: RolePolicy,
 }
 
 #[derive(Serialize)]
@@ -80,15 +79,12 @@ struct CreateRoleRequest {
     #[serde(default)]
     description: String,
     permissions: Vec<String>,
-    #[serde(default)]
-    policy: RolePolicy,
 }
 
 #[derive(Deserialize)]
 struct UpdateRoleRequest {
     description: Option<String>,
     permissions: Option<Vec<String>>,
-    policy: Option<RolePolicy>,
 }
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -574,9 +570,7 @@ async fn create_role(
         permissions: Set(
             serde_json::to_string(&body.permissions).map_err(|e| AppError::Internal(e.into()))?,
         ),
-        policy: Set(
-            serde_json::to_string(&body.policy).map_err(|e| AppError::Internal(e.into()))?,
-        ),
+        policy: Set("{}".to_string()),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -645,11 +639,6 @@ async fn update_role(
     if let Some(perms) = body.permissions {
         active.permissions = Set(
             serde_json::to_string(&perms).map_err(|e| AppError::Internal(e.into()))?,
-        );
-    }
-    if let Some(policy) = body.policy {
-        active.policy = Set(
-            serde_json::to_string(&policy).map_err(|e| AppError::Internal(e.into()))?,
         );
     }
     active.updated_at = Set(Utc::now().fixed_offset());
@@ -731,7 +720,6 @@ async fn delete_role(
 
 fn role_to_view(r: roles::Model) -> RoleView {
     let permissions = serde_json::from_str(&r.permissions).unwrap_or_default();
-    let policy = serde_json::from_str(&r.policy).unwrap_or_default();
     let is_builtin = r.is_system || is_builtin_role(&r.name);
     RoleView {
         id: r.id,
@@ -740,6 +728,5 @@ fn role_to_view(r: roles::Model) -> RoleView {
         is_system: r.is_system,
         is_builtin,
         permissions,
-        policy,
     }
 }

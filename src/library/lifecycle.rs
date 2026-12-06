@@ -540,3 +540,49 @@ pub fn quality_rank(name: &str) -> usize {
         .position(|q| q.eq_ignore_ascii_case(name))
         .unwrap_or(CANONICAL_QUALITIES.len())
 }
+
+/// Compute the Custom Format score for a media file against its version target's assigned
+/// quality profile. Returns `None` if the target has no quality profile assigned.
+pub async fn compute_file_cf_score_for_target(
+    db: &DatabaseConnection,
+    version_target_id: &str,
+    release_name: &str,
+    size_bytes: Option<u64>,
+) -> Option<i32> {
+    let target = version_targets::Entity::find_by_id(version_target_id)
+        .one(db)
+        .await
+        .ok()??;
+    let profile_id = target
+        .quality_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let profile_model = quality_profiles::Entity::find_by_id(profile_id)
+        .one(db)
+        .await
+        .ok()??;
+    let runtime_mins = media_items::Entity::find_by_id(&target.media_item_id)
+        .one(db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|m| m.runtime_mins);
+    let formats: Vec<crate::quality::CustomFormat> =
+        crate::db::entities::custom_formats::Entity::find()
+            .all(db)
+            .await
+            .ok()?
+            .into_iter()
+            .map(crate::quality::CustomFormat::from_model)
+            .collect();
+    let profile = crate::quality::QualityProfile::from_model(profile_model);
+    let eval = crate::quality::scorer::score_release(
+        release_name,
+        size_bytes,
+        runtime_mins,
+        &profile,
+        &formats,
+    );
+    Some(eval.custom_format_score)
+}

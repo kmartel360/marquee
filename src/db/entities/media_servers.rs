@@ -16,6 +16,8 @@ pub struct Model {
     pub enabled: bool,
     pub notify_on_import: bool,
     pub notify_on_upgrade: bool,
+    pub notify_on_rename: bool,
+    pub notify_on_delete: bool,
     pub path_mappings_json: String,
     pub server_name: Option<String>,
     pub server_version: Option<String>,

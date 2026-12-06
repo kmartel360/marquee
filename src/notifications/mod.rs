@@ -58,6 +58,9 @@ pub enum NotificationEvent {
     Grab,
     Import,
     Upgrade,
+    Rename,
+    Delete,
+    DownloadFailed,
     HealthIssue,
     Test,
 }
@@ -68,6 +71,9 @@ impl NotificationEvent {
             Self::Grab => "grab",
             Self::Import => "import",
             Self::Upgrade => "upgrade",
+            Self::Rename => "rename",
+            Self::Delete => "delete",
+            Self::DownloadFailed => "download_failed",
             Self::HealthIssue => "health_issue",
             Self::Test => "test",
         }
@@ -75,11 +81,14 @@ impl NotificationEvent {
 
     pub fn discord_color(&self) -> u32 {
         match self {
-            Self::Grab => 0x3B82F6,        // Blue
-            Self::Import => 0x10B981,      // Emerald
-            Self::Upgrade => 0x8B5CF6,     // Violet
-            Self::HealthIssue => 0xEF4444, // Red
-            Self::Test => 0xF59E0B,        // Amber
+            Self::Grab => 0x3B82F6,           // Blue
+            Self::Import => 0x10B981,         // Emerald
+            Self::Upgrade => 0x8B5CF6,        // Violet
+            Self::Rename => 0x06B6D4,         // Cyan
+            Self::Delete => 0x64748B,         // Slate
+            Self::DownloadFailed => 0xF97316, // Orange
+            Self::HealthIssue => 0xEF4444,    // Red
+            Self::Test => 0xF59E0B,           // Amber
         }
     }
 }
@@ -186,6 +195,9 @@ pub struct NotificationChannelView {
     pub on_grab: bool,
     pub on_import: bool,
     pub on_upgrade: bool,
+    pub on_rename: bool,
+    pub on_delete: bool,
+    pub on_download_failed: bool,
     pub on_health_issue: bool,
     pub config: ChannelPublicConfig,
     pub has_secret: bool,
@@ -207,6 +219,9 @@ impl NotificationChannelView {
             on_grab: m.on_grab,
             on_import: m.on_import,
             on_upgrade: m.on_upgrade,
+            on_rename: m.on_rename,
+            on_delete: m.on_delete,
+            on_download_failed: m.on_download_failed,
             on_health_issue: m.on_health_issue,
             config,
             has_secret: m.secret_config_enc.is_some(),
@@ -262,6 +277,11 @@ pub async fn dispatch_notification(
         NotificationEvent::Upgrade => {
             query.filter(notification_channels::Column::OnUpgrade.eq(true))
         }
+        NotificationEvent::Rename => query.filter(notification_channels::Column::OnRename.eq(true)),
+        NotificationEvent::Delete => query.filter(notification_channels::Column::OnDelete.eq(true)),
+        NotificationEvent::DownloadFailed => {
+            query.filter(notification_channels::Column::OnDownloadFailed.eq(true))
+        }
         NotificationEvent::HealthIssue => {
             query.filter(notification_channels::Column::OnHealthIssue.eq(true))
         }
@@ -283,39 +303,49 @@ pub async fn dispatch_notification(
             };
             let pub_cfg: ChannelPublicConfig =
                 serde_json::from_str(&ch.config_json).unwrap_or_default();
-            let sec_cfg: ChannelSecretConfig = match ch.secret_config_enc.as_deref() {
-                Some(enc) => match secret_key.decrypt(enc) {
-                    Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
-                        tracing::warn!(
-                            channel_id = %ch.id,
-                            channel_name = %ch.name,
-                            error = %err,
-                            "failed to parse decrypted notification channel secrets"
-                        );
-                        ChannelSecretConfig::default()
-                    }),
-                    Err(err) => {
-                        tracing::warn!(
-                            channel_id = %ch.id,
-                            channel_name = %ch.name,
-                            error = %err,
-                            "failed to decrypt notification channel secrets — re-enter credentials in Settings → Notifications"
-                        );
-                        ChannelSecretConfig::default()
-                    }
-                },
-                None => ChannelSecretConfig::default(),
-            };
+            let sec_cfg_res: anyhow::Result<ChannelSecretConfig> =
+                match ch.secret_config_enc.as_deref() {
+                    Some(enc) => match secret_key.decrypt(enc) {
+                        Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
+                            tracing::warn!(
+                                channel_id = %ch.id,
+                                channel_name = %ch.name,
+                                error = %err,
+                                "failed to parse decrypted notification channel secrets"
+                            );
+                            anyhow::anyhow!(
+                                "Failed to parse stored channel credentials — re-enter credentials in Settings → Notifications"
+                            )
+                        }),
+                        Err(err) => {
+                            tracing::warn!(
+                                channel_id = %ch.id,
+                                channel_name = %ch.name,
+                                error = %err,
+                                "failed to decrypt notification channel secrets — re-enter credentials in Settings → Notifications"
+                            );
+                            Err(anyhow::anyhow!(
+                                "Failed to decrypt stored channel credentials — re-enter credentials in Settings → Notifications"
+                            ))
+                        }
+                    },
+                    None => Ok(ChannelSecretConfig::default()),
+                };
 
-            let res = client::send_notification(
-                http,
-                ct,
-                &pub_cfg,
-                &sec_cfg,
-                ch.allow_insecure_tls,
-                &payload_ref,
-            )
-            .await;
+            let res = match sec_cfg_res {
+                Ok(sec_cfg) => {
+                    client::send_notification(
+                        http,
+                        ct,
+                        &pub_cfg,
+                        &sec_cfg,
+                        ch.allow_insecure_tls,
+                        &payload_ref,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
 
             let now = Utc::now().fixed_offset();
             let mut active: notification_channels::ActiveModel = ch.clone().into();

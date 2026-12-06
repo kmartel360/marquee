@@ -1592,11 +1592,28 @@ async fn upsert_media_file(
         let needs_episode_link = existing.episode_id.is_none() && episode_id.is_some();
         let needs_probe = probe_enabled
             && (existing.media_info_json.is_none() || existing.size_bytes != size_bytes);
+        let needs_cf_score = existing.custom_format_score.is_none();
 
-        if needs_episode_link || needs_probe {
+        if needs_episode_link || needs_probe || needs_cf_score {
             let mut active: media_files::ActiveModel = existing.clone().into();
             if needs_episode_link {
                 active.episode_id = Set(episode_id.map(str::to_string));
+            }
+            if needs_cf_score {
+                let name_for_score = existing
+                    .original_filename
+                    .as_deref()
+                    .unwrap_or(&existing.relative_path);
+                let cf_score = crate::library::lifecycle::compute_file_cf_score_for_target(
+                    db,
+                    version_target_id,
+                    name_for_score,
+                    Some(size_bytes.max(0) as u64),
+                )
+                .await;
+                if cf_score.is_some() {
+                    active.custom_format_score = Set(cf_score);
+                }
             }
             if needs_probe {
                 let probed = match pre_probed {
@@ -1666,6 +1683,13 @@ async fn upsert_media_file(
         resolution.as_deref(),
         parsed.quality_source.as_deref(),
     );
+    let cf_score = crate::library::lifecycle::compute_file_cf_score_for_target(
+        db,
+        version_target_id,
+        &filename,
+        Some(size_bytes.max(0) as u64),
+    )
+    .await;
 
     media_files::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
@@ -1681,7 +1705,7 @@ async fn upsert_media_file(
         release_group: Set(parsed.release_group),
         quality_source: Set(parsed.quality_source),
         quality_tier: Set(quality_tier),
-        custom_format_score: Set(None),
+        custom_format_score: Set(cf_score),
         edition: Set(parsed.edition),
         original_filename: Set(Some(filename)),
         media_info_json: Set(media_info_json),

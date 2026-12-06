@@ -213,12 +213,12 @@ Completely dead code/columns today. Decide for each whether it belongs on the ro
 - **Recommended Action:** **Wire + Add UI** (if recycle bin is actively used) or **Prune**.
 - **Decision:** **Wire + Add UI** — Added `importer::cleanup_recycle_bin()` purging files older than `recycle_bin_cleanup_days` (with `0` disabling auto-purge), registered a daily `recycle_bin_cleanup` task in `src/tasks.rs`, and exposed the numeric input in `MediaManagementSettings.vue`.
 
-### - [ ] P3.2 — Quality: `media_files.custom_format_score`
-- **Where:** `scanner.rs`, `importer.rs`
-- **Current Status:** Dead column.
+### - [x] P3.2 — Quality: `media_files.custom_format_score`
+- **Where:** `library/lifecycle.rs`, `library/scanner.rs`, `library/importer.rs`, `MediaDetailView.vue`
+- **Current Status:** Resolved.
 - **Impact:** Always written as `None`; never populated or read.
 - **Recommended Action:** **Wire or Prune** — Wire if you want persisted CF scores for UI display/upgrade decisions without re-parsing filenames; otherwise prune in a cleanup migration.
-- **Decision:** _TBD_
+- **Decision:** **Wire + Add UI** — Added `lifecycle::compute_file_cf_score_for_target()`, populated `media_files.custom_format_score` on import (`importer.rs`) and scan/rescan backfill (`scanner.rs`), and displayed a `CF` score badge on file rows in `MediaDetailView.vue`.
 
 ### - [x] P3.3 — Indexers: `rate_limit_per_min`
 - **Where:** `entities/indexers.rs`, `indexers/client.rs`, `IndexersSettings.vue`
@@ -248,12 +248,12 @@ Completely dead code/columns today. Decide for each whether it belongs on the ro
 - **Recommended Action:** **Prune** — Legacy *arr setting with minimal practical value.
 - **Decision:** **Wire + Add UI** — Wired `create_empty_folders` in `create_version_target_for_item()` (pre-creating the rendered target folder on disk with configured `chmod_folder` permissions) and exposed the checkbox in `MediaManagementSettings.vue`.
 
-### - [ ] P3.7 — `RolePolicy.*` (`allowed_profile_ids`, `auto_approve_profile_ids`, `movie_quota`, `tv_quota`, `watchlist_sync`, `max_content_rating`)
-- **Where:** `permissions.rs`, `seed.rs`
-- **Current Status:** Dead (unbuilt feature).
+### - [x] P3.7 — `RolePolicy.*` (`allowed_profile_ids`, `auto_approve_profile_ids`, `movie_quota`, `tv_quota`, `watchlist_sync`, `max_content_rating`)
+- **Where:** `auth/permissions.rs`, `db/seed.rs`, `routes/iam.rs`
+- **Current Status:** Resolved (Pruned).
 - **Impact:** Persisted on roles and `UserPolicyOverrides`; never read anywhere because the requests/quotas subsystem is not yet built.
 - **Recommended Action:** **Defer** — Keep as documented future schema if the Requests/Quotas subsystem is on the roadmap (track in `docs/FUTURE_FEATURES.md`), or prune until that subsystem is designed.
-- **Decision:** _TBD_
+- **Decision:** **Prune** — Removed `QuotaLimit`, `RolePolicy`, and the 6 dead quota/request fields from `UserPolicyOverrides` (`permissions.rs`), `seed.rs`, and `routes/iam.rs` (requests/quotas are delegated to Seerr/Overseerr/Jellyseerr).
 
 ---
 

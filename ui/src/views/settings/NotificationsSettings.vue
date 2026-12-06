@@ -1,6 +1,22 @@
 <script setup lang="ts">
-import { Bell, CircleCheck, CircleX, Pencil, Plus, Send, Trash2 } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import {
+  Bell,
+  ChevronDown,
+  ChevronRight,
+  CircleCheck,
+  CircleX,
+  Clock,
+  Eye,
+  EyeOff,
+  Pencil,
+  Plus,
+  Power,
+  Send,
+  ShieldAlert,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -26,6 +42,9 @@ interface NotificationChannel {
   on_grab: boolean
   on_import: boolean
   on_upgrade: boolean
+  on_rename: boolean
+  on_delete: boolean
+  on_download_failed: boolean
   on_health_issue: boolean
   config: ChannelPublicConfig
   has_secret: boolean
@@ -34,18 +53,43 @@ interface NotificationChannel {
   last_sent_at: string | null
 }
 
+const PROVIDER_OPTIONS: { value: ChannelType; label: string; subtitle: string }[] = [
+  { value: 'discord', label: 'Discord', subtitle: 'Rich webhook embeds' },
+  { value: 'ntfy', label: 'ntfy', subtitle: 'Pub-sub push topics' },
+  { value: 'gotify', label: 'Gotify', subtitle: 'Self-hosted push server' },
+  { value: 'pushover', label: 'Pushover', subtitle: 'Mobile & desktop alerts' },
+  { value: 'telegram', label: 'Telegram', subtitle: 'Bot API HTML messages' },
+  { value: 'webhook', label: 'Webhook', subtitle: 'JSON + HMAC-SHA256' },
+]
+
 const channels = ref<NotificationChannel[]>([])
 const loading = ref(true)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
+// Modal state
 const showForm = ref(false)
 const editingId = ref<string | null>(null)
 const editingHasSecret = ref(false)
 const clearOptionalSecret = ref(false)
 const saving = ref(false)
 const testing = ref(false)
+const modalError = ref<string | null>(null)
+const modalNotice = ref<string | null>(null)
+const showPrimarySecret = ref(false)
+const showSecondarySecret = ref(false)
+
+// Collapsible sections
+const showTriggersSection = ref(false)
+const showAdvancedSection = ref(false)
+
+// Card states
 const testingId = ref<string | null>(null)
+const togglingId = ref<string | null>(null)
+
+// Delete confirmation modal
+const deleteTarget = ref<NotificationChannel | null>(null)
+const deleting = ref(false)
 
 const form = ref({
   name: '',
@@ -55,6 +99,9 @@ const form = ref({
   on_grab: true,
   on_import: true,
   on_upgrade: true,
+  on_rename: true,
+  on_delete: false,
+  on_download_failed: true,
   on_health_issue: true,
   url: '',
   username: '',
@@ -64,6 +111,61 @@ const form = ref({
   token: '',
   user_key: '',
   signing_secret: '',
+})
+
+const triggersSummary = computed(() => {
+  if (!form.value.enabled) return 'Disabled'
+  const count = [
+    form.value.on_grab,
+    form.value.on_import,
+    form.value.on_upgrade,
+    form.value.on_rename,
+    form.value.on_delete,
+    form.value.on_download_failed,
+    form.value.on_health_issue,
+  ].filter(Boolean).length
+  return `${count}/7 events active`
+})
+
+const advancedSummary = computed(() => {
+  const parts: string[] = []
+  if (
+    (form.value.channel_type === 'pushover' || form.value.channel_type === 'telegram') &&
+    form.value.url.trim()
+  ) {
+    parts.push('Custom API URL')
+  }
+  if (form.value.allow_insecure_tls) {
+    parts.push('Self-signed TLS')
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Defaults'
+})
+
+const anyModalOpen = computed(() => showForm.value || deleteTarget.value !== null)
+
+watch(anyModalOpen, (open) => {
+  if (typeof document !== 'undefined') {
+    document.body.style.overflow = open ? 'hidden' : ''
+  }
+})
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    if (deleteTarget.value && !deleting.value) {
+      deleteTarget.value = null
+    } else if (showForm.value && !saving.value) {
+      showForm.value = false
+    }
+  }
+}
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') {
+    document.body.style.overflow = ''
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onKeyDown)
+  }
 })
 
 async function load() {
@@ -83,6 +185,12 @@ function openCreate() {
   editingId.value = null
   editingHasSecret.value = false
   clearOptionalSecret.value = false
+  modalError.value = null
+  modalNotice.value = null
+  showPrimarySecret.value = false
+  showSecondarySecret.value = false
+  showTriggersSection.value = false
+  showAdvancedSection.value = false
   form.value = {
     name: '',
     channel_type: 'discord',
@@ -91,6 +199,9 @@ function openCreate() {
     on_grab: true,
     on_import: true,
     on_upgrade: true,
+    on_rename: true,
+    on_delete: false,
+    on_download_failed: true,
     on_health_issue: true,
     url: '',
     username: '',
@@ -108,6 +219,23 @@ function openEdit(ch: NotificationChannel) {
   editingId.value = ch.id
   editingHasSecret.value = ch.has_secret
   clearOptionalSecret.value = false
+  modalError.value = null
+  modalNotice.value = null
+  showPrimarySecret.value = false
+  showSecondarySecret.value = false
+  showTriggersSection.value =
+    !ch.enabled ||
+    !ch.on_grab ||
+    !ch.on_import ||
+    !ch.on_upgrade ||
+    !ch.on_rename ||
+    ch.on_delete ||
+    !ch.on_download_failed ||
+    !ch.on_health_issue
+  showAdvancedSection.value =
+    ch.allow_insecure_tls ||
+    ((ch.channel_type === 'pushover' || ch.channel_type === 'telegram') &&
+      Boolean(ch.config.url?.trim()))
   form.value = {
     name: ch.name,
     channel_type: ch.channel_type,
@@ -116,6 +244,9 @@ function openEdit(ch: NotificationChannel) {
     on_grab: ch.on_grab,
     on_import: ch.on_import,
     on_upgrade: ch.on_upgrade,
+    on_rename: ch.on_rename,
+    on_delete: ch.on_delete,
+    on_download_failed: ch.on_download_failed,
     on_health_issue: ch.on_health_issue,
     url: ch.config.url ?? '',
     username: ch.config.username ?? '',
@@ -129,9 +260,26 @@ function openEdit(ch: NotificationChannel) {
   showForm.value = true
 }
 
+function selectProvider(ct: ChannelType) {
+  if (editingId.value) return
+  form.value.channel_type = ct
+  form.value.priority = ''
+  form.value.url = ''
+  modalError.value = null
+  modalNotice.value = null
+}
+
+function parseIntPriority(raw: string): number | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  const num = Number(trimmed)
+  if (!Number.isFinite(num)) return undefined
+  return Math.trunc(num)
+}
+
 function buildPayload() {
   const ct = form.value.channel_type
-  const prioNum = form.value.priority.trim() === '' ? undefined : Number(form.value.priority)
+  const prioNum = parseIntPriority(form.value.priority)
   const config: NotificationChannel['config'] = {}
   const secrets: Record<string, string | undefined> = {}
 
@@ -140,15 +288,15 @@ function buildPayload() {
     secrets.webhook_url = form.value.webhook_url.trim() || undefined
   } else if (ct === 'ntfy') {
     config.url = form.value.url.trim() || undefined
-    config.priority = Number.isFinite(prioNum) ? prioNum : undefined
+    config.priority = prioNum
     secrets.token = clearOptionalSecret.value ? '' : form.value.token.trim() || undefined
   } else if (ct === 'gotify') {
     config.url = form.value.url.trim() || undefined
-    config.priority = Number.isFinite(prioNum) ? prioNum : undefined
+    config.priority = prioNum
     secrets.token = form.value.token.trim() || undefined
   } else if (ct === 'pushover') {
     config.url = form.value.url.trim() || undefined
-    config.priority = Number.isFinite(prioNum) ? prioNum : undefined
+    config.priority = prioNum
     secrets.token = form.value.token.trim() || undefined
     secrets.user_key = form.value.user_key.trim() || undefined
   } else if (ct === 'telegram') {
@@ -170,6 +318,9 @@ function buildPayload() {
     on_grab: form.value.on_grab,
     on_import: form.value.on_import,
     on_upgrade: form.value.on_upgrade,
+    on_rename: form.value.on_rename,
+    on_delete: form.value.on_delete,
+    on_download_failed: form.value.on_download_failed,
     on_health_issue: form.value.on_health_issue,
     config,
     secrets,
@@ -178,8 +329,8 @@ function buildPayload() {
 
 async function testFormChannel() {
   testing.value = true
-  error.value = null
-  notice.value = null
+  modalError.value = null
+  modalNotice.value = null
   try {
     const payload = buildPayload()
     await apiFetch('/api/v1/notifications/test', {
@@ -192,9 +343,9 @@ async function testFormChannel() {
         secrets: payload.secrets,
       }),
     })
-    notice.value = 'Test notification sent successfully!'
+    modalNotice.value = 'Test notification delivered successfully!'
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Test notification failed'
+    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Test notification failed'
   } finally {
     testing.value = false
   }
@@ -219,8 +370,43 @@ async function testSavedChannel(ch: NotificationChannel) {
   }
 }
 
+async function toggleEnabled(ch: NotificationChannel) {
+  togglingId.value = ch.id
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/notifications/${ch.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: ch.name,
+        channel_type: ch.channel_type,
+        enabled: !ch.enabled,
+        allow_insecure_tls: ch.allow_insecure_tls,
+        on_grab: ch.on_grab,
+        on_import: ch.on_import,
+        on_upgrade: ch.on_upgrade,
+        on_rename: ch.on_rename,
+        on_delete: ch.on_delete,
+        on_download_failed: ch.on_download_failed,
+        on_health_issue: ch.on_health_issue,
+        config: ch.config,
+        secrets: {},
+      }),
+    })
+    notice.value = `"${ch.name}" ${ch.enabled ? 'disabled' : 'enabled'}.`
+    await load()
+  } catch (err) {
+    error.value =
+      err instanceof ApiError ? err.displayMessage() : `Failed to update "${ch.name}"`
+  } finally {
+    togglingId.value = null
+  }
+}
+
 async function saveChannel() {
   saving.value = true
+  modalError.value = null
+  modalNotice.value = null
   error.value = null
   notice.value = null
   try {
@@ -241,23 +427,29 @@ async function saveChannel() {
     showForm.value = false
     await load()
   } catch (err) {
-    error.value =
+    modalError.value =
       err instanceof ApiError ? err.displayMessage() : 'Failed to save notification channel'
   } finally {
     saving.value = false
   }
 }
 
-async function deleteChannel(ch: NotificationChannel) {
+async function confirmDeleteChannel() {
+  if (!deleteTarget.value) return
+  deleting.value = true
   error.value = null
   notice.value = null
+  const target = deleteTarget.value
   try {
-    await apiFetch(`/api/v1/notifications/${ch.id}`, { method: 'DELETE' })
-    notice.value = `Removed "${ch.name}".`
+    await apiFetch(`/api/v1/notifications/${target.id}`, { method: 'DELETE' })
+    deleteTarget.value = null
+    notice.value = `Removed "${target.name}".`
     await load()
   } catch (err) {
     error.value =
       err instanceof ApiError ? err.displayMessage() : 'Failed to delete notification channel'
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -273,330 +465,105 @@ function typeLabel(t: ChannelType): string {
   return labels[t] ?? t
 }
 
-onMounted(load)
+function channelTargetSummary(ch: NotificationChannel): string | null {
+  if (ch.config.url) return ch.config.url
+  if (ch.channel_type === 'telegram' && ch.config.chat_id) return `Chat ${ch.config.chat_id}`
+  if (ch.channel_type === 'discord' && ch.config.username) return `as ${ch.config.username}`
+  return null
+}
+
+function formatRelativeTime(iso: string | null): string {
+  if (!iso) return 'Never sent'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return 'Unknown'
+  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000))
+  if (diffSec < 60) return 'Just now'
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `${diffMin}m ago`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `${diffHr}h ago`
+  const diffDays = Math.floor(diffHr / 24)
+  if (diffDays < 30) return `${diffDays}d ago`
+  return date.toLocaleDateString()
+}
+
+onMounted(() => {
+  load()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onKeyDown)
+  }
+})
 </script>
 
 <template>
   <div class="space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-lg font-semibold tracking-tight">Notifications &amp; Webhooks</h2>
+    <!-- Top Action Bar -->
+    <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div class="min-w-0">
         <p class="text-sm text-muted-foreground">
-          Send alerts to Discord, ntfy, Gotify, Pushover, Telegram, or HMAC-signed webhooks on grabs, imports, and upgrades.
+          Send rich alerts to Discord, ntfy, Gotify, Pushover, Telegram, or HMAC-signed webhooks on
+          grabs, imports, upgrades, renames, deletions, and failures.
         </p>
       </div>
-      <Button size="sm" @click="openCreate">
-        <Plus class="size-4" />
-        Add Channel
-      </Button>
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
+        <Button size="sm" class="h-10 sm:h-8" @click="openCreate">
+          <Plus class="size-4" />
+          Add Channel
+        </Button>
+      </div>
     </div>
 
+    <!-- Page Feedback Banners -->
     <div
       v-if="error"
-      class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive"
+      class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive break-words"
     >
       {{ error }}
     </div>
     <div
       v-if="notice"
-      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-300"
+      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300 break-words"
     >
       {{ notice }}
     </div>
 
-    <!-- Add / Edit Form -->
-    <Card v-if="showForm">
-      <CardHeader>
-        <CardTitle class="text-base">
-          {{ editingId ? 'Edit Notification Channel' : 'Add Notification Channel' }}
-        </CardTitle>
-        <CardDescription>
-          Webhook URLs, tokens, and HMAC signing secrets are encrypted at rest with ChaCha20-Poly1305.
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="space-y-4">
-        <div class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label for="nf-name">Channel Name</Label>
-            <Input id="nf-name" v-model="form.name" placeholder="Homelab Discord" />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-type">Provider</Label>
-            <select
-              id="nf-type"
-              v-model="form.channel_type"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <option value="discord">Discord Webhook</option>
-              <option value="ntfy">ntfy</option>
-              <option value="gotify">Gotify</option>
-              <option value="pushover">Pushover</option>
-              <option value="telegram">Telegram Bot</option>
-              <option value="webhook">Generic Outbound Webhook (HMAC-SHA256)</option>
-            </select>
-          </div>
-        </div>
-
-        <!-- Discord -->
-        <div v-if="form.channel_type === 'discord'" class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label for="nf-discord-url">Discord Webhook URL</Label>
-            <Input
-              id="nf-discord-url"
-              v-model="form.webhook_url"
-              type="password"
-              :placeholder="editingId ? 'Leave blank to keep stored URL' : 'https://discord.com/api/webhooks/...'"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-discord-user">Bot Username (Optional)</Label>
-            <Input id="nf-discord-user" v-model="form.username" placeholder="Marquee" />
-          </div>
-        </div>
-
-        <!-- ntfy -->
-        <div v-else-if="form.channel_type === 'ntfy'" class="grid gap-4 sm:grid-cols-3">
-          <div class="space-y-1.5 sm:col-span-2">
-            <Label for="nf-ntfy-url">Topic URL</Label>
-            <Input id="nf-ntfy-url" v-model="form.url" placeholder="https://ntfy.sh/my-marquee-topic" />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-ntfy-prio">Priority (1-5)</Label>
-            <Input id="nf-ntfy-prio" v-model="form.priority" type="number" min="1" max="5" placeholder="3" />
-          </div>
-          <div class="space-y-1.5 sm:col-span-3">
-            <Label for="nf-ntfy-tok">Access Token (Optional)</Label>
-            <div class="flex items-center gap-2">
-              <Input
-                id="nf-ntfy-tok"
-                v-model="form.token"
-                type="password"
-                :placeholder="
-                  clearOptionalSecret
-                    ? 'Will be cleared on save'
-                    : editingId && editingHasSecret
-                      ? 'Leave blank to keep stored token'
-                      : 'tk_...'
-                "
-                @input="clearOptionalSecret = false"
-              />
-              <Button
-                v-if="editingId && editingHasSecret"
-                type="button"
-                size="sm"
-                :variant="clearOptionalSecret ? 'destructive' : 'outline'"
-                class="shrink-0"
-                @click="
-                  clearOptionalSecret = !clearOptionalSecret;
-                  if (clearOptionalSecret) form.token = ''
-                "
-              >
-                {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Gotify -->
-        <div v-else-if="form.channel_type === 'gotify'" class="grid gap-4 sm:grid-cols-3">
-          <div class="space-y-1.5 sm:col-span-2">
-            <Label for="nf-gotify-url">Gotify Server URL</Label>
-            <Input id="nf-gotify-url" v-model="form.url" placeholder="https://gotify.example.com" />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-gotify-prio">Priority (0-10)</Label>
-            <Input id="nf-gotify-prio" v-model="form.priority" type="number" min="0" max="10" placeholder="5" />
-          </div>
-          <div class="space-y-1.5 sm:col-span-3">
-            <Label for="nf-gotify-tok">Application Token</Label>
-            <Input
-              id="nf-gotify-tok"
-              v-model="form.token"
-              type="password"
-              :placeholder="editingId ? 'Leave blank to keep stored token' : 'App token'"
-            />
-          </div>
-        </div>
-
-        <!-- Pushover -->
-        <div v-else-if="form.channel_type === 'pushover'" class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label for="nf-po-tok">API Token</Label>
-            <Input
-              id="nf-po-tok"
-              v-model="form.token"
-              type="password"
-              :placeholder="editingId ? 'Leave blank to keep stored token' : 'Pushover app token'"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-po-user">User / Group Key</Label>
-            <Input
-              id="nf-po-user"
-              v-model="form.user_key"
-              type="password"
-              :placeholder="editingId ? 'Leave blank to keep stored user key' : 'Pushover user key'"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-po-prio">Priority</Label>
-            <select
-              id="nf-po-prio"
-              v-model="form.priority"
-              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
-            >
-              <option value="">Normal (0 — Default)</option>
-              <option value="-2">Lowest (-2 — No alert)</option>
-              <option value="-1">Low (-1 — Quiet)</option>
-              <option value="0">Normal (0)</option>
-              <option value="1">High (1 — Bypass quiet hours)</option>
-            </select>
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-po-url">Custom API URL (Optional)</Label>
-            <Input
-              id="nf-po-url"
-              v-model="form.url"
-              class="text-base sm:text-sm"
-              placeholder="https://api.pushover.net/1/messages.json"
-            />
-          </div>
-        </div>
-
-        <!-- Telegram -->
-        <div v-else-if="form.channel_type === 'telegram'" class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label for="nf-tg-tok">Bot Token</Label>
-            <Input
-              id="nf-tg-tok"
-              v-model="form.token"
-              type="password"
-              :placeholder="editingId ? 'Leave blank to keep stored token' : '123456:ABC-DEF...'"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-tg-chat">Chat ID</Label>
-            <Input id="nf-tg-chat" v-model="form.chat_id" placeholder="-1001234567890" />
-          </div>
-          <div class="space-y-1.5 sm:col-span-2">
-            <Label for="nf-tg-url">Custom Bot API Base URL (Optional)</Label>
-            <Input
-              id="nf-tg-url"
-              v-model="form.url"
-              class="text-base sm:text-sm"
-              placeholder="https://api.telegram.org"
-            />
-          </div>
-        </div>
-
-        <!-- Generic Webhook -->
-        <div v-else class="grid gap-4 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <Label for="nf-wh-url">Target URL</Label>
-            <Input id="nf-wh-url" v-model="form.url" placeholder="https://n8n.example.com/webhook/marquee" />
-          </div>
-          <div class="space-y-1.5">
-            <Label for="nf-wh-sec">HMAC-SHA256 Signing Secret (Optional)</Label>
-            <div class="flex items-center gap-2">
-              <Input
-                id="nf-wh-sec"
-                v-model="form.signing_secret"
-                type="password"
-                :placeholder="
-                  clearOptionalSecret
-                    ? 'Will be cleared on save'
-                    : editingId && editingHasSecret
-                      ? 'Leave blank to keep stored secret'
-                      : 'Sent as X-Marquee-Signature-256'
-                "
-                @input="clearOptionalSecret = false"
-              />
-              <Button
-                v-if="editingId && editingHasSecret"
-                type="button"
-                size="sm"
-                :variant="clearOptionalSecret ? 'destructive' : 'outline'"
-                class="shrink-0"
-                @click="
-                  clearOptionalSecret = !clearOptionalSecret;
-                  if (clearOptionalSecret) form.signing_secret = ''
-                "
-              >
-                {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        <div class="flex flex-wrap gap-5 pt-1 text-sm">
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="form.enabled" type="checkbox" class="rounded border-input" />
-            <span>Enabled</span>
-          </label>
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="form.on_grab" type="checkbox" class="rounded border-input" />
-            <span>On Grab</span>
-          </label>
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="form.on_import" type="checkbox" class="rounded border-input" />
-            <span>On Import</span>
-          </label>
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="form.on_upgrade" type="checkbox" class="rounded border-input" />
-            <span>On Upgrade / Rename</span>
-          </label>
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="form.on_health_issue" type="checkbox" class="rounded border-input" />
-            <span>On Health Issue</span>
-          </label>
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="form.allow_insecure_tls" type="checkbox" class="rounded border-input" />
-            <span>Allow Self-Signed TLS</span>
-          </label>
-        </div>
-
-        <div class="flex flex-wrap items-center justify-end gap-2 pt-2">
-          <Button variant="outline" size="sm" :disabled="testing" @click="testFormChannel">
-            <Send class="size-3.5" />
-            {{ testing ? 'Sending…' : 'Send Test' }}
-          </Button>
-          <Button variant="ghost" size="sm" @click="showForm = false">Cancel</Button>
-          <Button size="sm" :disabled="saving" @click="saveChannel">
-            {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Add Channel' }}
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
-
     <!-- Configured Channels List -->
     <Card>
-      <CardHeader>
+      <CardHeader class="p-4 sm:p-6">
         <CardTitle class="text-base">Configured Channels</CardTitle>
         <CardDescription>
           Events are delivered asynchronously so external outages never slow down grabs or imports.
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
         <p v-if="loading" class="text-sm text-muted-foreground">Loading notification channels…</p>
         <div
           v-else-if="channels.length === 0"
-          class="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed py-10 text-center"
+          class="flex flex-col items-center justify-center gap-3 rounded-md border border-dashed py-10 px-4 text-center"
         >
           <Bell class="size-8 text-muted-foreground/60" />
-          <p class="text-sm font-medium">No notification channels configured</p>
-          <p class="max-w-md text-xs text-muted-foreground">
-            Add Discord, ntfy, Gotify, Pushover, Telegram, or a custom webhook to stay notified of activity.
-          </p>
+          <div class="space-y-1">
+            <p class="text-sm font-medium">No notification channels configured</p>
+            <p class="max-w-md text-xs text-muted-foreground">
+              Add Discord, ntfy, Gotify, Pushover, Telegram, or a custom webhook to stay notified of
+              activity.
+            </p>
+          </div>
+          <Button size="sm" class="h-10 sm:h-8" @click="openCreate">
+            <Plus class="size-4" />
+            Add Channel
+          </Button>
         </div>
         <div v-else class="divide-y rounded-md border">
           <div
             v-for="ch in channels"
             :key="ch.id"
-            class="flex flex-wrap items-center justify-between gap-3 p-3.5"
+            class="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between"
+            :class="{ 'opacity-70': !ch.enabled }"
           >
-            <div class="min-w-0 space-y-1">
+            <div class="min-w-0 flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-medium text-sm">{{ ch.name }}</span>
+                <span class="max-w-full truncate text-sm font-medium">{{ ch.name }}</span>
                 <Badge variant="outline">{{ typeLabel(ch.channel_type) }}</Badge>
                 <Badge v-if="!ch.enabled" variant="secondary">Disabled</Badge>
                 <Badge v-else-if="ch.last_status === 'ok'" variant="success">
@@ -607,35 +574,796 @@ onMounted(load)
                   <CircleX class="mr-1 size-3" />
                   Error
                 </Badge>
+                <Badge v-else variant="outline">Untested</Badge>
+                <Badge
+                  v-if="ch.allow_insecure_tls"
+                  variant="outline"
+                  class="border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300"
+                >
+                  Self-Signed TLS
+                </Badge>
               </div>
-              <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span v-if="ch.on_grab">Grab</span>
-                <span v-if="ch.on_import">Import</span>
-                <span v-if="ch.on_upgrade">Upgrade</span>
-                <span v-if="ch.on_health_issue">Health</span>
+
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <span
+                  v-if="channelTargetSummary(ch)"
+                  class="break-all font-mono"
+                >
+                  {{ channelTargetSummary(ch) }}
+                </span>
+                <span class="inline-flex items-center gap-1">
+                  <Clock class="size-3 shrink-0" />
+                  {{ formatRelativeTime(ch.last_sent_at) }}
+                </span>
               </div>
-              <p v-if="ch.last_error" class="text-xs text-destructive">{{ ch.last_error }}</p>
+
+              <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <Badge
+                  v-if="ch.on_grab"
+                  variant="secondary"
+                  class="px-1.5 py-0 text-[11px] font-normal"
+                >
+                  Grab
+                </Badge>
+                <Badge
+                  v-if="ch.on_import"
+                  variant="secondary"
+                  class="px-1.5 py-0 text-[11px] font-normal"
+                >
+                  Import
+                </Badge>
+                <Badge
+                  v-if="ch.on_upgrade"
+                  variant="secondary"
+                  class="px-1.5 py-0 text-[11px] font-normal"
+                >
+                  Upgrade
+                </Badge>
+                <Badge
+                  v-if="ch.on_rename"
+                  variant="secondary"
+                  class="px-1.5 py-0 text-[11px] font-normal"
+                >
+                  Rename
+                </Badge>
+                <Badge
+                  v-if="ch.on_delete"
+                  variant="secondary"
+                  class="px-1.5 py-0 text-[11px] font-normal"
+                >
+                  Delete
+                </Badge>
+                <Badge
+                  v-if="ch.on_download_failed"
+                  variant="secondary"
+                  class="px-1.5 py-0 text-[11px] font-normal"
+                >
+                  Failed
+                </Badge>
+                <Badge
+                  v-if="ch.on_health_issue"
+                  variant="secondary"
+                  class="px-1.5 py-0 text-[11px] font-normal"
+                >
+                  Health
+                </Badge>
+              </div>
+
+              <p v-if="ch.last_error" class="break-words text-xs text-destructive">
+                {{ ch.last_error }}
+              </p>
             </div>
-            <div class="flex items-center gap-1.5">
+
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
               <Button
                 size="sm"
                 variant="outline"
+                class="h-10 sm:h-8"
                 :disabled="testingId === ch.id"
                 @click="testSavedChannel(ch)"
               >
                 <Send class="size-3.5" />
                 {{ testingId === ch.id ? 'Sending…' : 'Test' }}
               </Button>
-              <Button size="sm" variant="ghost" @click="openEdit(ch)">
-                <Pencil class="size-3.5" />
+              <Button
+                size="sm"
+                variant="ghost"
+                class="size-10 p-0 sm:size-8"
+                :disabled="togglingId === ch.id"
+                :aria-label="`${ch.enabled ? 'Disable' : 'Enable'} ${ch.name}`"
+                @click="toggleEnabled(ch)"
+              >
+                <Power
+                  class="size-4 sm:size-3.5"
+                  :class="
+                    ch.enabled
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-muted-foreground'
+                  "
+                />
               </Button>
-              <Button size="sm" variant="ghost" @click="deleteChannel(ch)">
-                <Trash2 class="size-3.5 text-destructive" />
+              <Button
+                size="sm"
+                variant="ghost"
+                class="size-10 p-0 sm:size-8"
+                :aria-label="`Edit ${ch.name}`"
+                @click="openEdit(ch)"
+              >
+                <Pencil class="size-4 sm:size-3.5" />
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="size-10 p-0 sm:size-8"
+                :aria-label="`Delete ${ch.name}`"
+                @click="deleteTarget = ch"
+              >
+                <Trash2 class="size-4 text-destructive sm:size-3.5" />
               </Button>
             </div>
           </div>
         </div>
       </CardContent>
     </Card>
+
+    <!-- Standardized Add / Edit Notification Channel Modal -->
+    <div
+      v-if="showForm"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-xs sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="editingId ? 'Edit Notification Channel' : 'Add Notification Channel'"
+      @click.self="!saving && (showForm = false)"
+    >
+      <div
+        class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
+      >
+        <!-- Pinned Header -->
+        <div class="flex items-start justify-between gap-3 border-b px-4 py-3.5 sm:px-6">
+          <div class="min-w-0">
+            <h2 class="text-base font-semibold">
+              {{ editingId ? 'Edit Notification Channel' : 'Add Notification Channel' }}
+            </h2>
+            <p class="mt-0.5 text-xs text-muted-foreground">
+              Webhook URLs, tokens, and HMAC signing secrets are encrypted at rest with
+              ChaCha20-Poly1305.
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            class="size-10 shrink-0 p-0 sm:size-8"
+            aria-label="Close modal"
+            :disabled="saving"
+            @click="showForm = false"
+          >
+            <X class="size-4" />
+          </Button>
+        </div>
+
+        <!-- Scrollable Body -->
+        <form
+          id="notification-channel-form"
+          class="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-6"
+          @submit.prevent="saveChannel"
+        >
+          <div
+            v-if="modalError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words"
+          >
+            {{ modalError }}
+          </div>
+          <div
+            v-if="modalNotice"
+            class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 break-words"
+          >
+            {{ modalNotice }}
+          </div>
+
+          <!-- Provider Picker (locked on edit) -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <Label>Provider</Label>
+              <Badge v-if="editingId" variant="outline" class="text-xs font-normal">
+                {{ typeLabel(form.channel_type) }} (fixed)
+              </Badge>
+            </div>
+            <div v-if="!editingId" class="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <button
+                v-for="opt in PROVIDER_OPTIONS"
+                :key="opt.value"
+                type="button"
+                class="flex min-h-12 flex-col items-start rounded-md border p-2.5 text-left transition-colors"
+                :class="
+                  form.channel_type === opt.value
+                    ? 'border-primary bg-primary/10'
+                    : 'border-border bg-card hover:bg-muted/40'
+                "
+                @click="selectProvider(opt.value)"
+              >
+                <span class="text-sm font-medium">{{ opt.label }}</span>
+                <span class="mt-0.5 text-[11px] text-muted-foreground">{{ opt.subtitle }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Channel Name -->
+          <div class="space-y-1.5">
+            <Label for="nf-name">Channel Name</Label>
+            <Input
+              id="nf-name"
+              v-model="form.name"
+              class="text-base sm:text-sm"
+              placeholder="Homelab Discord"
+              required
+            />
+          </div>
+
+          <!-- Provider-Specific Fields -->
+          <!-- Discord -->
+          <div
+            v-if="form.channel_type === 'discord'"
+            class="grid grid-cols-1 gap-4 sm:grid-cols-2"
+          >
+            <div class="space-y-1.5 sm:col-span-2">
+              <Label for="nf-discord-url">Discord Webhook URL</Label>
+              <div class="flex items-center gap-1.5">
+                <Input
+                  id="nf-discord-url"
+                  v-model="form.webhook_url"
+                  :type="showPrimarySecret ? 'text' : 'password'"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="
+                    editingId
+                      ? 'Leave blank to keep stored URL'
+                      : 'https://discord.com/api/webhooks/...'
+                  "
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="size-10 shrink-0 p-0 sm:size-9"
+                  :aria-label="showPrimarySecret ? 'Hide webhook URL' : 'Show webhook URL'"
+                  @click="showPrimarySecret = !showPrimarySecret"
+                >
+                  <EyeOff v-if="showPrimarySecret" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+              </div>
+            </div>
+            <div class="space-y-1.5 sm:col-span-2">
+              <Label for="nf-discord-user">Bot Username (Optional)</Label>
+              <Input
+                id="nf-discord-user"
+                v-model="form.username"
+                class="text-base sm:text-sm"
+                placeholder="Marquee"
+              />
+            </div>
+          </div>
+
+          <!-- ntfy -->
+          <div
+            v-else-if="form.channel_type === 'ntfy'"
+            class="grid grid-cols-1 gap-4 sm:grid-cols-2"
+          >
+            <div class="space-y-1.5">
+              <Label for="nf-ntfy-url">Topic URL</Label>
+              <Input
+                id="nf-ntfy-url"
+                v-model="form.url"
+                class="text-base sm:text-sm"
+                placeholder="https://ntfy.sh/my-marquee-topic"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="nf-ntfy-prio">Priority (1–5)</Label>
+              <Input
+                id="nf-ntfy-prio"
+                v-model="form.priority"
+                type="number"
+                step="1"
+                min="1"
+                max="5"
+                class="text-base sm:text-sm"
+                placeholder="3"
+              />
+            </div>
+            <div class="space-y-1.5 sm:col-span-2">
+              <Label for="nf-ntfy-tok">Access Token (Optional)</Label>
+              <div class="flex items-center gap-1.5">
+                <Input
+                  id="nf-ntfy-tok"
+                  v-model="form.token"
+                  :type="showPrimarySecret ? 'text' : 'password'"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="
+                    clearOptionalSecret
+                      ? 'Will be cleared on save'
+                      : editingId && editingHasSecret
+                        ? 'Leave blank to keep stored token'
+                        : 'tk_...'
+                  "
+                  @input="clearOptionalSecret = false"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="size-10 shrink-0 p-0 sm:size-9"
+                  :aria-label="showPrimarySecret ? 'Hide token' : 'Show token'"
+                  @click="showPrimarySecret = !showPrimarySecret"
+                >
+                  <EyeOff v-if="showPrimarySecret" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+                <Button
+                  v-if="editingId && editingHasSecret"
+                  type="button"
+                  size="sm"
+                  :variant="clearOptionalSecret ? 'destructive' : 'outline'"
+                  class="h-10 shrink-0 sm:h-9"
+                  @click="
+                    clearOptionalSecret = !clearOptionalSecret;
+                    if (clearOptionalSecret) form.token = ''
+                  "
+                >
+                  {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Gotify -->
+          <div
+            v-else-if="form.channel_type === 'gotify'"
+            class="grid grid-cols-1 gap-4 sm:grid-cols-2"
+          >
+            <div class="space-y-1.5">
+              <Label for="nf-gotify-url">Gotify Server URL</Label>
+              <Input
+                id="nf-gotify-url"
+                v-model="form.url"
+                class="text-base sm:text-sm"
+                placeholder="https://gotify.example.com"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="nf-gotify-prio">Priority (0–10)</Label>
+              <Input
+                id="nf-gotify-prio"
+                v-model="form.priority"
+                type="number"
+                step="1"
+                min="0"
+                max="10"
+                class="text-base sm:text-sm"
+                placeholder="5"
+              />
+            </div>
+            <div class="space-y-1.5 sm:col-span-2">
+              <Label for="nf-gotify-tok">Application Token</Label>
+              <div class="flex items-center gap-1.5">
+                <Input
+                  id="nf-gotify-tok"
+                  v-model="form.token"
+                  :type="showPrimarySecret ? 'text' : 'password'"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="editingId ? 'Leave blank to keep stored token' : 'App token'"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="size-10 shrink-0 p-0 sm:size-9"
+                  :aria-label="showPrimarySecret ? 'Hide token' : 'Show token'"
+                  @click="showPrimarySecret = !showPrimarySecret"
+                >
+                  <EyeOff v-if="showPrimarySecret" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Pushover -->
+          <div
+            v-else-if="form.channel_type === 'pushover'"
+            class="grid grid-cols-1 gap-4 sm:grid-cols-2"
+          >
+            <div class="space-y-1.5">
+              <Label for="nf-po-tok">API Token</Label>
+              <div class="flex items-center gap-1.5">
+                <Input
+                  id="nf-po-tok"
+                  v-model="form.token"
+                  :type="showPrimarySecret ? 'text' : 'password'"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="
+                    editingId ? 'Leave blank to keep stored token' : 'Pushover app token'
+                  "
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="size-10 shrink-0 p-0 sm:size-9"
+                  :aria-label="showPrimarySecret ? 'Hide API token' : 'Show API token'"
+                  @click="showPrimarySecret = !showPrimarySecret"
+                >
+                  <EyeOff v-if="showPrimarySecret" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+              </div>
+            </div>
+            <div class="space-y-1.5">
+              <Label for="nf-po-user">User / Group Key</Label>
+              <div class="flex items-center gap-1.5">
+                <Input
+                  id="nf-po-user"
+                  v-model="form.user_key"
+                  :type="showSecondarySecret ? 'text' : 'password'"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="
+                    editingId ? 'Leave blank to keep stored user key' : 'Pushover user key'
+                  "
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="size-10 shrink-0 p-0 sm:size-9"
+                  :aria-label="showSecondarySecret ? 'Hide user key' : 'Show user key'"
+                  @click="showSecondarySecret = !showSecondarySecret"
+                >
+                  <EyeOff v-if="showSecondarySecret" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+              </div>
+            </div>
+            <div class="space-y-1.5 sm:col-span-2">
+              <Label for="nf-po-prio">Priority</Label>
+              <select
+                id="nf-po-prio"
+                v-model="form.priority"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:h-9 sm:text-sm"
+              >
+                <option value="">Normal (0 — Default)</option>
+                <option value="-2">Lowest (-2 — No alert)</option>
+                <option value="-1">Low (-1 — Quiet)</option>
+                <option value="0">Normal (0)</option>
+                <option value="1">High (1 — Bypass quiet hours)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Telegram -->
+          <div
+            v-else-if="form.channel_type === 'telegram'"
+            class="grid grid-cols-1 gap-4 sm:grid-cols-2"
+          >
+            <div class="space-y-1.5">
+              <Label for="nf-tg-tok">Bot Token</Label>
+              <div class="flex items-center gap-1.5">
+                <Input
+                  id="nf-tg-tok"
+                  v-model="form.token"
+                  :type="showPrimarySecret ? 'text' : 'password'"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="
+                    editingId ? 'Leave blank to keep stored token' : '123456:ABC-DEF...'
+                  "
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="size-10 shrink-0 p-0 sm:size-9"
+                  :aria-label="showPrimarySecret ? 'Hide bot token' : 'Show bot token'"
+                  @click="showPrimarySecret = !showPrimarySecret"
+                >
+                  <EyeOff v-if="showPrimarySecret" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+              </div>
+            </div>
+            <div class="space-y-1.5">
+              <Label for="nf-tg-chat">Chat ID</Label>
+              <Input
+                id="nf-tg-chat"
+                v-model="form.chat_id"
+                class="text-base sm:text-sm"
+                placeholder="-1001234567890"
+              />
+            </div>
+          </div>
+
+          <!-- Generic Webhook -->
+          <div v-else class="space-y-4">
+            <div class="space-y-1.5">
+              <Label for="nf-wh-url">Target URL</Label>
+              <Input
+                id="nf-wh-url"
+                v-model="form.url"
+                class="text-base sm:text-sm"
+                placeholder="https://n8n.example.com/webhook/marquee"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="nf-wh-sec">HMAC-SHA256 Signing Secret (Optional)</Label>
+              <div class="flex items-center gap-1.5">
+                <Input
+                  id="nf-wh-sec"
+                  v-model="form.signing_secret"
+                  :type="showPrimarySecret ? 'text' : 'password'"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="
+                    clearOptionalSecret
+                      ? 'Will be cleared on save'
+                      : editingId && editingHasSecret
+                        ? 'Leave blank to keep stored secret'
+                        : 'Optional shared secret'
+                  "
+                  @input="clearOptionalSecret = false"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="size-10 shrink-0 p-0 sm:size-9"
+                  :aria-label="showPrimarySecret ? 'Hide signing secret' : 'Show signing secret'"
+                  @click="showPrimarySecret = !showPrimarySecret"
+                >
+                  <EyeOff v-if="showPrimarySecret" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+                <Button
+                  v-if="editingId && editingHasSecret"
+                  type="button"
+                  size="sm"
+                  :variant="clearOptionalSecret ? 'destructive' : 'outline'"
+                  class="h-10 shrink-0 sm:h-9"
+                  @click="
+                    clearOptionalSecret = !clearOptionalSecret;
+                    if (clearOptionalSecret) form.signing_secret = ''
+                  "
+                >
+                  {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
+                </Button>
+              </div>
+              <p class="text-xs text-muted-foreground">
+                Requests include <code class="font-mono">X-Marquee-Event</code> and, when a secret
+                is set, <code class="font-mono">X-Marquee-Signature-256: sha256=&lt;hex&gt;</code>
+                computed over the raw JSON body.
+              </p>
+            </div>
+          </div>
+
+          <!-- Collapsible Section: Event Triggers & Status -->
+          <div class="rounded-md border">
+            <button
+              type="button"
+              class="flex min-h-11 w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-sm font-medium hover:bg-muted/40"
+              @click="showTriggersSection = !showTriggersSection"
+            >
+              <span class="flex items-center gap-2">
+                <ChevronDown v-if="showTriggersSection" class="size-4 text-muted-foreground" />
+                <ChevronRight v-else class="size-4 text-muted-foreground" />
+                Event Triggers &amp; Status
+              </span>
+              <Badge variant="secondary" class="text-xs font-normal">
+                {{ triggersSummary }}
+              </Badge>
+            </button>
+            <div v-if="showTriggersSection" class="space-y-1 border-t px-3.5 py-3 text-sm">
+              <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                <input v-model="form.enabled" type="checkbox" class="size-4 rounded border-input" />
+                <span>Enabled</span>
+              </label>
+              <div class="grid grid-cols-1 gap-1 pt-1 sm:grid-cols-2">
+                <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                  <input
+                    v-model="form.on_grab"
+                    type="checkbox"
+                    class="size-4 rounded border-input"
+                  />
+                  <span>On Grab</span>
+                </label>
+                <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                  <input
+                    v-model="form.on_import"
+                    type="checkbox"
+                    class="size-4 rounded border-input"
+                  />
+                  <span>On Import</span>
+                </label>
+                <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                  <input
+                    v-model="form.on_upgrade"
+                    type="checkbox"
+                    class="size-4 rounded border-input"
+                  />
+                  <span>On Upgrade</span>
+                </label>
+                <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                  <input
+                    v-model="form.on_rename"
+                    type="checkbox"
+                    class="size-4 rounded border-input"
+                  />
+                  <span>On Rename / Organize</span>
+                </label>
+                <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                  <input
+                    v-model="form.on_delete"
+                    type="checkbox"
+                    class="size-4 rounded border-input"
+                  />
+                  <span>On Delete</span>
+                </label>
+                <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                  <input
+                    v-model="form.on_download_failed"
+                    type="checkbox"
+                    class="size-4 rounded border-input"
+                  />
+                  <span>On Download Failed</span>
+                </label>
+                <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
+                  <input
+                    v-model="form.on_health_issue"
+                    type="checkbox"
+                    class="size-4 rounded border-input"
+                  />
+                  <span>On Health Issue</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Collapsible Section: Advanced & TLS -->
+          <div class="rounded-md border">
+            <button
+              type="button"
+              class="flex min-h-11 w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-sm font-medium hover:bg-muted/40"
+              @click="showAdvancedSection = !showAdvancedSection"
+            >
+              <span class="flex items-center gap-2">
+                <ChevronDown v-if="showAdvancedSection" class="size-4 text-muted-foreground" />
+                <ChevronRight v-else class="size-4 text-muted-foreground" />
+                Advanced &amp; TLS
+              </span>
+              <Badge variant="secondary" class="text-xs font-normal">
+                {{ advancedSummary }}
+              </Badge>
+            </button>
+            <div v-if="showAdvancedSection" class="space-y-3 border-t px-3.5 py-3">
+              <div v-if="form.channel_type === 'pushover'" class="space-y-1.5">
+                <Label for="nf-po-url">Custom API URL (Optional)</Label>
+                <Input
+                  id="nf-po-url"
+                  v-model="form.url"
+                  class="text-base sm:text-sm"
+                  placeholder="https://api.pushover.net/1/messages.json"
+                />
+              </div>
+              <div v-if="form.channel_type === 'telegram'" class="space-y-1.5">
+                <Label for="nf-tg-url">Custom Bot API Base URL (Optional)</Label>
+                <Input
+                  id="nf-tg-url"
+                  v-model="form.url"
+                  class="text-base sm:text-sm"
+                  placeholder="https://api.telegram.org"
+                />
+              </div>
+              <label class="flex min-h-10 cursor-pointer items-start gap-2.5 text-sm sm:min-h-8">
+                <input
+                  v-model="form.allow_insecure_tls"
+                  type="checkbox"
+                  class="mt-0.5 size-4 shrink-0 rounded border-input"
+                />
+                <span class="min-w-0">
+                  <span class="block font-medium">Allow Self-Signed TLS</span>
+                  <span class="block text-xs text-muted-foreground">
+                    Skip certificate verification for self-hosted endpoints using self-signed certs.
+                  </span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </form>
+
+        <!-- Pinned Footer -->
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-3 sm:px-6"
+        >
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            class="h-10 sm:h-8"
+            :disabled="testing || saving"
+            @click="testFormChannel"
+          >
+            <Send class="size-3.5" />
+            {{ testing ? 'Sending…' : 'Send Test' }}
+          </Button>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              class="h-10 sm:h-8"
+              :disabled="saving"
+              @click="showForm = false"
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="notification-channel-form"
+              size="sm"
+              class="h-10 sm:h-8"
+              :disabled="saving"
+            >
+              {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Add Channel' }}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Delete Confirmation Modal -->
+    <div
+      v-if="deleteTarget"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-xs sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Delete Notification Channel"
+      @click.self="!deleting && (deleteTarget = null)"
+    >
+      <div
+        class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
+      >
+        <div class="flex items-start gap-3 border-b px-4 py-3.5 sm:px-5">
+          <ShieldAlert class="mt-0.5 size-5 shrink-0 text-destructive" />
+          <div class="min-w-0">
+            <h2 class="text-base font-semibold">Remove Notification Channel</h2>
+            <p class="mt-0.5 text-xs text-muted-foreground">
+              Marquee will stop sending alerts to this destination.
+            </p>
+          </div>
+        </div>
+        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-sm sm:px-5">
+          Are you sure you want to remove
+          <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>? This deletes its
+          stored webhook URL, tokens, and signing secrets.
+        </div>
+        <div class="flex items-center justify-end gap-2 border-t bg-muted/20 px-4 py-3 sm:px-5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            class="h-10 sm:h-8"
+            :disabled="deleting"
+            @click="deleteTarget = null"
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            class="h-10 sm:h-8"
+            :disabled="deleting"
+            @click="confirmDeleteChannel"
+          >
+            {{ deleting ? 'Removing…' : 'Remove Channel' }}
+          </Button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

@@ -1903,6 +1903,19 @@ watch(activeVersionId, () => {
                         {{ f.audio_codec }} {{ f.audio_channels ?? '' }}
                       </Badge>
                       <Badge v-if="f.release_group" variant="secondary">-{{ f.release_group }}</Badge>
+                      <Badge
+                        v-if="f.custom_format_score != null"
+                        variant="outline"
+                        :class="
+                          f.custom_format_score > 0
+                            ? 'border-emerald-500/40 text-emerald-400'
+                            : f.custom_format_score < 0
+                              ? 'border-destructive/40 text-destructive'
+                              : ''
+                        "
+                      >
+                        CF {{ f.custom_format_score > 0 ? `+${f.custom_format_score}` : f.custom_format_score }}
+                      </Badge>
                     </div>
                   </div>
 

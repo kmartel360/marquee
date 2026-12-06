@@ -391,6 +391,14 @@ pub async fn import_downloaded_file(
         .one(db)
         .await?;
 
+    let cf_score = crate::library::lifecycle::compute_file_cf_score_for_target(
+        db,
+        &req.version_target_id,
+        &effective_original_filename,
+        Some(size_bytes.max(0) as u64),
+    )
+    .await;
+
     let media_file_id = if let Some(row) = existing {
         let id = row.id.clone();
         let tier = crate::library::lifecycle::derive_quality_tier(
@@ -411,6 +419,7 @@ pub async fn import_downloaded_file(
         active.release_group = Set(parsed.release_group);
         active.quality_source = Set(parsed.quality_source);
         active.quality_tier = Set(tier);
+        active.custom_format_score = Set(cf_score);
         active.edition = Set(resolved_edition);
         active.original_filename = Set(Some(effective_original_filename));
         active.media_info_json = Set(media_info_json);
@@ -439,7 +448,7 @@ pub async fn import_downloaded_file(
             release_group: Set(parsed.release_group),
             quality_source: Set(parsed.quality_source),
             quality_tier: Set(tier),
-            custom_format_score: Set(None),
+            custom_format_score: Set(cf_score),
             edition: Set(resolved_edition),
             original_filename: Set(Some(effective_original_filename)),
             media_info_json: Set(media_info_json),

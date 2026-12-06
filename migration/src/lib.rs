@@ -16,6 +16,8 @@ mod m20260113_000001_queue_hygiene_and_tracker_rules;
 mod m20260114_000001_delay_profiles_and_airtimes;
 mod m20260115_000001_indexer_parity;
 mod m20260116_000001_library_default_tags;
+mod m20260117_000001_media_server_triggers;
+mod m20260118_000001_notification_events;
 
 pub struct Migrator;
 
@@ -39,6 +41,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20260114_000001_delay_profiles_and_airtimes::Migration),
             Box::new(m20260115_000001_indexer_parity::Migration),
             Box::new(m20260116_000001_library_default_tags::Migration),
+            Box::new(m20260117_000001_media_server_triggers::Migration),
+            Box::new(m20260118_000001_notification_events::Migration),
         ]
     }
 }

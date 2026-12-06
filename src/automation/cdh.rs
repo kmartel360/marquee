@@ -1242,7 +1242,7 @@ async fn handle_failed_download_with_reason(
     deps.events.publish(AppEvent::QueueUpdated);
 
     let payload = NotificationPayload::new(
-        NotificationEvent::HealthIssue,
+        NotificationEvent::DownloadFailed,
         format!("Download Failed: {}", failed_row.release_title),
         format!(
             "Download failed in {} ({status_message}). Release was blocklisted.",

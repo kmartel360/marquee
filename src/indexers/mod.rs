@@ -148,13 +148,18 @@ pub struct IndexerCategory {
 
 /// Returns `true` if an indexer with `indexer_tags` is eligible for a media item/target
 /// whose combined tags are `media_tags`.
-/// Untagged indexers (`indexer_tags.is_empty()`) match all media.
-/// Tagged indexers match only when at least one tag overlaps (case-insensitive).
+/// The `"prowlarr"` system provenance tag is ignored for routing so Prowlarr-synced indexers
+/// without explicit routing tags continue matching all media.
+/// Untagged indexers match all media; tagged indexers require at least one overlapping tag (case-insensitive).
 pub fn indexer_matches_tags(indexer_tags: &[String], media_tags: &[String]) -> bool {
-    if indexer_tags.is_empty() {
+    let routing_tags: Vec<&String> = indexer_tags
+        .iter()
+        .filter(|t| !t.eq_ignore_ascii_case("prowlarr"))
+        .collect();
+    if routing_tags.is_empty() {
         return true;
     }
-    indexer_tags
+    routing_tags
         .iter()
         .any(|it| media_tags.iter().any(|mt| mt.eq_ignore_ascii_case(it)))
 }
@@ -167,6 +172,12 @@ mod tag_tests {
     fn untagged_indexer_matches_everything_and_tagged_requires_overlap() {
         assert!(indexer_matches_tags(&[], &[]));
         assert!(indexer_matches_tags(&[], &["4k".into()]));
+        assert!(indexer_matches_tags(&["prowlarr".into()], &[]));
+        assert!(!indexer_matches_tags(&["prowlarr".into(), "anime".into()], &[]));
+        assert!(indexer_matches_tags(
+            &["prowlarr".into(), "anime".into()],
+            &["ANIME".into()]
+        ));
         assert!(!indexer_matches_tags(&["anime".into()], &[]));
         assert!(!indexer_matches_tags(&["anime".into()], &["4k".into()]));
         assert!(indexer_matches_tags(

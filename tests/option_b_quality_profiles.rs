@@ -898,4 +898,45 @@ async fn arr_v3_json_404_subpath_urlbase_and_media_type_preservation() {
             .any(|p| p["name"] == "HD-1080p"),
         "HD-1080p ('any') must remain visible on /sonarr after PUT via /radarr"
     );
+
+    // /radarr/api & /sonarr/api return JSON version discovery (not SPA HTML)
+    for discovery_uri in ["/marquee/api", "/marquee/radarr/api", "/marquee/sonarr/api"] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(discovery_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "expected 200 for {discovery_uri}");
+        let body = body_json(res).await;
+        assert_eq!(body["current"], "v3");
+    }
+
+    // GET /customformat/schema returns specification templates
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/marquee/radarr/api/v3/customformat/schema")
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let schema = body_json(res).await;
+    assert!(
+        schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["implementation"] == "ReleaseTitleSpecification")
+    );
 }

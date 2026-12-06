@@ -256,6 +256,20 @@ impl TaskRegistry {
                 last_message: None,
             },
         );
+        map.insert(
+            "prowlarr_sync".to_string(),
+            TaskInfo {
+                id: "prowlarr_sync".to_string(),
+                name: "Prowlarr Auto-Sync".to_string(),
+                description: "Pulls configured indexers and download clients from Prowlarr when auto-sync is enabled."
+                    .to_string(),
+                interval_secs: 86_400,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(86_400),
+                last_message: None,
+            },
+        );
 
         Self {
             tasks: Arc::new(RwLock::new(map)),
@@ -359,6 +373,14 @@ impl TaskRegistry {
                     "profile_sync" => {
                         crate::quality::sync::run_all_enabled_sync_sources(
                             &deps.db,
+                            &deps.http_client,
+                        )
+                        .await
+                    }
+                    "prowlarr_sync" => {
+                        crate::indexers::prowlarr::run_scheduled_sync(
+                            &deps.db,
+                            &deps.secret_key,
                             &deps.http_client,
                         )
                         .await

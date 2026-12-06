@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::http_client::{HttpClientFactory, reject_cloud_metadata_url};
 
@@ -46,17 +46,30 @@ async fn send_discord(
         .context("Discord webhook URL is required")?;
     reject_cloud_metadata_url(url)?;
 
-    let mut body = json!({
-        "embeds": [
-            {
-                "title": payload.title,
-                "description": payload.message,
-                "color": payload.event.discord_color(),
-                "footer": { "text": format!("Marquee · {}", payload.event.as_str()) },
-                "timestamp": payload.timestamp.to_rfc3339(),
-            }
-        ]
+    let detail_fields = extract_detail_fields(payload.details.as_ref());
+    let mut embed = json!({
+        "title": payload.title,
+        "description": payload.message,
+        "color": payload.event.discord_color(),
+        "footer": { "text": format!("Marquee · {}", payload.event.as_str()) },
+        "timestamp": payload.timestamp.to_rfc3339(),
     });
+    if !detail_fields.is_empty() {
+        embed["fields"] = Value::Array(
+            detail_fields
+                .into_iter()
+                .map(|(name, value)| {
+                    json!({
+                        "name": name,
+                        "value": value,
+                        "inline": value.len() <= 40,
+                    })
+                })
+                .collect(),
+        );
+    }
+
+    let mut body = json!({ "embeds": [embed] });
     if let Some(username) = pub_cfg
         .username
         .as_deref()
@@ -75,7 +88,7 @@ async fn send_discord(
         .context("Failed to deliver Discord webhook")?;
 
     if !res.status().is_success() {
-        bail!("Discord returned HTTP {}", res.status());
+        bail!("{}", format_http_error("Discord", res).await);
     }
     Ok(())
 }
@@ -114,10 +127,11 @@ async fn send_ntfy(
         }
         root.set_query(None);
         root.set_fragment(None);
+        let full_message = format_plain_message(&payload.message, payload.details.as_ref());
         let mut body = serde_json::json!({
             "topic": topic_name,
             "title": payload.title.replace(['\r', '\n'], " "),
-            "message": payload.message,
+            "message": full_message,
             "tags": ["marquee", payload.event.as_str()],
         });
         if let Some(prio) = pub_cfg.priority {
@@ -132,11 +146,12 @@ async fn send_ntfy(
             .chars()
             .filter(|c| c.is_ascii())
             .collect();
+        let full_message = format_plain_message(&payload.message, payload.details.as_ref());
         let mut r = client
             .post(raw_url)
             .header("Title", safe_title)
             .header("Tags", format!("marquee,{}", payload.event.as_str()))
-            .body(payload.message.clone());
+            .body(full_message);
         if let Some(prio) = pub_cfg.priority {
             r = r.header("Priority", prio.clamp(1, 5).to_string());
         }
@@ -159,7 +174,7 @@ async fn send_ntfy(
         .context("Failed to deliver ntfy notification")?;
 
     if !res.status().is_success() {
-        bail!("ntfy returned HTTP {}", res.status());
+        bail!("{}", format_http_error("ntfy", res).await);
     }
     Ok(())
 }
@@ -193,7 +208,7 @@ async fn send_gotify(
 
     let body = json!({
         "title": payload.title,
-        "message": payload.message,
+        "message": format_plain_message(&payload.message, payload.details.as_ref()),
         "priority": pub_cfg.priority.unwrap_or(5).clamp(0, 10),
     });
 
@@ -207,7 +222,7 @@ async fn send_gotify(
         .context("Failed to deliver Gotify notification")?;
 
     if !res.status().is_success() {
-        bail!("Gotify returned HTTP {}", res.status());
+        bail!("{}", format_http_error("Gotify", res).await);
     }
     Ok(())
 }
@@ -243,7 +258,7 @@ async fn send_pushover(
         "token": token,
         "user": user_key,
         "title": payload.title,
-        "message": payload.message,
+        "message": format_plain_message(&payload.message, payload.details.as_ref()),
         "priority": pub_cfg.priority.unwrap_or(0).clamp(-2, 1),
     });
 
@@ -256,7 +271,7 @@ async fn send_pushover(
         .context("Failed to deliver Pushover notification")?;
 
     if !res.status().is_success() {
-        bail!("Pushover returned HTTP {}", res.status());
+        bail!("{}", format_http_error("Pushover", res).await);
     }
     Ok(())
 }
@@ -282,6 +297,9 @@ async fn send_telegram(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("Telegram bot token is required")?;
+    if token.chars().any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '/')) {
+        bail!("Telegram bot token contains invalid URL characters");
+    }
     let chat_id = pub_cfg
         .chat_id
         .as_deref()
@@ -289,11 +307,18 @@ async fn send_telegram(
         .filter(|s| !s.is_empty())
         .context("Telegram chat ID is required")?;
 
-    let text = format!(
+    let mut text = format!(
         "<b>{}</b>\n{}",
         escape_html(&payload.title),
         escape_html(&payload.message)
     );
+    let detail_fields = extract_detail_fields(payload.details.as_ref());
+    if !detail_fields.is_empty() {
+        text.push('\n');
+        for (k, v) in detail_fields {
+            text.push_str(&format!("\n<b>{}:</b> {}", escape_html(&k), escape_html(&v)));
+        }
+    }
     let url = format!("{base}/bot{token}/sendMessage");
     let body = json!({
         "chat_id": chat_id,
@@ -310,7 +335,7 @@ async fn send_telegram(
         .context("Failed to deliver Telegram notification")?;
 
     if !res.status().is_success() {
-        bail!("Telegram returned HTTP {}", res.status());
+        bail!("{}", format_http_error("Telegram", res).await);
     }
     Ok(())
 }
@@ -353,9 +378,107 @@ async fn send_webhook(
         .context("Failed to deliver outbound webhook")?;
 
     if !res.status().is_success() {
-        bail!("Webhook returned HTTP {}", res.status());
+        bail!("{}", format_http_error("Webhook", res).await);
     }
     Ok(())
+}
+
+fn extract_detail_fields(details: Option<&Value>) -> Vec<(String, String)> {
+    let Some(Value::Object(map)) = details else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, val) in map {
+        if matches!(
+            key.as_str(),
+            "media_item_id" | "version_target_id" | "episode_id" | "source"
+        ) {
+            continue;
+        }
+        let formatted_val = match val {
+            Value::Null => continue,
+            Value::String(s) if s.trim().is_empty() => continue,
+            Value::String(s) => s.trim().chars().take(200).collect::<String>(),
+            Value::Bool(b) => if *b { "Yes" } else { "No" }.to_string(),
+            Value::Number(n) => n.to_string(),
+            other => other.to_string().chars().take(200).collect::<String>(),
+        };
+        let label = match key.as_str() {
+            "release_title" => "Release".to_string(),
+            "relative_path" | "destination_path" => "Path".to_string(),
+            "transfer_method" => "Transfer".to_string(),
+            "download_client" => "Client".to_string(),
+            "renamed" => "Files Renamed".to_string(),
+            other => other
+                .split('_')
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        out.push((label, formatted_val));
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
+fn format_plain_message(message: &str, details: Option<&Value>) -> String {
+    let fields = extract_detail_fields(details);
+    if fields.is_empty() {
+        return message.to_string();
+    }
+    let mut out = String::from(message);
+    out.push('\n');
+    for (k, v) in fields {
+        out.push_str(&format!("\n{k}: {v}"));
+    }
+    out
+}
+
+async fn format_http_error(provider: &str, res: reqwest::Response) -> String {
+    let status = res.status();
+    let snippet = res
+        .text()
+        .await
+        .ok()
+        .map(|body| {
+            let trimmed = body.trim();
+            // Prefer structured `message` / `error` / `description` / `errors` fields if JSON.
+            if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
+                for key in ["message", "description", "error"] {
+                    if let Some(s) = json_val.get(key).and_then(Value::as_str)
+                        && !s.trim().is_empty()
+                    {
+                        return s.trim().chars().take(180).collect::<String>();
+                    }
+                }
+                if let Some(arr) = json_val.get("errors").and_then(Value::as_array) {
+                    let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                    if !joined.is_empty() {
+                        return joined.join("; ").chars().take(180).collect::<String>();
+                    }
+                }
+            }
+            trimmed
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(180)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+
+    match snippet {
+        Some(detail) => format!("{provider} returned HTTP {status}: {detail}"),
+        None => format!("{provider} returned HTTP {status}"),
+    }
 }
 
 fn escape_html(raw: &str) -> String {

@@ -139,6 +139,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let core_app = Router::new()
         .route("/", get(static_or_spa_fallback))
         .route("/healthz", get(healthz))
+        .route("/api", get(arr_v3::api_version_info))
+        .route("/radarr/api", get(arr_v3::api_version_info))
+        .route("/sonarr/api", get(arr_v3::api_version_info))
         .nest("/api/v1", api_v1)
         .nest(
             "/api/v3",
@@ -213,7 +216,13 @@ async fn static_or_spa_fallback(
 ) -> Response {
     let path = uri.path().trim_start_matches('/');
 
-    if path == "api" || path.starts_with("api/") {
+    if path == "api"
+        || path.starts_with("api/")
+        || path == "radarr/api"
+        || path.starts_with("radarr/api/")
+        || path == "sonarr/api"
+        || path.starts_with("sonarr/api/")
+    {
         return AppError::NotFound.into_response();
     }
 

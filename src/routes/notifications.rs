@@ -39,6 +39,12 @@ struct UpsertNotificationRequest {
     #[serde(default = "default_true")]
     on_upgrade: bool,
     #[serde(default = "default_true")]
+    on_rename: bool,
+    #[serde(default)]
+    on_delete: bool,
+    #[serde(default = "default_true")]
+    on_download_failed: bool,
+    #[serde(default = "default_true")]
     on_health_issue: bool,
     #[serde(default)]
     config: ChannelPublicConfig,
@@ -114,6 +120,9 @@ async fn create_channel(
         on_grab: Set(body.on_grab),
         on_import: Set(body.on_import),
         on_upgrade: Set(body.on_upgrade),
+        on_rename: Set(body.on_rename),
+        on_delete: Set(body.on_delete),
+        on_download_failed: Set(body.on_download_failed),
         on_health_issue: Set(body.on_health_issue),
         config_json: Set(
             serde_json::to_string(&body.config).map_err(|e| AppError::Internal(e.into()))?,
@@ -188,6 +197,9 @@ async fn update_channel(
     active.on_grab = Set(body.on_grab);
     active.on_import = Set(body.on_import);
     active.on_upgrade = Set(body.on_upgrade);
+    active.on_rename = Set(body.on_rename);
+    active.on_delete = Set(body.on_delete);
+    active.on_download_failed = Set(body.on_download_failed);
     active.on_health_issue = Set(body.on_health_issue);
     active.config_json =
         Set(serde_json::to_string(&body.config).map_err(|e| AppError::Internal(e.into()))?);

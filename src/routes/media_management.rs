@@ -206,16 +206,16 @@ async fn organize_apply(
         let http = state.http_client.clone();
         let renamed_count = result.renamed;
         tokio::spawn(async move {
-            crate::media_servers::notify_media_servers_on_import(
+            crate::media_servers::notify_media_servers_on_event(
                 &db,
                 &secret_key,
                 &http,
                 None,
-                true,
+                crate::media_servers::MediaServerEvent::Rename,
             )
             .await;
             let payload = crate::notifications::NotificationPayload::new(
-                crate::notifications::NotificationEvent::Upgrade,
+                crate::notifications::NotificationEvent::Rename,
                 "Library Organized",
                 format!("Renamed {renamed_count} media file(s) using configured naming templates."),
                 Some(serde_json::json!({ "renamed": renamed_count })),

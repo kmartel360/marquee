@@ -3,9 +3,7 @@ use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use uuid::Uuid;
 
-use crate::auth::permissions::{
-    QuotaLimit, ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER, RolePolicy,
-};
+use crate::auth::permissions::{ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER};
 use crate::db::entities::{delay_profiles, roles};
 
 struct BuiltInRoleSpec {
@@ -13,7 +11,6 @@ struct BuiltInRoleSpec {
     description: &'static str,
     is_system: bool,
     permissions: &'static [&'static str],
-    policy: RolePolicy,
 }
 
 pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
@@ -23,14 +20,6 @@ pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
             description: "Full administrative access to all settings, users, and media.",
             is_system: true,
             permissions: &["*"],
-            policy: RolePolicy {
-                allowed_profile_ids: None,
-                auto_approve_profile_ids: None,
-                movie_quota: None,
-                tv_quota: None,
-                watchlist_sync: true,
-                max_content_rating: None,
-            },
         },
         BuiltInRoleSpec {
             name: ROLE_MODERATOR,
@@ -51,18 +40,10 @@ pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
                 "calendar.view",
                 "system.audit",
             ],
-            policy: RolePolicy {
-                allowed_profile_ids: None,
-                auto_approve_profile_ids: None,
-                movie_quota: None,
-                tv_quota: None,
-                watchlist_sync: true,
-                max_content_rating: None,
-            },
         },
         BuiltInRoleSpec {
             name: ROLE_USER,
-            description: "Standard user able to browse library and submit media requests within quotas.",
+            description: "Standard user able to browse library and submit media requests.",
             is_system: false,
             permissions: &[
                 "library.view",
@@ -71,40 +52,12 @@ pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
                 "requests.create.movie",
                 "requests.create.tv",
             ],
-            policy: RolePolicy {
-                allowed_profile_ids: Some(vec!["default".to_string()]),
-                auto_approve_profile_ids: Some(vec![]),
-                movie_quota: Some(QuotaLimit {
-                    limit: 5,
-                    window_days: 7,
-                }),
-                tv_quota: Some(QuotaLimit {
-                    limit: 2,
-                    window_days: 7,
-                }),
-                watchlist_sync: false,
-                max_content_rating: None,
-            },
         },
         BuiltInRoleSpec {
             name: ROLE_VIEWER,
             description: "Read-only access to library and calendar.",
             is_system: false,
             permissions: &["library.view", "calendar.view"],
-            policy: RolePolicy {
-                allowed_profile_ids: Some(vec![]),
-                auto_approve_profile_ids: Some(vec![]),
-                movie_quota: Some(QuotaLimit {
-                    limit: 0,
-                    window_days: 7,
-                }),
-                tv_quota: Some(QuotaLimit {
-                    limit: 0,
-                    window_days: 7,
-                }),
-                watchlist_sync: false,
-                max_content_rating: None,
-            },
         },
     ];
 
@@ -122,7 +75,7 @@ pub async fn seed_builtin_roles(db: &DatabaseConnection) -> Result<()> {
                 description: Set(spec.description.to_string()),
                 is_system: Set(spec.is_system),
                 permissions: Set(serde_json::to_string(&spec.permissions)?),
-                policy: Set(serde_json::to_string(&spec.policy)?),
+                policy: Set("{}".to_string()),
                 created_at: Set(now),
                 updated_at: Set(now),
             };

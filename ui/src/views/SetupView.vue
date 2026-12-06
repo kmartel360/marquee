@@ -828,7 +828,11 @@ async function testJellyfinEmby() {
   clearMessages()
   testingMs.value = true
   try {
-    const res = await apiFetch<{ ok: boolean; message: string }>('/api/v1/media-servers/test', {
+    const res = await apiFetch<{
+      server_name: string
+      server_version: string
+      libraries: { id: string; name: string }[]
+    }>('/api/v1/media-servers/test', {
       method: 'POST',
       body: JSON.stringify({
         server_type: jfType.value,
@@ -836,11 +840,7 @@ async function testJellyfinEmby() {
         api_token: jfToken.value.trim() || null,
       }),
     })
-    if (res.ok) {
-      notice.value = res.message || 'Media server connection verified!'
-    } else {
-      error.value = res.message || 'Connection test failed'
-    }
+    notice.value = `Connected to ${res.server_name} (v${res.server_version}) — ${res.libraries.length} library section(s) found.`
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Media server test failed'
   } finally {

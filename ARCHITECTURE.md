@@ -62,7 +62,7 @@ Incoming HTTP Request
 | `src/http_client.rs` | Shared `reqwest` (`rustls`) client factory with outbound HTTP/SOCKS5 proxy + `$CONFIG_DIR/certs/` custom CA loading |
 | `src/logging.rs` | `tracing` setup (pretty/JSON), rolling log files, and runtime log-level reload handle |
 | `src/events.rs` | `EventBus` (`AppEvent` broadcast) and `ScanJobStore` (in-memory scan progress tracking) |
-| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`) with `TaskDeps` & concurrency guard + full v2 config backup bundle export/restore (settings, users/roles, libraries, clients, indexers, media servers, notifications, quality/delay profiles) |
+| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`, `profile_sync`, `prowlarr_sync`, `recycle_bin_cleanup`) with `TaskDeps` & concurrency guard + full v2 config backup bundle export/restore (settings, users/roles, libraries, clients, indexers, media servers, notifications, quality/delay profiles) |
 | `src/automation/` | Autonomous media pipeline: `config.rs` (`automation.config` + encrypted Cross-Seed key), `delay.rs` (Delay Profiles, Paid NZB priority, Usenet propagation buffer, TVMaze pre-air guard, due-grab processor), `hygiene.rs` (malware/blocked-extension & `.rar`-safe archive inspection), `cdh.rs` (Completed/Failed Download Handling, mid-download malware kill, stalled cleanup, optional Cache → Array torrent relocation, hardlink-first import, post-seed cleanup, Cross-Seed webhook, 1× fallback search), `rss.rs` (RSS Sync with high-water cursors & Delay Profiles), and `sweep.rs` (bounded opt-in Missing/Upgrade Sweep with queue backpressure) |
 | `src/diagnostics.rs` | Live proxy & auth diagnostic payload |
 | `src/auth/` | `extractor.rs`, `permissions.rs`, `session.rs`, `oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`, `provisioning.rs`, `audit.rs`, `recovery.rs` |
@@ -96,6 +96,8 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 14. `m20260114_000001_delay_profiles_and_airtimes` — `delay_profiles`, `pending_delayed_grabs`, TVMaze `broadcast_type`/`network_name`/`tvmaze_id` on `media_items`, and `air_timestamp` on `episodes`
 15. `m20260115_000001_indexer_parity` — `indexers` (`download_client_id`, `api_path`, `additional_params`, `retention_days`, `allow_insecure_tls`)
 16. `m20260116_000001_library_default_tags` — `libraries` (`default_tags_json`)
+17. `m20260117_000001_media_server_triggers` — `media_servers` (`notify_on_rename`, `notify_on_delete`)
+18. `m20260118_000001_notification_events` — `notification_channels` (`on_rename`, `on_delete`, `on_download_failed`)
 
 ### Frontend (`ui/src/`)
 

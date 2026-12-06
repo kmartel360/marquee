@@ -378,3 +378,140 @@ async fn ntfy_preserves_subpath_and_handles_trailing_slash() {
     let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
     assert_eq!(body["topic"], "marquee-alerts");
 }
+
+#[tokio::test]
+async fn notification_details_fields_new_events_and_error_snippets_work() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/discord-rich"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/discord-bad"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({ "code": 10015, "message": "Unknown Webhook" })),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // 1. Create Discord channel subscribed to DownloadFailed, NOT Delete
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Rich Discord",
+                        "channel_type": "discord",
+                        "on_grab": false,
+                        "on_import": false,
+                        "on_upgrade": false,
+                        "on_rename": false,
+                        "on_delete": false,
+                        "on_download_failed": true,
+                        "on_health_issue": false,
+                        "secrets": { "webhook_url": format!("{}/discord-rich", mock.uri()) }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = body_json(res).await;
+    assert_eq!(created["on_download_failed"], true);
+    assert_eq!(created["on_delete"], false);
+
+    // 2. Dispatch Delete (should be skipped) and DownloadFailed (should include rich embed fields)
+    dispatch_notification(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        NotificationPayload::new(
+            NotificationEvent::Delete,
+            "Deleted Movie",
+            "Removed from disk",
+            None,
+        ),
+    )
+    .await;
+
+    dispatch_notification(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        NotificationPayload::new(
+            NotificationEvent::DownloadFailed,
+            "Download Failed",
+            "Release was blocklisted.",
+            Some(json!({
+                "media_item_id": "internal-uuid-skipped",
+                "release_title": "Dune.2024.2160p.REMUX",
+                "download_client": "qBittorrent",
+                "reason": "Stalled"
+            })),
+        ),
+    )
+    .await;
+
+    let received = mock.received_requests().await.unwrap();
+    let rich_req = received
+        .iter()
+        .find(|r| r.url.path() == "/discord-rich")
+        .expect("should receive download_failed discord embed");
+    let body: serde_json::Value = serde_json::from_slice(&rich_req.body).unwrap();
+    let fields = body["embeds"][0]["fields"]
+        .as_array()
+        .expect("embed should include structured detail fields");
+    assert!(fields.iter().any(|f| f["name"] == "Release" && f["value"] == "Dune.2024.2160p.REMUX"));
+    assert!(fields.iter().any(|f| f["name"] == "Client" && f["value"] == "qBittorrent"));
+    assert!(fields.iter().all(|f| f["name"] != "Media Item Id"));
+
+    // 3. Test channel against failing endpoint surfaces provider error message snippet
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/notifications/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "channel_type": "discord",
+                        "secrets": { "webhook_url": format!("{}/discord-bad", mock.uri()) }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let err_body = body_json(res).await;
+    assert!(
+        err_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Unknown Webhook"),
+        "expected provider error snippet in {:?}",
+        err_body
+    );
+}

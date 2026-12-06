@@ -45,46 +45,11 @@ pub const ALL_PERMISSIONS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct QuotaLimit {
-    pub limit: u32,
-    pub window_days: u32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RolePolicy {
-    /// Empty or None = unrestricted (all profiles) when wildcard, or specific profile IDs.
-    #[serde(default)]
-    pub allowed_profile_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub auto_approve_profile_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub movie_quota: Option<QuotaLimit>,
-    #[serde(default)]
-    pub tv_quota: Option<QuotaLimit>,
-    #[serde(default)]
-    pub watchlist_sync: bool,
-    #[serde(default)]
-    pub max_content_rating: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserPolicyOverrides {
     #[serde(default)]
     pub grant_permissions: Vec<String>,
     #[serde(default)]
     pub deny_permissions: Vec<String>,
-    #[serde(default)]
-    pub allowed_profile_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub auto_approve_profile_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub movie_quota: Option<QuotaLimit>,
-    #[serde(default)]
-    pub tv_quota: Option<QuotaLimit>,
-    #[serde(default)]
-    pub watchlist_sync: Option<bool>,
-    #[serde(default)]
-    pub max_content_rating: Option<String>,
 }
 
 /// Expands a single role's permissions into a canonical set of permission
