@@ -134,6 +134,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     );
 
     let core_app = Router::new()
+        .route("/", get(static_or_spa_fallback))
         .route("/healthz", get(healthz))
         .nest("/api/v1", api_v1)
         .nest(
@@ -153,8 +154,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let root = if state.config.base_path.is_empty() {
         core_app
     } else {
+        let base_slash = format!("{}/", state.config.base_path);
         Router::new()
             .route("/healthz", get(healthz))
+            .route(&base_slash, get(static_or_spa_fallback))
             .nest(&state.config.base_path, core_app)
     };
 
@@ -220,9 +223,8 @@ async fn static_or_spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) ->
     match UiAssets::get("index.html") {
         Some(index) => {
             let html = String::from_utf8_lossy(&index.data);
-            let escaped_base = state
-                .config
-                .base_path
+            let live_base = state.proxy_config.snapshot().base_path;
+            let escaped_base = live_base
                 .replace('&', "&amp;")
                 .replace('"', "&quot;")
                 .replace('<', "&lt;")

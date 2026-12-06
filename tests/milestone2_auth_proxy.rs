@@ -318,6 +318,21 @@ async fn subpath_routing_and_https_secure_cookie_work() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
+    // Both /marquee and /marquee/ must serve the SPA (regression test for Axum 0.8 nest trailing-slash 404).
+    for spa_uri in ["/marquee", "/marquee/"] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(Request::builder().uri(spa_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "expected 200 OK for subpath SPA route {spa_uri}"
+        );
+    }
+
     let mut req = Request::builder()
         .method(Method::POST)
         .uri("/marquee/api/v1/auth/setup")
