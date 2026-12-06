@@ -7,16 +7,33 @@ FROM node:22-alpine AS ui-builder
 WORKDIR /src/ui
 
 COPY ui/package.json ui/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+RUN --mount=type=cache,target=/root/.npm \
+    if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
 COPY ui/ ./
 RUN npm run build
 
 # -----------------------------------------------------------------------------
-# Stage 2: Build Rust single binary with embedded ui/dist (100% rustls)
+# Stage 2: Plan & cache Rust dependencies with cargo-chef (100% rustls)
 # -----------------------------------------------------------------------------
-FROM rust:1-bookworm AS rust-builder
+FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
 WORKDIR /src
+
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock* ./
+COPY migration/Cargo.toml ./migration/Cargo.toml
+COPY src ./src
+COPY migration/src ./migration/src
+RUN cargo chef prepare --recipe-path recipe.json
+
+# -----------------------------------------------------------------------------
+# Stage 3: Build Rust single binary with cached deps & embedded ui/dist
+# -----------------------------------------------------------------------------
+FROM chef AS rust-builder
+COPY --from=planner /src/recipe.json recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo chef cook --release --bin marquee --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock* ./
 COPY migration/Cargo.toml ./migration/Cargo.toml
@@ -24,10 +41,12 @@ COPY src ./src
 COPY migration/src ./migration/src
 COPY --from=ui-builder /src/ui/dist ./ui/dist
 
-RUN cargo build --release --bin marquee
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo build --release --bin marquee
 
 # -----------------------------------------------------------------------------
-# Stage 3: Minimal cross-platform runtime (non-root PUID/PGID, /config, TZ)
+# Stage 4: Minimal cross-platform runtime (non-root PUID/PGID, /config, TZ)
 # -----------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
