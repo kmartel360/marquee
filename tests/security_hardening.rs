@@ -545,3 +545,261 @@ async fn outbound_http_errors_do_not_leak_api_keys() {
         "TMDB error chain leaked API key: {tmdb_debug}"
     );
 }
+
+#[tokio::test]
+async fn multi_header_xff_and_ipv4_mapped_ipv6_proxy_matching() {
+    use axum::http::HeaderMap;
+    use marquee::{
+        config::parse_trusted_proxies,
+        middleware::proxy::RequestContext,
+        runtime_config::RuntimeProxyConfig,
+    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let cfg = RuntimeProxyConfig {
+        public_url: None,
+        public_origin: None,
+        base_path: String::new(),
+        trusted_proxies: parse_trusted_proxies("172.16.0.0/12").unwrap(),
+        frame_ancestors: "'none'".to_string(),
+    };
+
+    // Attacker sends a forged first XFF header; trusted proxy appends a second XFF header.
+    let mut headers = HeaderMap::new();
+    headers.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
+    headers.append("x-forwarded-for", "198.51.100.77".parse().unwrap());
+    headers.insert("x-forwarded-proto", "https".parse().unwrap());
+
+    // Dual-stack IPv6 bind delivers IPv4 proxies as ::ffff:172.18.0.5
+    let mapped_peer = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xac12, 0x0005));
+    let ctx = RequestContext::from_runtime_headers(&cfg, mapped_peer, &headers);
+    assert!(ctx.is_trusted_proxy, "IPv4-mapped IPv6 peer must match IPv4 CIDR");
+    assert!(ctx.is_https);
+    assert_eq!(ctx.client_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)));
+}
+
+#[tokio::test]
+async fn empty_api_key_scopes_array_is_rejected() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "name": "Empty Scopes Key", "scopes": [] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn cannot_disable_last_external_provider_or_trusted_proxies_when_local_login_off() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // Configure trusted proxy + enable Forward-Auth
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/general")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "public_url": null,
+                        "trusted_proxies": "127.0.0.1/32",
+                        "frame_ancestors": "'none'"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/forward-auth")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "preset": "authelia",
+                        "auto_provision": true,
+                        "default_role": "Admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Now disable local login (allowed because Forward-Auth is enabled)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/local")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "enabled": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Attempting to disable Forward-Auth now must be rejected (would lock out all logins)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/auth/forward-auth")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "enabled": false,
+                        "preset": "authelia",
+                        "auto_provision": true,
+                        "default_role": "Admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Attempting to clear trusted_proxies now must also be rejected
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/general")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "public_url": null,
+                        "trusted_proxies": "",
+                        "frame_ancestors": "'none'"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn hot_reloaded_public_url_updates_auth_status_and_session_cookie_path() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // Hot-reload PUBLIC_URL with a subpath via Settings -> General
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings/general")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "public_url": "https://media.example.com/marquee",
+                        "trusted_proxies": "",
+                        "frame_ancestors": "'none'"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // /api/v1/auth/status must immediately reflect the updated base_path
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let status = body_json(res).await;
+    assert_eq!(status["base_path"], "/marquee");
+
+    // Logging in must set the session cookie Path=/marquee
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "username": "secadmin", "password": "StrongPassword123!" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let set_cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        set_cookie.contains("Path=/marquee"),
+        "expected Path=/marquee in Set-Cookie, got: {set_cookie}"
+    );
+}

@@ -68,8 +68,11 @@ impl Config {
 
         let frame_ancestors = std::env::var("FRAME_ANCESTORS")
             .ok()
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "'none'".to_string());
+        crate::runtime_config::validate_frame_ancestors(&frame_ancestors)
+            .with_context(|| format!("Invalid FRAME_ANCESTORS value: {frame_ancestors}"))?;
 
         let log_format = match std::env::var("LOG_FORMAT")
             .unwrap_or_else(|_| "pretty".to_string())
@@ -112,7 +115,8 @@ impl Config {
     }
 
     pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
-        self.trusted_proxies.iter().any(|net| net.contains(&ip))
+        let canonical = ip.to_canonical();
+        self.trusted_proxies.iter().any(|net| net.contains(&canonical))
     }
 
     pub fn is_postgres(&self) -> bool {

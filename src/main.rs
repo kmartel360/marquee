@@ -115,14 +115,21 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
     });
     tasks.clone().spawn_scheduler();
 
+    let auth_rate_limiter = new_auth_rate_limiter(20, 10);
+    let client_log_rate_limiter = new_auth_rate_limiter(60, 20);
+    marquee::middleware::rate_limit::spawn_rate_limiter_cleanup(vec![
+        auth_rate_limiter.clone(),
+        client_log_rate_limiter.clone(),
+    ]);
+
     let state = Arc::new(AppState {
         config: config_arc,
         proxy_config,
         db,
         secret_key,
         sessions,
-        auth_rate_limiter: new_auth_rate_limiter(20, 10),
-        client_log_rate_limiter: new_auth_rate_limiter(60, 20),
+        auth_rate_limiter,
+        client_log_rate_limiter,
         http_client,
         oidc_flows: OidcFlowStore::new(),
         plex_pins: PlexPinStore::new(),

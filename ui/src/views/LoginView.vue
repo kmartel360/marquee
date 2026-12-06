@@ -67,7 +67,7 @@ async function startPlexLogin() {
     let attempts = 0
     plexTimer = setInterval(async () => {
       attempts += 1
-      if (attempts > 90) {
+      if (attempts > 45) {
         if (plexTimer) clearInterval(plexTimer)
         plexPolling.value = false
         error.value = 'Plex sign-in timed out. Please try again.'
@@ -81,11 +81,15 @@ async function startPlexLogin() {
           await router.replace({ name: 'home' })
         }
       } catch (err) {
+        // Back off quietly on transient rate-limit responses instead of aborting sign-in.
+        if (err instanceof ApiError && err.status === 429) {
+          return
+        }
         if (plexTimer) clearInterval(plexTimer)
         plexPolling.value = false
         error.value = err instanceof ApiError ? err.displayMessage() : 'Plex sign-in failed'
       }
-    }, 2000)
+    }, 4000)
   } catch (err) {
     plexPolling.value = false
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to start Plex sign-in'
@@ -94,7 +98,7 @@ async function startPlexLogin() {
 </script>
 
 <template>
-  <div class="flex min-h-screen flex-col items-center justify-center p-6">
+  <div class="flex min-h-dvh flex-col items-center justify-center p-6">
     <div class="w-full max-w-sm space-y-6">
       <div class="flex items-center justify-center gap-3">
         <div class="flex size-10 items-center justify-center rounded-lg border bg-card shadow-xs">
@@ -207,7 +211,7 @@ async function startPlexLogin() {
             </Button>
 
             <Button
-              v-if="auth.providers.jellyfin.enabled"
+              v-if="auth.providers.jellyfin.enabled && (mode !== 'jellyfin' || auth.localLoginEnabled)"
               type="button"
               variant="outline"
               class="w-full"

@@ -425,8 +425,34 @@ fn verify_id_token(
             .context("OIDC JWKS contains no keys")?,
     };
 
+    // Pin validation algorithm to the JWK's declared algorithm when present to prevent
+    // JWT algorithm confusion attacks; when the JWK omits `alg`, only allow asymmetric
+    // OIDC signing algorithms (never symmetric HS*).
+    let alg = match jwk.common.key_algorithm {
+        Some(key_alg) => {
+            let expected = key_alg.to_string();
+            let actual = format!("{:?}", header.alg);
+            if !expected.eq_ignore_ascii_case(&actual) {
+                bail!("OIDC JWT algorithm '{actual}' does not match JWK algorithm '{expected}'");
+            }
+            header.alg
+        }
+        None => match header.alg {
+            jsonwebtoken::Algorithm::RS256
+            | jsonwebtoken::Algorithm::RS384
+            | jsonwebtoken::Algorithm::RS512
+            | jsonwebtoken::Algorithm::PS256
+            | jsonwebtoken::Algorithm::PS384
+            | jsonwebtoken::Algorithm::PS512
+            | jsonwebtoken::Algorithm::ES256
+            | jsonwebtoken::Algorithm::ES384
+            | jsonwebtoken::Algorithm::EdDSA => header.alg,
+            other => bail!("Unsupported OIDC JWT signing algorithm without JWK alg: {other:?}"),
+        },
+    };
+
     let decoding_key = DecodingKey::from_jwk(jwk).context("Failed to construct JWK decoding key")?;
-    let mut validation = Validation::new(header.alg);
+    let mut validation = Validation::new(alg);
     validation.set_issuer(&[expected_issuer]);
     validation.set_audience(&[expected_audience]);
     validation.validate_exp = true;

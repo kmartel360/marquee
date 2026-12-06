@@ -151,6 +151,10 @@ impl JwksCache {
         if let Some(jwks) = self.cache.get(jwks_url).await {
             return Ok(jwks);
         }
+        self.refresh(http, jwks_url).await
+    }
+
+    pub async fn refresh(&self, http: &HttpClientFactory, jwks_url: &str) -> Result<JwkSet> {
         let client = http.default_client()?;
         let res = client
             .get(jwks_url)
@@ -373,16 +377,24 @@ async fn verify_cloudflare_jwt(
         bail!("Cloudflare Access Application Audience (AUD) tag is required when JWT verification is enabled");
     }
 
-    let jwks = jwks_cache.get_or_fetch(http, &jwks_url).await?;
+    let mut jwks = jwks_cache.get_or_fetch(http, &jwks_url).await?;
     let header = decode_header(token).context("Malformed Cloudflare JWT header")?;
     let jwk = match header.kid.as_deref() {
-        Some(kid) => jwks
-            .find(kid)
-            .with_context(|| format!("No Cloudflare JWK matching kid '{kid}'"))?,
+        Some(kid) => match jwks.find(kid) {
+            Some(found) => found.clone(),
+            None => {
+                // Key may have rotated; refresh JWKS once before rejecting.
+                jwks = jwks_cache.refresh(http, &jwks_url).await?;
+                jwks.find(kid)
+                    .with_context(|| format!("No Cloudflare JWK matching kid '{kid}'"))?
+                    .clone()
+            }
+        },
         None => jwks
             .keys
             .first()
-            .context("Cloudflare JWKS returned no keys")?,
+            .context("Cloudflare JWKS returned no keys")?
+            .clone(),
     };
 
     // Pin validation algorithm to the JWK's declared algorithm when present to prevent
@@ -399,7 +411,7 @@ async fn verify_cloudflare_jwt(
         None => jsonwebtoken::Algorithm::RS256,
     };
 
-    let key = DecodingKey::from_jwk(jwk).context("Invalid Cloudflare JWK")?;
+    let key = DecodingKey::from_jwk(&jwk).context("Invalid Cloudflare JWK")?;
     let mut validation = Validation::new(alg);
     validation.validate_exp = true;
     validation.set_audience(&[audience]);

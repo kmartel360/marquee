@@ -129,7 +129,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/security/*` | `routes/security.rs` | Active sessions, API keys, audit logs |
 | `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), delay profiles (`/settings/delay-profiles`), metadata (TMDB) settings |
 | `/api/v1/system/*`, `/api/v1/logs/*` | `routes/system.rs`, `routes/logs.rs` | Tasks, backups, diagnostics, live logs & client log ingestion |
-| `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes |
+| `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes/files (including manual episode matching and file deletion) |
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
 | `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles, custom formats, profile sync sources, global size limits |
 | `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync, release search & grab |

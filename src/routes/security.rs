@@ -100,8 +100,10 @@ async fn list_sessions(
     auth: AuthUser,
 ) -> Result<Json<Vec<SessionView>>, AppError> {
     require_interactive_auth(&auth)?;
+    let now = Utc::now().fixed_offset();
     let rows = sessions::Entity::find()
         .filter(sessions::Column::UserId.eq(&auth.user.id))
+        .filter(sessions::Column::ExpiresAt.gt(now))
         .order_by_desc(sessions::Column::CreatedAt)
         .all(&state.db)
         .await
@@ -129,6 +131,7 @@ async fn list_sessions(
 async fn revoke_session(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     require_interactive_auth(&auth)?;
@@ -149,6 +152,23 @@ async fn revoke_session(
         .revoke_by_id(&state.db, &session_id)
         .await
         .map_err(AppError::Internal)?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "security.session.revoked",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "session_id": session_id,
+                "target_user_id": row.user_id,
+            })),
+        },
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -212,6 +232,11 @@ async fn create_api_key(
     }
 
     if let Some(scopes) = &body.scopes {
+        if scopes.is_empty() {
+            return Err(AppError::BadRequest(
+                "API key scopes cannot be empty; omit scopes for full account access".to_string(),
+            ));
+        }
         for scope in scopes {
             if !ALL_PERMISSIONS.contains(&scope.as_str()) {
                 return Err(AppError::BadRequest(format!(
@@ -231,10 +256,8 @@ async fn create_api_key(
     let key_hash = sha256_hex(&raw_key);
 
     let scopes_json = match &body.scopes {
-        Some(list) if !list.is_empty() => {
-            Some(serde_json::to_string(list).map_err(|e| AppError::Internal(e.into()))?)
-        }
-        _ => None,
+        Some(list) => Some(serde_json::to_string(list).map_err(|e| AppError::Internal(e.into()))?),
+        None => None,
     };
 
     let created = api_keys::ActiveModel {
@@ -277,6 +300,7 @@ async fn create_api_key(
 async fn delete_api_key(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    ctx: RequestContext,
     Path(key_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     require_interactive_auth(&auth)?;
@@ -296,6 +320,24 @@ async fn delete_api_key(
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "security.api_key.deleted",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "key_id": key_id,
+                "name": row.name,
+                "target_user_id": row.user_id,
+            })),
+        },
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }

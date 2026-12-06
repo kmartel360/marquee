@@ -182,8 +182,9 @@ async fn oidc_callback(
     )
     .await;
 
-    let cookie = build_session_cookie(&state.config, raw_token, ctx.is_https);
-    let target = format!("{}/", state.config.base_path);
+    let proxy_snap = state.proxy_config.snapshot();
+    let cookie = build_session_cookie(&proxy_snap, raw_token, ctx.is_https);
+    let target = format!("{}/", proxy_snap.base_path);
     Ok((jar.add(cookie), Redirect::temporary(&target)))
 }
 
@@ -358,7 +359,8 @@ async fn issue_session_response(
         .and_then(|s| serde_json::from_str(s).ok());
     let perms = compute_effective_permissions(&role_models, overrides.as_ref());
 
-    let cookie = build_session_cookie(&state.config, raw_token, ctx.is_https);
+    let proxy_snap = state.proxy_config.snapshot();
+    let cookie = build_session_cookie(&proxy_snap, raw_token, ctx.is_https);
     let resp = AuthUserResponse {
         id: user.id,
         username: user.username,

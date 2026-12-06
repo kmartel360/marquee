@@ -52,10 +52,11 @@ impl RequestContext {
         peer_ip: IpAddr,
         headers: &HeaderMap,
     ) -> Self {
+        let peer_ip = peer_ip.to_canonical();
         let is_trusted_proxy = config.is_trusted_proxy(peer_ip);
 
         let raw_host = header_str(headers, "host");
-        let xff = header_str(headers, "x-forwarded-for");
+        let xff = joined_header_str(headers, "x-forwarded-for");
         let xfp = header_str(headers, "x-forwarded-proto");
         let xfh = header_str(headers, "x-forwarded-host");
         let cf_ip = header_str(headers, "cf-connecting-ip");
@@ -122,7 +123,7 @@ fn resolve_trusted_client_ip(
     if let Some(raw) = xff {
         let parsed: Vec<IpAddr> = raw
             .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
             .collect();
 
         for ip in parsed.iter().rev() {
@@ -139,7 +140,7 @@ fn resolve_trusted_client_ip(
     if let Some(raw) = cf_ip
         && let Ok(ip) = raw.trim().parse::<IpAddr>()
     {
-        return ip;
+        return ip.to_canonical();
     }
 
     peer_ip
@@ -151,6 +152,21 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn joined_header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    let parts: Vec<&str> = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
 }
 
 pub async fn proxy_context_middleware(

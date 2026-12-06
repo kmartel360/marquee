@@ -37,7 +37,8 @@ impl RuntimeProxyConfig {
     }
 
     pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
-        self.trusted_proxies.iter().any(|net| net.contains(&ip))
+        let canonical = ip.to_canonical();
+        self.trusted_proxies.iter().any(|net| net.contains(&canonical))
     }
 
     pub fn cookie_path(&self) -> &str {

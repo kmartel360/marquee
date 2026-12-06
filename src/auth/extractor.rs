@@ -125,11 +125,16 @@ pub(crate) async fn authenticate_api_key(
         return Err(AppError::Unauthorized("Invalid API key".to_string()));
     };
 
-    let scopes: Option<BTreeSet<String>> = key_row
-        .scopes
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .map(|v| v.into_iter().collect());
+    let scopes: Option<BTreeSet<String>> = match key_row.scopes.as_deref() {
+        Some(raw) => {
+            let parsed: Vec<String> = serde_json::from_str(raw).map_err(|e| {
+                tracing::error!(key_id = %key_row.id, error = ?e, "failed to parse API key scopes");
+                AppError::Internal(anyhow::anyhow!("Corrupted API key scopes"))
+            })?;
+            Some(parsed.into_iter().collect())
+        }
+        None => None,
+    };
 
     let user_id = key_row.user_id.clone();
 

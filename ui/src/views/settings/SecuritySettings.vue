@@ -63,15 +63,30 @@ async function load() {
 
 onMounted(load)
 
-async function revokeSession(id: string) {
-  await apiFetch(`/api/v1/security/sessions/${id}`, { method: 'DELETE' })
-  await load()
+async function revokeSession(session: SessionItem) {
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/security/sessions/${session.id}`, { method: 'DELETE' })
+    if (session.is_current) {
+      auth.user = null
+      await router.replace({ name: 'login' })
+      return
+    }
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to revoke session'
+  }
 }
 
 async function logoutAllDevices() {
-  await apiFetch('/api/v1/security/sessions/revoke-all', { method: 'POST' })
-  auth.user = null
-  await router.replace({ name: 'login' })
+  error.value = null
+  try {
+    await apiFetch('/api/v1/security/sessions/revoke-all', { method: 'POST' })
+    auth.user = null
+    await router.replace({ name: 'login' })
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to log out all devices'
+  }
 }
 
 async function createKey() {
@@ -91,8 +106,13 @@ async function createKey() {
 }
 
 async function deleteKey(id: string) {
-  await apiFetch(`/api/v1/security/api-keys/${id}`, { method: 'DELETE' })
-  await load()
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/security/api-keys/${id}`, { method: 'DELETE' })
+    await load()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete API key'
+  }
 }
 
 function copyText(text: string) {
@@ -111,15 +131,15 @@ function copyText(text: string) {
 
     <!-- Active Sessions -->
     <Card>
-      <CardHeader class="flex-row items-center justify-between">
-        <div>
+      <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between space-y-0">
+        <div class="min-w-0 space-y-1">
           <CardTitle class="flex items-center gap-2">
             <Shield class="size-4" />
             Active Sessions
           </CardTitle>
           <CardDescription>Devices currently signed in to your account.</CardDescription>
         </div>
-        <Button size="sm" variant="destructive" @click="logoutAllDevices">
+        <Button size="sm" variant="destructive" class="shrink-0" @click="logoutAllDevices">
           <LogOut class="size-3.5" />
           Log Out All Devices
         </Button>
@@ -140,7 +160,7 @@ function copyText(text: string) {
                 {{ s.user_agent || 'Unknown browser' }} · {{ new Date(s.created_at).toLocaleString() }}
               </p>
             </div>
-            <Button size="sm" variant="outline" @click="revokeSession(s.id)">Revoke</Button>
+            <Button size="sm" variant="outline" class="shrink-0" @click="revokeSession(s)">Revoke</Button>
           </div>
           <p v-if="sessions.length === 0" class="py-4 text-center text-xs text-muted-foreground">
             No active cookie sessions (authenticated via Forward-Auth or API key).
@@ -181,14 +201,15 @@ function copyText(text: string) {
         </form>
 
         <div class="divide-y text-sm">
-          <div v-for="k in apiKeys" :key="k.id" class="flex items-center justify-between py-2.5">
-            <div>
-              <div class="font-medium">{{ k.name }}</div>
-              <div class="font-mono text-xs text-muted-foreground">
+          <div v-for="k in apiKeys" :key="k.id" class="flex items-center justify-between gap-3 py-2.5">
+            <div class="min-w-0">
+              <div class="font-medium truncate">{{ k.name }}</div>
+              <div class="font-mono text-xs text-muted-foreground break-all">
                 {{ k.key_prefix }}•••••••• · Created {{ new Date(k.created_at).toLocaleDateString() }}
+                · {{ k.last_used_at ? `Last used ${new Date(k.last_used_at).toLocaleDateString()}` : 'Never used' }}
               </div>
             </div>
-            <Button size="icon" variant="ghost" @click="deleteKey(k.id)">
+            <Button size="icon" variant="ghost" class="shrink-0" aria-label="Delete API key" @click="deleteKey(k.id)">
               <Trash2 class="size-4 text-destructive" />
             </Button>
           </div>

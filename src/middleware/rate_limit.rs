@@ -21,6 +21,21 @@ pub fn new_auth_rate_limiter(per_minute: u32, burst: u32) -> Arc<IpRateLimiter> 
     Arc::new(RateLimiter::keyed(quota))
 }
 
+/// Periodically evicts expired IP buckets so the keyed rate limiter cannot grow unbounded.
+pub fn spawn_rate_limiter_cleanup(limiters: Vec<Arc<IpRateLimiter>>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            for limiter in &limiters {
+                limiter.retain_recent();
+                limiter.shrink_to_fit();
+            }
+        }
+    });
+}
+
 pub async fn auth_rate_limit_middleware(
     State(limiter): State<Arc<IpRateLimiter>>,
     req: Request,

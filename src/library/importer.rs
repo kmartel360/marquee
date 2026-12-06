@@ -884,7 +884,7 @@ fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<()> {
+pub fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<()> {
     if let Some(bin) = config.recycle_bin_path.as_deref() {
         let bin_dir = PathBuf::from(bin);
         std::fs::create_dir_all(&bin_dir)?;

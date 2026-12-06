@@ -238,21 +238,50 @@ async fn sync_provider_roles(
         matched_roles.push(fallback);
     }
 
-    // Replace only roles belonging to this `source` so manually assigned roles persist.
-    user_roles::Entity::delete_many()
+    // Compare existing roles for this `source` first so steady-state requests (especially
+    // concurrent Forward-Auth API calls) avoid unnecessary DELETE+INSERT write contention.
+    let existing = user_roles::Entity::find()
         .filter(user_roles::Column::UserId.eq(user_id))
         .filter(user_roles::Column::Source.eq(source))
-        .exec(db)
+        .all(db)
         .await?;
 
-    for role in matched_roles {
-        let link = user_roles::ActiveModel {
-            user_id: Set(user_id.to_string()),
-            role_id: Set(role.id),
-            source: Set(source.to_string()),
-        };
-        let _ = link.insert(db).await;
+    let existing_ids: BTreeSet<String> = existing.into_iter().map(|r| r.role_id).collect();
+    let desired_ids: BTreeSet<String> = matched_roles.into_iter().map(|r| r.id).collect();
+    if existing_ids == desired_ids {
+        return Ok(());
     }
+
+    let to_remove: Vec<String> = existing_ids.difference(&desired_ids).cloned().collect();
+    let to_add: Vec<String> = desired_ids.difference(&existing_ids).cloned().collect();
+    let uid = user_id.to_string();
+    let src = source.to_string();
+
+    use sea_orm::TransactionTrait;
+    db.transaction::<_, (), sea_orm::DbErr>(|txn| {
+        Box::pin(async move {
+            if !to_remove.is_empty() {
+                user_roles::Entity::delete_many()
+                    .filter(user_roles::Column::UserId.eq(&uid))
+                    .filter(user_roles::Column::Source.eq(&src))
+                    .filter(user_roles::Column::RoleId.is_in(to_remove))
+                    .exec(txn)
+                    .await?;
+            }
+            for role_id in to_add {
+                let link = user_roles::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    role_id: Set(role_id),
+                    source: Set(src.clone()),
+                };
+                // Ignore race-condition duplicate insert if another concurrent request inserted first.
+                let _ = link.insert(txn).await;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to sync provider roles: {e}"))?;
 
     Ok(())
 }

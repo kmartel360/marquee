@@ -27,6 +27,7 @@ use crate::{
     library::{
         MediaType,
         fs::{PathHealth, inspect_path},
+        importer::recycle_or_remove,
         lifecycle::{
             VirtualLibraryRules, apply_monitor_preset_to_target, compute_target_cutoff_met,
             derive_version_label, extract_audio_languages, language_aliases,
@@ -34,6 +35,7 @@ use crate::{
             normalize_tags, parse_tags_json, prune_orphaned_media_items, render_target_folder_path,
             resolve_quality_profile_id,
         },
+        media_management::load_config as load_media_management_config,
         parser::make_sort_title,
         scanner::{self, ScanProgressCtx, ScanSummary},
         tmdb,
@@ -463,6 +465,10 @@ pub fn library_items_router() -> Router<Arc<AppState>> {
         .route(
             "/items/{id}/versions/{vt_id}/monitoring",
             put(update_target_monitoring),
+        )
+        .route(
+            "/items/{id}/files/{file_id}",
+            patch(update_media_file).delete(delete_media_file),
         )
 }
 
@@ -2208,6 +2214,135 @@ async fn delete_version_target(
     }
 
     Ok((StatusCode::OK, Json(build_media_item_view(&state, item, true).await?)).into_response())
+}
+
+#[derive(Deserialize)]
+struct UpdateMediaFileRequest {
+    #[serde(default)]
+    episode_id: Option<String>,
+}
+
+async fn update_media_file(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path((item_id, file_id)): Path<(String, String)>,
+    Json(body): Json<UpdateMediaFileRequest>,
+) -> Result<Json<MediaItemView>, AppError> {
+    auth.require_permission("library.manage")?;
+
+    let Some(item) = media_items::Entity::find_by_id(&item_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let Some(file) = media_files::Entity::find_by_id(&file_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let target = version_targets::Entity::find_by_id(&file.version_target_id)
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if target.is_none() {
+        return Err(AppError::NotFound);
+    }
+
+    let next_episode_id = match body.episode_id.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(ep_id) => {
+            let exists = episodes::Entity::find_by_id(ep_id)
+                .filter(episodes::Column::MediaItemId.eq(&item.id))
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            if exists.is_none() {
+                return Err(AppError::BadRequest(
+                    "Episode does not belong to this media item".to_string(),
+                ));
+            }
+            Some(ep_id.to_string())
+        }
+    };
+
+    let mut active: media_files::ActiveModel = file.into();
+    active.episode_id = Set(next_episode_id);
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(build_media_item_view(&state, item, true).await?))
+}
+
+async fn delete_media_file(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path((item_id, file_id)): Path<(String, String)>,
+) -> Result<Json<MediaItemView>, AppError> {
+    auth.require_permission("library.delete")?;
+
+    let Some(item) = media_items::Entity::find_by_id(&item_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let Some(file) = media_files::Entity::find_by_id(&file_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let Some(target) = version_targets::Entity::find_by_id(&file.version_target_id)
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    if let Some(rf) = root_folders::Entity::find_by_id(&target.root_folder_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    {
+        let full = FsPath::new(&rf.path).join(&file.relative_path);
+        if full.exists() {
+            let root_canon = std::fs::canonicalize(&rf.path)
+                .map_err(|e| AppError::Internal(e.into()))?;
+            let target_canon = std::fs::canonicalize(&full)
+                .map_err(|e| AppError::Internal(e.into()))?;
+            if !target_canon.starts_with(&root_canon) {
+                return Err(AppError::BadRequest(
+                    "File path escapes library root folder".to_string(),
+                ));
+            }
+            let mm_config = load_media_management_config(&state.db, &state.secret_key)
+                .await
+                .unwrap_or_default();
+            recycle_or_remove(&target_canon, &mm_config).map_err(AppError::Internal)?;
+        }
+    }
+
+    media_files::Entity::delete_by_id(&file.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(build_media_item_view(&state, item, true).await?))
 }
 
 async fn update_target_monitoring(

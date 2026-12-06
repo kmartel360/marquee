@@ -15,6 +15,7 @@ import {
   FolderSync,
   HardDrive,
   Layers,
+  Link2,
   LoaderCircle,
   Pencil,
   Plus,
@@ -287,6 +288,13 @@ const deleteFiles = ref(false)
 const addExclusion = ref(false)
 const deleting = ref(false)
 
+// File match & delete modals
+const fileToMatch = ref<MediaFile | null>(null)
+const matchEpisodeId = ref('')
+const savingFileMatch = ref(false)
+const fileToDelete = ref<MediaFile | null>(null)
+const deletingFile = ref(false)
+
 // Fix Match state
 const showFixMatch = ref(false)
 const matchQuery = ref('')
@@ -425,6 +433,65 @@ const unmatchedSeriesFiles = computed(() => {
 
 function filesForEpisode(episodeId: string): MediaFile[] {
   return activeVersionEpisodeFileList.value.get(episodeId) ?? []
+}
+
+const hasAnyEpisodes = computed(() =>
+  (item.value?.seasons ?? []).some((s) => s.episodes.length > 0),
+)
+
+function openMatchFile(f: MediaFile) {
+  fileToMatch.value = f
+  matchEpisodeId.value = f.episode_id ?? ''
+}
+
+async function saveFileMatch() {
+  if (!item.value || !fileToMatch.value) return
+  savingFileMatch.value = true
+  error.value = null
+  try {
+    const updated = await apiFetch<MediaItemDetail>(
+      `/api/v1/library/items/${item.value.id}/files/${fileToMatch.value.id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          episode_id: matchEpisodeId.value || null,
+        }),
+      },
+    )
+    item.value = updated
+    notice.value = matchEpisodeId.value
+      ? 'File linked to episode.'
+      : 'File unlinked from episode.'
+    fileToMatch.value = null
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.message : 'Failed to update file match'
+  } finally {
+    savingFileMatch.value = false
+  }
+}
+
+function openDeleteFile(f: MediaFile) {
+  fileToDelete.value = f
+}
+
+async function confirmDeleteFile() {
+  if (!item.value || !fileToDelete.value) return
+  deletingFile.value = true
+  error.value = null
+  try {
+    const deletedPath = fileToDelete.value.relative_path
+    const updated = await apiFetch<MediaItemDetail>(
+      `/api/v1/library/items/${item.value.id}/files/${fileToDelete.value.id}`,
+      { method: 'DELETE' },
+    )
+    item.value = updated
+    notice.value = `Deleted ${deletedPath}.`
+    fileToDelete.value = null
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.message : 'Failed to delete media file'
+  } finally {
+    deletingFile.value = false
+  }
 }
 
 const tmdbExternalUrl = computed(() => {
@@ -1732,14 +1799,37 @@ watch(activeVersionId, () => {
                     :key="f.id"
                     class="space-y-2 py-3 first:pt-0 last:pb-0"
                   >
-                    <div class="flex items-start justify-between gap-3">
-                      <div class="flex items-start gap-2 font-mono">
+                    <div class="flex flex-wrap items-start justify-between gap-2">
+                      <div class="flex min-w-0 flex-1 items-start gap-2 font-mono">
                         <FileVideo class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
                         <span class="break-all">{{ f.relative_path }}</span>
                       </div>
-                      <span class="shrink-0 font-medium text-muted-foreground">
-                        {{ formatSize(f.size_bytes) }}
-                      </span>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <span class="font-medium text-muted-foreground">
+                          {{ formatSize(f.size_bytes) }}
+                        </span>
+                        <Button
+                          v-if="isSeries && canManage && hasAnyEpisodes"
+                          size="sm"
+                          variant="outline"
+                          class="h-9 sm:h-7 px-2 text-xs"
+                          @click="openMatchFile(f)"
+                        >
+                          <Link2 class="size-3.5" />
+                          Match
+                        </Button>
+                        <Button
+                          v-if="canDelete"
+                          size="icon"
+                          variant="ghost"
+                          class="size-9 sm:size-7 text-destructive hover:text-destructive"
+                          aria-label="Delete file from disk"
+                          title="Delete file from disk"
+                          @click="openDeleteFile(f)"
+                        >
+                          <Trash2 class="size-3.5" />
+                        </Button>
+                      </div>
                     </div>
                     <div class="flex flex-wrap gap-1.5 pl-5">
                       <Badge v-if="f.resolution" variant="secondary">{{ f.resolution }}</Badge>
@@ -1864,7 +1954,14 @@ watch(activeVersionId, () => {
                           <span v-if="ep.air_date" class="ml-2 text-muted-foreground">{{ ep.air_date }}</span>
                         </div>
                       </div>
-                      <div class="flex shrink-0 items-center gap-1.5">
+                      <div class="flex flex-wrap shrink-0 items-center justify-end gap-1.5">
+                        <Badge
+                          v-if="filesForEpisode(ep.id).length > 1"
+                          variant="outline"
+                          class="border-amber-500/40 bg-amber-500/10 text-amber-400 text-[10px]"
+                        >
+                          {{ filesForEpisode(ep.id).length }} files (Duplicate)
+                        </Badge>
                         <Badge
                           v-if="episodeQualityLabel(ep)"
                           variant="secondary"
@@ -1905,7 +2002,7 @@ watch(activeVersionId, () => {
                       :key="f.id"
                       class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 pl-6 text-[11px]"
                     >
-                      <div class="flex min-w-0 items-center gap-1.5 font-mono text-muted-foreground">
+                      <div class="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-muted-foreground">
                         <FileVideo class="size-3 shrink-0" />
                         <span class="truncate" :title="f.relative_path">{{ f.relative_path }}</span>
                       </div>
@@ -1920,6 +2017,28 @@ watch(activeVersionId, () => {
                           -{{ f.release_group }}
                         </Badge>
                         <span class="font-mono text-muted-foreground">{{ formatSize(f.size_bytes) }}</span>
+                        <Button
+                          v-if="canManage && hasAnyEpisodes"
+                          size="icon"
+                          variant="ghost"
+                          class="size-9 sm:size-6"
+                          aria-label="Reassign file to episode"
+                          title="Reassign file to episode"
+                          @click="openMatchFile(f)"
+                        >
+                          <Link2 class="size-3" />
+                        </Button>
+                        <Button
+                          v-if="canDelete"
+                          size="icon"
+                          variant="ghost"
+                          class="size-9 sm:size-6 text-destructive hover:text-destructive"
+                          aria-label="Delete file from disk"
+                          title="Delete file from disk"
+                          @click="openDeleteFile(f)"
+                        >
+                          <Trash2 class="size-3" />
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -2002,6 +2121,77 @@ watch(activeVersionId, () => {
           </aside>
         </div>
       </template>
+    </div>
+
+    <!-- Match File to Episode Modal -->
+    <div
+      v-if="fileToMatch && item"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      @click.self="fileToMatch = null"
+    >
+      <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+        <CardHeader class="shrink-0">
+          <CardTitle class="text-base">Match File to Episode</CardTitle>
+          <CardDescription class="font-mono text-xs break-all">
+            {{ fileToMatch.relative_path }}
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+          <div class="space-y-1.5">
+            <Label for="match-episode-select">Episode</Label>
+            <select
+              id="match-episode-select"
+              v-model="matchEpisodeId"
+              class="h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 text-base sm:text-sm"
+            >
+              <option value="">Unmatched (no episode)</option>
+              <optgroup
+                v-for="s in item.seasons"
+                :key="s.id"
+                :label="s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`"
+              >
+                <option v-for="ep in s.episodes" :key="ep.id" :value="ep.id">
+                  S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }} — {{ ep.title || `Episode ${ep.episode_number}` }}
+                </option>
+              </optgroup>
+            </select>
+          </div>
+          <div class="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" @click="fileToMatch = null">Cancel</Button>
+            <Button size="sm" :disabled="savingFileMatch" @click="saveFileMatch">
+              {{ savingFileMatch ? 'Saving…' : 'Save Match' }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+
+    <!-- Delete File Confirmation Modal -->
+    <div
+      v-if="fileToDelete && item"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      @click.self="fileToDelete = null"
+    >
+      <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+        <CardHeader class="shrink-0">
+          <CardTitle class="text-base text-destructive">Delete Media File?</CardTitle>
+          <CardDescription>
+            This permanently deletes the file from disk (or moves it to your Recycle Bin if configured) and removes it from Marquee.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+          <div class="rounded-md border bg-muted/40 p-3 text-xs space-y-1">
+            <p class="font-mono break-all">{{ fileToDelete.relative_path }}</p>
+            <p class="text-muted-foreground">{{ formatSize(fileToDelete.size_bytes) }}</p>
+          </div>
+          <div class="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" @click="fileToDelete = null">Cancel</Button>
+            <Button size="sm" variant="destructive" :disabled="deletingFile" @click="confirmDeleteFile">
+              {{ deletingFile ? 'Deleting…' : 'Delete File' }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
     </div>
 
     <!-- Delete Confirmation Modal -->

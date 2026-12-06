@@ -69,6 +69,26 @@ fn release_parser_extracts_movie_tv_and_anime_metadata() {
     assert_eq!(anime.absolute_episode, Some(1));
     assert_eq!(anime.release_group.as_deref(), Some("SubsPlease"));
 
+    // NxNN / [NxNN] episode notation
+    let nxnn_bracket = parse_release_name("House - [1x21] - Three Stories.mkv");
+    assert_eq!(nxnn_bracket.title, "House");
+    assert_eq!(nxnn_bracket.season, Some(1));
+    assert_eq!(nxnn_bracket.episode, Some(21));
+
+    let nxnn_plain = parse_release_name("The.Wire.02x05.720p.HDTV.x264-GRP.mkv");
+    assert_eq!(nxnn_plain.title, "The Wire");
+    assert_eq!(nxnn_plain.season, Some(2));
+    assert_eq!(nxnn_plain.episode, Some(5));
+
+    // Must NOT false-positive on resolutions, aspect ratios, or codecs
+    let res_movie = parse_release_name("Blade.Runner.2049.2017.1920x1080.x265.mkv");
+    assert_eq!(res_movie.season, None);
+    assert_eq!(res_movie.episode, None);
+
+    let aspect_movie = parse_release_name("Classic.Film.1999.4x3.1080p.BluRay.mkv");
+    assert_eq!(aspect_movie.season, None);
+    assert_eq!(aspect_movie.episode, None);
+
     assert!(!is_video_file(Path::new("movie-sample.mkv")));
     assert!(is_video_file(Path::new("Dune (2024).mkv")));
 }
@@ -483,4 +503,193 @@ async fn unified_search_combines_local_library_and_tmdb_multi_search() {
     assert_eq!(discover[1]["tmdb_id"], 90228);
     assert_eq!(discover[1]["media_type"], "tv");
     assert!(discover[1]["library_item_id"].is_null());
+}
+
+#[tokio::test]
+async fn tv_nxnn_scan_manual_file_match_and_delete() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let show_dir = tmp.path().join("House (2004)").join("Season 1");
+    std::fs::create_dir_all(&show_dir).unwrap();
+    let ep_file_path = show_dir.join("House - [1x21] - Three Stories.mkv");
+    let extra_file_path = show_dir.join("House - Bonus Clip.mkv");
+    std::fs::write(&ep_file_path, b"episode-bytes").unwrap();
+    std::fs::write(&extra_file_path, b"extra-bytes").unwrap();
+
+    // Create TV library
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "TV",
+                        "media_type": "tv",
+                        "root_paths": [tmp.path().to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib = body_json(res).await;
+    let lib_id = lib["id"].as_str().unwrap();
+
+    // Scan library synchronously via scanner helper or trigger scan endpoint
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+
+    // Wait briefly for background scan to finish
+    let mut item_id = String::new();
+    for _ in 0..40 {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library/items")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let items = body_json(res).await;
+        if let Some(first) = items.as_array().and_then(|a| a.first()) {
+            item_id = first["id"].as_str().unwrap().to_string();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!item_id.is_empty(), "expected House to be indexed");
+
+    // Fetch detail view
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/library/items/{item_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let detail = body_json(res).await;
+    let files = detail["versions"][0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+
+    let matched = files
+        .iter()
+        .find(|f| f["relative_path"].as_str().unwrap().contains("[1x21]"))
+        .expect("expected [1x21] file");
+    let ep_id = matched["episode_id"]
+        .as_str()
+        .expect("expected [1x21] to be linked to S01E21")
+        .to_string();
+
+    let unmatched = files
+        .iter()
+        .find(|f| f["relative_path"].as_str().unwrap().contains("Bonus Clip"))
+        .expect("expected unmatched bonus clip");
+    assert!(unmatched["episode_id"].is_null());
+    let unmatched_file_id = unmatched["id"].as_str().unwrap().to_string();
+
+    // Manually match Bonus Clip to S01E21
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/library/items/{item_id}/files/{unmatched_file_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "episode_id": ep_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated = body_json(res).await;
+    let updated_files = updated["versions"][0]["files"].as_array().unwrap();
+    assert!(
+        updated_files
+            .iter()
+            .all(|f| f["episode_id"].as_str() == Some(ep_id.as_str())),
+        "both files should now be linked to S01E21"
+    );
+
+    // Unlink Bonus Clip
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/library/items/{item_id}/files/{unmatched_file_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "episode_id": null }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let unlinked = body_json(res).await;
+    let bonus_after = unlinked["versions"][0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"].as_str() == Some(unmatched_file_id.as_str()))
+        .unwrap();
+    assert!(bonus_after["episode_id"].is_null());
+
+    // Delete Bonus Clip from disk & DB
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/library/items/{item_id}/files/{unmatched_file_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let after_delete = body_json(res).await;
+    assert_eq!(after_delete["versions"][0]["files"].as_array().unwrap().len(), 1);
+    assert!(!extra_file_path.exists(), "deleted file should be removed from disk");
+    assert!(ep_file_path.exists(), "other file should remain untouched");
 }

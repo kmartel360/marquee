@@ -23,7 +23,6 @@ use crate::{
         permissions::{ROLE_ADMIN, compute_effective_permissions, load_user_roles},
         session::{DEFAULT_SESSION_TTL_DAYS, SESSION_COOKIE_NAME},
     },
-    config::Config,
     crypto::{hash_password, verify_password},
     db::{
         entities::{roles, user_roles, users},
@@ -186,10 +185,11 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<AuthStatusRes
         .await
         .map_err(AppError::Internal)?;
 
+    let proxy_snap = state.proxy_config.snapshot();
     Ok(Json(AuthStatusResponse {
         setup_required: user_count == 0,
         local_login_enabled,
-        base_path: state.config.base_path.clone(),
+        base_path: proxy_snap.base_path.clone(),
         providers: AuthProvidersStatus {
             oidc: OidcStatus {
                 enabled: oidc_cfg.enabled,
@@ -203,8 +203,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<AuthStatusRes
                 server_type: jf_cfg.server_type,
             },
             forward_auth: ToggleStatus {
-                enabled: fa_cfg.enabled
-                    && !state.proxy_config.snapshot().trusted_proxies.is_empty(),
+                enabled: fa_cfg.enabled && !proxy_snap.trusted_proxies.is_empty(),
             },
         },
     }))
@@ -318,7 +317,8 @@ async fn setup(
     )
     .await;
 
-    let cookie = build_session_cookie(&state.config, raw_token, ctx.is_https);
+    let proxy_snap = state.proxy_config.snapshot();
+    let cookie = build_session_cookie(&proxy_snap, raw_token, ctx.is_https);
     let perms = compute_effective_permissions(&[admin_role], None);
 
     Ok((
@@ -482,7 +482,8 @@ async fn login(
         .and_then(|s| serde_json::from_str(s).ok());
     let perms = compute_effective_permissions(&role_models, overrides.as_ref());
 
-    let cookie = build_session_cookie(&state.config, raw_token, ctx.is_https);
+    let proxy_snap = state.proxy_config.snapshot();
+    let cookie = build_session_cookie(&proxy_snap, raw_token, ctx.is_https);
 
     Ok((
         StatusCode::OK,
@@ -530,7 +531,8 @@ async fn logout(
     )
     .await;
 
-    let removal = build_removal_cookie(&state.config, ctx.is_https);
+    let proxy_snap = state.proxy_config.snapshot();
+    let removal = build_removal_cookie(&proxy_snap, ctx.is_https);
     Ok((StatusCode::NO_CONTENT, jar.add(removal)))
 }
 
@@ -592,9 +594,13 @@ async fn update_preferences(
     Ok(Json(current))
 }
 
-pub fn build_session_cookie(config: &Config, token: String, is_https: bool) -> Cookie<'static> {
+pub fn build_session_cookie(
+    proxy_config: &crate::runtime_config::RuntimeProxyConfig,
+    token: String,
+    is_https: bool,
+) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE_NAME, token))
-        .path(config.cookie_path().to_string())
+        .path(proxy_config.cookie_path().to_string())
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(is_https)
@@ -602,9 +608,12 @@ pub fn build_session_cookie(config: &Config, token: String, is_https: bool) -> C
         .build()
 }
 
-fn build_removal_cookie(config: &Config, is_https: bool) -> Cookie<'static> {
+fn build_removal_cookie(
+    proxy_config: &crate::runtime_config::RuntimeProxyConfig,
+    is_https: bool,
+) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE_NAME, ""))
-        .path(config.cookie_path().to_string())
+        .path(proxy_config.cookie_path().to_string())
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(is_https)

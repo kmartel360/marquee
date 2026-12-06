@@ -283,27 +283,88 @@ fn extract_edition(stem: &str) -> Option<String> {
 }
 
 fn extract_season_episode(upper: &str) -> (Option<i32>, Option<i32>) {
+    if let Some((_, s, e)) = find_sxxexx(upper) {
+        return (Some(s), Some(e));
+    }
+    if let Some((_, s, e)) = find_nxnn(upper) {
+        return (Some(s), Some(e));
+    }
+    (None, None)
+}
+
+fn find_sxxexx(upper: &str) -> Option<(usize, i32, i32)> {
     let bytes = upper.as_bytes();
     for i in 0..bytes.len() {
-        if bytes[i] == b'S' && i + 4 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        if bytes[i] == b'S'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'E' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+            if j < bytes.len()
+                && bytes[j] == b'E'
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_digit()
+            {
                 let mut k = j + 1;
                 while k < bytes.len() && bytes[k].is_ascii_digit() {
                     k += 1;
                 }
-                let s: Option<i32> = upper[i + 1..j].parse().ok();
-                let e: Option<i32> = upper[j + 1..k].parse().ok();
-                if s.is_some() && e.is_some() {
-                    return (s, e);
+                if let (Ok(s), Ok(e)) = (upper[i + 1..j].parse::<i32>(), upper[j + 1..k].parse::<i32>()) {
+                    return Some((i, s, e));
                 }
             }
         }
     }
-    (None, None)
+    None
+}
+
+/// Matches `NxNN` / `NNxNN` (including bracketed forms like `[1x21]`, `01x05`).
+/// Guards against resolutions (`1920x1080`, `720x480`), aspect ratios (`4x3`, `16x9`),
+/// and codec tags (`x264`, `x265`).
+fn find_nxnn(upper: &str) -> Option<(usize, i32, i32)> {
+    let bytes = upper.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let season_len = j - i;
+            if (1..=2).contains(&season_len)
+                && j < bytes.len()
+                && bytes[j] == b'X'
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_digit()
+            {
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                let ep_len = k - (j + 1);
+                if (2..=3).contains(&ep_len)
+                    && (k == bytes.len() || !bytes[k].is_ascii_alphanumeric())
+                    && let (Ok(s), Ok(e)) =
+                        (upper[i..j].parse::<i32>(), upper[j + 1..k].parse::<i32>())
+                {
+                    let marker_start = if i > 0 && matches!(bytes[i - 1], b'[' | b'(') {
+                        i - 1
+                    } else {
+                        i
+                    };
+                    return Some((marker_start, s, e));
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn extract_anime_episode(stem: &str) -> Option<i32> {
@@ -423,17 +484,11 @@ fn extract_clean_title(stem: &str, year: Option<i32>, is_tv: bool) -> String {
 }
 
 fn find_season_marker(upper: &str) -> Option<usize> {
-    let bytes = upper.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'S' && i + 4 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'E' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
-                return Some(i);
-            }
-        }
+    if let Some((idx, _, _)) = find_sxxexx(upper) {
+        return Some(idx);
+    }
+    if let Some((idx, _, _)) = find_nxnn(upper) {
+        return Some(idx);
     }
     None
 }

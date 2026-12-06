@@ -128,6 +128,75 @@ async fn get_general(
     }))
 }
 
+async fn ensure_auth_method_remains(
+    state: &AppState,
+    local_override: Option<bool>,
+    oidc_override: Option<bool>,
+    plex_override: Option<bool>,
+    jellyfin_override: Option<bool>,
+    forward_auth_override: Option<bool>,
+    trusted_proxies_override: Option<bool>,
+) -> Result<(), AppError> {
+    let local_enabled = match local_override {
+        Some(v) => v,
+        None => get_bool_setting(
+            &state.db,
+            &state.secret_key,
+            SETTING_LOCAL_AUTH_ENABLED,
+            true,
+        )
+        .await
+        .map_err(AppError::Internal)?,
+    };
+    if local_enabled {
+        return Ok(());
+    }
+
+    let oidc_enabled = match oidc_override {
+        Some(v) => v,
+        None => oidc::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+            .0
+            .enabled,
+    };
+    let plex_enabled = match plex_override {
+        Some(v) => v,
+        None => plex::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+            .enabled,
+    };
+    let jf_enabled = match jellyfin_override {
+        Some(v) => v,
+        None => jellyfin::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+            .enabled,
+    };
+    let fa_enabled = match forward_auth_override {
+        Some(v) => v,
+        None => forward_auth::load_config(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+            .enabled,
+    };
+    let has_trusted_proxies = match trusted_proxies_override {
+        Some(v) => v,
+        None => !state.proxy_config.snapshot().trusted_proxies.is_empty(),
+    };
+
+    let has_external = oidc_enabled || plex_enabled || jf_enabled || (fa_enabled && has_trusted_proxies);
+    if !has_external {
+        return Err(AppError::BadRequest(
+            "Cannot disable the last active authentication method while local password login is disabled. Re-enable local login or another provider first."
+                .to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 async fn update_general(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -135,6 +204,10 @@ async fn update_general(
     Json(body): Json<UpdateGeneralRequest>,
 ) -> Result<Json<GeneralSettingsResponse>, AppError> {
     auth.require_permission("system.settings")?;
+
+    if body.trusted_proxies.trim().is_empty() {
+        ensure_auth_method_remains(&state, None, None, None, None, None, Some(false)).await?;
+    }
 
     let updated = state
         .proxy_config
@@ -242,30 +315,14 @@ async fn update_local_auth(
 
     // Lockout guardrail: refuse to disable local login unless at least one external provider is enabled.
     if !body.enabled {
-        let (oidc_cfg, _) = oidc::load_config(&state.db, &state.secret_key)
+        ensure_auth_method_remains(&state, Some(false), None, None, None, None, None)
             .await
-            .map_err(AppError::Internal)?;
-        let plex_cfg = plex::load_config(&state.db, &state.secret_key)
-            .await
-            .map_err(AppError::Internal)?;
-        let jf_cfg = jellyfin::load_config(&state.db, &state.secret_key)
-            .await
-            .map_err(AppError::Internal)?;
-        let fa_cfg = forward_auth::load_config(&state.db, &state.secret_key)
-            .await
-            .map_err(AppError::Internal)?;
-
-        let has_external = oidc_cfg.enabled
-            || plex_cfg.enabled
-            || jf_cfg.enabled
-            || (fa_cfg.enabled && !state.proxy_config.snapshot().trusted_proxies.is_empty());
-
-        if !has_external {
-            return Err(AppError::BadRequest(
-                "Cannot disable local password login until at least one external provider is enabled."
-                    .to_string(),
-            ));
-        }
+            .map_err(|_| {
+                AppError::BadRequest(
+                    "Cannot disable local password login until at least one external provider is enabled."
+                        .to_string(),
+                )
+            })?;
     }
 
     set_setting(
@@ -302,6 +359,9 @@ async fn update_oidc(
     Json(body): Json<UpdateOidcRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    if !body.config.enabled {
+        ensure_auth_method_remains(&state, None, Some(false), None, None, None, None).await?;
+    }
     let secret = body
         .client_secret
         .as_deref()
@@ -336,6 +396,9 @@ async fn update_plex(
     Json(body): Json<PlexConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    if !body.enabled {
+        ensure_auth_method_remains(&state, None, None, Some(false), None, None, None).await?;
+    }
     plex::save_config(&state.db, &state.secret_key, &body)
         .await
         .map_err(AppError::Internal)?;
@@ -364,6 +427,9 @@ async fn update_jellyfin(
     Json(body): Json<JellyfinConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    if !body.enabled {
+        ensure_auth_method_remains(&state, None, None, None, Some(false), None, None).await?;
+    }
     jellyfin::save_config(&state.db, &state.secret_key, &body)
         .await
         .map_err(AppError::Internal)?;
@@ -392,6 +458,9 @@ async fn update_forward_auth(
     Json(body): Json<ForwardAuthConfig>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require_permission("system.settings")?;
+    if !body.enabled {
+        ensure_auth_method_remains(&state, None, None, None, None, Some(false), None).await?;
+    }
     let proxy_snap = state.proxy_config.snapshot();
     forward_auth::save_config(&state.db, &state.secret_key, &proxy_snap, &body).await?;
 
