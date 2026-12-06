@@ -1,0 +1,996 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{FromRequestParts, Path, State},
+    http::{StatusCode, request::Parts},
+    routing::{get, put},
+};
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{
+    auth::extractor::{AuthUser, authenticate_api_key},
+    db::entities::{custom_formats, quality_profiles},
+    error::AppError,
+    middleware::security::API_KEY_HEADER_NAME,
+    quality::{
+        CANONICAL_QUALITIES, CustomFormat, FormatCondition, GlobalSizeLimits, QualityProfile,
+        QualityTierConfig, load_global_size_limits, normalize_external_quality,
+        save_global_size_limits,
+        sync::{build_canonical_tiers, map_trash_implementation, map_trash_numeric_field},
+    },
+    routes::AppState,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrFlavor {
+    Radarr,
+    Sonarr,
+    Unified,
+}
+
+impl ArrFlavor {
+    fn app_name(self) -> &'static str {
+        match self {
+            Self::Sonarr => "Sonarr",
+            Self::Radarr | Self::Unified => "Radarr",
+        }
+    }
+
+    fn version(self) -> &'static str {
+        match self {
+            Self::Sonarr => "4.0.10.2544",
+            Self::Radarr | Self::Unified => "5.14.0.9383",
+        }
+    }
+
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::Radarr => "movies",
+            Self::Sonarr => "tv",
+            Self::Unified => "any",
+        }
+    }
+
+    fn url_base(self) -> &'static str {
+        match self {
+            Self::Radarr => "/radarr",
+            Self::Sonarr => "/sonarr",
+            Self::Unified => "",
+        }
+    }
+}
+
+/// Extractor for `/api/v3/*` routes supporting both `X-Api-Key` header and `?apikey=` query param.
+struct ArrAuth(AuthUser);
+
+impl FromRequestParts<Arc<AppState>> for ArrAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        // 1. Check X-Api-Key header
+        if let Some(val) = parts.headers.get(API_KEY_HEADER_NAME) {
+            let raw = val
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Unauthorized("Invalid API key".to_string()))?;
+            let user = authenticate_api_key(state, raw).await?;
+            return Ok(Self(user));
+        }
+
+        // 2. Check `?apikey=` query parameter (used by Profilarr / Recyclarr / Sonarr/Radarr clients)
+        if let Some(query) = parts.uri.query() {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=')
+                    && k.eq_ignore_ascii_case("apikey")
+                    && !v.trim().is_empty()
+                {
+                    let user = authenticate_api_key(state, v.trim()).await?;
+                    return Ok(Self(user));
+                }
+            }
+        }
+
+        Err(AppError::Unauthorized(
+            "API key required via X-Api-Key header or ?apikey= parameter".to_string(),
+        ))
+    }
+}
+
+/// Deterministic positive 31-bit integer ID derived from a Marquee UUID so Profilarr/Recyclarr
+/// see stable integer IDs across restarts without requiring a schema migration.
+pub fn uuid_to_arr_id(uuid: &str) -> i32 {
+    let digest = Sha256::digest(uuid.as_bytes());
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7FFF_FFFF;
+    if raw == 0 { 1 } else { raw as i32 }
+}
+
+/// Stable quality IDs matching canonical tier index (1-based).
+fn canonical_quality_id(canonical: &str) -> i32 {
+    CANONICAL_QUALITIES
+        .iter()
+        .position(|q| q.eq_ignore_ascii_case(canonical))
+        .map(|i| (i + 1) as i32)
+        .unwrap_or(99)
+}
+
+fn canonical_from_quality_id(id: i32) -> Option<&'static str> {
+    if id <= 0 {
+        return None;
+    }
+    CANONICAL_QUALITIES.get((id - 1) as usize).copied()
+}
+
+pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/system/status",
+            get(move |auth: ArrAuth| async move { system_status(auth, flavor).await }),
+        )
+        .route(
+            "/customformat",
+            get(list_custom_formats).post(create_custom_format),
+        )
+        .route(
+            "/customformat/{id}",
+            get(get_custom_format)
+                .put(update_custom_format)
+                .delete(delete_custom_format),
+        )
+        .route(
+            "/qualityprofile",
+            get(move |state: State<Arc<AppState>>, auth: ArrAuth| async move {
+                list_quality_profiles(state, auth, flavor).await
+            })
+            .post(
+                move |state: State<Arc<AppState>>,
+                      auth: ArrAuth,
+                      body: Json<ArrQualityProfile>| async move {
+                    create_quality_profile(state, auth, flavor, body).await
+                },
+            ),
+        )
+        .route("/qualityprofile/schema", get(quality_profile_schema))
+        .route(
+            "/qualityprofile/{id}",
+            get(get_quality_profile)
+                .put(
+                    move |state: State<Arc<AppState>>,
+                          auth: ArrAuth,
+                          path: Path<i32>,
+                          body: Json<ArrQualityProfile>| async move {
+                        update_quality_profile(state, auth, flavor, path, body).await
+                    },
+                )
+                .delete(delete_quality_profile),
+        )
+        .route("/qualitydefinition", get(list_quality_definitions))
+        .route("/qualitydefinition/update", put(bulk_update_quality_definitions))
+        .route(
+            "/qualitydefinition/{id}",
+            get(get_quality_definition).put(update_quality_definition),
+        )
+}
+
+// ============================================================================
+// System Status
+// ============================================================================
+
+async fn system_status(
+    ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("library.view")?;
+    Ok(Json(serde_json::json!({
+        "appName": flavor.app_name(),
+        "instanceName": format!("Marquee ({})", flavor.app_name()),
+        "version": flavor.version(),
+        "buildTime": "2026-01-01T00:00:00Z",
+        "isDebug": false,
+        "isProduction": true,
+        "isAdmin": true,
+        "isUserInteractive": false,
+        "startupPath": "/app",
+        "appData": "/config",
+        "osName": std::env::consts::OS,
+        "osVersion": "1.0",
+        "isNetCore": true,
+        "isLinux": cfg!(target_os = "linux"),
+        "isOsx": cfg!(target_os = "macos"),
+        "isWindows": cfg!(target_os = "windows"),
+        "isDocker": true,
+        "mode": "console",
+        "branch": "main",
+        "authentication": "apiKey",
+        "sqliteVersion": "3.45.0",
+        "urlBase": flavor.url_base(),
+        "runtimeVersion": "8.0.0",
+        "runtimeName": "marquee"
+    })))
+}
+
+// ============================================================================
+// Custom Formats (`/api/v3/customformat`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrCustomFormat {
+    #[serde(default)]
+    id: i32,
+    name: String,
+    #[serde(default)]
+    include_custom_format_when_renaming: bool,
+    #[serde(default)]
+    specifications: Vec<ArrSpecification>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrSpecification {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_release_title_impl")]
+    implementation: String,
+    #[serde(default)]
+    implementation_name: Option<String>,
+    #[serde(default)]
+    negate: bool,
+    #[serde(default)]
+    required: bool,
+    /// Radarr/Sonarr v3 uses an array of `{ name, value }` objects; TRaSH uses `{ value: ... }`.
+    #[serde(default)]
+    fields: serde_json::Value,
+}
+
+fn default_release_title_impl() -> String {
+    "ReleaseTitleSpecification".to_string()
+}
+
+fn condition_to_arr_impl(cond_type: &str) -> &'static str {
+    match cond_type {
+        "release_group" => "ReleaseGroupSpecification",
+        "resolution" => "ResolutionSpecification",
+        "source" => "SourceSpecification",
+        "edition" => "EditionSpecification",
+        _ => "ReleaseTitleSpecification",
+    }
+}
+
+fn cf_to_arr(cf: &CustomFormat) -> ArrCustomFormat {
+    ArrCustomFormat {
+        id: uuid_to_arr_id(&cf.id),
+        name: cf.name.clone(),
+        include_custom_format_when_renaming: cf.include_when_renaming,
+        specifications: cf
+            .conditions
+            .iter()
+            .map(|c| {
+                let impl_name = condition_to_arr_impl(&c.condition_type);
+                ArrSpecification {
+                    name: c.name.clone(),
+                    implementation: impl_name.to_string(),
+                    implementation_name: Some(impl_name.to_string()),
+                    negate: c.negate,
+                    required: c.required,
+                    fields: serde_json::json!([{ "name": "value", "value": c.pattern }]),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn arr_specs_to_conditions(specs: &[ArrSpecification]) -> Vec<FormatCondition> {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            let val = if let Some(arr) = spec.fields.as_array() {
+                arr.iter()
+                    .find(|item| {
+                        item.get("name")
+                            .and_then(|n| n.as_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("value"))
+                    })
+                    .and_then(|item| item.get("value"))
+            } else {
+                spec.fields.get("value")
+            }?;
+
+            let pattern = match val {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => {
+                    map_trash_numeric_field(&spec.implementation, n)?
+                }
+                _ => return None,
+            };
+            if pattern.trim().is_empty() {
+                return None;
+            }
+            Some(FormatCondition {
+                name: if spec.name.trim().is_empty() {
+                    spec.implementation.clone()
+                } else {
+                    spec.name.clone()
+                },
+                condition_type: map_trash_implementation(&spec.implementation).to_string(),
+                pattern,
+                negate: spec.negate,
+                required: spec.required,
+            })
+        })
+        .collect()
+}
+
+async fn list_custom_formats(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<Vec<ArrCustomFormat>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = custom_formats::Entity::find()
+        .order_by_asc(custom_formats::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|m| cf_to_arr(&CustomFormat::from_model(m)))
+            .collect(),
+    ))
+}
+
+async fn get_custom_format(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<ArrCustomFormat>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = custom_formats::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let found = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(cf_to_arr(&CustomFormat::from_model(found))))
+}
+
+async fn create_custom_format(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Json(body): Json<ArrCustomFormat>,
+) -> Result<(StatusCode, Json<ArrCustomFormat>), AppError> {
+    auth.require_permission("system.settings")?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("Custom format name is required".to_string()));
+    }
+    let conditions = arr_specs_to_conditions(&body.specifications);
+    let now = Utc::now().fixed_offset();
+    let id = Uuid::new_v4().to_string();
+
+    let inserted = custom_formats::ActiveModel {
+        id: Set(id),
+        name: Set(name.to_string()),
+        description: Set(Some("Synced via Profilarr / Arr v3 API".to_string())),
+        include_when_renaming: Set(body.include_custom_format_when_renaming),
+        conditions_json: Set(
+            serde_json::to_string(&conditions).map_err(|e| AppError::Internal(e.into()))?
+        ),
+        source: Set("profilarr".to_string()),
+        external_id: Set(Some(format!(
+            "arrv3:{}",
+            name.to_ascii_lowercase().replace(' ', "-")
+        ))),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Failed to create custom format: {e}")))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(cf_to_arr(&CustomFormat::from_model(inserted))),
+    ))
+}
+
+async fn update_custom_format(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Json(body): Json<ArrCustomFormat>,
+) -> Result<Json<ArrCustomFormat>, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = custom_formats::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+
+    let conditions = arr_specs_to_conditions(&body.specifications);
+    let mut active: custom_formats::ActiveModel = existing.into();
+    active.name = Set(body.name.trim().to_string());
+    active.include_when_renaming = Set(body.include_custom_format_when_renaming);
+    active.conditions_json =
+        Set(serde_json::to_string(&conditions).map_err(|e| AppError::Internal(e.into()))?);
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Failed to update custom format: {e}")))?;
+    Ok(Json(cf_to_arr(&CustomFormat::from_model(updated))))
+}
+
+async fn delete_custom_format(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = custom_formats::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+    custom_formats::Entity::delete_by_id(existing.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(StatusCode::OK)
+}
+
+// ============================================================================
+// Quality Profiles (`/api/v3/qualityprofile`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrQualityProfile {
+    #[serde(default)]
+    id: i32,
+    name: String,
+    #[serde(default = "default_true")]
+    upgrade_allowed: bool,
+    #[serde(default)]
+    cutoff: i32,
+    #[serde(default)]
+    items: Vec<ArrQualityItem>,
+    #[serde(default)]
+    min_format_score: i32,
+    #[serde(default)]
+    cutoff_format_score: i32,
+    #[serde(default = "default_one")]
+    min_upgrade_format_score: i32,
+    #[serde(default)]
+    format_items: Vec<ArrFormatItem>,
+    #[serde(default)]
+    language: Option<serde_json::Value>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrQualityItem {
+    #[serde(default)]
+    id: Option<i32>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    quality: Option<ArrQualityRef>,
+    #[serde(default)]
+    items: Vec<ArrQualityItem>,
+    #[serde(default)]
+    allowed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrQualityRef {
+    #[serde(default)]
+    id: i32,
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrFormatItem {
+    format: i32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    score: i32,
+}
+
+fn profile_to_arr(profile: &QualityProfile, all_cfs: &[CustomFormat]) -> ArrQualityProfile {
+    // Radarr/Sonarr orders items lowest-to-highest (or highest-to-lowest); we emit canonical tiers.
+    let items: Vec<ArrQualityItem> = profile
+        .qualities
+        .iter()
+        .map(|q| {
+            let qid = canonical_quality_id(&q.name);
+            ArrQualityItem {
+                id: None,
+                name: None,
+                quality: Some(ArrQualityRef {
+                    id: qid,
+                    name: q.name.clone(),
+                }),
+                items: Vec::new(),
+                allowed: q.allowed,
+            }
+        })
+        .collect();
+
+    let format_items: Vec<ArrFormatItem> = all_cfs
+        .iter()
+        .map(|cf| ArrFormatItem {
+            format: uuid_to_arr_id(&cf.id),
+            name: cf.name.clone(),
+            score: profile.format_scores.get(&cf.id).copied().unwrap_or(0),
+        })
+        .collect();
+
+    ArrQualityProfile {
+        id: uuid_to_arr_id(&profile.id),
+        name: profile.name.clone(),
+        upgrade_allowed: profile.upgrade_allowed,
+        cutoff: canonical_quality_id(&profile.cutoff_quality),
+        items,
+        min_format_score: profile.min_format_score,
+        cutoff_format_score: profile.cutoff_format_score,
+        min_upgrade_format_score: profile.min_upgrade_increment,
+        format_items,
+        language: Some(serde_json::json!({ "id": 1, "name": "English" })),
+    }
+}
+
+fn collect_arr_items(
+    items: &[ArrQualityItem],
+    parent_allowed: bool,
+    out: &mut BTreeMap<String, QualityTierConfig>,
+    group_id_to_quality: &mut BTreeMap<i32, String>,
+) {
+    for item in items {
+        let effective_allowed = parent_allowed && item.allowed;
+        if let Some(qref) = &item.quality {
+            if let Some(canon) = normalize_external_quality(&qref.name)
+                .or_else(|| canonical_from_quality_id(qref.id).map(str::to_string))
+            {
+                group_id_to_quality.insert(qref.id, canon.clone());
+                out.insert(
+                    canon.clone(),
+                    QualityTierConfig {
+                        name: canon,
+                        allowed: effective_allowed,
+                        min_mb_per_min: None,
+                        max_mb_per_min: None,
+                    },
+                );
+            }
+        } else if !item.items.is_empty() {
+            let mut first_canon: Option<String> = None;
+            for sub in &item.items {
+                if let Some(qref) = &sub.quality
+                    && let Some(canon) = normalize_external_quality(&qref.name)
+                        .or_else(|| canonical_from_quality_id(qref.id).map(str::to_string))
+                {
+                    if first_canon.is_none() {
+                        first_canon = Some(canon.clone());
+                    }
+                    group_id_to_quality.insert(qref.id, canon.clone());
+                    out.insert(
+                        canon.clone(),
+                        QualityTierConfig {
+                            name: canon,
+                            allowed: effective_allowed,
+                            min_mb_per_min: None,
+                            max_mb_per_min: None,
+                        },
+                    );
+                }
+            }
+            if let (Some(gid), Some(fc)) = (item.id, first_canon) {
+                group_id_to_quality.insert(gid, fc);
+            }
+        }
+    }
+}
+
+fn arr_profile_to_parts(
+    body: &ArrQualityProfile,
+    all_cfs: &[CustomFormat],
+) -> (Vec<QualityTierConfig>, String, BTreeMap<String, i32>) {
+    let mut allowed_map = BTreeMap::new();
+    let mut id_to_canon = BTreeMap::new();
+    collect_arr_items(&body.items, true, &mut allowed_map, &mut id_to_canon);
+    let tiers = build_canonical_tiers(&allowed_map);
+
+    let cutoff = id_to_canon
+        .get(&body.cutoff)
+        .cloned()
+        .or_else(|| canonical_from_quality_id(body.cutoff).map(str::to_string))
+        .or_else(|| tiers.iter().find(|t| t.allowed).map(|t| t.name.clone()))
+        .unwrap_or_else(|| "Bluray-1080p".to_string());
+
+    let mut arr_id_to_uuid = BTreeMap::new();
+    let mut name_to_uuid = BTreeMap::new();
+    for cf in all_cfs {
+        arr_id_to_uuid.insert(uuid_to_arr_id(&cf.id), cf.id.clone());
+        name_to_uuid.insert(cf.name.to_ascii_lowercase(), cf.id.clone());
+    }
+
+    let mut scores = BTreeMap::new();
+    for fi in &body.format_items {
+        if fi.score == 0 {
+            continue;
+        }
+        if let Some(uid) = arr_id_to_uuid
+            .get(&fi.format)
+            .or_else(|| name_to_uuid.get(&fi.name.to_ascii_lowercase()))
+        {
+            scores.insert(uid.clone(), fi.score);
+        }
+    }
+
+    (tiers, cutoff, scores)
+}
+
+async fn load_all_cfs(db: &sea_orm::DatabaseConnection) -> Result<Vec<CustomFormat>, AppError> {
+    let rows = custom_formats::Entity::find()
+        .order_by_asc(custom_formats::Column::Name)
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(rows.into_iter().map(CustomFormat::from_model).collect())
+}
+
+async fn list_quality_profiles(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
+) -> Result<Json<Vec<ArrQualityProfile>>, AppError> {
+    auth.require_permission("library.view")?;
+    let all_cfs = load_all_cfs(&state.db).await?;
+    let rows = quality_profiles::Entity::find()
+        .order_by_asc(quality_profiles::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let filtered: Vec<ArrQualityProfile> = rows
+        .into_iter()
+        .map(QualityProfile::from_model)
+        .filter(|p| match flavor {
+            ArrFlavor::Radarr => p.media_type == "movies" || p.media_type == "any",
+            ArrFlavor::Sonarr => p.media_type == "tv" || p.media_type == "anime" || p.media_type == "any",
+            ArrFlavor::Unified => true,
+        })
+        .map(|p| profile_to_arr(&p, &all_cfs))
+        .collect();
+
+    Ok(Json(filtered))
+}
+
+async fn quality_profile_schema(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<ArrQualityProfile>, AppError> {
+    auth.require_permission("library.view")?;
+    let all_cfs = load_all_cfs(&state.db).await?;
+    let blank = QualityProfile {
+        id: "schema".to_string(),
+        name: String::new(),
+        media_type: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "Bluray-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities: crate::quality::default_all_tiers(false),
+        format_scores: BTreeMap::new(),
+        source: "profilarr".to_string(),
+        external_id: None,
+    };
+    let mut arr = profile_to_arr(&blank, &all_cfs);
+    arr.id = 0;
+    Ok(Json(arr))
+}
+
+async fn get_quality_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<ArrQualityProfile>, AppError> {
+    auth.require_permission("library.view")?;
+    let all_cfs = load_all_cfs(&state.db).await?;
+    let rows = quality_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let found = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(profile_to_arr(
+        &QualityProfile::from_model(found),
+        &all_cfs,
+    )))
+}
+
+async fn create_quality_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
+    Json(body): Json<ArrQualityProfile>,
+) -> Result<(StatusCode, Json<ArrQualityProfile>), AppError> {
+    auth.require_permission("system.settings")?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("Profile name is required".to_string()));
+    }
+    let all_cfs = load_all_cfs(&state.db).await?;
+    let (tiers, cutoff, scores) = arr_profile_to_parts(&body, &all_cfs);
+    let now = Utc::now().fixed_offset();
+
+    let inserted = quality_profiles::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(name.to_string()),
+        media_type: Set(flavor.media_type().to_string()),
+        upgrade_allowed: Set(body.upgrade_allowed),
+        cutoff_quality: Set(cutoff),
+        min_format_score: Set(body.min_format_score),
+        cutoff_format_score: Set(body.cutoff_format_score),
+        min_upgrade_increment: Set(body.min_upgrade_format_score.max(1)),
+        qualities_json: Set(
+            serde_json::to_string(&tiers).map_err(|e| AppError::Internal(e.into()))?
+        ),
+        format_scores_json: Set(
+            serde_json::to_string(&scores).map_err(|e| AppError::Internal(e.into()))?
+        ),
+        source: Set("profilarr".to_string()),
+        external_id: Set(Some(format!(
+            "arrv3:{}:{}",
+            flavor.media_type(),
+            name.to_ascii_lowercase().replace(' ', "-")
+        ))),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Failed to create quality profile: {e}")))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(profile_to_arr(&QualityProfile::from_model(inserted), &all_cfs)),
+    ))
+}
+
+async fn update_quality_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
+    Path(id): Path<i32>,
+    Json(body): Json<ArrQualityProfile>,
+) -> Result<Json<ArrQualityProfile>, AppError> {
+    auth.require_permission("system.settings")?;
+    let all_cfs = load_all_cfs(&state.db).await?;
+    let rows = quality_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+
+    let (tiers, cutoff, scores) = arr_profile_to_parts(&body, &all_cfs);
+    let mut active: quality_profiles::ActiveModel = existing.into();
+    active.name = Set(body.name.trim().to_string());
+    if flavor != ArrFlavor::Unified {
+        active.media_type = Set(flavor.media_type().to_string());
+    }
+    active.upgrade_allowed = Set(body.upgrade_allowed);
+    active.cutoff_quality = Set(cutoff);
+    active.min_format_score = Set(body.min_format_score);
+    active.cutoff_format_score = Set(body.cutoff_format_score);
+    active.min_upgrade_increment = Set(body.min_upgrade_format_score.max(1));
+    active.qualities_json =
+        Set(serde_json::to_string(&tiers).map_err(|e| AppError::Internal(e.into()))?);
+    active.format_scores_json =
+        Set(serde_json::to_string(&scores).map_err(|e| AppError::Internal(e.into()))?);
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Failed to update quality profile: {e}")))?;
+    Ok(Json(profile_to_arr(
+        &QualityProfile::from_model(updated),
+        &all_cfs,
+    )))
+}
+
+async fn delete_quality_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = quality_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+    quality_profiles::Entity::delete_by_id(existing.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(StatusCode::OK)
+}
+
+// ============================================================================
+// Quality Definitions (`/api/v3/qualitydefinition`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrQualityDefinition {
+    id: i32,
+    quality: ArrQualityRef,
+    title: String,
+    weight: i32,
+    min_size: f64,
+    #[serde(default)]
+    max_size: Option<f64>,
+    #[serde(default)]
+    preferred_size: Option<f64>,
+}
+
+fn limits_to_arr_defs(limits: &GlobalSizeLimits) -> Vec<ArrQualityDefinition> {
+    limits
+        .tiers
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            let qid = canonical_quality_id(&t.name);
+            ArrQualityDefinition {
+                id: qid,
+                quality: ArrQualityRef {
+                    id: qid,
+                    name: t.name.clone(),
+                },
+                title: t.name.clone(),
+                weight: (limits.tiers.len() - idx) as i32,
+                min_size: t.min_mb_per_min,
+                max_size: t.max_mb_per_min,
+                preferred_size: t.max_mb_per_min,
+            }
+        })
+        .collect()
+}
+
+async fn list_quality_definitions(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<Vec<ArrQualityDefinition>>, AppError> {
+    auth.require_permission("library.view")?;
+    let limits = load_global_size_limits(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(limits_to_arr_defs(&limits)))
+}
+
+async fn get_quality_definition(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<ArrQualityDefinition>, AppError> {
+    auth.require_permission("library.view")?;
+    let limits = load_global_size_limits(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let def = limits_to_arr_defs(&limits)
+        .into_iter()
+        .find(|d| d.id == id)
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(def))
+}
+
+async fn update_quality_definition(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Json(body): Json<ArrQualityDefinition>,
+) -> Result<Json<ArrQualityDefinition>, AppError> {
+    auth.require_permission("system.settings")?;
+    let mut limits = load_global_size_limits(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let target_name = canonical_from_quality_id(id)
+        .map(str::to_string)
+        .or_else(|| normalize_external_quality(&body.quality.name))
+        .ok_or(AppError::NotFound)?;
+
+    if let Some(tier) = limits
+        .tiers
+        .iter_mut()
+        .find(|t| t.name.eq_ignore_ascii_case(&target_name))
+    {
+        tier.min_mb_per_min = body.min_size.max(0.0);
+        tier.max_mb_per_min = body.max_size.filter(|&v| v > 0.0);
+        limits.preset = "custom".to_string();
+    } else {
+        return Err(AppError::NotFound);
+    }
+
+    save_global_size_limits(&state.db, &state.secret_key, &limits)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let updated = limits_to_arr_defs(&limits)
+        .into_iter()
+        .find(|d| d.id == id)
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(updated))
+}
+
+async fn bulk_update_quality_definitions(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Json(body): Json<Vec<ArrQualityDefinition>>,
+) -> Result<Json<Vec<ArrQualityDefinition>>, AppError> {
+    auth.require_permission("system.settings")?;
+    let mut limits = load_global_size_limits(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+
+    for item in &body {
+        let target_name = canonical_from_quality_id(item.id)
+            .map(str::to_string)
+            .or_else(|| normalize_external_quality(&item.quality.name));
+        if let Some(name) = target_name
+            && let Some(tier) = limits
+                .tiers
+                .iter_mut()
+                .find(|t| t.name.eq_ignore_ascii_case(&name))
+        {
+            tier.min_mb_per_min = item.min_size.max(0.0);
+            tier.max_mb_per_min = item.max_size.filter(|&v| v > 0.0);
+            limits.preset = "custom".to_string();
+        }
+    }
+
+    save_global_size_limits(&state.db, &state.secret_key, &limits)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(limits_to_arr_defs(&limits)))
+}

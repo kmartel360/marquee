@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { apiFetch } from '@/lib/api'
 import {
   getRadiusValue,
   RADIUS_OPTIONS,
@@ -8,6 +9,7 @@ import {
   type RadiusPreset,
   type ThemeId,
 } from '@/lib/themes'
+import { useAuthStore, type AppearancePreferences, type UserPreferences } from '@/stores/auth'
 
 export const APPEARANCE_STORAGE_KEY = 'marquee.appearance.v1'
 
@@ -24,6 +26,8 @@ export const useAppearanceStore = defineStore('appearance', () => {
   const radius = ref<RadiusPreset>('compact')
   const systemPrefersDark = ref<boolean>(detectSystemDark())
   const initialized = ref(false)
+  const saving = ref(false)
+  const saveError = ref<string | null>(null)
 
   const resolvedDark = computed(() =>
     colorMode.value === 'system' ? systemPrefersDark.value : colorMode.value === 'dark',
@@ -46,7 +50,7 @@ export const useAppearanceStore = defineStore('appearance', () => {
     }
   }
 
-  function persist() {
+  function persistLocal() {
     try {
       localStorage.setItem(
         APPEARANCE_STORAGE_KEY,
@@ -59,6 +63,55 @@ export const useAppearanceStore = defineStore('appearance', () => {
     } catch {
       // ignore storage errors
     }
+  }
+
+  async function persistRemote() {
+    const auth = useAuthStore()
+    if (!auth.user) return
+
+    const appearancePayload: AppearancePreferences = {
+      color_mode: colorMode.value,
+      theme: theme.value,
+      radius: radius.value,
+    }
+    if (auth.user.preferences) {
+      auth.user.preferences.appearance = appearancePayload
+    } else {
+      auth.user.preferences = { appearance: appearancePayload }
+    }
+
+    saving.value = true
+    saveError.value = null
+    try {
+      await apiFetch<UserPreferences>('/api/v1/auth/me/preferences', {
+        method: 'PATCH',
+        body: JSON.stringify({ appearance: appearancePayload }),
+      })
+    } catch {
+      saveError.value = 'Could not sync appearance preferences to server.'
+    } finally {
+      saving.value = false
+    }
+  }
+
+  function persist() {
+    persistLocal()
+    void persistRemote()
+  }
+
+  function syncFromServer(prefs?: AppearancePreferences | null) {
+    colorMode.value =
+      prefs?.color_mode === 'dark' || prefs?.color_mode === 'light' || prefs?.color_mode === 'system'
+        ? prefs.color_mode
+        : 'dark'
+    theme.value = THEME_PRESETS.some((t) => t.id === prefs?.theme)
+      ? (prefs!.theme as ThemeId)
+      : 'neutral'
+    radius.value = RADIUS_OPTIONS.some((r) => r.id === prefs?.radius)
+      ? (prefs!.radius as RadiusPreset)
+      : 'compact'
+    persistLocal()
+    applyToDocument()
   }
 
   function init() {
@@ -131,7 +184,10 @@ export const useAppearanceStore = defineStore('appearance', () => {
     radius,
     resolvedDark,
     initialized,
+    saving,
+    saveError,
     init,
+    syncFromServer,
     applyToDocument,
     setColorMode,
     toggleColorMode,

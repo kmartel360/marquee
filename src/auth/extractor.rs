@@ -111,7 +111,10 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
     }
 }
 
-async fn authenticate_api_key(state: &Arc<AppState>, raw_key: &str) -> Result<AuthUser, AppError> {
+pub(crate) async fn authenticate_api_key(
+    state: &Arc<AppState>,
+    raw_key: &str,
+) -> Result<AuthUser, AppError> {
     let key_hash = sha256_hex(raw_key);
     let Some(key_row) = api_keys::Entity::find()
         .filter(api_keys::Column::KeyHash.eq(&key_hash))

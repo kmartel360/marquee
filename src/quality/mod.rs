@@ -9,8 +9,12 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::crypto::SecretKey;
 use crate::db::entities::{custom_formats, quality_profiles};
+use crate::db::settings_store;
 use crate::library::parser::ParsedRelease;
+
+pub const SETTING_QUALITY_SIZE_LIMITS: &str = "quality.size_limits";
 
 /// Canonical quality tiers ordered from highest to lowest priority.
 pub const CANONICAL_QUALITIES: &[&str] = &[
@@ -29,6 +33,113 @@ pub const CANONICAL_QUALITIES: &[&str] = &[
     "HDTV-720p",
     "SD",
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TierSizeLimit {
+    pub name: String,
+    pub min_mb_per_min: f64,
+    pub max_mb_per_min: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GlobalSizeLimits {
+    pub preset: String,
+    pub tiers: Vec<TierSizeLimit>,
+}
+
+pub fn preset_size_limits(preset: &str) -> GlobalSizeLimits {
+    let normalized = match preset.to_ascii_lowercase().as_str() {
+        "balanced" => "balanced",
+        "compact" | "space_saver" => "compact",
+        _ => "trash",
+    };
+
+    let spec: &[(&str, f64, Option<f64>)] = match normalized {
+        "balanced" => &[
+            ("Remux-2160p", 180.0, Some(520.0)),
+            ("Bluray-2160p", 80.0, Some(260.0)),
+            ("WEBDL-2160p", 30.0, Some(180.0)),
+            ("WEBRip-2160p", 25.0, Some(160.0)),
+            ("Remux-1080p", 90.0, Some(260.0)),
+            ("Bluray-1080p", 35.0, Some(150.0)),
+            ("WEBDL-1080p", 12.0, Some(95.0)),
+            ("WEBRip-1080p", 12.0, Some(85.0)),
+            ("Bluray-720p", 18.0, Some(80.0)),
+            ("WEBDL-720p", 10.0, Some(60.0)),
+            ("WEBRip-720p", 10.0, Some(55.0)),
+            ("HDTV-1080p", 10.0, Some(80.0)),
+            ("HDTV-720p", 8.0, Some(50.0)),
+            ("SD", 2.0, Some(30.0)),
+        ],
+        "compact" => &[
+            ("Remux-2160p", 150.0, Some(400.0)),
+            ("Bluray-2160p", 40.0, Some(160.0)),
+            ("WEBDL-2160p", 20.0, Some(110.0)),
+            ("WEBRip-2160p", 18.0, Some(100.0)),
+            ("Remux-1080p", 70.0, Some(180.0)),
+            ("Bluray-1080p", 15.0, Some(85.0)),
+            ("WEBDL-1080p", 8.0, Some(55.0)),
+            ("WEBRip-1080p", 8.0, Some(45.0)),
+            ("Bluray-720p", 10.0, Some(45.0)),
+            ("WEBDL-720p", 6.0, Some(35.0)),
+            ("WEBRip-720p", 6.0, Some(30.0)),
+            ("HDTV-1080p", 8.0, Some(50.0)),
+            ("HDTV-720p", 5.0, Some(30.0)),
+            ("SD", 1.5, Some(20.0)),
+        ],
+        // Exact TRaSH Guides recommended quality definitions (MB/min)
+        _ => &[
+            ("Remux-2160p", 187.4, None),
+            ("Bluray-2160p", 102.0, None),
+            ("WEBDL-2160p", 34.5, None),
+            ("WEBRip-2160p", 34.5, None),
+            ("Remux-1080p", 102.0, None),
+            ("Bluray-1080p", 50.8, Some(255.0)),
+            ("WEBDL-1080p", 12.5, Some(137.3)),
+            ("WEBRip-1080p", 12.5, Some(137.3)),
+            ("Bluray-720p", 25.7, Some(137.3)),
+            ("WEBDL-720p", 12.5, Some(137.3)),
+            ("WEBRip-720p", 12.5, Some(137.3)),
+            ("HDTV-1080p", 15.0, Some(137.3)),
+            ("HDTV-720p", 10.0, Some(68.0)),
+            ("SD", 2.0, Some(40.0)),
+        ],
+    };
+
+    GlobalSizeLimits {
+        preset: normalized.to_string(),
+        tiers: spec
+            .iter()
+            .map(|(name, min, max)| TierSizeLimit {
+                name: (*name).to_string(),
+                min_mb_per_min: *min,
+                max_mb_per_min: *max,
+            })
+            .collect(),
+    }
+}
+
+pub async fn load_global_size_limits(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Result<GlobalSizeLimits> {
+    if let Some(raw) = settings_store::get_setting(db, secret_key, SETTING_QUALITY_SIZE_LIMITS).await?
+        && let Ok(parsed) = serde_json::from_str::<GlobalSizeLimits>(&raw)
+        && !parsed.tiers.is_empty()
+    {
+        return Ok(parsed);
+    }
+    Ok(preset_size_limits("trash"))
+}
+
+pub async fn save_global_size_limits(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    limits: &GlobalSizeLimits,
+) -> Result<()> {
+    let raw = serde_json::to_string(limits)?;
+    settings_store::set_setting(db, secret_key, SETTING_QUALITY_SIZE_LIMITS, &raw, false).await
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QualityTierConfig {
@@ -95,6 +206,27 @@ impl QualityProfile {
             external_id: m.external_id,
         }
     }
+
+    /// Return a copy of this profile where any tier missing an explicit min/max MB/min
+    /// inherits the global file size limit for that tier.
+    pub fn with_global_size_limits(&self, global: &GlobalSizeLimits) -> Self {
+        let mut cloned = self.clone();
+        for tier in &mut cloned.qualities {
+            if let Some(g) = global
+                .tiers
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&tier.name))
+            {
+                if tier.min_mb_per_min.is_none() {
+                    tier.min_mb_per_min = Some(g.min_mb_per_min);
+                }
+                if tier.max_mb_per_min.is_none() {
+                    tier.max_mb_per_min = g.max_mb_per_min;
+                }
+            }
+        }
+        cloned
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +234,7 @@ pub struct CustomFormat {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    pub category: String,
     pub include_when_renaming: bool,
     pub conditions: Vec<FormatCondition>,
     pub source: String,
@@ -112,15 +245,427 @@ impl CustomFormat {
     pub fn from_model(m: custom_formats::Model) -> Self {
         let conditions: Vec<FormatCondition> =
             serde_json::from_str(&m.conditions_json).unwrap_or_default();
+        let category =
+            categorize_custom_format(&m.name, m.description.as_deref(), &conditions).to_string();
         Self {
             id: m.id,
             name: m.name,
             description: m.description,
+            category,
             include_when_renaming: m.include_when_renaming,
             conditions,
             source: m.source,
             external_id: m.external_id,
         }
+    }
+}
+
+/// Map a custom format into a plain-English UI category.
+pub fn categorize_custom_format(
+    name: &str,
+    description: Option<&str>,
+    conditions: &[FormatCondition],
+) -> &'static str {
+    let text = format!(
+        "{} {}",
+        name.to_ascii_lowercase(),
+        description.unwrap_or("").to_ascii_lowercase()
+    );
+
+    if text.contains("lq")
+        || text.contains("cam")
+        || text.contains("telesync")
+        || text.contains("br-disk")
+        || text.contains("3d")
+        || text.contains("bad dual")
+        || text.contains("notorious")
+        || text.contains("extras")
+        || text.contains("upscaled")
+        || text.contains("hardsub")
+        || text.contains("obfuscated")
+    {
+        return "junk";
+    }
+
+    if text.contains("tier")
+        || text.contains("repack")
+        || text.contains("proper")
+        || text.contains("scene")
+        || text.contains("p2p")
+        || conditions
+            .iter()
+            .any(|c| c.condition_type.eq_ignore_ascii_case("release_group"))
+    {
+        return "release_groups";
+    }
+
+    if text.contains("atmos")
+        || text.contains("truehd")
+        || text.contains("dts")
+        || text.contains("dd+")
+        || text.contains("ddp")
+        || text.contains("flac")
+        || text.contains("aac")
+        || text.contains("pcm")
+        || text.contains("surround")
+        || text.contains("audio")
+        || conditions
+            .iter()
+            .any(|c| c.condition_type.eq_ignore_ascii_case("audio_codec"))
+    {
+        return "audio";
+    }
+
+    if text.contains("dv")
+        || text.contains("dolby vision")
+        || text.contains("hdr")
+        || text.contains("x265")
+        || text.contains("hevc")
+        || text.contains("x264")
+        || text.contains("av1")
+        || text.contains("10bit")
+        || text.contains("mpeg2")
+        || text.contains("vc-1")
+        || conditions.iter().any(|c| {
+            c.condition_type.eq_ignore_ascii_case("hdr")
+                || c.condition_type.eq_ignore_ascii_case("video_codec")
+        })
+    {
+        return "video_hdr";
+    }
+
+    if text.contains("imax")
+        || text.contains("remaster")
+        || text.contains("director")
+        || text.contains("extended")
+        || text.contains("uncut")
+        || text.contains("criterion")
+        || text.contains("hybrid")
+        || text.contains("open matte")
+        || conditions
+            .iter()
+            .any(|c| c.condition_type.eq_ignore_ascii_case("edition"))
+    {
+        return "editions";
+    }
+
+    if text.contains("amzn")
+        || text.contains("amazon")
+        || text.contains("atvp")
+        || text.contains("apple")
+        || text.contains("nf")
+        || text.contains("netflix")
+        || text.contains("dsnp")
+        || text.contains("disney")
+        || text.contains("hmax")
+        || text.contains("max")
+        || text.contains("hulu")
+        || text.contains("ma ")
+        || text.contains("movies anywhere")
+        || text.contains("pcok")
+        || text.contains("peacock")
+    {
+        return "streaming";
+    }
+
+    "other"
+}
+
+pub fn score_to_stance(score: i32) -> &'static str {
+    if score <= -5000 {
+        "never"
+    } else if score < 0 {
+        "avoid"
+    } else if score == 0 {
+        "ignore"
+    } else if score < 1200 {
+        "prefer"
+    } else {
+        "top"
+    }
+}
+
+pub fn quality_display_label(canonical: &str) -> String {
+    match canonical {
+        "Remux-2160p" => "4K Remux".to_string(),
+        "Bluray-2160p" => "4K Blu-ray".to_string(),
+        "WEBDL-2160p" => "4K WEB-DL".to_string(),
+        "WEBRip-2160p" => "4K WEBRip".to_string(),
+        "Remux-1080p" => "1080p Remux".to_string(),
+        "Bluray-1080p" => "1080p Blu-ray".to_string(),
+        "WEBDL-1080p" => "1080p WEB-DL".to_string(),
+        "WEBRip-1080p" => "1080p WEBRip".to_string(),
+        "Bluray-720p" => "720p Blu-ray".to_string(),
+        "WEBDL-720p" => "720p WEB-DL".to_string(),
+        "WEBRip-720p" => "720p WEBRip".to_string(),
+        "HDTV-1080p" => "1080p HDTV".to_string(),
+        "HDTV-720p" => "720p HDTV".to_string(),
+        "SD" => "SD / DVD".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileOutcomeSummary {
+    pub narrative: String,
+    pub will_download: Vec<String>,
+    pub will_block: Vec<String>,
+    pub upgrade_story: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SimulatedReleaseVerdict {
+    pub label: String,
+    pub raw_title: String,
+    pub quality: String,
+    pub quality_label: String,
+    pub size_gb: f64,
+    pub accepted: bool,
+    pub custom_format_score: i32,
+    pub matched_formats: Vec<scorer::MatchedFormat>,
+    pub rejection_reasons: Vec<String>,
+    pub rank: Option<usize>,
+    pub is_best_pick: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SimulationResponse {
+    pub summary: ProfileOutcomeSummary,
+    pub best_pick: Option<SimulatedReleaseVerdict>,
+    pub releases: Vec<SimulatedReleaseVerdict>,
+}
+
+pub fn build_profile_summary(
+    profile: &QualityProfile,
+    formats: &[CustomFormat],
+) -> ProfileOutcomeSummary {
+    let allowed: Vec<&QualityTierConfig> = profile.qualities.iter().filter(|q| q.allowed).collect();
+    let blocked: Vec<&QualityTierConfig> =
+        profile.qualities.iter().filter(|q| !q.allowed).collect();
+
+    let will_download: Vec<String> = allowed
+        .iter()
+        .map(|q| quality_display_label(&q.name))
+        .collect();
+
+    let mut will_block: Vec<String> = Vec::new();
+    for key in [
+        "SD",
+        "HDTV-720p",
+        "Remux-2160p",
+        "Bluray-2160p",
+        "WEBDL-2160p",
+        "Bluray-1080p",
+    ] {
+        if blocked.iter().any(|q| q.name == key) && will_block.len() < 4 {
+            will_block.push(quality_display_label(key));
+        }
+    }
+
+    let mut preferred_names: Vec<String> = Vec::new();
+    let mut hard_blocked_count = 0usize;
+    for cf in formats {
+        let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
+        if score <= -5000 {
+            hard_blocked_count += 1;
+            if will_block.len() < 8 {
+                will_block.push(cf.name.clone());
+            }
+        } else if score > 0 && preferred_names.len() < 3 {
+            preferred_names.push(cf.name.clone());
+        }
+    }
+
+    let narrative = if allowed.is_empty() {
+        "No qualities are currently enabled — Marquee will not download anything with this profile."
+            .to_string()
+    } else {
+        let highest = quality_display_label(&allowed[0].name);
+        let lowest = quality_display_label(&allowed[allowed.len() - 1].name);
+        let range = if allowed.len() == 1 {
+            highest
+        } else {
+            format!("{lowest} up to {highest}")
+        };
+        let pref = if preferred_names.is_empty() {
+            String::new()
+        } else {
+            format!(" Prefers {}.", preferred_names.join(" & "))
+        };
+        let blk = if hard_blocked_count > 0 {
+            format!(
+                " Automatically blocks {hard_blocked_count} unwanted format rule{}.",
+                if hard_blocked_count == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
+        format!("Accepts {range}.{pref}{blk}")
+    };
+
+    let upgrade_story = if !profile.upgrade_allowed || allowed.is_empty() {
+        "Downloads the first acceptable release and never upgrades.".to_string()
+    } else {
+        let entry = quality_display_label(&allowed[allowed.len() - 1].name);
+        let target = allowed
+            .iter()
+            .find(|q| q.name.eq_ignore_ascii_case(&profile.cutoff_quality))
+            .map(|q| quality_display_label(&q.name))
+            .unwrap_or_else(|| quality_display_label(&allowed[0].name));
+        if entry == target {
+            format!(
+                "Grabs {target} and upgrades if a higher-scored release (e.g. better audio, HDR, or trusted group) appears."
+            )
+        } else {
+            format!(
+                "Grabs {entry} as soon as it's available, then automatically upgrades up to {target} and stops once your target quality & preferred formats are met."
+            )
+        }
+    };
+
+    ProfileOutcomeSummary {
+        narrative,
+        will_download,
+        will_block,
+        upgrade_story,
+    }
+}
+
+pub fn simulate_profile(
+    profile: &QualityProfile,
+    formats: &[CustomFormat],
+    global_limits: &GlobalSizeLimits,
+    extra_title: Option<&str>,
+    extra_size_gb: Option<f64>,
+    runtime_mins: i32,
+) -> SimulationResponse {
+    let effective = profile.with_global_size_limits(global_limits);
+    let summary = build_profile_summary(&effective, formats);
+
+    let mut samples: Vec<(String, String, f64)> = vec![
+        (
+            "4K Remux + DV/HDR10 + TrueHD Atmos".to_string(),
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR"
+                .to_string(),
+            68.5,
+        ),
+        (
+            "4K Blu-ray + DV/HDR10 + Atmos".to_string(),
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.DV.HDR10.TrueHD.Atmos.x265-DON".to_string(),
+            26.2,
+        ),
+        (
+            "4K WEB-DL + DV/HDR10 (Safe Hybrid)".to_string(),
+            "Dune.Part.Two.2024.2160p.MA.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX".to_string(),
+            17.8,
+        ),
+        (
+            "4K WEB-DL (Dolby Vision only, no HDR10)".to_string(),
+            "Dune.Part.Two.2024.2160p.ATVP.WEB-DL.DDP5.1.DV.H.265-NTb".to_string(),
+            15.6,
+        ),
+        (
+            "1080p Blu-ray (IMAX, Trusted Group)".to_string(),
+            "Dune.Part.Two.2024.IMAX.1080p.BluRay.DDP5.1.x264-SPARKS".to_string(),
+            14.5,
+        ),
+        (
+            "1080p Blu-ray (Compact x265)".to_string(),
+            "Dune.Part.Two.2024.1080p.BluRay.x265.10bit.AAC5.1-QxR".to_string(),
+            4.8,
+        ),
+        (
+            "1080p WEB-DL (Amazon, Repack)".to_string(),
+            "Dune.Part.Two.2024.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb.REPACK".to_string(),
+            9.2,
+        ),
+        (
+            "1080p WEBRip (Micro-encode / YTS)".to_string(),
+            "Dune.Part.Two.2024.1080p.WEBRip.x264-YTS".to_string(),
+            1.6,
+        ),
+        (
+            "720p HDTV Broadcast".to_string(),
+            "Dune.Part.Two.2024.720p.HDTV.x264-KILLERS".to_string(),
+            2.4,
+        ),
+        (
+            "CAM / Telesync Junk".to_string(),
+            "Dune.Part.Two.2024.HDTS.CAM.x264-COLLECTiVE".to_string(),
+            1.3,
+        ),
+    ];
+
+    if let Some(custom) = extra_title.map(str::trim).filter(|s| !s.is_empty()) {
+        samples.insert(
+            0,
+            (
+                "Your Custom Release".to_string(),
+                custom.to_string(),
+                extra_size_gb.unwrap_or(12.0),
+            ),
+        );
+    }
+
+    let mut evaluated: Vec<(Option<usize>, SimulatedReleaseVerdict)> = samples
+        .into_iter()
+        .map(|(label, title, size_gb)| {
+            let size_bytes = (size_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            let eval = scorer::score_release(
+                &title,
+                Some(size_bytes),
+                Some(runtime_mins.max(1)),
+                &effective,
+                formats,
+            );
+            let verdict = SimulatedReleaseVerdict {
+                label,
+                raw_title: title,
+                quality_label: quality_display_label(&eval.quality),
+                quality: eval.quality,
+                size_gb,
+                accepted: eval.accepted,
+                custom_format_score: eval.custom_format_score,
+                matched_formats: eval.matched_formats,
+                rejection_reasons: eval.rejection_reasons,
+                rank: None,
+                is_best_pick: false,
+            };
+            (eval.quality_rank, verdict)
+        })
+        .collect();
+
+    // Sort accepted first, then higher quality tier (lower index), then higher CF score
+    evaluated.sort_by(|a, b| {
+        b.1.accepted
+            .cmp(&a.1.accepted)
+            .then_with(|| {
+                a.0.unwrap_or(usize::MAX)
+                    .cmp(&b.0.unwrap_or(usize::MAX))
+            })
+            .then_with(|| b.1.custom_format_score.cmp(&a.1.custom_format_score))
+    });
+
+    let mut releases: Vec<SimulatedReleaseVerdict> = Vec::with_capacity(evaluated.len());
+    let mut accepted_rank = 0usize;
+    let mut best_pick = None;
+
+    for (_, mut v) in evaluated {
+        if v.accepted {
+            accepted_rank += 1;
+            v.rank = Some(accepted_rank);
+            if accepted_rank == 1 {
+                v.is_best_pick = true;
+                best_pick = Some(v.clone());
+            }
+        }
+        releases.push(v);
+    }
+
+    SimulationResponse {
+        summary,
+        best_pick,
+        releases,
     }
 }
 

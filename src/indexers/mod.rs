@@ -1,4 +1,5 @@
 pub mod client;
+pub mod prowlarr;
 pub mod search;
 
 use std::time::Duration;

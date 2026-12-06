@@ -17,6 +17,10 @@ use crate::{
     error::AppError,
     indexers::{
         IndexerCapabilities, IndexerView, client,
+        prowlarr::{
+            self, ProwlarrConfigView, ProwlarrSyncResult, ProwlarrTestResult,
+            SaveProwlarrConfigRequest, SyncProwlarrRequest, TestProwlarrRequest,
+        },
         search::{
             AutoSearchResponse, InteractiveSearchRequest, InteractiveSearchResponse,
             run_automatic_search, run_interactive_search,
@@ -89,6 +93,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/test", post(test_indexer_connection))
         .route("/search", post(interactive_search))
         .route("/auto-search", post(automatic_search))
+        .route("/prowlarr", get(get_prowlarr_config).put(save_prowlarr_config))
+        .route("/prowlarr/test", post(test_prowlarr_connection))
+        .route("/prowlarr/sync", post(sync_prowlarr))
 }
 
 async fn list_indexers(
@@ -349,6 +356,54 @@ async fn automatic_search(
     }
 
     Ok(Json(resp))
+}
+
+async fn get_prowlarr_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<ProwlarrConfigView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let cfg = prowlarr::load_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(cfg))
+}
+
+async fn save_prowlarr_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<SaveProwlarrConfigRequest>,
+) -> Result<Json<ProwlarrConfigView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let cfg = prowlarr::save_config(&state.db, &state.secret_key, body)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(cfg))
+}
+
+async fn test_prowlarr_connection(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<TestProwlarrRequest>,
+) -> Result<Json<ProwlarrTestResult>, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = prowlarr::test_connection(&state.db, &state.secret_key, &state.http_client, body)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn sync_prowlarr(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    body: Option<Json<SyncProwlarrRequest>>,
+) -> Result<Json<ProwlarrSyncResult>, AppError> {
+    auth.require_permission("system.settings")?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let res = prowlarr::sync_from_prowlarr(&state.db, &state.secret_key, &state.http_client, req)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(res))
 }
 
 fn validate_indexer_input(body: &UpsertIndexerRequest) -> Result<(), AppError> {

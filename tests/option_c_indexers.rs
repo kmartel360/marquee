@@ -430,3 +430,243 @@ async fn newznab_torznab_caps_interactive_search_scoring_and_backoff() {
     assert!(auto_none["grabbed"].is_null());
     assert_eq!(auto_none["accepted_count"], 0);
 }
+
+#[tokio::test]
+async fn prowlarr_pull_sync_imports_indexers_and_download_clients_idempotently() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Prowlarr",
+            "version": "1.32.0"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "label": "4k" },
+            { "id": 2, "label": "usenet" }
+        ])))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 7,
+                "name": "NZBgeek",
+                "enable": true,
+                "protocol": "usenet",
+                "priority": 10,
+                "tags": [2],
+                "fields": [],
+                "capabilities": {
+                    "categories": [{ "id": 2000 }, { "id": 5000 }]
+                }
+            },
+            {
+                "id": 12,
+                "name": "1337x",
+                "enable": true,
+                "protocol": "torrent",
+                "priority": 25,
+                "tags": [1],
+                "fields": [{ "name": "minimumSeeders", "value": 5 }],
+                "capabilities": {
+                    "categories": [{ "id": 2000 }, { "id": 2045 }]
+                }
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/downloadclient"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "name": "qBittorrent",
+                "enable": true,
+                "implementation": "QBittorrent",
+                "priority": 1,
+                "tags": [1],
+                "fields": [
+                    { "name": "host", "value": "qbittorrent" },
+                    { "name": "port", "value": 8080 },
+                    { "name": "useSsl", "value": false },
+                    { "name": "username", "value": "admin" },
+                    { "name": "password", "value": "********" },
+                    { "name": "category", "value": "prowlarr-tv" }
+                ]
+            },
+            {
+                "name": "SABnzbd",
+                "enable": true,
+                "implementation": "Sabnzbd",
+                "priority": 2,
+                "tags": [2],
+                "fields": [
+                    { "name": "host", "value": "sabnzbd" },
+                    { "name": "port", "value": 8080 },
+                    { "name": "useSsl", "value": true },
+                    { "name": "urlBase", "value": "/sab" },
+                    { "name": "apiKey", "value": "sab-secret-123" }
+                ]
+            },
+            {
+                "name": "Aria2 Unsupported",
+                "enable": true,
+                "implementation": "Aria2",
+                "priority": 5,
+                "tags": [],
+                "fields": [{ "name": "host", "value": "aria2" }]
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    // 1. Save Prowlarr config
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/indexers/prowlarr")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "base_url": mock.uri(),
+                        "api_key": "prowlarr-secret-key",
+                        "sync_indexers": true,
+                        "sync_download_clients": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cfg = body_json(res).await;
+    assert_eq!(cfg["has_api_key"], true);
+    assert!(cfg.get("api_key").is_none());
+
+    // 2. Test Prowlarr connection
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/prowlarr/test")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let test_res = body_json(res).await;
+    assert_eq!(test_res["ok"], true);
+    assert_eq!(test_res["version"], "1.32.0");
+    assert_eq!(test_res["indexers_count"], 2);
+    assert_eq!(test_res["download_clients_count"], 3);
+
+    // 3. First Sync -> creates 2 indexers + 2 clients, skips 1 unsupported client
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/prowlarr/sync")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let sync1 = body_json(res).await;
+    assert_eq!(sync1["indexers_created"], 2);
+    assert_eq!(sync1["indexers_updated"], 0);
+    assert_eq!(sync1["clients_created"], 2);
+    assert_eq!(sync1["clients_updated"], 0);
+    assert_eq!(sync1["clients_skipped"], 1);
+    assert_eq!(sync1["warnings"].as_array().unwrap().len(), 2); // masked qBit secret + unsupported Aria2
+
+    // Verify synced indexers & download clients exist
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/indexers")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let idx_list = body_json(res).await;
+    assert_eq!(idx_list.as_array().unwrap().len(), 2);
+    assert_eq!(idx_list[0]["base_url"], format!("{}/7/api", mock.uri()));
+    assert_eq!(idx_list[0]["protocol"], "newznab");
+    assert_eq!(idx_list[1]["minimum_seeders"], 5);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/downloads/clients")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let dc_list = body_json(res).await;
+    assert_eq!(dc_list.as_array().unwrap().len(), 2);
+    assert_eq!(dc_list[0]["client_type"], "qbittorrent");
+    assert_eq!(dc_list[0]["base_url"], "http://qbittorrent:8080");
+    assert_eq!(dc_list[0]["has_secret"], false); // masked secret not stored
+    assert_eq!(dc_list[1]["client_type"], "sabnzbd");
+    assert_eq!(dc_list[1]["base_url"], "https://sabnzbd:8080/sab");
+    assert_eq!(dc_list[1]["has_secret"], true);
+
+    // 4. Second Sync -> idempotent update (0 created, 2 updated for each)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/prowlarr/sync")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let sync2 = body_json(res).await;
+    assert_eq!(sync2["indexers_created"], 0);
+    assert_eq!(sync2["indexers_updated"], 2);
+    assert_eq!(sync2["clients_created"], 0);
+    assert_eq!(sync2["clients_updated"], 2);
+}

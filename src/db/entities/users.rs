@@ -13,6 +13,7 @@ pub struct Model {
     pub password_hash: Option<String>,
     pub disabled: bool,
     pub policy_overrides: Option<String>,
+    pub preferences: Option<String>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

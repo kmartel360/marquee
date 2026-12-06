@@ -4,11 +4,10 @@ import {
   Download,
   FileCode2,
   FolderKanban,
+  Globe,
   KeyRound,
   Lock,
-  Palette,
   Radio,
-  Server,
   SlidersHorizontal,
   Tv,
   Users,
@@ -109,6 +108,13 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         icon: Lock,
         keywords: ['sessions', 'api keys', 'audit', 'tokens'],
       },
+      {
+        to: '/settings/general',
+        label: 'Network & URLs',
+        description: 'Public URL, base path, reverse proxy / tunnel trust, iframe embedding, and CA certs.',
+        icon: Globe,
+        keywords: ['general', 'network', 'proxy', 'url', 'domain', 'tunnel', 'tailscale', 'cloudflare', 'trusted', 'tls', 'ca', 'headers'],
+      },
     ],
   },
   {
@@ -116,25 +122,11 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
     label: 'System',
     items: [
       {
-        to: '/settings/appearance',
-        label: 'Appearance',
-        description: 'Color themes, dark and light mode, and corner radius preferences.',
-        icon: Palette,
-        keywords: ['theme', 'dark', 'light', 'color', 'radius', 'appearance', 'oled', 'amber'],
-      },
-      {
         to: '/settings/notifications',
         label: 'Notifications & Webhooks',
         description: 'Discord, ntfy, Gotify, Pushover, Telegram, and signed outbound webhooks.',
         icon: Bell,
         keywords: ['discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts', 'hmac'],
-      },
-      {
-        to: '/settings/general',
-        label: 'General & Proxy',
-        description: 'Public URL, base path, trusted reverse proxies, and outbound CA certs.',
-        icon: Server,
-        keywords: ['proxy', 'url', 'trusted', 'tls', 'ca', 'headers'],
       },
       {
         to: '/settings/system',

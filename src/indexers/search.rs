@@ -277,12 +277,15 @@ async fn run_search_internal(
         }
     }
 
-    // Load Quality Profile + Custom Formats (fall back to first profile if requested ID missing)
+    // Load Quality Profile + Global Size Limits + Custom Formats
+    let global_limits = crate::quality::load_global_size_limits(db, secret_key)
+        .await
+        .unwrap_or_else(|_| crate::quality::preset_size_limits("trash"));
     let profile: Option<QualityProfile> = if let Some(pid) = &resolved_profile_id {
         quality_profiles::Entity::find_by_id(pid)
             .one(db)
             .await?
-            .map(QualityProfile::from_model)
+            .map(|m| QualityProfile::from_model(m).with_global_size_limits(&global_limits))
     } else {
         None
     };

@@ -138,6 +138,7 @@ pub async fn resolve_or_provision_user(
                 password_hash: Set(None),
                 disabled: Set(false),
                 policy_overrides: Set(None),
+                preferences: Set(None),
                 created_at: Set(now),
                 updated_at: Set(now),
             }

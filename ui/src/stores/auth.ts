@@ -1,6 +1,18 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { ApiError, apiFetch } from '@/lib/api'
+import { useAppearanceStore } from '@/stores/appearance'
+
+export interface AppearancePreferences {
+  color_mode?: string
+  theme?: string
+  radius?: string
+}
+
+export interface UserPreferences {
+  appearance?: AppearancePreferences
+  dashboard?: unknown
+}
 
 export interface AuthProvidersStatus {
   oidc: { enabled: boolean; button_label: string }
@@ -23,6 +35,7 @@ export interface AuthUser {
   roles: string[]
   permissions: string[]
   auth_method: 'session' | 'api_key' | 'forward_auth'
+  preferences?: UserPreferences
 }
 
 export interface PlexPin {
@@ -43,6 +56,13 @@ export const useAuthStore = defineStore('auth', () => {
   })
   const user = ref<AuthUser | null>(null)
 
+  function applyUser(next: AuthUser | null) {
+    user.value = next
+    if (next) {
+      useAppearanceStore().syncFromServer(next.preferences?.appearance)
+    }
+  }
+
   async function bootstrap() {
     const status = await apiFetch<AuthStatus>('/api/v1/auth/status')
     setupRequired.value = status.setup_required
@@ -53,16 +73,16 @@ export const useAuthStore = defineStore('auth', () => {
 
     if (!status.setup_required) {
       try {
-        user.value = await apiFetch<AuthUser>('/api/v1/auth/me')
+        applyUser(await apiFetch<AuthUser>('/api/v1/auth/me'))
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          user.value = null
+          applyUser(null)
         } else {
           throw err
         }
       }
     } else {
-      user.value = null
+      applyUser(null)
     }
     initialized.value = true
   }
@@ -77,7 +97,7 @@ export const useAuthStore = defineStore('auth', () => {
       }),
     })
     setupRequired.value = false
-    user.value = created
+    applyUser(created)
     return created
   }
 
@@ -86,7 +106,7 @@ export const useAuthStore = defineStore('auth', () => {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     })
-    user.value = loggedIn
+    applyUser(loggedIn)
     return loggedIn
   }
 
@@ -95,7 +115,7 @@ export const useAuthStore = defineStore('auth', () => {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     })
-    user.value = loggedIn
+    applyUser(loggedIn)
     return loggedIn
   }
 
@@ -109,7 +129,7 @@ export const useAuthStore = defineStore('auth', () => {
       body: JSON.stringify({ pin_id: pinId }),
     })
     if (!res.pending && res.user) {
-      user.value = res.user
+      applyUser(res.user)
       return true
     }
     return false
@@ -117,7 +137,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function logout() {
     await apiFetch<void>('/api/v1/auth/logout', { method: 'POST' })
-    user.value = null
+    applyUser(null)
   }
 
   return {

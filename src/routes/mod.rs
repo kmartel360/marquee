@@ -1,3 +1,4 @@
+pub mod arr_v3;
 pub mod auth;
 pub mod downloads;
 pub mod iam;
@@ -125,9 +126,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/events", get(system::sse_events))
         .merge(api_v1_timed);
 
+    let arr_timeout = TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        Duration::from_secs(30),
+    );
+
     let core_app = Router::new()
         .route("/healthz", get(healthz))
         .nest("/api/v1", api_v1)
+        .nest(
+            "/api/v3",
+            arr_v3::router(arr_v3::ArrFlavor::Unified).layer(arr_timeout),
+        )
+        .nest(
+            "/radarr/api/v3",
+            arr_v3::router(arr_v3::ArrFlavor::Radarr).layer(arr_timeout),
+        )
+        .nest(
+            "/sonarr/api/v3",
+            arr_v3::router(arr_v3::ArrFlavor::Sonarr).layer(arr_timeout),
+        )
         .fallback(static_or_spa_fallback);
 
     let root = if state.config.base_path.is_empty() {

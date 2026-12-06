@@ -196,6 +196,7 @@ async fn create_user(
         password_hash: Set(Some(hash)),
         disabled: Set(false),
         policy_overrides: Set(None),
+        preferences: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

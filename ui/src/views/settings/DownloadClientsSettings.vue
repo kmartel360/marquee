@@ -79,6 +79,9 @@ const queue = ref<QueueResponse | null>(null)
 const loadingQueue = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
+const prowlarrConfigured = ref(false)
+const syncingProwlarr = ref(false)
+const syncWarnings = ref<string[]>([])
 
 // Add / Edit Client Modal
 const showClientModal = ref(false)
@@ -185,16 +188,44 @@ function onKeydown(e: KeyboardEvent) {
 async function loadAll() {
   error.value = null
   try {
-    const [c, m, b] = await Promise.all([
+    const [c, m, b, pw] = await Promise.all([
       apiFetch<DownloadClientItem[]>('/api/v1/downloads/clients'),
       apiFetch<RemoteMapping[]>('/api/v1/downloads/mappings'),
       apiFetch<BlocklistItem[]>('/api/v1/downloads/blocklist'),
+      apiFetch<{ base_url: string; has_api_key: boolean }>('/api/v1/indexers/prowlarr').catch(() => null),
     ])
     clients.value = c
     mappings.value = m
     blocklist.value = b
+    prowlarrConfigured.value = Boolean(pw?.base_url && pw?.has_api_key)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download clients'
+  }
+}
+
+async function syncClientsFromProwlarr() {
+  syncingProwlarr.value = true
+  error.value = null
+  notice.value = null
+  syncWarnings.value = []
+  try {
+    const res = await apiFetch<{ summary: string; warnings: string[] }>(
+      '/api/v1/indexers/prowlarr/sync',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          sync_indexers: false,
+          sync_download_clients: true,
+        }),
+      },
+    )
+    syncWarnings.value = res.warnings
+    notice.value = `Prowlarr sync complete — ${res.summary}`
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to sync from Prowlarr'
+  } finally {
+    syncingProwlarr.value = false
   }
 }
 
@@ -426,11 +457,34 @@ function formatSpeed(bps: number): string {
 
     <!-- TAB 1: CLIENTS -->
     <div v-if="activeTab === 'clients'" class="space-y-4">
-      <div class="flex justify-end">
+      <div class="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          v-if="prowlarrConfigured"
+          size="sm"
+          variant="outline"
+          :disabled="syncingProwlarr"
+          @click="syncClientsFromProwlarr"
+        >
+          <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
+          {{ syncingProwlarr ? 'Syncing…' : 'Sync from Prowlarr' }}
+        </Button>
+        <RouterLink v-else to="/settings/indexers">
+          <Button size="sm" variant="outline">
+            <RefreshCw class="mr-1.5 size-3.5" />
+            Configure Prowlarr Sync
+          </Button>
+        </RouterLink>
         <Button size="sm" @click="openAddModal">
           <Plus class="mr-1.5 size-4" />
           Add Download Client
         </Button>
+      </div>
+
+      <div
+        v-if="syncWarnings.length > 0"
+        class="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
+      >
+        <p v-for="(w, idx) in syncWarnings" :key="idx">• {{ w }}</p>
       </div>
 
       <div

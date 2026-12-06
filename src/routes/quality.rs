@@ -17,10 +17,15 @@ use crate::{
     db::entities::{custom_formats, profile_sync_sources, quality_profiles, version_targets},
     error::AppError,
     quality::{
-        CANONICAL_QUALITIES, CustomFormat, FormatCondition, QualityProfile, QualityTierConfig,
-        default_all_tiers,
+        CANONICAL_QUALITIES, CustomFormat, FormatCondition, GlobalSizeLimits, QualityProfile,
+        QualityTierConfig, SimulationResponse, default_all_tiers, load_global_size_limits,
+        preset_size_limits, save_global_size_limits,
         scorer::{ReleaseEvaluation, UpgradeDecision, is_upgrade, score_release},
-        sync::{SyncSummary, import_raw_payload, run_sync_source},
+        simulate_profile,
+        sync::{
+            CatalogProfileEntry, SyncSummary, import_catalog_profiles, import_raw_payload,
+            list_catalog_profiles, run_sync_source,
+        },
     },
     routes::AppState,
 };
@@ -117,6 +122,55 @@ struct AssignVersionProfileRequest {
     quality_profile_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ApplySizePresetRequest {
+    preset: String,
+}
+
+#[derive(Deserialize)]
+struct SimulateProfileRequest {
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    draft_profile: Option<QualityProfile>,
+    #[serde(default)]
+    custom_release_title: Option<String>,
+    #[serde(default)]
+    custom_size_gb: Option<f64>,
+    #[serde(default = "default_sim_runtime")]
+    runtime_mins: i32,
+}
+
+fn default_sim_runtime() -> i32 {
+    120
+}
+
+#[derive(Deserialize)]
+struct CatalogListRequest {
+    kind: String,
+    repo_url: String,
+    #[serde(default = "default_main")]
+    branch: String,
+    #[serde(default = "default_movies")]
+    media_type: String,
+}
+
+#[derive(Deserialize)]
+struct CatalogImportRequest {
+    kind: String,
+    repo_url: String,
+    #[serde(default = "default_main")]
+    branch: String,
+    #[serde(default = "default_movies")]
+    media_type: String,
+    #[serde(default)]
+    selected_urls: Vec<String>,
+}
+
+fn default_movies() -> String {
+    "movies".to_string()
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/tiers", get(list_canonical_tiers))
@@ -124,8 +178,16 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/profiles/{id}", put(update_profile).delete(delete_profile))
         .route("/formats", get(list_formats).post(create_format))
         .route("/formats/{id}", put(update_format).delete(delete_format))
+        .route(
+            "/size-limits",
+            get(get_size_limits).put(update_size_limits),
+        )
+        .route("/size-limits/preset", post(apply_size_limits_preset))
+        .route("/simulate", post(simulate_profile_route))
         .route("/evaluate", post(evaluate_release))
         .route("/import", post(import_payload))
+        .route("/catalog", post(list_catalog_route))
+        .route("/catalog/import", post(import_catalog_route))
         .route(
             "/sync/sources",
             get(list_sync_sources).post(create_sync_source),
@@ -380,7 +442,10 @@ async fn evaluate_release(
         return Err(AppError::NotFound);
     };
 
-    let profile = QualityProfile::from_model(profile_row);
+    let global_limits = load_global_size_limits(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let profile = QualityProfile::from_model(profile_row).with_global_size_limits(&global_limits);
     let formats: Vec<CustomFormat> = custom_formats::Entity::find()
         .all(&state.db)
         .await
@@ -406,6 +471,130 @@ async fn evaluate_release(
         evaluation,
         upgrade_decision,
     }))
+}
+
+async fn get_size_limits(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<GlobalSizeLimits>, AppError> {
+    auth.require_permission("library.view")?;
+    let limits = load_global_size_limits(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(limits))
+}
+
+async fn update_size_limits(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<GlobalSizeLimits>,
+) -> Result<Json<GlobalSizeLimits>, AppError> {
+    auth.require_permission("system.settings")?;
+    if body.tiers.is_empty() {
+        return Err(AppError::BadRequest("Size limit tiers cannot be empty".to_string()));
+    }
+    save_global_size_limits(&state.db, &state.secret_key, &body)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(body))
+}
+
+async fn apply_size_limits_preset(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<ApplySizePresetRequest>,
+) -> Result<Json<GlobalSizeLimits>, AppError> {
+    auth.require_permission("system.settings")?;
+    let limits = preset_size_limits(&body.preset);
+    save_global_size_limits(&state.db, &state.secret_key, &limits)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(limits))
+}
+
+async fn simulate_profile_route(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<SimulateProfileRequest>,
+) -> Result<Json<SimulationResponse>, AppError> {
+    auth.require_permission("library.view")?;
+
+    let profile = if let Some(draft) = body.draft_profile {
+        draft
+    } else if let Some(pid) = body.profile_id.as_deref() {
+        let Some(row) = quality_profiles::Entity::find_by_id(pid)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            return Err(AppError::NotFound);
+        };
+        QualityProfile::from_model(row)
+    } else {
+        return Err(AppError::BadRequest(
+            "Provide either profile_id or draft_profile".to_string(),
+        ));
+    };
+
+    let global_limits = load_global_size_limits(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let formats: Vec<CustomFormat> = custom_formats::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .into_iter()
+        .map(CustomFormat::from_model)
+        .collect();
+
+    let result = simulate_profile(
+        &profile,
+        &formats,
+        &global_limits,
+        body.custom_release_title.as_deref(),
+        body.custom_size_gb,
+        body.runtime_mins,
+    );
+    Ok(Json(result))
+}
+
+async fn list_catalog_route(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<CatalogListRequest>,
+) -> Result<Json<Vec<CatalogProfileEntry>>, AppError> {
+    auth.require_permission("system.settings")?;
+    let entries = list_catalog_profiles(
+        &state.db,
+        &state.http_client,
+        &body.kind,
+        &body.repo_url,
+        &body.branch,
+        &body.media_type,
+    )
+    .await
+    .map_err(|e| AppError::ServiceUnavailable(format!("Catalog lookup failed: {e}")))?;
+    Ok(Json(entries))
+}
+
+async fn import_catalog_route(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<CatalogImportRequest>,
+) -> Result<Json<SyncSummary>, AppError> {
+    auth.require_permission("system.settings")?;
+    let summary = import_catalog_profiles(
+        &state.db,
+        &state.http_client,
+        &body.kind,
+        &body.repo_url,
+        &body.branch,
+        &body.media_type,
+        &body.selected_urls,
+    )
+    .await
+    .map_err(|e| AppError::ServiceUnavailable(format!("Catalog import failed: {e}")))?;
+    Ok(Json(summary))
 }
 
 async fn import_payload(

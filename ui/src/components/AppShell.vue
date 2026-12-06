@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   BookOpen,
+  ChevronDown,
   Clapperboard,
   Download,
   Film,
@@ -11,14 +12,15 @@ import {
   Menu,
   Moon,
   Music,
+  Palette,
   Settings,
-  ShieldCheck,
   Sparkles,
   Sun,
   Tv,
+  User,
   X,
 } from 'lucide-vue-next'
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import { Badge } from '@/components/ui/badge'
@@ -51,10 +53,25 @@ const router = useRouter()
 const libraries = ref<SidebarLibrary[]>([])
 const virtualLibraries = ref<SidebarVirtualLibrary[]>([])
 const mobileNavOpen = ref(false)
+const userMenuOpen = ref(false)
+const userMenuRef = ref<HTMLElement | null>(null)
+
+const userInitials = computed(() => {
+  const name = auth.user?.username?.trim() || '?'
+  return name.slice(0, 2).toUpperCase()
+})
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && mobileNavOpen.value) {
-    mobileNavOpen.value = false
+  if (e.key === 'Escape') {
+    if (mobileNavOpen.value) mobileNavOpen.value = false
+    if (userMenuOpen.value) userMenuOpen.value = false
+  }
+}
+
+function onDocumentClick(e: MouseEvent) {
+  if (!userMenuOpen.value) return
+  if (userMenuRef.value && !userMenuRef.value.contains(e.target as Node)) {
+    userMenuOpen.value = false
   }
 }
 
@@ -62,11 +79,13 @@ watch(
   () => route.path,
   () => {
     mobileNavOpen.value = false
+    userMenuOpen.value = false
   },
 )
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
+  document.addEventListener('click', onDocumentClick)
   try {
     const [libs, vlibs] = await Promise.all([
       apiFetch<SidebarLibrary[]>('/api/v1/libraries'),
@@ -81,6 +100,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  document.removeEventListener('click', onDocumentClick)
 })
 
 function iconForType(t: string) {
@@ -231,27 +251,6 @@ async function handleLogout() {
           </div>
         </slot>
       </nav>
-
-      <div class="border-t p-3">
-        <div class="flex items-center justify-between gap-2 rounded-md bg-background/60 px-3 py-2">
-          <div class="min-w-0">
-            <p class="truncate text-sm font-medium">{{ auth.user?.username }}</p>
-            <div class="mt-0.5 flex flex-wrap gap-1">
-              <Badge
-                v-for="role in auth.user?.roles ?? []"
-                :key="role"
-                variant="secondary"
-                class="text-[10px]"
-              >
-                {{ role }}
-              </Badge>
-            </div>
-          </div>
-          <Button variant="ghost" size="icon" title="Sign out" @click="handleLogout">
-            <LogOut class="size-4" />
-          </Button>
-        </div>
-      </div>
     </aside>
 
     <!-- Main shell -->
@@ -273,10 +272,6 @@ async function handleLogout() {
           <GlobalSearch />
         </div>
         <div class="flex shrink-0 items-center gap-2">
-          <div class="hidden items-center gap-1.5 text-xs text-muted-foreground lg:flex">
-            <ShieldCheck class="size-3.5 text-emerald-400" />
-            <span>{{ auth.user?.username }}</span>
-          </div>
           <Button
             variant="ghost"
             size="icon"
@@ -288,10 +283,85 @@ async function handleLogout() {
             <Sun v-if="appearance.resolvedDark" class="size-4" />
             <Moon v-else class="size-4" />
           </Button>
-          <Button variant="outline" size="sm" @click="handleLogout">
-            <LogOut class="size-3.5" />
-            <span class="hidden sm:inline">Sign Out</span>
-          </Button>
+
+          <!-- Unified User Menu -->
+          <div ref="userMenuRef" class="relative">
+            <button
+              type="button"
+              class="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card/60 px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+              :aria-expanded="userMenuOpen"
+              aria-haspopup="menu"
+              aria-label="User menu"
+              @click="userMenuOpen = !userMenuOpen"
+            >
+              <span
+                class="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary"
+              >
+                {{ userInitials }}
+              </span>
+              <span class="hidden max-w-28 truncate sm:inline">{{ auth.user?.username }}</span>
+              <ChevronDown
+                class="size-3.5 text-muted-foreground transition-transform"
+                :class="userMenuOpen ? 'rotate-180' : ''"
+              />
+            </button>
+
+            <div
+              v-if="userMenuOpen"
+              role="menu"
+              class="absolute right-0 mt-1.5 w-60 overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-lg"
+            >
+              <div class="border-b px-3 py-2.5">
+                <p class="truncate text-sm font-medium">{{ auth.user?.username }}</p>
+                <p v-if="auth.user?.email" class="truncate text-xs text-muted-foreground">
+                  {{ auth.user.email }}
+                </p>
+                <div v-if="auth.user?.roles?.length" class="mt-1.5 flex flex-wrap gap-1">
+                  <Badge
+                    v-for="role in auth.user.roles"
+                    :key="role"
+                    variant="secondary"
+                    class="text-[10px]"
+                  >
+                    {{ role }}
+                  </Badge>
+                </div>
+              </div>
+
+              <div class="p-1">
+                <RouterLink
+                  to="/account/profile"
+                  role="menuitem"
+                  class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                  @click="userMenuOpen = false"
+                >
+                  <User class="size-3.5 text-muted-foreground" />
+                  Profile &amp; Account
+                </RouterLink>
+                <RouterLink
+                  to="/account/appearance"
+                  role="menuitem"
+                  class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                  @click="userMenuOpen = false"
+                >
+                  <Palette class="size-3.5 text-muted-foreground" />
+                  Appearance &amp; Theme
+                </RouterLink>
+              </div>
+
+              <div class="border-t p-1">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/10"
+                  @click="handleLogout"
+                >
+                  <LogOut class="size-3.5" />
+                  Sign Out
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </header>
 

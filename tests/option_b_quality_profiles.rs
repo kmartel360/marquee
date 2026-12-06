@@ -466,3 +466,264 @@ custom_formats:
     let imported = body_json(res).await;
     assert_eq!(imported["formats_synced"], 1);
 }
+
+#[tokio::test]
+async fn global_size_limits_and_profile_simulator() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Default global size limits are TRaSH Recommended
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/quality/size-limits")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let limits = body_json(res).await;
+    assert_eq!(limits["preset"], "trash");
+    assert!(limits["tiers"].as_array().unwrap().len() >= 10);
+
+    // 2. Switch to Home Server Balanced preset
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/size-limits/preset")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "preset": "balanced" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let balanced = body_json(res).await;
+    assert_eq!(balanced["preset"], "balanced");
+
+    // 3. Simulate seeded HD-1080p profile
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/quality/profiles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let profiles = body_json(res).await;
+    let hd_id = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "HD-1080p")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/quality/simulate")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "profile_id": hd_id,
+                        "custom_release_title": "The.Matrix.1999.1080p.BluRay.TrueHD.Atmos.x264-SPARKS",
+                        "custom_size_gb": 12.0,
+                        "runtime_mins": 120
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let sim = body_json(res).await;
+    assert!(!sim["summary"]["will_download"].as_array().unwrap().is_empty());
+    assert!(!sim["summary"]["will_block"].as_array().unwrap().is_empty());
+    assert!(sim["best_pick"].is_object());
+    assert_eq!(sim["best_pick"]["accepted"], true);
+    assert_eq!(sim["best_pick"]["quality"], "Bluray-1080p");
+}
+
+#[tokio::test]
+async fn external_profilarr_arr_v3_compatibility_shim() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Create a Marquee API key
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "name": "Profilarr" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let key_json = body_json(res).await;
+    let api_key = key_json["raw_key"].as_str().unwrap().to_string();
+
+    // 2. Radarr system/status via ?apikey= query param
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/radarr/api/v3/system/status?apikey={api_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let radarr_status = body_json(res).await;
+    assert_eq!(radarr_status["appName"], "Radarr");
+
+    // 3. Sonarr system/status via X-Api-Key header
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sonarr/api/v3/system/status")
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let sonarr_status = body_json(res).await;
+    assert_eq!(sonarr_status["appName"], "Sonarr");
+
+    // 4. Push a Custom Format from Profilarr to /radarr/api/v3/customformat
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/radarr/api/v3/customformat")
+                .header("content-type", "application/json")
+                .header("x-api-key", &api_key)
+                .body(Body::from(
+                    json!({
+                        "name": "Profilarr IMAX Test",
+                        "includeCustomFormatWhenRenaming": false,
+                        "specifications": [
+                            {
+                                "name": "IMAX",
+                                "implementation": "ReleaseTitleSpecification",
+                                "negate": false,
+                                "required": true,
+                                "fields": [{ "name": "value", "value": "\\bIMAX\\b" }]
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let cf = body_json(res).await;
+    let cf_int_id = cf["id"].as_i64().unwrap();
+    assert!(cf_int_id > 0);
+
+    // 5. Push a Quality Profile from Profilarr to /radarr/api/v3/qualityprofile
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/radarr/api/v3/qualityprofile")
+                .header("content-type", "application/json")
+                .header("x-api-key", &api_key)
+                .body(Body::from(
+                    json!({
+                        "name": "Profilarr 1080p Balanced",
+                        "upgradeAllowed": true,
+                        "cutoff": 6,
+                        "minFormatScore": 0,
+                        "cutoffFormatScore": 1000,
+                        "minUpgradeFormatScore": 1,
+                        "items": [
+                            { "allowed": true, "quality": { "id": 6, "name": "Bluray-1080p" } },
+                            { "allowed": true, "quality": { "id": 7, "name": "WEBDL-1080p" } }
+                        ],
+                        "formatItems": [
+                            { "format": cf_int_id, "name": "Profilarr IMAX Test", "score": 800 }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let qp = body_json(res).await;
+    let qp_int_id = qp["id"].as_i64().unwrap();
+    assert_eq!(qp["name"], "Profilarr 1080p Balanced");
+
+    // 6. Delete created profile & format cleanly via /radarr/api/v3
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/radarr/api/v3/qualityprofile/{qp_int_id}"))
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/radarr/api/v3/customformat/{cf_int_id}"))
+                .header("x-api-key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}

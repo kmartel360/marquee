@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { getBasePath } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
+import AccountView from '@/views/AccountView.vue'
 import DashboardView from '@/views/DashboardView.vue'
 import HomeView from '@/views/HomeView.vue'
 import LoginView from '@/views/LoginView.vue'
@@ -8,7 +9,6 @@ import MediaDetailView from '@/views/MediaDetailView.vue'
 import QueueView from '@/views/QueueView.vue'
 import SearchView from '@/views/SearchView.vue'
 import SetupView from '@/views/SetupView.vue'
-import AppearanceSettings from '@/views/settings/AppearanceSettings.vue'
 import AuthSettings from '@/views/settings/AuthSettings.vue'
 import DownloadClientsSettings from '@/views/settings/DownloadClientsSettings.vue'
 import GeneralSettings from '@/views/settings/GeneralSettings.vue'
@@ -63,12 +63,29 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/account',
+      redirect: '/account/profile',
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/account/profile',
+      name: 'account-profile',
+      component: AccountView,
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/account/appearance',
+      name: 'account-appearance',
+      component: AccountView,
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/settings',
       component: SettingsLayout,
       meta: { requiresAuth: true },
       redirect: '/settings/general',
       children: [
-        { path: 'appearance', name: 'settings-appearance', component: AppearanceSettings },
+        { path: 'appearance', redirect: '/account/appearance' },
         { path: 'general', name: 'settings-general', component: GeneralSettings },
         { path: 'libraries', name: 'settings-libraries', component: LibrariesSettings },
         { path: 'media-management', name: 'settings-media-management', component: MediaManagementSettings },

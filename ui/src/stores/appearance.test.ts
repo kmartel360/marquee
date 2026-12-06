@@ -1,6 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { APPEARANCE_STORAGE_KEY, useAppearanceStore } from './appearance'
+import { useAuthStore } from './auth'
 
 function createMemoryStorage() {
   const map = new Map<string, string>()
@@ -25,6 +26,10 @@ describe('appearance store', () => {
     document.documentElement.className = ''
     document.documentElement.removeAttribute('data-theme')
     document.documentElement.style.removeProperty('--radius')
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
   })
 
   it('defaults to dark neutral compact and applies to documentElement', () => {
@@ -72,5 +77,53 @@ describe('appearance store', () => {
     expect(store.radius).toBe('compact')
     expect(document.documentElement.classList.contains('dark')).toBe(true)
     expect(document.documentElement.getAttribute('data-theme')).toBeNull()
+  })
+
+  it('syncs preferences from server and persists updates when signed in', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          appearance: { color_mode: 'light', theme: 'cobalt', radius: 'standard' },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    window.__MARQUEE_BASE__ = ''
+
+    const auth = useAuthStore()
+    auth.user = {
+      id: 'u1',
+      username: 'alice',
+      email: 'alice@example.com',
+      roles: ['User'],
+      permissions: ['library.view'],
+      auth_method: 'session',
+      preferences: {
+        appearance: { color_mode: 'dark', theme: 'violet', radius: 'rounded' },
+      },
+    }
+
+    const store = useAppearanceStore()
+    store.init()
+    store.syncFromServer(auth.user.preferences?.appearance)
+
+    expect(store.theme).toBe('violet')
+    expect(store.radius).toBe('rounded')
+    expect(document.documentElement.getAttribute('data-theme')).toBe('violet')
+
+    store.setTheme('cobalt')
+    await Promise.resolve()
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/auth/me/preferences',
+      expect.objectContaining({
+        method: 'PATCH',
+      }),
+    )
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string)
+    expect(body).toEqual({
+      appearance: { color_mode: 'dark', theme: 'cobalt', radius: 'rounded' },
+    })
   })
 })

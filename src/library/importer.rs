@@ -804,18 +804,10 @@ async fn load_renaming_custom_formats(db: &DatabaseConnection, filename: &str) -
     let parsed = parse_release_name(filename);
     let mut matched = Vec::new();
     for row in rows {
-        let Ok(conditions) = serde_json::from_str(&row.conditions_json) else {
+        let cf = CustomFormat::from_model(row);
+        if cf.conditions.is_empty() {
             continue;
-        };
-        let cf = CustomFormat {
-            id: row.id,
-            name: row.name,
-            description: row.description,
-            include_when_renaming: row.include_when_renaming,
-            conditions,
-            source: row.source,
-            external_id: row.external_id,
-        };
+        }
         if crate::quality::scorer::matches_custom_format(filename, &parsed, &cf) {
             matched.push(cf.name);
         }

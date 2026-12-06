@@ -33,6 +33,13 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
 
 <template>
   <div class="space-y-6">
+    <div
+      v-if="appearance.saveError"
+      class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+    >
+      {{ appearance.saveError }}
+    </div>
+
     <!-- Color Mode -->
     <Card>
       <CardHeader class="flex-row items-start justify-between gap-4 space-y-0">

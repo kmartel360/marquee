@@ -81,6 +81,54 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppearancePreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UserPreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<AppearancePreferences>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashboard: Option<serde_json::Value>,
+}
+
+pub fn parse_user_preferences(raw: Option<&str>) -> UserPreferences {
+    raw.and_then(|s| serde_json::from_str::<UserPreferences>(s).ok())
+        .unwrap_or_default()
+}
+
+fn validate_appearance(app: &AppearancePreferences) -> Result<(), AppError> {
+    if let Some(ref mode) = app.color_mode {
+        if !matches!(mode.as_str(), "dark" | "light" | "system") {
+            return Err(AppError::BadRequest(format!(
+                "Invalid color_mode '{}': expected dark, light, or system",
+                mode
+            )));
+        }
+    }
+    if let Some(ref theme) = app.theme {
+        if !matches!(
+            theme.as_str(),
+            "neutral" | "amber" | "cobalt" | "emerald" | "violet" | "crimson" | "oled"
+        ) {
+            return Err(AppError::BadRequest(format!("Invalid theme '{}'", theme)));
+        }
+    }
+    if let Some(ref radius) = app.radius {
+        if !matches!(radius.as_str(), "sharp" | "compact" | "standard" | "rounded") {
+            return Err(AppError::BadRequest(format!("Invalid radius '{}'", radius)));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct AuthUserResponse {
     pub id: String,
@@ -89,6 +137,7 @@ pub struct AuthUserResponse {
     pub roles: Vec<String>,
     pub permissions: Vec<String>,
     pub auth_method: AuthMethod,
+    pub preferences: UserPreferences,
 }
 
 pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -104,6 +153,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/status", get(status))
         .route("/logout", post(logout))
         .route("/me", get(me))
+        .route("/me/preferences", get(get_preferences).patch(update_preferences))
         .merge(rate_limited)
         .merge(crate::routes::providers::router(state))
 }
@@ -225,6 +275,7 @@ async fn setup(
         password_hash: Set(Some(password_hash)),
         disabled: Set(false),
         policy_overrides: Set(None),
+        preferences: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     };
@@ -280,6 +331,7 @@ async fn setup(
             roles: vec![ROLE_ADMIN.to_string()],
             permissions: perms.into_iter().collect(),
             auth_method: AuthMethod::Session,
+            preferences: UserPreferences::default(),
         }),
     ))
 }
@@ -442,6 +494,7 @@ async fn login(
             roles: role_models.into_iter().map(|r| r.name).collect(),
             permissions: perms.into_iter().collect(),
             auth_method: AuthMethod::Session,
+            preferences: parse_user_preferences(user.preferences.as_deref()),
         }),
     ))
 }
@@ -482,6 +535,7 @@ async fn logout(
 }
 
 async fn me(auth: AuthUser) -> Json<AuthUserResponse> {
+    let preferences = parse_user_preferences(auth.user.preferences.as_deref());
     Json(AuthUserResponse {
         id: auth.user.id,
         username: auth.user.username,
@@ -489,7 +543,53 @@ async fn me(auth: AuthUser) -> Json<AuthUserResponse> {
         roles: auth.roles,
         permissions: auth.permissions.into_iter().collect(),
         auth_method: auth.auth_method,
+        preferences,
     })
+}
+
+async fn get_preferences(auth: AuthUser) -> Json<UserPreferences> {
+    Json(parse_user_preferences(auth.user.preferences.as_deref()))
+}
+
+async fn update_preferences(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(patch): Json<UserPreferences>,
+) -> Result<Json<UserPreferences>, AppError> {
+    if let Some(ref appearance) = patch.appearance {
+        validate_appearance(appearance)?;
+    }
+
+    let mut current = parse_user_preferences(auth.user.preferences.as_deref());
+    if let Some(incoming_appearance) = patch.appearance {
+        let mut merged = current.appearance.unwrap_or_default();
+        if incoming_appearance.color_mode.is_some() {
+            merged.color_mode = incoming_appearance.color_mode;
+        }
+        if incoming_appearance.theme.is_some() {
+            merged.theme = incoming_appearance.theme;
+        }
+        if incoming_appearance.radius.is_some() {
+            merged.radius = incoming_appearance.radius;
+        }
+        current.appearance = Some(merged);
+    }
+    if patch.dashboard.is_some() {
+        current.dashboard = patch.dashboard;
+    }
+
+    let serialized = serde_json::to_string(&current)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to serialize preferences: {e}")))?;
+
+    let mut active: users::ActiveModel = auth.user.into();
+    active.preferences = Set(Some(serialized));
+    active.updated_at = Set(Utc::now().fixed_offset());
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(current))
 }
 
 pub fn build_session_cookie(config: &Config, token: String, is_https: bool) -> Cookie<'static> {

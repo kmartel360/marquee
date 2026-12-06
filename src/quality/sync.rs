@@ -101,6 +101,16 @@ fn default_one() -> i32 {
     1
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogProfileEntry {
+    pub name: String,
+    pub slug: String,
+    pub download_url: String,
+    pub kind: String,
+    pub media_type: String,
+    pub already_imported: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct ProfilarrQualityEntry {
     name: String,
@@ -110,6 +120,8 @@ struct ProfilarrQualityEntry {
     min_mb_per_min: Option<f64>,
     #[serde(default)]
     max_mb_per_min: Option<f64>,
+    #[serde(default)]
+    qualities: Vec<ProfilarrQualityEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,6 +190,277 @@ struct TrashQualityItem {
 // ============================================================================
 // Remote Repository Sync
 // ============================================================================
+
+pub async fn list_catalog_profiles(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    kind: &str,
+    repo_url: &str,
+    branch: &str,
+    media_type: &str,
+) -> Result<Vec<CatalogProfileEntry>> {
+    let client = http.default_client()?;
+    let (_, profile_urls) = match kind {
+        "profilarr" => {
+            resolve_source_files(
+                &client,
+                repo_url,
+                branch,
+                "custom_formats",
+                "profiles",
+                &[".yml", ".yaml"],
+            )
+            .await?
+        }
+        "trash" => {
+            let section = match media_type {
+                "tv" | "anime" => "sonarr",
+                _ => "radarr",
+            };
+            resolve_source_files(
+                &client,
+                repo_url,
+                branch,
+                &format!("docs/json/{section}/cf"),
+                &format!("docs/json/{section}/quality-profiles"),
+                &[".json"],
+            )
+            .await?
+        }
+        other => bail!("Unsupported catalog kind '{other}'"),
+    };
+
+    let existing_profiles = quality_profiles::Entity::find().all(db).await?;
+    let existing_ext_ids: std::collections::BTreeSet<String> = existing_profiles
+        .iter()
+        .filter_map(|p| p.external_id.clone())
+        .collect();
+    let existing_names: std::collections::BTreeSet<String> = existing_profiles
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
+
+    let mut entries = Vec::with_capacity(profile_urls.len());
+    for url in profile_urls {
+        let raw_file = url
+            .rsplit('/')
+            .next()
+            .unwrap_or("profile")
+            .split('?')
+            .next()
+            .unwrap_or("profile");
+        let stem = raw_file
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(raw_file);
+        let decoded = stem.replace("%20", " ");
+        let display_name = decoded
+            .replace(['-', '_'], " ")
+            .split_whitespace()
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let slug = slugify(&decoded);
+        let already_imported = existing_ext_ids.contains(&format!("{kind}:{slug}"))
+            || existing_names.contains(&display_name.to_ascii_lowercase());
+
+        entries.push(CatalogProfileEntry {
+            name: display_name,
+            slug,
+            download_url: url,
+            kind: kind.to_string(),
+            media_type: media_type.to_string(),
+            already_imported,
+        });
+    }
+
+    entries.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    Ok(entries)
+}
+
+pub async fn import_catalog_profiles(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    kind: &str,
+    repo_url: &str,
+    branch: &str,
+    media_type: &str,
+    selected_urls: &[String],
+) -> Result<SyncSummary> {
+    let client = http.default_client()?;
+    let selected_set: std::collections::BTreeSet<&str> =
+        selected_urls.iter().map(String::as_str).collect();
+
+    match kind {
+        "profilarr" => {
+            let mut summary = SyncSummary {
+                kind: "profilarr".to_string(),
+                ..Default::default()
+            };
+            let (cf_urls, all_profile_urls) = resolve_source_files(
+                &client,
+                repo_url,
+                branch,
+                "custom_formats",
+                "profiles",
+                &[".yml", ".yaml"],
+            )
+            .await?;
+
+            let target_profile_urls: Vec<String> = if selected_set.is_empty() {
+                all_profile_urls
+            } else {
+                all_profile_urls
+                    .into_iter()
+                    .filter(|u| selected_set.contains(u.as_str()))
+                    .collect()
+            };
+
+            let mut parsed_profiles: Vec<(String, ProfilarrQualityProfile)> = Vec::new();
+            let mut needed_cf_names: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for url in target_profile_urls {
+                let text = fetch_text(&client, &url).await?;
+                match serde_yaml::from_str::<ProfilarrQualityProfile>(&text) {
+                    Ok(prof) => {
+                        for cf in &prof.custom_formats {
+                            needed_cf_names.insert(cf.name.to_ascii_lowercase());
+                        }
+                        parsed_profiles.push((url, prof));
+                    }
+                    Err(err) => summary
+                        .warnings
+                        .push(format!("Skipped invalid Profilarr profile {url}: {err}")),
+                }
+            }
+
+            let mut name_to_cf_id: BTreeMap<String, String> = BTreeMap::new();
+            for url in cf_urls {
+                let text = fetch_text(&client, &url).await?;
+                match serde_yaml::from_str::<ProfilarrCustomFormat>(&text) {
+                    Ok(cf) => {
+                        let lower = cf.name.to_ascii_lowercase();
+                        if !selected_set.is_empty() && !needed_cf_names.contains(&lower) {
+                            continue;
+                        }
+                        let slug = slug_from_url(&url, &cf.name);
+                        let id = upsert_profilarr_cf(db, &cf, &format!("profilarr:{slug}")).await?;
+                        name_to_cf_id.insert(lower, id);
+                        summary.formats_synced += 1;
+                    }
+                    Err(err) => summary
+                        .warnings
+                        .push(format!("Skipped invalid Profilarr CF {url}: {err}")),
+                }
+            }
+
+            for (url, prof) in parsed_profiles {
+                let slug = slug_from_url(&url, &prof.name);
+                upsert_profilarr_profile(
+                    db,
+                    &prof,
+                    media_type,
+                    &format!("profilarr:{slug}"),
+                    &name_to_cf_id,
+                )
+                .await?;
+                summary.profiles_synced += 1;
+            }
+            Ok(summary)
+        }
+        "trash" => {
+            let mut summary = SyncSummary {
+                kind: "trash".to_string(),
+                ..Default::default()
+            };
+            let section = match media_type {
+                "tv" | "anime" => "sonarr",
+                _ => "radarr",
+            };
+            let (cf_urls, all_profile_urls) = resolve_source_files(
+                &client,
+                repo_url,
+                branch,
+                &format!("docs/json/{section}/cf"),
+                &format!("docs/json/{section}/quality-profiles"),
+                &[".json"],
+            )
+            .await?;
+
+            let target_profile_urls: Vec<String> = if selected_set.is_empty() {
+                all_profile_urls
+            } else {
+                all_profile_urls
+                    .into_iter()
+                    .filter(|u| selected_set.contains(u.as_str()))
+                    .collect()
+            };
+
+            let mut parsed_profiles: Vec<TrashQualityProfile> = Vec::new();
+            let mut needed_trash_ids: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut needed_cf_names: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+
+            for url in target_profile_urls {
+                let text = fetch_text(&client, &url).await?;
+                match serde_json::from_str::<TrashQualityProfile>(&text) {
+                    Ok(prof) => {
+                        for (cf_name, tid) in &prof.format_items {
+                            needed_trash_ids.insert(tid.clone());
+                            needed_cf_names.insert(cf_name.to_ascii_lowercase());
+                        }
+                        for cf_name in prof.format_scores.keys() {
+                            needed_cf_names.insert(cf_name.to_ascii_lowercase());
+                        }
+                        parsed_profiles.push(prof);
+                    }
+                    Err(err) => summary
+                        .warnings
+                        .push(format!("Skipped invalid TRaSH profile {url}: {err}")),
+                }
+            }
+
+            let mut trash_id_to_cf_id: BTreeMap<String, String> = BTreeMap::new();
+            let mut name_to_cf_id: BTreeMap<String, String> = BTreeMap::new();
+            for url in cf_urls {
+                let text = fetch_text(&client, &url).await?;
+                match serde_json::from_str::<TrashCustomFormat>(&text) {
+                    Ok(cf) => {
+                        let lower = cf.name.to_ascii_lowercase();
+                        if !selected_set.is_empty()
+                            && !needed_trash_ids.contains(&cf.trash_id)
+                            && !needed_cf_names.contains(&lower)
+                        {
+                            continue;
+                        }
+                        let id = upsert_trash_cf(db, &cf).await?;
+                        trash_id_to_cf_id.insert(cf.trash_id.clone(), id.clone());
+                        name_to_cf_id.insert(lower, id);
+                        summary.formats_synced += 1;
+                    }
+                    Err(err) => summary
+                        .warnings
+                        .push(format!("Skipped invalid TRaSH CF {url}: {err}")),
+                }
+            }
+
+            for prof in parsed_profiles {
+                upsert_trash_profile(db, &prof, media_type, &trash_id_to_cf_id, &name_to_cf_id)
+                    .await?;
+                summary.profiles_synced += 1;
+            }
+            Ok(summary)
+        }
+        other => bail!("Unsupported catalog kind '{other}'"),
+    }
+}
 
 pub async fn run_sync_source(
     db: &DatabaseConnection,
@@ -602,7 +885,7 @@ async fn upsert_trash_cf(db: &DatabaseConnection, cf: &TrashCustomFormat) -> Res
     .await
 }
 
-async fn upsert_custom_format_row(
+pub(crate) async fn upsert_custom_format_row(
     db: &DatabaseConnection,
     name: &str,
     description: Option<String>,
@@ -669,19 +952,31 @@ async fn upsert_profilarr_profile(
     name_to_cf_id: &BTreeMap<String, String>,
 ) -> Result<String> {
     let mut allowed_map: BTreeMap<String, QualityTierConfig> = BTreeMap::new();
-    for q in &prof.qualities {
-        if let Some(canon) = normalize_external_quality(&q.name) {
-            allowed_map.insert(
-                canon.clone(),
-                QualityTierConfig {
-                    name: canon,
-                    allowed: q.allowed,
-                    min_mb_per_min: q.min_mb_per_min,
-                    max_mb_per_min: q.max_mb_per_min,
-                },
-            );
+    fn collect_profilarr_qualities(
+        entries: &[ProfilarrQualityEntry],
+        parent_allowed: bool,
+        out: &mut BTreeMap<String, QualityTierConfig>,
+    ) {
+        for q in entries {
+            let effective_allowed = parent_allowed && q.allowed;
+            if q.qualities.is_empty() {
+                if let Some(canon) = normalize_external_quality(&q.name) {
+                    out.insert(
+                        canon.clone(),
+                        QualityTierConfig {
+                            name: canon,
+                            allowed: effective_allowed,
+                            min_mb_per_min: q.min_mb_per_min,
+                            max_mb_per_min: q.max_mb_per_min,
+                        },
+                    );
+                }
+            } else {
+                collect_profilarr_qualities(&q.qualities, effective_allowed, out);
+            }
         }
     }
+    collect_profilarr_qualities(&prof.qualities, true, &mut allowed_map);
 
     let tiers = build_canonical_tiers(&allowed_map);
     let cutoff = prof
@@ -792,7 +1087,7 @@ async fn upsert_trash_profile(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upsert_quality_profile_row(
+pub(crate) async fn upsert_quality_profile_row(
     db: &DatabaseConnection,
     name: &str,
     media_type: &str,
@@ -867,7 +1162,7 @@ async fn upsert_quality_profile_row(
     Ok(id)
 }
 
-fn build_canonical_tiers(map: &BTreeMap<String, QualityTierConfig>) -> Vec<QualityTierConfig> {
+pub(crate) fn build_canonical_tiers(map: &BTreeMap<String, QualityTierConfig>) -> Vec<QualityTierConfig> {
     CANONICAL_QUALITIES
         .iter()
         .map(|q| {
@@ -881,7 +1176,7 @@ fn build_canonical_tiers(map: &BTreeMap<String, QualityTierConfig>) -> Vec<Quali
         .collect()
 }
 
-fn map_trash_implementation(impl_name: &str) -> &'static str {
+pub(crate) fn map_trash_implementation(impl_name: &str) -> &'static str {
     match impl_name {
         "ReleaseGroupSpecification" => "release_group",
         "ResolutionSpecification" => "resolution",
@@ -891,7 +1186,7 @@ fn map_trash_implementation(impl_name: &str) -> &'static str {
     }
 }
 
-fn map_trash_numeric_field(impl_name: &str, n: &serde_json::Number) -> Option<String> {
+pub(crate) fn map_trash_numeric_field(impl_name: &str, n: &serde_json::Number) -> Option<String> {
     let v = n.as_i64()?;
     match impl_name {
         "ResolutionSpecification" => Some(format!("{v}p")),

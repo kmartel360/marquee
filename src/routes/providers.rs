@@ -24,7 +24,7 @@ use crate::{
     middleware::{proxy::RequestContext, rate_limit::auth_rate_limit_middleware},
     routes::{
         AppState,
-        auth::{AuthUserResponse, build_session_cookie},
+        auth::{AuthUserResponse, build_session_cookie, parse_user_preferences},
     },
 };
 
@@ -366,6 +366,7 @@ async fn issue_session_response(
         roles: role_models.into_iter().map(|r| r.name).collect(),
         permissions: perms.into_iter().collect(),
         auth_method: AuthMethod::Session,
+        preferences: parse_user_preferences(user.preferences.as_deref()),
     };
 
     Ok((jar.add(cookie), resp))

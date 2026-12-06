@@ -1,0 +1,137 @@
+# Marquee
+
+**Marquee** is a single-binary, self-contained **Rust + embedded Vue 3** media management application designed to unify Movies & TV management (libraries, quality profiles, indexers, download clients, media servers, and notifications) on top of community-grade authentication and reverse-proxy reliability.
+
+> **New to the codebase?** Start here for setup and overview, then read [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the module map and data flows. AI coding agents should follow [`AGENTS.md`](./AGENTS.md). For the original Phase 0 design spec and long-term vision, see [`SPEC.md`](./SPEC.md).
+
+---
+
+## Current Capabilities
+
+- **Single Self-Contained Package:** Rust (`axum`, `tokio`, `sea-orm`, 100% `rustls` — no OpenSSL) with the Vue 3 + TypeScript + Tailwind CSS + shadcn-vue frontend compiled into `ui/dist/` and embedded via `rust-embed`. One binary, one port (`9898`), no external Node/Redis/Nginx runtime required.
+- **Dual Database Support:** SQLite (default, zero-config at `$CONFIG_DIR/marquee.db` in WAL mode) or PostgreSQL (`DATABASE_URL=postgres://...`), sharing unified SeaORM entities and migrations.
+- **Authentication & IAM:**
+  - Local accounts (Argon2id) with guided First-Run Setup.
+  - External providers: OIDC (PKCE + discovery + group mapping), Plex PIN OAuth, Jellyfin/Emby login, and Trusted Header / Forward-Auth (Authelia, Authentik, Pangolin, Cloudflare Access with optional JWKS verification).
+  - Role-Based Access Control (built-in `Admin`, `Moderator`, `User`, `Viewer` + custom roles, per-user policy overrides, scoped API keys, session management, and security audit logs).
+- **Reverse Proxy Hardening:** Trusted proxy CIDR matching (`TRUSTED_PROXIES`), `PUBLIC_URL` + subpath routing, CSRF protection, security headers, per-IP rate limiting, outbound HTTP/SOCKS5 proxy + custom CA certificates (`$CONFIG_DIR/certs/`), and live Proxy & Auth Diagnostics.
+- **Media Management Core:**
+  - Libraries, root folders, virtual libraries, filesystem scanner, filename parser, `ffprobe`/mediainfo inspection, TMDB metadata, naming templates, importer, and media lifecycle tracking.
+  - Quality profiles, custom formats, TRaSH-compatible profile/format sync, global size limits, and multi-version targets.
+  - Indexers (native Newznab/Torznab + Prowlarr integration) and release search/grabbing.
+  - Download clients: qBittorrent, SABnzbd, NZBGet, Transmission, and Deluge, plus remote path mappings and blocklists.
+  - Media server integrations (Plex/Jellyfin/Emby refresh) and notification channels.
+  - Sonarr/Radarr v3 compatibility endpoints (`/api/v3`, `/radarr/api/v3`, `/sonarr/api/v3`) for external tools such as Recyclarr/Profilarr.
+- **Operations & Realtime:** Server-Sent Events (`/api/v1/events`), background task scheduler (`session_cleanup`, `config_backup`), encrypted settings backups, and live log viewer.
+
+---
+
+## Quick Start (Docker / Unraid)
+
+See [`docker-compose.unraid.yml`](./docker-compose.unraid.yml) for a full example, or run directly:
+
+```bash
+docker run -d \
+  --name marquee \
+  -p 9898:9898 \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=UTC \
+  -v /path/to/config:/config \
+  -v /path/to/media:/data \
+  ghcr.io/kmartel360/marquee:latest
+```
+
+Open `http://localhost:9898` to complete the First-Run Setup wizard.
+
+---
+
+## Local Development
+
+### Prerequisites
+- **Rust** 1.85+ (edition 2024)
+- **Node.js** 22+ and **npm**
+- Optional: `ffmpeg`/`ffprobe` on `PATH` for media file inspection
+
+### 1. Build the Frontend Once (Required for Embedded Assets)
+`src/routes/mod.rs` embeds `ui/dist/` at compile time via `rust-embed`. Build it before running `cargo`:
+
+```bash
+cd ui
+npm ci
+npm run build
+cd ..
+```
+
+### 2. Run Backend + Frontend Dev Servers
+In terminal 1 (Rust backend on `http://127.0.0.1:9898`, SQLite DB in `./config/marquee.db`):
+
+```bash
+cargo run
+```
+
+In terminal 2 (Vite dev server on `http://localhost:5173`, proxying `/api` and `/healthz` to `127.0.0.1:9898`):
+
+```bash
+cd ui
+npm run dev
+```
+
+### 3. Run Tests & Linters
+
+```bash
+# Frontend: typecheck, build, and Vitest unit tests
+npm --prefix ui run typecheck
+npm --prefix ui test
+npm --prefix ui run build
+
+# Backend: Clippy (CI treats warnings as errors) and Cargo unit + integration tests
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+> **Note:** CI ([`.github/workflows/ci-docker.yml`](./.github/workflows/ci-docker.yml)) runs `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm test`, `npm run build`, Trivy FS scan, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Weekly security DAST scans run via [`.github/workflows/security-dast.yml`](./.github/workflows/security-dast.yml).
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CONFIG_DIR` | `/config` (if exists) else `./config` | Storage for SQLite DB (`marquee.db`), auto-generated `secret.key`, `backups/`, `certs/`, and logs |
+| `DATABASE_URL` | *(empty → SQLite)* | Optional `postgres://...` or `postgresql://...` connection string |
+| `MARQUEE_BIND` | `0.0.0.0:9898` | TCP bind address and port |
+| `PUBLIC_URL` | *(optional)* | Canonical external URL (e.g. `https://marquee.example.com` or `https://example.com/marquee`) |
+| `TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs/CIDRs allowed to supply `X-Forwarded-*` and Forward-Auth headers |
+| `MARQUEE_SECRET_KEY` | *(auto-generated)* | 32-byte key (base64 or 64-char hex) for ChaCha20-Poly1305 encryption of DB secrets; falls back to `$CONFIG_DIR/secret.key` |
+| `FRAME_ANCESTORS` | `'none'` | CSP `frame-ancestors` directive (e.g. allow framing in Homarr/Homepage) |
+| `RUST_LOG` | `marquee=info,tower_http=info` | Tracing log filter |
+| `LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |
+| `PUID` / `PGID` / `TZ` | `1000` / `1000` / `UTC` | Docker runtime user/group IDs and timezone |
+
+---
+
+## CLI Recovery Commands
+
+If you lock yourself out with a misconfigured OIDC/Forward-Auth provider or forgotten password:
+
+```bash
+# Default: start the HTTP server
+marquee serve
+
+# Re-enable local password login and disable external auth lockouts
+marquee reset-auth
+
+# Reset a local user's password (omit --password to enter interactively)
+marquee reset-password <username> [--password <new-password>]
+```
+
+In Docker: `docker exec -it marquee marquee reset-auth`.
+
+---
+
+## Documentation Map
+
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Codebase layout, backend/frontend architecture, database migrations, API routes, and core data flows.
+- [`AGENTS.md`](./AGENTS.md) — Engineering invariants, verification commands, and documentation maintenance rules for AI coding agents.
+- [`SPEC.md`](./SPEC.md) — Original Phase 0 foundation specification and long-term product vision (historical reference; defer to `ARCHITECTURE.md` and code for current behavior).
