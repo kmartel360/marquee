@@ -841,6 +841,50 @@ async fn simple_naming_template_disambiguates_multi_version_imports_and_organize
     assert_eq!(preview["changes_count"], 0);
     assert_eq!(preview["conflicts_count"], 0);
     assert!(!preview["warnings"].as_array().unwrap().is_empty());
+
+    // 5. Deleting a single version in a shared folder deletes only its file, keeping folder + siblings
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/v1/library/items/{item_id}/versions/{vt_4k}?delete_files=true"
+                ))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!folder.join("The Fellowship of the Ring (2001) - 2160p.mkv").exists());
+    assert!(folder.is_dir(), "shared folder must stay when sibling versions remain");
+    assert!(folder.join("The Fellowship of the Ring (2001).mkv").exists());
+
+    // Add a leftover sidecar/subtitle in the folder to verify full folder cleanup on title delete
+    fs::write(folder.join("The Fellowship of the Ring (2001).en.srt"), b"subs").unwrap();
+
+    // 6. Deleting the entire movie with delete_files=true deletes remaining files AND the folder
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{item_id}?delete_files=true"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(!folder.exists(), "movie folder should be removed on title delete");
+    assert!(movies_dir.is_dir(), "library root folder must never be deleted");
 }
 
 #[tokio::test]

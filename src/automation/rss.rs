@@ -570,6 +570,15 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         }
     }
 
+    tracing::info!(
+        indexers_polled = summary.indexers_polled,
+        releases_seen = summary.releases_seen,
+        matched = summary.matched,
+        grabbed = summary.grabbed,
+        delayed = summary.delayed,
+        "RSS sync completed"
+    );
+
     Ok(summary)
 }
 

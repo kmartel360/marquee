@@ -367,7 +367,56 @@ fn extract_season_episode(upper: &str) -> (Option<i32>, Option<i32>) {
     if let Some((_, s, e)) = find_nxnn(upper) {
         return (Some(s), Some(e));
     }
+    if let Some((_, s)) = find_season_pack(upper) {
+        return (Some(s), None);
+    }
     (None, None)
+}
+
+/// Matches season-only pack markers like `S01`, `S1`, `Season.1`, or `Season 01`
+/// (never matching `S01E01`, which `find_sxxexx` handles first).
+fn find_season_pack(upper: &str) -> Option<(usize, i32)> {
+    let bytes = upper.as_bytes();
+    for i in 0..bytes.len() {
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        // Form 1: S01 / S1 (1-2 digits, bounded by non-alphanumeric)
+        if bytes[i] == b'S' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let len = j - (i + 1);
+            if (1..=2).contains(&len)
+                && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric())
+                && let Ok(s) = upper[i + 1..j].parse::<i32>()
+            {
+                return Some((i, s));
+            }
+        }
+        // Form 2: SEASON 1 / SEASON.01 / SEASON_1
+        if upper[i..].starts_with("SEASON") {
+            let mut j = i + 6;
+            if j < bytes.len() && matches!(bytes[j], b' ' | b'.' | b'_' | b'-') {
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'.' | b'_' | b'-') {
+                    j += 1;
+                }
+                let start_digits = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let len = j - start_digits;
+                if (1..=2).contains(&len)
+                    && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric())
+                    && let Ok(s) = upper[start_digits..j].parse::<i32>()
+                {
+                    return Some((i, s));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn find_sxxexx(upper: &str) -> Option<(usize, i32, i32)> {
@@ -568,6 +617,9 @@ fn find_season_marker(upper: &str) -> Option<usize> {
     if let Some((idx, _, _)) = find_nxnn(upper) {
         return Some(idx);
     }
+    if let Some((idx, _)) = find_season_pack(upper) {
+        return Some(idx);
+    }
     None
 }
 
@@ -627,5 +679,23 @@ mod tests {
             parse_release_name("Climax.2018.1080p.BluRay.x264-GROUP.mkv").edition,
             None
         );
+    }
+
+    #[test]
+    fn parses_season_packs_separately_from_single_episodes() {
+        let pack_s = parse_release_name("1883.S01.1080p.WEB-DL.DDP5.1.H.264-GROUP");
+        assert_eq!(pack_s.season, Some(1));
+        assert_eq!(pack_s.episode, None);
+        assert_eq!(pack_s.title, "1883");
+
+        let pack_word = parse_release_name("1883.Season.1.Complete.2160p.WEB-DL-GROUP");
+        assert_eq!(pack_word.season, Some(1));
+        assert_eq!(pack_word.episode, None);
+        assert_eq!(pack_word.title, "1883");
+
+        let single_ep = parse_release_name("1883.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP");
+        assert_eq!(single_ep.season, Some(1));
+        assert_eq!(single_ep.episode, Some(1));
+        assert_eq!(single_ep.title, "1883");
     }
 }

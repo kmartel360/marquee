@@ -498,8 +498,23 @@ async fn run_search_internal(
             );
         }
 
+        let pre_parsed = parse_release_name(&rel.title);
+        let is_season_pack_search =
+            req.season.is_some() && req.episode.is_none() && req.episode_ids.len() > 1;
+        let effective_runtime_mins = if is_season_pack_search && pre_parsed.episode.is_none() {
+            runtime_mins.map(|r| r.saturating_mul(req.episode_ids.len() as i32))
+        } else {
+            runtime_mins
+        };
+
         let evaluation = profile.as_ref().map(|p| {
-            let eval = score_release(&rel.title, rel.size_bytes, runtime_mins, p, &formats);
+            let eval = score_release(
+                &rel.title,
+                rel.size_bytes,
+                effective_runtime_mins,
+                p,
+                &formats,
+            );
             rejection_reasons.extend(eval.rejection_reasons.clone());
             eval
         });
@@ -507,7 +522,34 @@ async fn run_search_internal(
         let parsed = evaluation
             .as_ref()
             .map(|e| e.parsed.clone())
-            .unwrap_or_else(|| parse_release_name(&rel.title));
+            .unwrap_or(pre_parsed);
+
+        if let Some(req_season) = req.season {
+            if let Some(req_ep) = req.episode {
+                let has_explicit_se = parsed.season.is_some() || parsed.episode.is_some();
+                if has_explicit_se {
+                    if parsed.season != Some(req_season) || parsed.episode != Some(req_ep) {
+                        rejection_reasons.push(format!(
+                            "Release does not match S{req_season:02}E{req_ep:02}"
+                        ));
+                    }
+                } else if parsed.absolute_episode.is_none() {
+                    rejection_reasons.push(format!(
+                        "Release does not match S{req_season:02}E{req_ep:02}"
+                    ));
+                }
+            } else if is_season_pack_search {
+                if parsed.episode.is_some() {
+                    rejection_reasons.push(
+                        "Single-episode release skipped during season pack search".to_string(),
+                    );
+                } else if parsed.season != Some(req_season) {
+                    rejection_reasons.push(format!(
+                        "Release does not match Season {req_season:02} pack"
+                    ));
+                }
+            }
+        }
         let quality = evaluation
             .as_ref()
             .map(|e| e.quality.clone())

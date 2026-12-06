@@ -2292,7 +2292,7 @@ watch(activeVersionId, () => {
         <CardContent class="space-y-4">
           <label class="flex items-center gap-2 text-sm cursor-pointer">
             <input v-model="deleteFiles" type="checkbox" class="accent-destructive" />
-            Also delete tracked media files from disk
+            Also delete media files and folder from disk
           </label>
           <label class="flex items-center gap-2 text-sm cursor-pointer">
             <input v-model="addExclusion" type="checkbox" class="accent-primary" />

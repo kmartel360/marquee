@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::{Duration, Utc};
@@ -7,8 +7,8 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrde
 use crate::{
     automation::config::load_automation_config,
     db::entities::{
-        custom_formats, media_files, media_items, quality_profiles, tracked_downloads,
-        version_targets,
+        custom_formats, episodes, media_files, media_items, quality_profiles, tracked_downloads,
+        version_target_episodes, version_targets,
     },
     indexers::search::{InteractiveSearchRequest, run_automatic_search},
     quality::{
@@ -92,10 +92,20 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
         });
     }
 
-    let active_target_ids: HashSet<String> = active_tracked
-        .into_iter()
-        .filter_map(|t| t.version_target_id)
-        .collect();
+    let mut active_slots: HashSet<(String, Option<String>)> = HashSet::new();
+    for t in &active_tracked {
+        if let Some(vt_id) = &t.version_target_id {
+            let ep_ids: Vec<String> =
+                serde_json::from_str(&t.episode_ids_json).unwrap_or_default();
+            if ep_ids.is_empty() {
+                active_slots.insert((vt_id.clone(), None));
+            } else {
+                for eid in ep_ids {
+                    active_slots.insert((vt_id.clone(), Some(eid)));
+                }
+            }
+        }
+    }
 
     // Load monitored version targets ordered fairly by least-recently-updated
     let targets = version_targets::Entity::find()
@@ -114,6 +124,23 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
         .into_iter()
         .map(|m| (m.id.clone(), m))
         .collect();
+
+    let all_episodes = episodes::Entity::find().all(&deps.db).await?;
+    let mut episodes_by_item: HashMap<String, Vec<episodes::Model>> = HashMap::new();
+    for ep in all_episodes {
+        episodes_by_item
+            .entry(ep.media_item_id.clone())
+            .or_default()
+            .push(ep);
+    }
+
+    let ep_monitored_overrides: HashMap<(String, String), bool> =
+        version_target_episodes::Entity::find()
+            .all(&deps.db)
+            .await?
+            .into_iter()
+            .map(|r| ((r.version_target_id, r.episode_id), r.monitored))
+            .collect();
 
     let all_files = media_files::Entity::find().all(&deps.db).await?;
     let mut files_by_target: HashMap<String, Vec<media_files::Model>> = HashMap::new();
@@ -146,12 +173,29 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
         .map(CustomFormat::from_model)
         .collect();
 
-    // Select missing or cutoff-unmet targets
-    let mut eligible = Vec::new();
+    enum SweepWork {
+        Movie {
+            target: version_targets::Model,
+        },
+        TvSeason {
+            target: version_targets::Model,
+            season: i32,
+            episodes: Vec<(String, i32)>,
+        },
+        TvEpisode {
+            target: version_targets::Model,
+            season: i32,
+            episode: i32,
+            episode_id: String,
+        },
+    }
+
+    let now = Utc::now();
+    let today_str = now.format("%Y-%m-%d").to_string();
+
+    // Select missing or cutoff-unmet targets / episodes
+    let mut work_queue: Vec<SweepWork> = Vec::new();
     for target in targets {
-        if active_target_ids.contains(&target.id) {
-            continue;
-        }
         let Some(item) = items.get(&target.media_item_id) else {
             continue;
         };
@@ -161,104 +205,325 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        let needs_search = if existing.is_empty() {
-            true
-        } else if let Some(prof) = target
-            .quality_profile_id
-            .as_deref()
-            .and_then(|pid| profiles.get(pid))
-        {
-            if !prof.upgrade_allowed {
-                false
+        if item.media_type == "movies" {
+            if active_slots.contains(&(target.id.clone(), None)) {
+                continue;
+            }
+            let needs_search = if existing.is_empty() {
+                true
+            } else if let Some(prof) = target
+                .quality_profile_id
+                .as_deref()
+                .and_then(|pid| profiles.get(pid))
+            {
+                if !prof.upgrade_allowed {
+                    false
+                } else {
+                    let cutoff_rank = prof
+                        .qualities
+                        .iter()
+                        .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
+                    existing.iter().any(|f| {
+                        let fname = f.original_filename.as_deref().unwrap_or(&f.relative_path);
+                        let eval = score_release(
+                            fname,
+                            Some(f.size_bytes.max(0) as u64),
+                            item.runtime_mins,
+                            prof,
+                            &formats,
+                        );
+                        let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
+                        let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);
+                        let below_cf_cutoff = eval.custom_format_score < prof.cutoff_format_score;
+                        below_quality_cutoff || below_cf_cutoff
+                    })
+                }
             } else {
-                let cutoff_rank = prof
-                    .qualities
-                    .iter()
-                    .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
-                existing.iter().any(|f| {
-                    let fname = f.original_filename.as_deref().unwrap_or(&f.relative_path);
-                    let eval = score_release(
-                        fname,
-                        Some(f.size_bytes.max(0) as u64),
-                        item.runtime_mins,
-                        prof,
-                        &formats,
-                    );
-                    let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
-                    let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);
-                    let below_cf_cutoff = eval.custom_format_score < prof.cutoff_format_score;
-                    below_quality_cutoff || below_cf_cutoff
-                })
+                false
+            };
+
+            if needs_search {
+                work_queue.push(SweepWork::Movie { target });
             }
         } else {
-            false
-        };
+            let Some(item_eps) = episodes_by_item.get(&item.id) else {
+                continue;
+            };
+            let owned_ep_ids: HashSet<&str> = existing
+                .iter()
+                .filter_map(|f| f.episode_id.as_deref())
+                .collect();
 
-        if needs_search {
-            eligible.push((target, item));
+            let mut missing_by_season: BTreeMap<i32, Vec<&episodes::Model>> = BTreeMap::new();
+            for ep in item_eps {
+                if ep.season_number <= 0
+                    || owned_ep_ids.contains(ep.id.as_str())
+                    || active_slots.contains(&(target.id.clone(), Some(ep.id.clone())))
+                {
+                    continue;
+                }
+                let is_monitored = ep_monitored_overrides
+                    .get(&(target.id.clone(), ep.id.clone()))
+                    .copied()
+                    .unwrap_or(true);
+                if !is_monitored {
+                    continue;
+                }
+                let is_aired = if let Some(ts) = ep.air_timestamp {
+                    ts.with_timezone(&Utc) <= now
+                } else {
+                    ep.air_date
+                        .as_deref()
+                        .is_some_and(|d| !d.is_empty() && d <= today_str.as_str())
+                };
+                if is_aired {
+                    missing_by_season
+                        .entry(ep.season_number)
+                        .or_default()
+                        .push(ep);
+                }
+            }
+
+            for (season_num, mut eps) in missing_by_season {
+                eps.sort_by_key(|e| e.episode_number);
+                if eps.len() == 1 {
+                    let ep = eps[0];
+                    work_queue.push(SweepWork::TvEpisode {
+                        target: target.clone(),
+                        season: season_num,
+                        episode: ep.episode_number,
+                        episode_id: ep.id.clone(),
+                    });
+                } else {
+                    work_queue.push(SweepWork::TvSeason {
+                        target: target.clone(),
+                        season: season_num,
+                        episodes: eps
+                            .into_iter()
+                            .map(|e| (e.id.clone(), e.episode_number))
+                            .collect(),
+                    });
+                }
+            }
         }
     }
 
     let mut summary = SweepSummary {
-        candidates_evaluated: eligible.len(),
+        candidates_evaluated: work_queue.len(),
         ..Default::default()
     };
 
     let batch_limit = cfg.sweep_batch_size.max(1);
-    for (idx, (target, _item)) in eligible.into_iter().take(batch_limit).enumerate() {
-        if active_count >= cfg.max_active_downloads || recent_grabs >= cfg.max_auto_grabs_per_hour {
+    let mut touched_targets: HashSet<String> = HashSet::new();
+    for work in work_queue {
+        if summary.searched >= batch_limit
+            || active_count >= cfg.max_active_downloads
+            || recent_grabs >= cfg.max_auto_grabs_per_hour
+        {
             break;
         }
 
-        // Touch updated_at so fair rotation moves this target to the back of the queue
-        let mut active_vt: version_targets::ActiveModel = target.clone().into();
-        active_vt.updated_at = Set(Utc::now().fixed_offset());
-        let _ = active_vt.update(&deps.db).await;
-
-        let req = InteractiveSearchRequest {
-            query: None,
-            media_item_id: Some(target.media_item_id.clone()),
-            version_target_id: Some(target.id.clone()),
-            episode_ids: Vec::new(),
-            search_type: None,
-            season: None,
-            episode: None,
-            quality_profile_id: target.quality_profile_id.clone(),
-            edition: target.edition.clone(),
-            categories: Vec::new(),
-            limit: Some(50),
+        let target_ref = match &work {
+            SweepWork::Movie { target }
+            | SweepWork::TvSeason { target, .. }
+            | SweepWork::TvEpisode { target, .. } => target,
         };
+        if touched_targets.insert(target_ref.id.clone()) {
+            // Touch updated_at so fair rotation moves this target to the back of the queue
+            let mut active_vt: version_targets::ActiveModel = target_ref.clone().into();
+            active_vt.updated_at = Set(Utc::now().fixed_offset());
+            let _ = active_vt.update(&deps.db).await;
+        }
 
-        summary.searched += 1;
-        match run_automatic_search(
-            &deps.db,
-            &deps.secret_key,
-            &deps.http_client,
-            &deps.release_tokens,
-            Some(&deps.events),
-            req,
-        )
-        .await
-        {
-            Ok(resp) => {
-                if resp.grabbed.is_some() {
+        match work {
+            SweepWork::Movie { target } => {
+                let req = InteractiveSearchRequest {
+                    query: None,
+                    media_item_id: Some(target.media_item_id.clone()),
+                    version_target_id: Some(target.id.clone()),
+                    episode_ids: Vec::new(),
+                    search_type: Some("movie".to_string()),
+                    season: None,
+                    episode: None,
+                    quality_profile_id: target.quality_profile_id.clone(),
+                    edition: target.edition.clone(),
+                    categories: Vec::new(),
+                    limit: Some(50),
+                };
+                summary.searched += 1;
+                match run_automatic_search(
+                    &deps.db,
+                    &deps.secret_key,
+                    &deps.http_client,
+                    &deps.release_tokens,
+                    Some(&deps.events),
+                    req,
+                )
+                .await
+                {
+                    Ok(resp) if resp.grabbed.is_some() => {
+                        summary.grabbed += 1;
+                        active_count += 1;
+                        recent_grabs += 1;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            version_target_id = %target.id,
+                            error = %err,
+                            "missing/upgrade sweep movie search failed"
+                        );
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            SweepWork::TvEpisode {
+                target,
+                season,
+                episode,
+                episode_id,
+            } => {
+                let req = InteractiveSearchRequest {
+                    query: None,
+                    media_item_id: Some(target.media_item_id.clone()),
+                    version_target_id: Some(target.id.clone()),
+                    episode_ids: vec![episode_id],
+                    search_type: Some("tvsearch".to_string()),
+                    season: Some(season),
+                    episode: Some(episode),
+                    quality_profile_id: target.quality_profile_id.clone(),
+                    edition: target.edition.clone(),
+                    categories: Vec::new(),
+                    limit: Some(50),
+                };
+                summary.searched += 1;
+                match run_automatic_search(
+                    &deps.db,
+                    &deps.secret_key,
+                    &deps.http_client,
+                    &deps.release_tokens,
+                    Some(&deps.events),
+                    req,
+                )
+                .await
+                {
+                    Ok(resp) if resp.grabbed.is_some() => {
+                        summary.grabbed += 1;
+                        active_count += 1;
+                        recent_grabs += 1;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            version_target_id = %target.id,
+                            season,
+                            episode,
+                            error = %err,
+                            "missing/upgrade sweep episode search failed"
+                        );
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            SweepWork::TvSeason {
+                target,
+                season,
+                episodes: season_eps,
+            } => {
+                let pack_req = InteractiveSearchRequest {
+                    query: None,
+                    media_item_id: Some(target.media_item_id.clone()),
+                    version_target_id: Some(target.id.clone()),
+                    episode_ids: season_eps.iter().map(|(id, _)| id.clone()).collect(),
+                    search_type: Some("tvsearch".to_string()),
+                    season: Some(season),
+                    episode: None,
+                    quality_profile_id: target.quality_profile_id.clone(),
+                    edition: target.edition.clone(),
+                    categories: Vec::new(),
+                    limit: Some(50),
+                };
+                summary.searched += 1;
+                let pack_grabbed = match run_automatic_search(
+                    &deps.db,
+                    &deps.secret_key,
+                    &deps.http_client,
+                    &deps.release_tokens,
+                    Some(&deps.events),
+                    pack_req,
+                )
+                .await
+                {
+                    Ok(resp) => resp.grabbed.is_some(),
+                    Err(err) => {
+                        tracing::warn!(
+                            version_target_id = %target.id,
+                            season,
+                            error = %err,
+                            "missing/upgrade sweep season search failed"
+                        );
+                        false
+                    }
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if pack_grabbed {
                     summary.grabbed += 1;
                     active_count += 1;
                     recent_grabs += 1;
+                    continue;
+                }
+
+                // Fall back to individual missing episodes in this season
+                for (ep_id, ep_num) in season_eps {
+                    if summary.searched >= batch_limit
+                        || active_count >= cfg.max_active_downloads
+                        || recent_grabs >= cfg.max_auto_grabs_per_hour
+                    {
+                        break;
+                    }
+                    let ep_req = InteractiveSearchRequest {
+                        query: None,
+                        media_item_id: Some(target.media_item_id.clone()),
+                        version_target_id: Some(target.id.clone()),
+                        episode_ids: vec![ep_id],
+                        search_type: Some("tvsearch".to_string()),
+                        season: Some(season),
+                        episode: Some(ep_num),
+                        quality_profile_id: target.quality_profile_id.clone(),
+                        edition: target.edition.clone(),
+                        categories: Vec::new(),
+                        limit: Some(50),
+                    };
+                    summary.searched += 1;
+                    match run_automatic_search(
+                        &deps.db,
+                        &deps.secret_key,
+                        &deps.http_client,
+                        &deps.release_tokens,
+                        Some(&deps.events),
+                        ep_req,
+                    )
+                    .await
+                    {
+                        Ok(resp) if resp.grabbed.is_some() => {
+                            summary.grabbed += 1;
+                            active_count += 1;
+                            recent_grabs += 1;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                version_target_id = %target.id,
+                                season,
+                                episode = ep_num,
+                                error = %err,
+                                "missing/upgrade sweep episode fallback failed"
+                            );
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
             }
-            Err(err) => {
-                tracing::warn!(
-                    version_target_id = %target.id,
-                    error = %err,
-                    "missing/upgrade sweep search failed"
-                );
-            }
-        }
-
-        // Polite delay between indexer queries within a sweep batch
-        if idx + 1 < batch_limit {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
 

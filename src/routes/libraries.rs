@@ -2168,8 +2168,9 @@ async fn delete_media_item(
             .all(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
+        let deleting_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
         for t in &targets {
-            delete_target_files_on_disk(&state.db, &state.secret_key, t).await;
+            delete_target_files_on_disk(&state.db, &state.secret_key, t, &deleting_ids).await;
         }
     }
 
@@ -2208,6 +2209,7 @@ async fn delete_target_files_on_disk(
     db: &sea_orm::DatabaseConnection,
     secret_key: &crate::crypto::SecretKey,
     target: &version_targets::Model,
+    deleting_target_ids: &[String],
 ) {
     let Ok(Some(rf)) = root_folders::Entity::find_by_id(&target.root_folder_id)
         .one(db)
@@ -2225,17 +2227,76 @@ async fn delete_target_files_on_disk(
         .await
         .unwrap_or_default();
 
+    let mut deleted_file_parents: Vec<std::path::PathBuf> = Vec::new();
     for f in files {
         let full = FsPath::new(&rf.path).join(&f.relative_path);
         if let (Some(root), Ok(target_canon)) = (&root_canon, std::fs::canonicalize(&full))
             && target_canon.starts_with(root)
         {
+            if let Some(parent) = target_canon.parent() {
+                deleted_file_parents.push(parent.to_path_buf());
+            }
             let cfg_clone = mm_cfg.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 crate::library::importer::recycle_or_remove(&target_canon, &cfg_clone)
             })
             .await;
         }
+    }
+
+    let Some(root) = root_canon else {
+        return;
+    };
+
+    // Determine whether any OTHER (non-deleted) version_target still uses this target's folder.
+    let folder_canon = std::fs::canonicalize(&target.folder_path).ok();
+    if let Some(folder) = folder_canon
+        && folder != root
+        && folder.starts_with(&root)
+    {
+        let other_targets = version_targets::Entity::find()
+            .filter(version_targets::Column::RootFolderId.eq(&target.root_folder_id))
+            .all(db)
+            .await
+            .unwrap_or_default();
+        let deleting_set: HashSet<&str> = deleting_target_ids.iter().map(String::as_str).collect();
+        let folder_shared = other_targets.iter().any(|ot| {
+            if deleting_set.contains(ot.id.as_str()) {
+                return false;
+            }
+            std::fs::canonicalize(&ot.folder_path)
+                .ok()
+                .is_some_and(|other_dir| other_dir == folder || other_dir.starts_with(&folder))
+        });
+
+        if !folder_shared {
+            let folder_to_remove = folder.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&folder_to_remove))
+                .await;
+        }
+    }
+
+    // Clean up any empty parent directories left behind by deleted files (stopping strictly before root).
+    if !deleted_file_parents.is_empty() {
+        let root_stop = root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for start in deleted_file_parents {
+                let mut cur = start;
+                while cur != root_stop && cur.starts_with(&root_stop) {
+                    let is_empty = std::fs::read_dir(&cur)
+                        .map(|mut d| d.next().is_none())
+                        .unwrap_or(false);
+                    if !is_empty || std::fs::remove_dir(&cur).is_err() {
+                        break;
+                    }
+                    let Some(parent) = cur.parent() else {
+                        break;
+                    };
+                    cur = parent.to_path_buf();
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -2556,7 +2617,13 @@ async fn delete_version_target(
     };
 
     if query.delete_files {
-        delete_target_files_on_disk(&state.db, &state.secret_key, &target).await;
+        delete_target_files_on_disk(
+            &state.db,
+            &state.secret_key,
+            &target,
+            std::slice::from_ref(&target.id),
+        )
+        .await;
     }
 
     version_targets::Entity::delete_by_id(&target.id)
