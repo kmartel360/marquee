@@ -3,7 +3,9 @@ use reqwest::header::{COOKIE, SET_COOKIE};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
+use crate::downloads::{
+    AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
+};
 
 #[derive(Deserialize)]
 struct DelugeRpcResponse {
@@ -127,18 +129,31 @@ pub async fn add_download(
     .await?;
 
     let hash = hash_val.as_str().map(str::to_string);
-    if let Some(ref h) = hash
-        && !add.category.trim().is_empty()
-    {
-        // Best-effort label plugin assignment (ignored if Label plugin is not enabled)
-        let _ = rpc_call(
-            http,
-            conn,
-            cookie.as_deref(),
-            "label.set_torrent",
-            json!([h, add.category]),
-        )
-        .await;
+    if let Some(ref h) = hash {
+        if !add.category.trim().is_empty() {
+            // Best-effort label plugin assignment (ignored if Label plugin is not enabled)
+            let _ = rpc_call(
+                http,
+                conn,
+                cookie.as_deref(),
+                "label.set_torrent",
+                json!([h, add.category]),
+            )
+            .await;
+        }
+        if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
+            let _ = rpc_call(
+                http,
+                conn,
+                cookie.as_deref(),
+                "core.set_torrent_options",
+                json!([[h], {
+                    "stop_at_ratio": true,
+                    "stop_ratio": ratio
+                }]),
+            )
+            .await;
+        }
     }
 
     Ok(hash)
@@ -165,6 +180,9 @@ pub async fn fetch_queue(
                 "progress",
                 "download_payload_rate",
                 "eta",
+                "ratio",
+                "seeding_time",
+                "num_seeds",
                 "save_path",
                 "label",
                 "message"
@@ -211,6 +229,18 @@ pub async fn fetch_queue(
                 None
             };
 
+            let dl_rate = t
+                .get("download_payload_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let is_metadata_stalled = state == "Downloading" && total_size == 0;
+            let is_stalled =
+                state == "Downloading" && dl_rate == 0 && progress < 100.0 && !is_metadata_stalled;
+            let seeder_count = t
+                .get("num_seeds")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32);
+
             QueueItem {
                 client_id: client_id.to_string(),
                 client_name: client_name.to_string(),
@@ -227,11 +257,13 @@ pub async fn fetch_queue(
                 size_bytes: total_size,
                 remaining_bytes: remaining,
                 progress_pct: progress.clamp(0.0, 100.0),
-                download_speed_bps: t
-                    .get("download_payload_rate")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
+                download_speed_bps: dl_rate,
                 eta_seconds: t.get("eta").and_then(Value::as_i64).filter(|&e| e > 0),
+                seed_ratio: t.get("ratio").and_then(Value::as_f64).filter(|r| *r >= 0.0),
+                seed_time_secs: t.get("seeding_time").and_then(Value::as_i64).filter(|s| *s >= 0),
+                is_metadata_stalled,
+                is_stalled,
+                seeder_count,
                 remote_output_path: save_path,
                 mapped_output_path: None,
                 error_message,
@@ -253,6 +285,53 @@ pub async fn remove_download(
         cookie.as_deref(),
         "core.remove_torrent",
         json!([external_id, delete_files]),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn fetch_torrent_files(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    external_id: &str,
+) -> Result<Vec<TorrentFileEntry>> {
+    let cookie = login(http, conn).await?;
+    let val = rpc_call(
+        http,
+        conn,
+        cookie.as_deref(),
+        "core.get_torrent_status",
+        json!([external_id, ["files"]]),
+    )
+    .await?;
+
+    let mut out = Vec::new();
+    if let Some(files) = val.get("files").and_then(Value::as_array) {
+        for f in files {
+            if let Some(p) = f.get("path").and_then(Value::as_str) {
+                out.push(TorrentFileEntry {
+                    path: p.to_string(),
+                    size_bytes: f.get("size").and_then(Value::as_u64).unwrap_or(0),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn relocate_download(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    external_id: &str,
+    destination_path: &str,
+) -> Result<()> {
+    let cookie = login(http, conn).await?;
+    rpc_call(
+        http,
+        conn,
+        cookie.as_deref(),
+        "core.move_storage",
+        json!([[external_id], destination_path]),
     )
     .await?;
     Ok(())

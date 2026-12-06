@@ -3,7 +3,9 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
+use crate::downloads::{
+    AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
+};
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 
@@ -110,6 +112,22 @@ pub async fn add_download(
         .and_then(|t| t.get("hashString"))
         .and_then(Value::as_str)
         .map(str::to_string);
+
+    if let Some(ref h) = hash
+        && (add.seed_ratio_limit.is_some() || add.seed_time_limit_mins.is_some())
+    {
+        let mut set_args = json!({ "ids": [h] });
+        if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
+            set_args["seedRatioLimit"] = json!(ratio);
+            set_args["seedRatioMode"] = json!(1);
+        }
+        if let Some(mins) = add.seed_time_limit_mins.filter(|m| *m >= 0) {
+            set_args["seedIdleLimit"] = json!(mins);
+            set_args["seedIdleMode"] = json!(1);
+        }
+        let _ = rpc_call(http, conn, "torrent-set", set_args).await;
+    }
+
     Ok(hash)
 }
 
@@ -127,6 +145,7 @@ pub async fn fetch_queue(
             "fields": [
                 "id", "hashString", "name", "status", "totalSize",
                 "leftUntilDone", "percentDone", "rateDownload", "eta",
+                "uploadRatio", "secondsSeeding", "metadataPercentComplete", "peersSendingToUs",
                 "downloadDir", "error", "errorString", "labels"
             ]
         }),
@@ -185,6 +204,18 @@ pub async fn fetch_queue(
                 .map(|dir| format!("{}/{}", dir.trim_end_matches('/'), name));
             let eta = t.get("eta").and_then(Value::as_i64).filter(|&e| e >= 0);
 
+            let rate_dl = t.get("rateDownload").and_then(Value::as_u64).unwrap_or(0);
+            let meta_pct = t
+                .get("metadataPercentComplete")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let is_metadata_stalled = status_num == 4 && meta_pct < 1.0;
+            let is_stalled = status_num == 4 && rate_dl == 0 && pct < 1.0 && !is_metadata_stalled;
+            let seeder_count = t
+                .get("peersSendingToUs")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32);
+
             QueueItem {
                 client_id: client_id.to_string(),
                 client_name: client_name.to_string(),
@@ -197,8 +228,13 @@ pub async fn fetch_queue(
                 size_bytes: t.get("totalSize").and_then(Value::as_u64).unwrap_or(0),
                 remaining_bytes: t.get("leftUntilDone").and_then(Value::as_u64).unwrap_or(0),
                 progress_pct: (pct * 100.0).clamp(0.0, 100.0),
-                download_speed_bps: t.get("rateDownload").and_then(Value::as_u64).unwrap_or(0),
+                download_speed_bps: rate_dl,
                 eta_seconds: eta,
+                seed_ratio: t.get("uploadRatio").and_then(Value::as_f64).filter(|r| *r >= 0.0),
+                seed_time_secs: t.get("secondsSeeding").and_then(Value::as_i64).filter(|s| *s >= 0),
+                is_metadata_stalled,
+                is_stalled,
+                seeder_count,
                 remote_output_path: download_dir,
                 mapped_output_path: None,
                 error_message: err_str,
@@ -220,6 +256,62 @@ pub async fn remove_download(
         json!({
             "ids": [external_id],
             "delete-local-data": delete_files
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn fetch_torrent_files(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    external_id: &str,
+) -> Result<Vec<TorrentFileEntry>> {
+    let args = rpc_call(
+        http,
+        conn,
+        "torrent-get",
+        json!({
+            "ids": [external_id],
+            "fields": ["files"]
+        }),
+    )
+    .await?;
+
+    let mut out = Vec::new();
+    if let Some(files) = args
+        .get("torrents")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|t| t.get("files"))
+        .and_then(Value::as_array)
+    {
+        for f in files {
+            if let Some(name) = f.get("name").and_then(Value::as_str) {
+                out.push(TorrentFileEntry {
+                    path: name.to_string(),
+                    size_bytes: f.get("length").and_then(Value::as_u64).unwrap_or(0),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn relocate_download(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    external_id: &str,
+    destination_path: &str,
+) -> Result<()> {
+    rpc_call(
+        http,
+        conn,
+        "torrent-set-location",
+        json!({
+            "ids": [external_id],
+            "location": destination_path,
+            "move": true
         }),
     )
     .await?;

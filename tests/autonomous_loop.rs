@@ -1,0 +1,1916 @@
+mod common;
+
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use chrono::Utc;
+use common::TestApp;
+use marquee::{
+    automation::config::{AutomationConfig, save_automation_config},
+    db::entities::{
+        activity_history, download_blocklist, download_clients, indexers, libraries, media_files,
+        media_items, media_servers, notification_channels, root_folders, tracked_downloads,
+        version_targets,
+    },
+    downloads::manager::{GrabReleaseRequest, grab_release},
+    indexers::search::{InteractiveSearchRequest, run_automatic_search, run_interactive_search},
+    library::media_management::{MediaManagementConfig, save_config as save_mm_config},
+};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use serde_json::json;
+use tempfile::TempDir;
+use uuid::Uuid;
+use wiremock::{
+    Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate,
+    matchers::{body_string_contains, method, path, query_param},
+};
+
+struct MovieFixture {
+    _root_dir: TempDir,
+    root_path: PathBuf,
+    media_item_id: String,
+    version_target_id: String,
+}
+
+async fn create_movie_fixture(app: &TestApp, title: &str, year: i32) -> MovieFixture {
+    let root_dir = TempDir::new().expect("create root tempdir");
+    let root_path = root_dir.path().to_path_buf();
+    let now = Utc::now().fixed_offset();
+
+    // Disable ffprobe in tests so we don't depend on real media streams
+    let mm = MediaManagementConfig {
+        use_ffprobe: false,
+        use_hardlinks: true,
+        ..Default::default()
+    };
+    save_mm_config(&app.state.db, &app.state.secret_key, &mm)
+        .await
+        .expect("save mm config");
+
+    let lib_id = Uuid::new_v4().to_string();
+    libraries::ActiveModel {
+        id: Set(lib_id.clone()),
+        name: Set(format!("Movies {}", &lib_id[..6])),
+        media_type: Set("movies".to_string()),
+        default_tier: Set("1080p".to_string()),
+        default_quality_profile_id: Set(None),
+        default_monitor_preset: Set("all".to_string()),
+        default_minimum_availability: Set("released".to_string()),
+        default_use_season_folders: Set(true),
+        monitor_on_scan: Set(false),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert library");
+
+    let root_id = Uuid::new_v4().to_string();
+    root_folders::ActiveModel {
+        id: Set(root_id.clone()),
+        library_id: Set(lib_id.clone()),
+        path: Set(root_path.to_string_lossy().to_string()),
+        is_default: Set(true),
+        created_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert root folder");
+
+    let media_item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(media_item_id.clone()),
+        media_type: Set("movies".to_string()),
+        tmdb_id: Set(Some(693134)),
+        tvdb_id: Set(None),
+        imdb_id: Set(Some("tt15239678".to_string())),
+        title: Set(title.to_string()),
+        sort_title: Set(title.to_ascii_lowercase()),
+        year: Set(Some(year)),
+        overview: Set(None),
+        status: Set("released".to_string()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(Some(166)),
+        genres: Set(None),
+        content_rating: Set(None),
+        original_language: Set(None),
+        in_cinemas_date: Set(None),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".to_string()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set("standard".to_string()),
+        use_season_folders: Set(true),
+        tags_json: Set("[]".to_string()),
+        last_metadata_sync_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert media item");
+
+    let version_target_id = Uuid::new_v4().to_string();
+    version_targets::ActiveModel {
+        id: Set(version_target_id.clone()),
+        media_item_id: Set(media_item_id.clone()),
+        library_id: Set(lib_id),
+        root_folder_id: Set(root_id),
+        label: Set("Default".to_string()),
+        folder_path: Set(root_path.to_string_lossy().to_string()),
+        quality_profile_id: Set(None),
+        monitored: Set(true),
+        monitor_preset: Set("all".to_string()),
+        edition: Set(None),
+        minimum_availability: Set(None),
+        tags_json: Set("[]".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert version target");
+
+    MovieFixture {
+        _root_dir: root_dir,
+        root_path,
+        media_item_id,
+        version_target_id,
+    }
+}
+
+async fn insert_qbit_client(app: &TestApp, base_url: &str) -> String {
+    let now = Utc::now().fixed_offset();
+    let id = Uuid::new_v4().to_string();
+    download_clients::ActiveModel {
+        id: Set(id.clone()),
+        name: Set(format!("qBit {}", &id[..6])),
+        client_type: Set("qbittorrent".to_string()),
+        protocol: Set("torrent".to_string()),
+        base_url: Set(base_url.to_string()),
+        username: Set(None),
+        secret_enc: Set(None),
+        category_movies: Set("marquee-movies".to_string()),
+        category_tv: Set("marquee-tv".to_string()),
+        category_anime: Set("marquee-anime".to_string()),
+        tags_json: Set("[]".to_string()),
+        priority: Set(1),
+        enabled: Set(true),
+        remove_completed: Set(true),
+        remove_failed: Set(true),
+        add_paused: Set(false),
+        ignore_tls_errors: Set(false),
+        seed_relocate_path: Set(None),
+        last_error: Set(None),
+        last_checked_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert qbit client");
+    id
+}
+
+async fn insert_sab_client(app: &TestApp, base_url: &str) -> String {
+    let now = Utc::now().fixed_offset();
+    let id = Uuid::new_v4().to_string();
+    let key_enc = app
+        .state
+        .secret_key
+        .encrypt("sab-test-key")
+        .expect("encrypt key");
+    download_clients::ActiveModel {
+        id: Set(id.clone()),
+        name: Set(format!("SAB {}", &id[..6])),
+        client_type: Set("sabnzbd".to_string()),
+        protocol: Set("usenet".to_string()),
+        base_url: Set(base_url.to_string()),
+        username: Set(None),
+        secret_enc: Set(Some(key_enc)),
+        category_movies: Set("movies".to_string()),
+        category_tv: Set("tv".to_string()),
+        category_anime: Set("anime".to_string()),
+        tags_json: Set("[]".to_string()),
+        priority: Set(1),
+        enabled: Set(true),
+        remove_completed: Set(true),
+        remove_failed: Set(true),
+        add_paused: Set(false),
+        ignore_tls_errors: Set(false),
+        seed_relocate_path: Set(None),
+        last_error: Set(None),
+        last_checked_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert sab client");
+    id
+}
+
+async fn insert_torznab_indexer(
+    app: &TestApp,
+    base_url: &str,
+    seed_ratio_limit: Option<f64>,
+    seed_time_limit_mins: Option<i32>,
+) -> String {
+    let now = Utc::now().fixed_offset();
+    let id = Uuid::new_v4().to_string();
+    indexers::ActiveModel {
+        id: Set(id.clone()),
+        name: Set(format!("PrivateTracker {}", &id[..6])),
+        protocol: Set("torznab".to_string()),
+        base_url: Set(base_url.to_string()),
+        api_key_enc: Set(None),
+        categories_json: Set("[2000]".to_string()),
+        enabled: Set(true),
+        enable_rss: Set(true),
+        enable_interactive_search: Set(true),
+        enable_automatic_search: Set(true),
+        priority: Set(1),
+        rate_limit_per_min: Set(60),
+        minimum_seeders: Set(1),
+        use_proxy: Set(false),
+        tags_json: Set("[]".to_string()),
+        total_queries: Set(0),
+        total_failures: Set(0),
+        consecutive_failures: Set(0),
+        avg_response_ms: Set(0),
+        last_error: Set(None),
+        backoff_until: Set(None),
+        last_checked_at: Set(None),
+        seed_ratio_limit: Set(seed_ratio_limit),
+        seed_time_limit_mins: Set(seed_time_limit_mins),
+        season_pack_seed_time_mins: Set(None),
+        freeleech_mode: Set("none".to_string()),
+        skip_stalled_strikes: Set(false),
+        last_rss_guid: Set(None),
+        last_rss_pub_date: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert indexer");
+    id
+}
+
+struct DynamicJsonResponder {
+    state: Arc<std::sync::RwLock<serde_json::Value>>,
+}
+
+impl Respond for DynamicJsonResponder {
+    fn respond(&self, _request: &WireRequest) -> ResponseTemplate {
+        let val = self.state.read().unwrap().clone();
+        ResponseTemplate::new(200).set_body_json(val)
+    }
+}
+
+#[tokio::test]
+async fn torrent_happy_path_seed_limits_hardlink_import_and_post_seed_cleanup() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Dune Part Two", 2024).await;
+
+    // Create download dir inside same filesystem as root_path so hardlink succeeds
+    let dl_dir = fixture.root_path.join("_downloads_sim");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let release_title = "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H265-GRP";
+    let src_file = dl_dir.join(format!("{release_title}.mkv"));
+    std::fs::write(&src_file, b"fake-mkv-payload-for-hardlink-test").unwrap();
+
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let indexer_id = insert_torznab_indexer(&app, &mock.uri(), Some(2.0), Some(10080)).await;
+
+    // Configure Plex media server + Webhook notification channel
+    let now = Utc::now().fixed_offset();
+    let plex_token_enc = app.state.secret_key.encrypt("plex-tok").unwrap();
+    media_servers::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set("Test Plex".to_string()),
+        server_type: Set("plex".to_string()),
+        base_url: Set(format!("{}/plex", mock.uri())),
+        api_token_enc: Set(Some(plex_token_enc)),
+        allow_insecure_tls: Set(false),
+        enabled: Set(true),
+        notify_on_import: Set(true),
+        notify_on_upgrade: Set(true),
+        path_mappings_json: Set("[]".to_string()),
+        server_name: Set(None),
+        server_version: Set(None),
+        last_status: Set(None),
+        last_error: Set(None),
+        last_synced_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    notification_channels::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set("Test Webhook".to_string()),
+        channel_type: Set("webhook".to_string()),
+        enabled: Set(true),
+        allow_insecure_tls: Set(false),
+        on_grab: Set(true),
+        on_import: Set(true),
+        on_upgrade: Set(true),
+        on_health_issue: Set(true),
+        config_json: Set(json!({ "url": format!("{}/webhook", mock.uri()) }).to_string()),
+        secret_config_enc: Set(None),
+        last_status: Set(None),
+        last_error: Set(None),
+        last_sent_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Mock qBit /torrents/add asserting ratioLimit=2.00 and seedingTimeLimit=10080
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .and(body_string_contains("ratioLimit=2.00"))
+        .and(body_string_contains("seedingTimeLimit=10080"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Dynamic qBit /torrents/info responder
+    let qbit_state = Arc::new(std::sync::RwLock::new(json!([
+        {
+            "hash": "abc123hash",
+            "name": release_title,
+            "category": "marquee-movies",
+            "state": "uploading",
+            "size": 1024,
+            "amount_left": 0,
+            "progress": 1.0,
+            "dlspeed": 0,
+            "eta": 8640000,
+            "ratio": 0.5,
+            "seeding_time": 120,
+            "content_path": src_file.to_string_lossy().to_string()
+        }
+    ])));
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(DynamicJsonResponder {
+            state: qbit_state.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_clone = delete_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/delete"))
+        .respond_with(move |_req: &WireRequest| {
+            delete_calls_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    // Mock Plex sections + refresh
+    Mock::given(method("GET"))
+        .and(path("/plex/library/sections"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "Directory": [{
+                    "key": "1",
+                    "title": "Movies",
+                    "type": "movie",
+                    "Location": [{ "path": fixture.root_path.to_string_lossy().to_string() }]
+                }]
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let plex_refreshes = Arc::new(AtomicUsize::new(0));
+    let plex_refreshes_clone = plex_refreshes.clone();
+    Mock::given(method("GET"))
+        .and(path("/plex/library/sections/1/refresh"))
+        .respond_with(move |_req: &WireRequest| {
+            plex_refreshes_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    let webhook_calls = Arc::new(AtomicUsize::new(0));
+    let webhook_calls_clone = webhook_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/webhook"))
+        .respond_with(move |_req: &WireRequest| {
+            webhook_calls_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    // 1. Grab release with per-indexer seed limits
+    let grab_res = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "torrent".to_string(),
+            release_token: None,
+            download_url: "magnet:?xt=urn:btih:abc123hash".to_string(),
+            title: release_title.to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id.clone()),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            indexer_id: Some(indexer_id),
+            indexer_name: Some("PrivateTracker".to_string()),
+            quality: Some("WEBDL-2160p".to_string()),
+            custom_format_score: Some(150),
+            size_bytes: Some(1024),
+        },
+    )
+    .await
+    .expect("grab release");
+
+    assert!(grab_res.external_id.is_none());
+    assert_eq!(webhook_calls.load(Ordering::SeqCst), 1); // Grab notification fired
+
+    // 2. Run CDH while torrent is actively seeding at 100%
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH #1");
+
+    let tracked = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.external_id.as_deref(), Some("abc123hash"));
+    assert_eq!(tracked.state, "imported_seeding");
+    assert!(tracked.imported_at.is_some());
+    assert_eq!(
+        delete_calls.load(Ordering::SeqCst),
+        0,
+        "torrent must NOT be deleted while still seeding"
+    );
+    assert_eq!(plex_refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(webhook_calls.load(Ordering::SeqCst), 2); // Grab + Import
+
+    // Verify media file exists in DB and on disk, and source still exists (hardlinked)
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&fixture.version_target_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    let dest_path = fixture.root_path.join(&files[0].relative_path);
+    assert!(dest_path.is_file(), "imported media file should exist");
+    assert!(src_file.is_file(), "seeding source file must remain intact");
+
+    // 3. Flip mock qBit to pausedUP (seed ratio/time goal met) and run CDH again
+    *qbit_state.write().unwrap() = json!([
+        {
+            "hash": "abc123hash",
+            "name": release_title,
+            "category": "marquee-movies",
+            "state": "pausedUP",
+            "size": 1024,
+            "amount_left": 0,
+            "progress": 1.0,
+            "dlspeed": 0,
+            "eta": 8640000,
+            "ratio": 2.05,
+            "seeding_time": 604800,
+            "content_path": src_file.to_string_lossy().to_string()
+        }
+    ]);
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH #2");
+
+    let tracked_after = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked_after.state, "imported");
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        dest_path.is_file(),
+        "imported hardlink in library must remain intact after torrent cleanup"
+    );
+
+    // Check activity_history has both `grabbed` and `imported`
+    let history = activity_history::Entity::find()
+        .filter(activity_history::Column::TrackedDownloadId.eq(&grab_res.tracked_download_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    let event_types: Vec<&str> = history.iter().map(|h| h.event_type.as_str()).collect();
+    assert!(event_types.contains(&"grabbed"));
+    assert!(event_types.contains(&"imported"));
+}
+
+#[tokio::test]
+async fn usenet_happy_path_move_import_and_cleanup() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Arrival", 2016).await;
+
+    let dl_dir = fixture.root_path.join("_sab_complete");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let release_title = "Arrival.2016.1080p.BluRay.x264-GRP";
+    let src_file = dl_dir.join(format!("{release_title}.mkv"));
+    std::fs::write(&src_file, b"fake-usenet-mkv").unwrap();
+
+    let client_id = insert_sab_client(&app, &format!("{}/sab", mock.uri())).await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "addurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_001"]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "queue"))
+        .and(query_param("name", "delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": true })))
+        .mount(&mock)
+        .await;
+
+    let hist_deletes = Arc::new(AtomicUsize::new(0));
+    let hist_deletes_clone = hist_deletes.clone();
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "history"))
+        .and(query_param("name", "delete"))
+        .respond_with(move |_req: &WireRequest| {
+            hist_deletes_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({ "status": true }))
+        })
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "queue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "queue": { "kbpersec": "0", "slots": [] }
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sab/api"))
+        .and(query_param("mode", "history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "history": {
+                "slots": [{
+                    "nzo_id": "SABnzbd_nzo_001",
+                    "name": release_title,
+                    "category": "movies",
+                    "status": "Completed",
+                    "bytes": 1024,
+                    "storage": dl_dir.to_string_lossy().to_string()
+                }]
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let grab_res = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "usenet".to_string(),
+            release_token: None,
+            download_url: "https://nzb.example/arrival.nzb".to_string(),
+            title: release_title.to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            indexer_id: None,
+            indexer_name: Some("NZBGeek".to_string()),
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: Some(1024),
+        },
+    )
+    .await
+    .expect("grab usenet");
+
+    assert_eq!(grab_res.external_id.as_deref(), Some("SABnzbd_nzo_001"));
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH");
+
+    let tracked = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.state, "imported");
+    assert_eq!(hist_deletes.load(Ordering::SeqCst), 1);
+
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&fixture.version_target_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    let dest_path = fixture.root_path.join(&files[0].relative_path);
+    assert!(dest_path.is_file());
+    assert!(!src_file.exists(), "usenet import should move the source file");
+}
+
+#[tokio::test]
+async fn failed_download_blocklist_and_single_fallback_no_loop() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Interstellar", 2014).await;
+
+    let _client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let _indexer_id = insert_torznab_indexer(&app, &format!("{}/torznab", mock.uri()), None, None).await;
+
+    // Torznab feed with 3 releases ranked by seeders: A (50), B (30), C (10)
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Interstellar.2014.1080p.WEB-DL-BAD1</title>
+      <guid>guid-a</guid>
+      <link>magnet:?xt=urn:btih:hasha</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="50"/>
+    </item>
+    <item>
+      <title>Interstellar.2014.1080p.WEB-DL-BAD2</title>
+      <guid>guid-b</guid>
+      <link>magnet:?xt=urn:btih:hashb</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="30"/>
+    </item>
+    <item>
+      <title>Interstellar.2014.1080p.WEB-DL-GOOD3</title>
+      <guid>guid-c</guid>
+      <link>magnet:?xt=urn:btih:hashc</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="10"/>
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/torznab/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_xml))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock)
+        .await;
+
+    let qbit_state = Arc::new(std::sync::RwLock::new(json!([])));
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(DynamicJsonResponder {
+            state: qbit_state.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    // 1. Initial automatic search grabs Release A
+    let auto1 = run_automatic_search(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        &app.state.release_tokens,
+        Some(&app.state.events),
+        InteractiveSearchRequest {
+            query: Some("Interstellar".to_string()),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            search_type: Some("movie".to_string()),
+            season: None,
+            episode: None,
+            quality_profile_id: None,
+            edition: None,
+            categories: Vec::new(),
+            limit: Some(20),
+        },
+    )
+    .await
+    .expect("auto search #1");
+
+    let grabbed1 = auto1.grabbed.expect("should grab release A");
+    assert_eq!(grabbed1.title, "Interstellar.2014.1080p.WEB-DL-BAD1");
+
+    // 2. Flip Release A to failed in qBit and run CDH
+    *qbit_state.write().unwrap() = json!([
+        {
+            "hash": "hasha",
+            "name": "Interstellar.2014.1080p.WEB-DL-BAD1",
+            "category": "marquee-movies",
+            "state": "error",
+            "size": 2000000000_i64,
+            "amount_left": 2000000000_i64,
+            "progress": 0.0,
+            "dlspeed": 0,
+            "eta": 0,
+            "content_path": ""
+        }
+    ]);
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH after failure #1");
+
+    // Verify Release A is failed, blocklisted, fallback_triggered == true
+    let row_a = tracked_downloads::Entity::find_by_id(&grabbed1.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_a.state, "failed");
+    assert!(row_a.fallback_triggered);
+
+    let blocklist = download_blocklist::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(blocklist.len(), 1);
+    assert_eq!(blocklist[0].release_title, "Interstellar.2014.1080p.WEB-DL-BAD1");
+
+    // Verify fallback grabbed Release B (skipping blocklisted A) and marked B with fallback_triggered = true
+    let all_tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(all_tracked.len(), 2);
+    let row_b = all_tracked
+        .iter()
+        .find(|t| t.id != row_a.id)
+        .expect("fallback row B");
+    assert_eq!(row_b.release_title, "Interstellar.2014.1080p.WEB-DL-BAD2");
+    assert_eq!(row_b.state, "queued");
+    assert!(row_b.fallback_triggered);
+
+    // 3. Now flip Release B to failed as well and run CDH — must NOT grab Release C!
+    *qbit_state.write().unwrap() = json!([
+        {
+            "hash": "hashb",
+            "name": "Interstellar.2014.1080p.WEB-DL-BAD2",
+            "category": "marquee-movies",
+            "state": "error",
+            "size": 2000000000_i64,
+            "amount_left": 2000000000_i64,
+            "progress": 0.0,
+            "dlspeed": 0,
+            "eta": 0,
+            "content_path": ""
+        }
+    ]);
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH after failure #2");
+
+    let all_tracked_after = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        all_tracked_after.len(),
+        2,
+        "second consecutive failure must NOT trigger another fallback grab"
+    );
+    let row_b_after = tracked_downloads::Entity::find_by_id(&row_b.id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_b_after.state, "failed");
+
+    let blocklist_after = download_blocklist::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(blocklist_after.len(), 2);
+}
+
+#[tokio::test]
+async fn ambiguous_multi_file_movie_transitions_to_needs_manual_import() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Blade Runner 2049", 2017).await;
+
+    let dl_dir = fixture.root_path.join("_ambiguous_dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let f1 = dl_dir.join("disc1.mkv");
+    let f2 = dl_dir.join("disc2.mkv");
+    std::fs::write(&f1, b"part1").unwrap();
+    std::fs::write(&f2, b"part2").unwrap();
+
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let release_title = "Blade.Runner.2049.2017.1080p.BluRay";
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "ambighash1",
+                "name": release_title,
+                "category": "marquee-movies",
+                "state": "uploading",
+                "size": 1000,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "eta": 0,
+                "content_path": dl_dir.to_string_lossy().to_string()
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let grab_res = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "torrent".to_string(),
+            release_token: None,
+            download_url: "magnet:?xt=urn:btih:ambighash1".to_string(),
+            title: release_title.to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            indexer_id: None,
+            indexer_name: None,
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: None,
+            size_bytes: Some(1000),
+        },
+    )
+    .await
+    .expect("grab");
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH");
+
+    let tracked = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.state, "needs_manual_import");
+    assert!(
+        tracked
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("2 video files")
+    );
+
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&fixture.version_target_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(files.is_empty(), "no files should be imported on ambiguity");
+    assert!(f1.is_file());
+    assert!(f2.is_file());
+}
+
+#[tokio::test]
+async fn torrent_cache_to_array_relocation_before_hardlink_import() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Mad Max Fury Road", 2015).await;
+
+    let cache_dir = fixture.root_path.join("_nvme_cache");
+    let array_seed_dir = fixture.root_path.join("_array_seed");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&array_seed_dir).unwrap();
+
+    let release_title = "Mad.Max.Fury.Road.2015.2160p.BluRay.x265-GRP";
+    let cache_file = cache_dir.join(format!("{release_title}.mkv"));
+    let array_file = array_seed_dir.join(format!("{release_title}.mkv"));
+    std::fs::write(&cache_file, b"fake-4k-mkv").unwrap();
+
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    // Configure seed_relocate_path on the client
+    let client_row = download_clients::Entity::find_by_id(&client_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active_client: download_clients::ActiveModel = client_row.into();
+    active_client.seed_relocate_path = Set(Some(array_seed_dir.to_string_lossy().to_string()));
+    active_client.update(&app.state.db).await.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    let set_loc_calls = Arc::new(AtomicUsize::new(0));
+    let set_loc_clone = set_loc_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/setLocation"))
+        .and(body_string_contains("hashes=relochash1"))
+        .respond_with(move |_req: &WireRequest| {
+            set_loc_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    let qbit_state = Arc::new(std::sync::RwLock::new(json!([
+        {
+            "hash": "relochash1",
+            "name": release_title,
+            "category": "marquee-movies",
+            "state": "uploading",
+            "size": 2048,
+            "amount_left": 0,
+            "progress": 1.0,
+            "dlspeed": 0,
+            "eta": 0,
+            "content_path": cache_file.to_string_lossy().to_string()
+        }
+    ])));
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(DynamicJsonResponder {
+            state: qbit_state.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    let grab_res = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "torrent".to_string(),
+            release_token: None,
+            download_url: "magnet:?xt=urn:btih:relochash1".to_string(),
+            title: release_title.to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            indexer_id: None,
+            indexer_name: None,
+            quality: Some("Bluray-2160p".to_string()),
+            custom_format_score: None,
+            size_bytes: Some(2048),
+        },
+    )
+    .await
+    .expect("grab");
+
+    // 1. CDH #1 triggers setLocation and moves state to relocating
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("CDH #1");
+    assert_eq!(set_loc_calls.load(Ordering::SeqCst), 1);
+    let t1 = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t1.state, "relocating");
+
+    // 2. While client reports "moving", CDH #2 waits
+    *qbit_state.write().unwrap() = json!([
+        {
+            "hash": "relochash1",
+            "name": release_title,
+            "category": "marquee-movies",
+            "state": "moving",
+            "size": 2048,
+            "amount_left": 0,
+            "progress": 1.0,
+            "dlspeed": 0,
+            "eta": 0,
+            "content_path": cache_file.to_string_lossy().to_string()
+        }
+    ]);
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("CDH #2");
+    let t2 = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t2.state, "relocating");
+
+    // 3. Simulate client finishing move to array_seed_dir -> CDH #3 hardlinks into library
+    std::fs::rename(&cache_file, &array_file).unwrap();
+    *qbit_state.write().unwrap() = json!([
+        {
+            "hash": "relochash1",
+            "name": release_title,
+            "category": "marquee-movies",
+            "state": "uploading",
+            "size": 2048,
+            "amount_left": 0,
+            "progress": 1.0,
+            "dlspeed": 0,
+            "eta": 0,
+            "content_path": array_file.to_string_lossy().to_string()
+        }
+    ]);
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("CDH #3");
+
+    let t3 = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t3.state, "imported_seeding");
+    assert!(array_file.is_file(), "relocated seed file must remain for seeding");
+
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&fixture.version_target_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(fixture.root_path.join(&files[0].relative_path).is_file());
+}
+
+#[tokio::test]
+async fn rss_sync_matches_monitored_movie_grabs_and_advances_cursor() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let _fixture = create_movie_fixture(&app, "Dune Part Two", 2024).await;
+
+    let _client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let indexer_id = insert_torznab_indexer(&app, &format!("{}/torznab", mock.uri()), None, None).await;
+
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.WEB-DL-RSS1</title>
+      <guid>rss-guid-newest</guid>
+      <link>magnet:?xt=urn:btih:rsshash1</link>
+      <size>4000000000</size>
+      <torznab:attr name="tmdbid" value="693134"/>
+      <torznab:attr name="seeders" value="42"/>
+    </item>
+    <item>
+      <title>Some.Unrelated.Movie.2025.1080p.WEB-DL</title>
+      <guid>rss-guid-older</guid>
+      <link>magnet:?xt=urn:btih:rsshash2</link>
+      <size>2000000000</size>
+      <torznab:attr name="tmdbid" value="999999"/>
+      <torznab:attr name="seeders" value="15"/>
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/torznab/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_xml))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    // 1. First RSS sync grabs matching movie & advances high-water cursor
+    app.state
+        .tasks
+        .run_now("rss_sync")
+        .await
+        .expect("run rss_sync #1");
+
+    let tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].release_title, "Dune.Part.Two.2024.2160p.WEB-DL-RSS1");
+
+    let idx = indexers::Entity::find_by_id(&indexer_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idx.last_rss_guid.as_deref(), Some("rss-guid-newest"));
+
+    // 2. Second RSS sync with same feed stops at high-water cursor and grabs 0
+    app.state
+        .tasks
+        .run_now("rss_sync")
+        .await
+        .expect("run rss_sync #2");
+    let tracked_after = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(tracked_after.len(), 1);
+}
+
+#[tokio::test]
+async fn missing_sweep_respects_opt_in_and_queue_backpressure() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let _f1 = create_movie_fixture(&app, "Inception", 2010).await;
+    let _f2 = create_movie_fixture(&app, "Tenet", 2020).await;
+
+    let _client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let _indexer_id = insert_torznab_indexer(&app, &format!("{}/torznab", mock.uri()), None, None).await;
+
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.BluRay-SWEEP</title>
+      <guid>sweep-guid-1</guid>
+      <link>magnet:?xt=urn:btih:sweep1</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="20"/>
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/torznab/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_xml))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    // 1. Default config has sweep_enabled = false -> 0 grabs
+    let info_disabled = app
+        .state
+        .tasks
+        .run_now("missing_upgrade_sweep")
+        .await
+        .expect("sweep disabled");
+    assert!(
+        info_disabled
+            .last_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("disabled")
+    );
+    assert_eq!(
+        tracked_downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 2. Enable sweep with max_active_downloads = 1 -> grabs only 1, pauses on 2nd
+    let cfg = AutomationConfig {
+        sweep_enabled: true,
+        sweep_batch_size: 10,
+        max_active_downloads: 1,
+        max_auto_grabs_per_hour: 20,
+        ..Default::default()
+    };
+    save_automation_config(&app.state.db, &app.state.secret_key, &cfg)
+        .await
+        .unwrap();
+
+    app.state
+        .tasks
+        .run_now("missing_upgrade_sweep")
+        .await
+        .expect("sweep enabled");
+    assert_eq!(
+        tracked_downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Running sweep again while active == 1 hits backpressure immediately
+    let info_bp = app
+        .state
+        .tasks
+        .run_now("missing_upgrade_sweep")
+        .await
+        .expect("sweep backpressure");
+    assert!(
+        info_bp
+            .last_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("reached cap")
+    );
+    assert_eq!(
+        tracked_downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn mid_download_malware_kill_blocklists_and_triggers_fallback() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "The Matrix", 1999).await;
+
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let _indexer_id =
+        insert_torznab_indexer(&app, &format!("{}/torznab", mock.uri()), None, None).await;
+
+    // Fallback feed returns clean release (and the bad one, which will be blocklisted)
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.WEB-DL-FAKE</title>
+      <guid>mal-guid-1</guid>
+      <link>magnet:?xt=urn:btih:malhash1</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="100"/>
+    </item>
+    <item>
+      <title>The.Matrix.1999.1080p.WEB-DL-CLEAN</title>
+      <guid>mal-guid-2</guid>
+      <link>magnet:?xt=urn:btih:cleanhash2</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="50"/>
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/torznab/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_xml))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "malhash1",
+                "name": "The.Matrix.1999.1080p.WEB-DL-FAKE",
+                "category": "marquee-movies",
+                "state": "downloading",
+                "size": 2000000000_i64,
+                "amount_left": 2000000000_i64,
+                "progress": 0.0,
+                "dlspeed": 100000,
+                "eta": 600,
+                "content_path": ""
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    // qBit file list exposes a malicious .lnk payload at 0% downloaded!
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/files"))
+        .and(query_param("hash", "malhash1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "name": "The.Matrix.1999.mkv.lnk", "size": 4096 }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_clone = delete_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/delete"))
+        .and(body_string_contains("deleteFiles=true"))
+        .respond_with(move |_req: &WireRequest| {
+            delete_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    let grab_res = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "torrent".to_string(),
+            release_token: None,
+            download_url: "magnet:?xt=urn:btih:malhash1".to_string(),
+            title: "The.Matrix.1999.1080p.WEB-DL-FAKE".to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            indexer_id: None,
+            indexer_name: None,
+            quality: Some("WEBDL-1080p".to_string()),
+            custom_format_score: None,
+            size_bytes: Some(2_000_000_000),
+        },
+    )
+    .await
+    .expect("grab malware torrent");
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH");
+
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+
+    let bl = download_blocklist::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(bl.len(), 1);
+    assert_eq!(bl[0].reason, "blocked_file_extension:.lnk");
+
+    let hist = activity_history::Entity::find()
+        .filter(activity_history::Column::TrackedDownloadId.eq(&grab_res.tracked_download_id))
+        .filter(activity_history::Column::EventType.eq("blocklisted"))
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .expect("blocklisted history row");
+    assert!(hist.details_json.contains("The.Matrix.1999.mkv.lnk"));
+
+    // Fallback search must have grabbed the CLEAN release
+    let all_tracked = tracked_downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(all_tracked.len(), 2);
+    assert!(
+        all_tracked
+            .iter()
+            .any(|t| t.release_title == "The.Matrix.1999.1080p.WEB-DL-CLEAN")
+    );
+}
+
+#[tokio::test]
+async fn packed_rar_archive_is_safe_mid_download_and_manual_on_complete() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let fixture = create_movie_fixture(&app, "Heat", 1995).await;
+
+    let rar_dir = fixture.root_path.join("_scene_rar");
+    std::fs::create_dir_all(&rar_dir).unwrap();
+    std::fs::write(rar_dir.join("heat.1995.rar"), b"rar-header").unwrap();
+    std::fs::write(rar_dir.join("heat.1995.r00"), b"rar-part0").unwrap();
+
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let release_title = "Heat.1995.1080p.BluRay-SCENE";
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/files"))
+        .and(query_param("hash", "rarhash1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "name": "heat.1995.rar", "size": 50000000 },
+            { "name": "heat.1995.r00", "size": 50000000 }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_clone = delete_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/delete"))
+        .respond_with(move |_req: &WireRequest| {
+            delete_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    let qbit_state = Arc::new(std::sync::RwLock::new(json!([
+        {
+            "hash": "rarhash1",
+            "name": release_title,
+            "category": "marquee-movies",
+            "state": "downloading",
+            "size": 100000000_i64,
+            "amount_left": 50000000_i64,
+            "progress": 0.5,
+            "dlspeed": 5000000,
+            "eta": 10,
+            "content_path": rar_dir.to_string_lossy().to_string()
+        }
+    ])));
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(DynamicJsonResponder {
+            state: qbit_state.clone(),
+        })
+        .mount(&mock)
+        .await;
+
+    let grab_res = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "torrent".to_string(),
+            release_token: None,
+            download_url: "magnet:?xt=urn:btih:rarhash1".to_string(),
+            title: release_title.to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id),
+            media_item_id: Some(fixture.media_item_id.clone()),
+            version_target_id: Some(fixture.version_target_id.clone()),
+            episode_ids: Vec::new(),
+            indexer_id: None,
+            indexer_name: None,
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: None,
+            size_bytes: Some(100_000_000),
+        },
+    )
+    .await
+    .expect("grab rar torrent");
+
+    // 1. Mid-download check passes safely without killing .rar
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("CDH #1");
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+    let t1 = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(t1.files_checked);
+    assert_eq!(t1.state, "downloading");
+
+    // 2. Upon completion, transitions cleanly to needs_manual_import (no delete, no blocklist)
+    *qbit_state.write().unwrap() = json!([
+        {
+            "hash": "rarhash1",
+            "name": release_title,
+            "category": "marquee-movies",
+            "state": "uploading",
+            "size": 100000000_i64,
+            "amount_left": 0,
+            "progress": 1.0,
+            "dlspeed": 0,
+            "eta": 0,
+            "content_path": rar_dir.to_string_lossy().to_string()
+        }
+    ]);
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("CDH #2");
+
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        download_blocklist::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let t2 = tracked_downloads::Entity::find_by_id(&grab_res.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t2.state, "needs_manual_import");
+    assert!(
+        t2.status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Packed archive")
+    );
+}
+
+#[tokio::test]
+async fn stalled_cleanup_kills_public_torrent_and_protects_private_tracker() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+    let f1 = create_movie_fixture(&app, "Public Stalled", 2020).await;
+    let f2 = create_movie_fixture(&app, "Private Stalled", 2021).await;
+
+    let cfg = AutomationConfig {
+        stalled_cleanup_enabled: true,
+        max_stalled_mins: 10,
+        malware_blocker_enabled: false,
+        auto_fallback_on_failure: false,
+        ..Default::default()
+    };
+    save_automation_config(&app.state.db, &app.state.secret_key, &cfg)
+        .await
+        .unwrap();
+
+    let client_id = insert_qbit_client(&app, &format!("{}/qbit", mock.uri())).await;
+    let pub_idx = insert_torznab_indexer(&app, &mock.uri(), None, None).await;
+    let priv_idx = insert_torznab_indexer(&app, &mock.uri(), None, None).await;
+
+    // Mark private indexer as skip_stalled_strikes = true
+    let priv_row = indexers::Entity::find_by_id(&priv_idx)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut priv_active: indexers::ActiveModel = priv_row.into();
+    priv_active.skip_stalled_strikes = Set(true);
+    priv_active.update(&app.state.db).await.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_clone = delete_calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/delete"))
+        .respond_with(move |_req: &WireRequest| {
+            delete_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/qbit/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "pubstall1",
+                "name": "Public.Stalled.2020.1080p",
+                "category": "marquee-movies",
+                "state": "stalledDL",
+                "size": 1000,
+                "amount_left": 900,
+                "progress": 0.1,
+                "dlspeed": 0,
+                "eta": 8640000,
+                "content_path": ""
+            },
+            {
+                "hash": "privstall2",
+                "name": "Private.Stalled.2021.1080p",
+                "category": "marquee-movies",
+                "state": "stalledDL",
+                "size": 1000,
+                "amount_left": 900,
+                "progress": 0.1,
+                "dlspeed": 0,
+                "eta": 8640000,
+                "content_path": ""
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let g_pub = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "torrent".to_string(),
+            release_token: None,
+            download_url: "magnet:?xt=urn:btih:pubstall1".to_string(),
+            title: "Public.Stalled.2020.1080p".to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id.clone()),
+            media_item_id: Some(f1.media_item_id),
+            version_target_id: Some(f1.version_target_id),
+            episode_ids: Vec::new(),
+            indexer_id: Some(pub_idx),
+            indexer_name: None,
+            quality: None,
+            custom_format_score: None,
+            size_bytes: Some(1000),
+        },
+    )
+    .await
+    .unwrap();
+
+    let g_priv = grab_release(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        Some(&app.state.events),
+        GrabReleaseRequest {
+            protocol: "torrent".to_string(),
+            release_token: None,
+            download_url: "magnet:?xt=urn:btih:privstall2".to_string(),
+            title: "Private.Stalled.2021.1080p".to_string(),
+            media_type: Some("movies".to_string()),
+            client_id: Some(client_id),
+            media_item_id: Some(f2.media_item_id),
+            version_target_id: Some(f2.version_target_id),
+            episode_ids: Vec::new(),
+            indexer_id: Some(priv_idx),
+            indexer_name: None,
+            quality: None,
+            custom_format_score: None,
+            size_bytes: Some(1000),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Backdate stalled_since on both rows to 20 minutes ago
+    let twenty_mins_ago = (Utc::now() - chrono::Duration::minutes(20)).fixed_offset();
+    for id in [&g_pub.tracked_download_id, &g_priv.tracked_download_id] {
+        let row = tracked_downloads::Entity::find_by_id(id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: tracked_downloads::ActiveModel = row.into();
+        active.stalled_since = Set(Some(twenty_mins_ago));
+        active.update(&app.state.db).await.unwrap();
+    }
+
+    app.state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .expect("run CDH");
+
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+
+    let pub_after = tracked_downloads::Entity::find_by_id(&g_pub.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pub_after.state, "failed");
+
+    let priv_after = tracked_downloads::Entity::find_by_id(&g_priv.tracked_download_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(priv_after.state, "failed", "private tracker must be exempt from stalled strikes");
+
+    let bl = download_blocklist::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(bl.len(), 1);
+    assert_eq!(bl[0].reason, "stalled_download");
+    assert_eq!(bl[0].release_title, "Public.Stalled.2020.1080p");
+}
+
+#[tokio::test]
+async fn freeleech_only_and_usenet_first_protocol_preference() {
+    let mock = MockServer::start().await;
+    let app = TestApp::new().await;
+
+    // 1. Torznab indexer with freeleech_mode = "only"
+    let tor_idx = insert_torznab_indexer(&app, &format!("{}/tor", mock.uri()), None, None).await;
+    let row = indexers::Entity::find_by_id(&tor_idx)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: indexers::ActiveModel = row.into();
+    active.freeleech_mode = Set("only".to_string());
+    active.update(&app.state.db).await.unwrap();
+
+    // 2. Newznab (Usenet) indexer
+    let now = Utc::now().fixed_offset();
+    indexers::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set("UsenetIdx".to_string()),
+        protocol: Set("newznab".to_string()),
+        base_url: Set(format!("{}/nzb", mock.uri())),
+        api_key_enc: Set(None),
+        categories_json: Set("[2000]".to_string()),
+        enabled: Set(true),
+        enable_rss: Set(true),
+        enable_interactive_search: Set(true),
+        enable_automatic_search: Set(true),
+        priority: Set(1),
+        rate_limit_per_min: Set(60),
+        minimum_seeders: Set(0),
+        use_proxy: Set(false),
+        tags_json: Set("[]".to_string()),
+        total_queries: Set(0),
+        total_failures: Set(0),
+        consecutive_failures: Set(0),
+        avg_response_ms: Set(0),
+        last_error: Set(None),
+        backoff_until: Set(None),
+        last_checked_at: Set(None),
+        seed_ratio_limit: Set(None),
+        seed_time_limit_mins: Set(None),
+        season_pack_seed_time_mins: Set(None),
+        freeleech_mode: Set("none".to_string()),
+        skip_stalled_strikes: Set(false),
+        last_rss_guid: Set(None),
+        last_rss_pub_date: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Set protocol_preference = "usenet_first"
+    let cfg = AutomationConfig {
+        protocol_preference: "usenet_first".to_string(),
+        ..Default::default()
+    };
+    save_automation_config(&app.state.db, &app.state.secret_key, &cfg)
+        .await
+        .unwrap();
+
+    let tor_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Oppenheimer.2023.1080p.WEB-DL-NOTFL</title>
+      <guid>tor-1</guid>
+      <link>magnet:?xt=urn:btih:notfl</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="200"/>
+      <torznab:attr name="downloadvolumefactor" value="1"/>
+    </item>
+    <item>
+      <title>Oppenheimer.2023.1080p.WEB-DL-FREELEECH</title>
+      <guid>tor-2</guid>
+      <link>magnet:?xt=urn:btih:isfl</link>
+      <size>2000000000</size>
+      <torznab:attr name="seeders" value="100"/>
+      <torznab:attr name="downloadvolumefactor" value="0"/>
+    </item>
+  </channel>
+</rss>"#;
+
+    let nzb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Oppenheimer.2023.1080p.WEB-DL-USENET</title>
+      <guid>nzb-1</guid>
+      <link>https://nzb.example/opp.nzb</link>
+      <size>2000000000</size>
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/tor/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(tor_xml))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/nzb/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nzb_xml))
+        .mount(&mock)
+        .await;
+
+    let res = run_interactive_search(
+        &app.state.db,
+        &app.state.secret_key,
+        &app.state.http_client,
+        &app.state.release_tokens,
+        InteractiveSearchRequest {
+            query: Some("Oppenheimer".to_string()),
+            media_item_id: None,
+            version_target_id: None,
+            episode_ids: Vec::new(),
+            search_type: Some("movie".to_string()),
+            season: None,
+            episode: None,
+            quality_profile_id: None,
+            edition: None,
+            categories: Vec::new(),
+            limit: Some(20),
+        },
+    )
+    .await
+    .expect("interactive search");
+
+    assert_eq!(res.releases.len(), 3);
+    // Usenet ranks #1 due to protocol_preference = "usenet_first"
+    assert_eq!(res.releases[0].release.title, "Oppenheimer.2023.1080p.WEB-DL-USENET");
+    assert!(res.releases[0].accepted);
+    // Freeleech torrent ranks #2 and is accepted
+    assert_eq!(res.releases[1].release.title, "Oppenheimer.2023.1080p.WEB-DL-FREELEECH");
+    assert!(res.releases[1].accepted);
+    assert!(res.releases[1].release.is_freeleech);
+    // Non-freeleech torrent is rejected due to freeleech_mode = "only"
+    assert_eq!(res.releases[2].release.title, "Oppenheimer.2023.1080p.WEB-DL-NOTFL");
+    assert!(!res.releases[2].accepted);
+    assert!(
+        res.releases[2]
+            .rejection_reasons
+            .iter()
+            .any(|r| r.contains("Freeleech Only"))
+    );
+}

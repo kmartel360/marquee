@@ -62,11 +62,12 @@ Incoming HTTP Request
 | `src/http_client.rs` | Shared `reqwest` (`rustls`) client factory with outbound HTTP/SOCKS5 proxy + `$CONFIG_DIR/certs/` custom CA loading |
 | `src/logging.rs` | `tracing` setup (pretty/JSON), rolling log files, and runtime log-level reload handle |
 | `src/events.rs` | `EventBus` (`AppEvent` broadcast) and `ScanJobStore` (in-memory scan progress tracking) |
-| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`) + backup bundle export/restore |
+| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`) with `TaskDeps` & concurrency guard + backup bundle export/restore |
+| `src/automation/` | Autonomous media pipeline: `config.rs` (`automation.config` settings), `hygiene.rs` (malware/blocked-extension & `.rar`-safe archive inspection), `cdh.rs` (Completed/Failed Download Handling, mid-download malware kill, stalled cleanup, optional Cache → Array torrent relocation, hardlink-first import, post-seed cleanup, 1× fallback search), `rss.rs` (RSS Sync with high-water cursors), and `sweep.rs` (bounded opt-in Missing/Upgrade Sweep with queue backpressure) |
 | `src/diagnostics.rs` | Live proxy & auth diagnostic payload |
 | `src/auth/` | `extractor.rs`, `permissions.rs`, `session.rs`, `oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`, `provisioning.rs`, `audit.rs`, `recovery.rs` |
 | `src/middleware/` | `proxy.rs`, `security.rs`, `rate_limit.rs`, `request_id.rs` |
-| `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/defaults), `settings_store.rs`, `entities/` (27 SeaORM entity modules) |
+| `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/defaults), `settings_store.rs`, `entities/` (29 SeaORM entity modules) |
 | `src/library/` | `scanner.rs`, `parser.rs`, `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs`, `fs.rs` |
 | `src/quality/` | `mod.rs`, `scorer.rs` (custom format & quality scoring), `sync.rs` (TRaSH-style profile/format sync) |
 | `src/indexers/` | `client.rs` (Newznab/Torznab), `prowlarr.rs`, `search.rs`, `ReleaseTokenStore` |
@@ -90,6 +91,8 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 9. `m20260109_000001_notifications` — `notification_channels`
 10. `m20260110_000001_virtual_libraries` — `virtual_libraries`
 11. `m20260111_000001_user_preferences` — user UI/appearance preferences
+12. `m20260112_000001_tracked_downloads_and_history` — `tracked_downloads`, `activity_history`, indexer seeding/RSS columns, and download client `seed_relocate_path`
+13. `m20260113_000001_queue_hygiene_and_tracker_rules` — `tracked_downloads` (`files_checked`, `stalled_since`) and `indexers` (`season_pack_seed_time_mins`, `freeleech_mode`, `skip_stalled_strikes`)
 
 ### Frontend (`ui/src/`)
 
@@ -108,7 +111,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 End-to-end Rust integration tests boot the real Axum router against temporary SQLite databases (with `wiremock` for external HTTP services) via `tests/common/mod.rs`:
 - `smoke.rs`, `milestone2_auth_proxy.rs`, `milestone3_providers.rs`, `milestone4_settings_ops.rs`, `security_hardening.rs`
 - `phase1a_library.rs`, `option_a_scanner_seasons.rs`, `option_b_quality_profiles.rs`, `option_c_indexers.rs`, `option_d_download_clients.rs`
-- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `notifications.rs`
+- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `notifications.rs`, `autonomous_loop.rs`
 
 ---
 
@@ -119,17 +122,17 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | Prefix | Module | Purpose |
 | :--- | :--- | :--- |
 | `/healthz`, `/api/v1/health` | `routes/mod.rs` | Health check + DB engine status |
-| `/api/v1/events` | `routes/system.rs` | SSE stream (`scan_started`, `scan_progress`, `scan_completed`, `scan_failed`, `media_updated`) |
+| `/api/v1/events` | `routes/system.rs` | SSE stream (`scan_started`, `scan_progress`, `scan_completed`, `scan_failed`, `media_updated`, `queue_updated`, `download_imported`, `download_failed`) |
 | `/api/v1/auth/*` | `routes/auth.rs`, `routes/providers.rs` | Setup, login/logout, session bootstrap, OIDC, Plex PIN, Jellyfin/Emby, Forward-Auth, user preferences |
 | `/api/v1/iam/*` | `routes/iam.rs` | Users, roles, permissions, policy overrides |
 | `/api/v1/security/*` | `routes/security.rs` | Active sessions, API keys, audit logs |
-| `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, metadata (TMDB) settings |
+| `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), metadata (TMDB) settings |
 | `/api/v1/system/*`, `/api/v1/logs/*` | `routes/system.rs`, `routes/logs.rs` | Tasks, backups, diagnostics, live logs & client log ingestion |
 | `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes |
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
 | `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles, custom formats, profile sync sources, global size limits |
 | `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync, release search & grab |
-| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, remote path mappings, blocklist |
+| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/retry-import`, `/manual-import`), activity history (`/history`), remote path mappings, blocklist |
 | `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections & library refresh |
 | `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & test delivery |
 | `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs` | Sonarr/Radarr v3 compatibility layer for external sync tools (Recyclarr, Profilarr, etc.) |
@@ -145,5 +148,5 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 
 ### B. Media Discovery → Grab → Import → Notify
 1. **Library Scan (`src/library/scanner.rs`):** Walks root folders, parses filenames (`parser.rs`), probes media metadata (`mediainfo.rs` via `ffprobe`), enriches via TMDB (`tmdb.rs`), upserts `media_items`/`seasons`/`episodes`/`media_files`, and broadcasts `AppEvent::Scan*` events over `EventBus`.
-2. **Release Search & Scoring (`src/indexers/search.rs`, `src/quality/scorer.rs`):** Queries enabled indexers (Newznab/Torznab/Prowlarr), scores releases against the target `QualityProfile` + `CustomFormat` rules + global size limits, and issues short-lived release tokens (`ReleaseTokenStore`).
-3. **Download & Import (`src/downloads/manager.rs`, `src/library/importer.rs`):** Submits grabbed releases to the configured download client, tracks queue state with remote path mapping, renames/imports completed files according to `naming.rs` and `media_management.rs`, updates lifecycle state (`lifecycle.rs`), triggers media server refreshes (`media_servers/`), and dispatches notifications (`notifications/`).
+2. **Release Search & Scoring (`src/indexers/search.rs`, `src/quality/scorer.rs`):** Queries enabled indexers (Newznab/Torznab/Prowlarr), filters against `download_blocklist`, scores releases against the target `QualityProfile` + `CustomFormat` rules + global size limits, and issues short-lived release tokens (`ReleaseTokenStore`).
+3. **Tracked Grab & Autonomous Import (`src/downloads/manager.rs`, `src/automation/cdh.rs`, `src/library/importer.rs`):** Submits grabbed releases to the configured download client (pushing per-indexer or global torrent seed ratio/time limits), records `tracked_downloads` and `activity_history`, and polls queues via `completed_download_handling` to hardlink torrents (`imported_seeding` until seed goal completes) or move Usenet downloads, trigger media server refreshes (`media_servers/`), dispatch notifications (`notifications/`), and blocklist + trigger a 1× fallback search on failed downloads.

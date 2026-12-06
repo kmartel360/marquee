@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Ban, Download, FolderSync, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
+import { Ban, Download, FolderSync, HardDrive, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -23,7 +23,32 @@ interface DownloadClientItem {
   enabled: boolean
   add_paused: boolean
   ignore_tls_errors: boolean
+  seed_relocate_path: string | null
   last_error: string | null
+}
+
+interface AutomationConfig {
+  cdh_enabled: boolean
+  cdh_interval_secs: number
+  auto_fallback_on_failure: boolean
+  max_import_retries: number
+  rss_enabled: boolean
+  rss_interval_secs: number
+  sweep_enabled: boolean
+  sweep_interval_secs: number
+  sweep_batch_size: number
+  max_active_downloads: number
+  max_auto_grabs_per_hour: number
+  default_seed_ratio_limit: number | null
+  default_seed_time_limit_mins: number | null
+  warn_on_copy_fallback: boolean
+  malware_blocker_enabled: boolean
+  blocked_extensions: string[]
+  block_no_video_torrents: boolean
+  stalled_cleanup_enabled: boolean
+  max_stalled_mins: number
+  max_metadata_mins: number
+  protocol_preference: string
 }
 
 interface RemoteMapping {
@@ -71,11 +96,24 @@ interface QueueResponse {
   items: QueueItem[]
 }
 
-const activeTab = ref<'clients' | 'queue' | 'mappings'>('clients')
+const activeTab = ref<'clients' | 'seeding' | 'queue' | 'mappings'>('clients')
 const clients = ref<DownloadClientItem[]>([])
 const mappings = ref<RemoteMapping[]>([])
 const blocklist = ref<BlocklistItem[]>([])
 const queue = ref<QueueResponse | null>(null)
+const automationCfg = ref<AutomationConfig | null>(null)
+const savingSeeding = ref(false)
+const defaultSeedRatio = ref<string>('')
+const defaultSeedTimeMins = ref<string>('')
+const warnOnCopyFallback = ref(true)
+const malwareBlockerEnabled = ref(true)
+const blockedExtensions = ref<string[]>([])
+const newBlockedExt = ref('')
+const blockNoVideoTorrents = ref(true)
+const stalledCleanupEnabled = ref(false)
+const maxStalledMins = ref(120)
+const maxMetadataMins = ref(20)
+const protocolPreference = ref<'score_only' | 'usenet_first' | 'torrent_first'>('score_only')
 const loadingQueue = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
@@ -99,6 +137,7 @@ const priority = ref(1)
 const enabled = ref(true)
 const addPaused = ref(false)
 const ignoreTls = ref(false)
+const seedRelocatePath = ref('')
 const testing = ref(false)
 const saving = ref(false)
 const modalError = ref<string | null>(null)
@@ -143,6 +182,7 @@ function openAddModal() {
   enabled.value = true
   addPaused.value = false
   ignoreTls.value = false
+  seedRelocatePath.value = ''
   showClientModal.value = true
 }
 
@@ -169,6 +209,7 @@ function openEditModal(c: DownloadClientItem) {
   enabled.value = c.enabled
   addPaused.value = c.add_paused
   ignoreTls.value = c.ignore_tls_errors
+  seedRelocatePath.value = c.seed_relocate_path ?? ''
   showClientModal.value = true
 }
 
@@ -188,16 +229,33 @@ function onKeydown(e: KeyboardEvent) {
 async function loadAll() {
   error.value = null
   try {
-    const [c, m, b, pw] = await Promise.all([
+    const [c, m, b, pw, autoCfg] = await Promise.all([
       apiFetch<DownloadClientItem[]>('/api/v1/downloads/clients'),
       apiFetch<RemoteMapping[]>('/api/v1/downloads/mappings'),
       apiFetch<BlocklistItem[]>('/api/v1/downloads/blocklist'),
       apiFetch<{ base_url: string; has_api_key: boolean }>('/api/v1/indexers/prowlarr').catch(() => null),
+      apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
     ])
     clients.value = c
     mappings.value = m
     blocklist.value = b
     prowlarrConfigured.value = Boolean(pw?.base_url && pw?.has_api_key)
+    if (autoCfg) {
+      automationCfg.value = autoCfg
+      defaultSeedRatio.value = autoCfg.default_seed_ratio_limit != null ? String(autoCfg.default_seed_ratio_limit) : ''
+      defaultSeedTimeMins.value = autoCfg.default_seed_time_limit_mins != null ? String(autoCfg.default_seed_time_limit_mins) : ''
+      warnOnCopyFallback.value = autoCfg.warn_on_copy_fallback
+      malwareBlockerEnabled.value = autoCfg.malware_blocker_enabled
+      blockedExtensions.value = [...autoCfg.blocked_extensions]
+      blockNoVideoTorrents.value = autoCfg.block_no_video_torrents
+      stalledCleanupEnabled.value = autoCfg.stalled_cleanup_enabled
+      maxStalledMins.value = autoCfg.max_stalled_mins
+      maxMetadataMins.value = autoCfg.max_metadata_mins
+      protocolPreference.value =
+        autoCfg.protocol_preference === 'usenet_first' || autoCfg.protocol_preference === 'torrent_first'
+          ? autoCfg.protocol_preference
+          : 'score_only'
+    }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download clients'
   }
@@ -303,6 +361,7 @@ async function saveClient() {
         enabled: enabled.value,
         add_paused: addPaused.value,
         ignore_tls_errors: ignoreTls.value,
+        seed_relocate_path: seedRelocatePath.value.trim() || null,
       }),
     })
     closeClientModal()
@@ -390,6 +449,54 @@ async function removeBlocklistEntry(id: string) {
   await loadAll()
 }
 
+function addBlockedExtension() {
+  let ext = newBlockedExt.value.trim().toLowerCase()
+  if (!ext) return
+  if (!ext.startsWith('.')) ext = `.${ext}`
+  if (ext.length > 1 && !blockedExtensions.value.includes(ext)) {
+    blockedExtensions.value.push(ext)
+  }
+  newBlockedExt.value = ''
+}
+
+function removeBlockedExtension(ext: string) {
+  blockedExtensions.value = blockedExtensions.value.filter((e) => e !== ext)
+}
+
+async function saveSeedingDefaults() {
+  if (!automationCfg.value) return
+  savingSeeding.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const ratioNum = defaultSeedRatio.value.trim() === '' ? null : Number(defaultSeedRatio.value)
+    const timeNum = defaultSeedTimeMins.value.trim() === '' ? null : Number.parseInt(defaultSeedTimeMins.value, 10)
+    const updated = await apiFetch<AutomationConfig>('/api/v1/settings/automation', {
+      method: 'PUT',
+      body: JSON.stringify({
+        ...automationCfg.value,
+        default_seed_ratio_limit: ratioNum !== null && Number.isFinite(ratioNum) ? ratioNum : null,
+        default_seed_time_limit_mins: timeNum !== null && Number.isFinite(timeNum) ? timeNum : null,
+        warn_on_copy_fallback: warnOnCopyFallback.value,
+        malware_blocker_enabled: malwareBlockerEnabled.value,
+        blocked_extensions: blockedExtensions.value,
+        block_no_video_torrents: blockNoVideoTorrents.value,
+        stalled_cleanup_enabled: stalledCleanupEnabled.value,
+        max_stalled_mins: Number(maxStalledMins.value) || 120,
+        max_metadata_mins: Number(maxMetadataMins.value) || 20,
+        protocol_preference: protocolPreference.value,
+      }),
+    })
+    automationCfg.value = updated
+    blockedExtensions.value = [...updated.blocked_extensions]
+    notice.value = 'Torrent, seeding & queue hygiene settings saved.'
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save seeding settings'
+  } finally {
+    savingSeeding.value = false
+  }
+}
+
 function formatSize(bytes: number): string {
   if (!bytes || bytes <= 0) return '—'
   const gb = bytes / (1024 * 1024 * 1024)
@@ -422,6 +529,14 @@ function formatSpeed(bps: number): string {
         >
           <Download class="mr-1.5 size-3.5" />
           Clients ({{ clients.length }})
+        </Button>
+        <Button
+          size="sm"
+          :variant="activeTab === 'seeding' ? 'default' : 'outline'"
+          @click="activeTab = 'seeding'"
+        >
+          <HardDrive class="mr-1.5 size-3.5" />
+          Torrent &amp; Seeding
         </Button>
         <Button
           size="sm"
@@ -508,6 +623,9 @@ function formatSpeed(bps: number): string {
               <div class="font-mono text-xs text-muted-foreground">{{ c.base_url }}</div>
               <div class="text-xs text-muted-foreground">
                 Categories: {{ c.category_movies }} / {{ c.category_tv }} / {{ c.category_anime }}
+                <span v-if="c.seed_relocate_path" class="ml-1 font-mono text-foreground">
+                  · Relocate → {{ c.seed_relocate_path }}
+                </span>
                 <span v-if="c.last_error" class="text-destructive"> — {{ c.last_error }}</span>
               </div>
             </div>
@@ -609,6 +727,19 @@ function formatSpeed(bps: number): string {
               <Label>Priority (1 = highest)</Label>
               <Input v-model.number="priority" type="number" min="1" max="50" />
             </div>
+            <div
+              v-if="clientType === 'qbittorrent' || clientType === 'transmission' || clientType === 'deluge'"
+              class="space-y-1.5 sm:col-span-2"
+            >
+              <Label>Seed Relocation Path (Optional — Cache → Array)</Label>
+              <Input
+                v-model="seedRelocatePath"
+                placeholder="e.g. /data/torrents-seed (leave empty to import in-place)"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                When set, Marquee asks the client to relocate completed torrents here before hardlinking into your library.
+              </p>
+            </div>
           </div>
 
           <div class="flex flex-wrap gap-4 text-sm">
@@ -637,6 +768,171 @@ function formatSpeed(bps: number): string {
               </Button>
             </div>
           </div>
+        </CardContent>
+      </Card>
+    </div>
+
+    <!-- TAB 1.5: TORRENT & SEEDING DEFAULTS -->
+    <div v-if="activeTab === 'seeding'" class="space-y-4">
+      <Card>
+        <CardHeader>
+          <CardTitle class="text-base">Global Torrent &amp; Seeding Defaults</CardTitle>
+          <CardDescription>
+            Fallback seed ratio and seed time goals pushed to torrent clients when an indexer does not define its own override.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-4">
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label>Default Seed Ratio Limit</Label>
+              <Input
+                v-model="defaultSeedRatio"
+                type="number"
+                step="0.1"
+                min="0"
+                placeholder="Leave blank to use client default (e.g. 1.0 or 2.0)"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label>Default Seed Time Limit (minutes)</Label>
+              <Input
+                v-model="defaultSeedTimeMins"
+                type="number"
+                min="0"
+                placeholder="Leave blank to use client default (e.g. 10080 = 7 days)"
+              />
+            </div>
+          </div>
+
+          <label class="flex cursor-pointer items-center gap-2 text-sm">
+            <input v-model="warnOnCopyFallback" type="checkbox" class="accent-primary" />
+            Warn when torrent hardlink falls back to copy (cross-filesystem mount detected)
+          </label>
+
+          <div class="flex justify-end">
+            <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
+              {{ savingSeeding ? 'Saving…' : 'Save Seeding & Hygiene Settings' }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle class="text-base">Queue Hygiene, Malware Blocker &amp; Protocol Preference</CardTitle>
+          <CardDescription>
+            Block fake/malware releases mid-download via torrent file-list inspection, protect against stalled grabs, and set hybrid Usenet/Torrent preference.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-4 text-xs">
+          <div class="space-y-2.5">
+            <label class="flex cursor-pointer items-center gap-2 text-sm">
+              <input v-model="malwareBlockerEnabled" type="checkbox" class="accent-primary" />
+              Enable mid-download &amp; pre-import malware/extension blocker
+            </label>
+            <label class="flex cursor-pointer items-center gap-2 text-sm">
+              <input v-model="blockNoVideoTorrents" type="checkbox" class="accent-primary" />
+              Block torrents containing no video or archive files (.rar/.zip/.7z are preserved safely)
+            </label>
+          </div>
+
+          <div class="space-y-2">
+            <Label>Blocked File Extensions</Label>
+            <div class="flex flex-wrap gap-1.5">
+              <span
+                v-for="ext in blockedExtensions"
+                :key="ext"
+                class="inline-flex items-center gap-1 rounded-md border bg-muted/50 px-2 py-0.5 font-mono text-[11px]"
+              >
+                {{ ext }}
+                <button
+                  type="button"
+                  class="cursor-pointer text-muted-foreground hover:text-destructive"
+                  @click="removeBlockedExtension(ext)"
+                >
+                  <X class="size-3" />
+                </button>
+              </span>
+            </div>
+            <div class="flex max-w-xs gap-2">
+              <Input
+                v-model="newBlockedExt"
+                placeholder=".lnk or .exe"
+                class="h-8 font-mono text-xs"
+                @keyup.enter.prevent="addBlockedExtension"
+              />
+              <Button size="sm" variant="outline" class="h-8" @click="addBlockedExtension">Add</Button>
+            </div>
+          </div>
+
+          <div class="grid gap-4 border-t pt-4 sm:grid-cols-3">
+            <div class="space-y-2">
+              <label class="flex cursor-pointer items-center gap-2 font-medium">
+                <input v-model="stalledCleanupEnabled" type="checkbox" class="accent-primary" />
+                Auto-clean stalled downloads (Opt-in)
+              </label>
+              <p class="text-[11px] text-muted-foreground">
+                Indexers with "Skip stalled strikes" enabled are never penalized.
+              </p>
+            </div>
+            <div class="space-y-1.5">
+              <Label>Max Stalled Time (minutes)</Label>
+              <Input v-model.number="maxStalledMins" type="number" min="5" max="10080" class="h-8 text-xs" />
+            </div>
+            <div class="space-y-1.5">
+              <Label>Max Metadata Wait (minutes)</Label>
+              <Input v-model.number="maxMetadataMins" type="number" min="1" max="1440" class="h-8 text-xs" />
+            </div>
+          </div>
+
+          <div class="grid gap-4 border-t pt-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label>Hybrid Protocol Preference</Label>
+              <select
+                v-model="protocolPreference"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-xs"
+              >
+                <option value="score_only">Score Only (quality &amp; CF score decides)</option>
+                <option value="usenet_first">Prefer Usenet (tie-break toward Usenet)</option>
+                <option value="torrent_first">Prefer Torrent (tie-break toward Torrent)</option>
+              </select>
+            </div>
+            <div class="flex items-end justify-end">
+              <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
+                {{ savingSeeding ? 'Saving…' : 'Save Seeding & Hygiene Settings' }}
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle class="text-base">Cache → Array Seed Relocation</CardTitle>
+          <CardDescription>
+            Configure a per-client Seed Relocation Path by editing any torrent client on the Clients tab.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-2 text-xs">
+          <div
+            v-for="c in clients.filter((cl) => cl.protocol === 'torrent')"
+            :key="c.id"
+            class="flex items-center justify-between rounded border px-3 py-2"
+          >
+            <div>
+              <span class="font-medium">{{ c.name }}</span>
+              <span class="ml-2 font-mono text-muted-foreground">
+                {{ c.seed_relocate_path || 'Disabled (import in-place)' }}
+              </span>
+            </div>
+            <Button size="sm" variant="outline" @click="openEditModal(c)">Edit</Button>
+          </div>
+          <p
+            v-if="clients.filter((cl) => cl.protocol === 'torrent').length === 0"
+            class="text-muted-foreground"
+          >
+            No torrent download clients configured yet.
+          </p>
         </CardContent>
       </Card>
     </div>

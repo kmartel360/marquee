@@ -140,6 +140,11 @@ pub async fn fetch_queue(
                 progress_pct: pct.clamp(0.0, 100.0),
                 download_speed_bps: if status == "downloading" { speed_bps } else { 0 },
                 eta_seconds: None,
+                seed_ratio: None,
+                seed_time_secs: None,
+                is_metadata_stalled: false,
+                is_stalled: false,
+                seeder_count: None,
                 remote_output_path: None,
                 mapped_output_path: None,
                 error_message: None,
@@ -198,6 +203,11 @@ pub async fn fetch_queue(
                 progress_pct: if status == "completed" { 100.0 } else { 0.0 },
                 download_speed_bps: 0,
                 eta_seconds: None,
+                seed_ratio: None,
+                seed_time_secs: None,
+                is_metadata_stalled: false,
+                is_stalled: false,
+                seeder_count: None,
                 remote_output_path: s
                     .get("storage")
                     .and_then(Value::as_str)

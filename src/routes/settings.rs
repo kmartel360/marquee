@@ -16,6 +16,7 @@ use crate::{
         oidc::{self, OidcConfig},
         plex::{self, PlexConfig},
     },
+    automation::config::{AutomationConfig, load_automation_config, save_automation_config},
     crypto::SecretKeySource,
     db::settings_store::{SETTING_LOCAL_AUTH_ENABLED, get_bool_setting, set_setting},
     error::AppError,
@@ -84,6 +85,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/auth/plex", put(update_plex))
         .route("/auth/jellyfin", put(update_jellyfin))
         .route("/auth/forward-auth", put(update_forward_auth))
+        .route("/automation", get(get_automation).put(update_automation))
 }
 
 async fn get_general(
@@ -396,4 +398,94 @@ async fn update_forward_auth(
     .await;
 
     Ok(Json(serde_json::json!({ "saved": true })))
+}
+
+async fn get_automation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<AutomationConfig>, AppError> {
+    auth.require_permission("system.settings")?;
+    let cfg = load_automation_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(cfg))
+}
+
+async fn update_automation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(mut body): Json<AutomationConfig>,
+) -> Result<Json<AutomationConfig>, AppError> {
+    auth.require_permission("system.settings")?;
+
+    // Clamp operational bounds
+    body.cdh_interval_secs = body.cdh_interval_secs.clamp(15, 3600);
+    body.max_import_retries = body.max_import_retries.clamp(1, 20);
+    body.rss_interval_secs = body.rss_interval_secs.clamp(60, 86_400);
+    body.sweep_interval_secs = body.sweep_interval_secs.clamp(300, 604_800);
+    body.sweep_batch_size = body.sweep_batch_size.clamp(1, 100);
+    body.max_active_downloads = body.max_active_downloads.clamp(1, 500);
+    body.max_auto_grabs_per_hour = body.max_auto_grabs_per_hour.clamp(1, 500);
+    body.default_seed_ratio_limit = body.default_seed_ratio_limit.filter(|r| *r >= 0.0);
+    body.default_seed_time_limit_mins = body.default_seed_time_limit_mins.filter(|m| *m >= 0);
+    body.max_stalled_mins = body.max_stalled_mins.clamp(5, 10_080);
+    body.max_metadata_mins = body.max_metadata_mins.clamp(1, 1440);
+    body.protocol_preference = match body.protocol_preference.trim().to_ascii_lowercase().as_str() {
+        "usenet_first" => "usenet_first".to_string(),
+        "torrent_first" => "torrent_first".to_string(),
+        _ => "score_only".to_string(),
+    };
+    body.blocked_extensions = body
+        .blocked_extensions
+        .into_iter()
+        .map(|ext| {
+            let clean = ext.trim().to_ascii_lowercase();
+            if clean.is_empty() || clean.starts_with('.') {
+                clean
+            } else {
+                format!(".{clean}")
+            }
+        })
+        .filter(|ext| ext.len() > 1)
+        .collect();
+    body.blocked_extensions.sort();
+    body.blocked_extensions.dedup();
+
+    save_automation_config(&state.db, &state.secret_key, &body)
+        .await
+        .map_err(AppError::Internal)?;
+
+    state
+        .tasks
+        .set_interval("completed_download_handling", body.cdh_interval_secs)
+        .await;
+    state
+        .tasks
+        .set_interval("rss_sync", body.rss_interval_secs)
+        .await;
+    state
+        .tasks
+        .set_interval("missing_upgrade_sweep", body.sweep_interval_secs)
+        .await;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.automation.updated",
+            provider: None,
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "cdh_enabled": body.cdh_enabled,
+                "rss_enabled": body.rss_enabled,
+                "sweep_enabled": body.sweep_enabled,
+            })),
+        },
+    )
+    .await;
+
+    Ok(Json(body))
 }

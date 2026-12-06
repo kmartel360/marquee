@@ -1,7 +1,7 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "indexers")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
@@ -28,6 +28,14 @@ pub struct Model {
     pub last_error: Option<String>,
     pub backoff_until: Option<DateTimeWithTimeZone>,
     pub last_checked_at: Option<DateTimeWithTimeZone>,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_mins: Option<i32>,
+    pub season_pack_seed_time_mins: Option<i32>,
+    /// `none` | `prefer` | `only`
+    pub freeleech_mode: String,
+    pub skip_stalled_strikes: bool,
+    pub last_rss_guid: Option<String>,
+    pub last_rss_pub_date: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

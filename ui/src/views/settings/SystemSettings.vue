@@ -9,21 +9,42 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
 } from 'lucide-vue-next'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
 
 interface TaskItem {
   id: string
   name: string
   description: string
+  interval_secs: number
   status: string
   last_run_at: string | null
   next_run_at: string
   last_message: string | null
+}
+
+interface AutomationConfig {
+  cdh_enabled: boolean
+  cdh_interval_secs: number
+  auto_fallback_on_failure: boolean
+  max_import_retries: number
+  rss_enabled: boolean
+  rss_interval_secs: number
+  sweep_enabled: boolean
+  sweep_interval_secs: number
+  sweep_batch_size: number
+  max_active_downloads: number
+  max_auto_grabs_per_hour: number
+  default_seed_ratio_limit: number | null
+  default_seed_time_limit_mins: number | null
+  warn_on_copy_fallback: boolean
 }
 
 interface BackupItem {
@@ -51,6 +72,8 @@ interface DiagnosticsPayload {
 }
 
 const tasks = ref<TaskItem[]>([])
+const automation = ref<AutomationConfig | null>(null)
+const savingAutomation = ref(false)
 const backups = ref<BackupItem[]>([])
 const logLines = ref<string[]>([])
 const logLevel = ref('info')
@@ -64,16 +87,18 @@ let eventSource: EventSource | null = null
 async function loadAll() {
   error.value = null
   try {
-    const [t, b, l, d] = await Promise.all([
+    const [t, b, l, d, auto] = await Promise.all([
       apiFetch<TaskItem[]>('/api/v1/system/tasks'),
       apiFetch<BackupItem[]>('/api/v1/system/backups'),
       apiFetch<{ lines: string[] }>('/api/v1/system/logs?lines=100'),
       apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
+      apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
     ])
     tasks.value = t
     backups.value = b
     logLines.value = l.lines
     diag.value = d
+    if (auto) automation.value = auto
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load system data'
   }
@@ -84,6 +109,25 @@ onMounted(loadAll)
 onBeforeUnmount(() => {
   eventSource?.close()
 })
+
+async function saveAutomation() {
+  if (!automation.value) return
+  savingAutomation.value = true
+  notice.value = null
+  error.value = null
+  try {
+    automation.value = await apiFetch<AutomationConfig>('/api/v1/settings/automation', {
+      method: 'PUT',
+      body: JSON.stringify(automation.value),
+    })
+    notice.value = 'Automation settings saved and scheduler intervals updated.'
+    await loadAll()
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save automation settings'
+  } finally {
+    savingAutomation.value = false
+  }
+}
 
 async function runTask(id: string) {
   notice.value = null
@@ -239,6 +283,82 @@ function copyText(text: string) {
       </CardContent>
     </Card>
 
+    <!-- Automation Settings -->
+    <Card v-if="automation">
+      <CardHeader class="flex-row items-center justify-between">
+        <div>
+          <CardTitle class="flex items-center gap-2">
+            <SlidersHorizontal class="size-4" />
+            Automation &amp; Backpressure
+          </CardTitle>
+          <CardDescription>
+            Control Completed Download Handling, RSS Sync, and bounded Missing/Upgrade Sweeps.
+          </CardDescription>
+        </div>
+        <Button size="sm" :disabled="savingAutomation" @click="saveAutomation">
+          {{ savingAutomation ? 'Saving…' : 'Save Automation' }}
+        </Button>
+      </CardHeader>
+      <CardContent class="space-y-4 text-xs">
+        <div class="grid gap-4 sm:grid-cols-3">
+          <div class="space-y-2 rounded-lg border bg-background/50 p-3">
+            <label class="flex cursor-pointer items-center gap-2 font-medium">
+              <input v-model="automation.cdh_enabled" type="checkbox" class="accent-primary" />
+              Completed Download Handling
+            </label>
+            <div class="space-y-1">
+              <Label class="text-[11px]">Poll Interval (sec)</Label>
+              <Input v-model.number="automation.cdh_interval_secs" type="number" min="15" max="3600" class="h-8 text-xs" />
+            </div>
+            <label class="flex cursor-pointer items-center gap-2 text-muted-foreground">
+              <input v-model="automation.auto_fallback_on_failure" type="checkbox" class="accent-primary" />
+              1× fallback search on failure
+            </label>
+          </div>
+
+          <div class="space-y-2 rounded-lg border bg-background/50 p-3">
+            <label class="flex cursor-pointer items-center gap-2 font-medium">
+              <input v-model="automation.rss_enabled" type="checkbox" class="accent-primary" />
+              RSS Sync
+            </label>
+            <div class="space-y-1">
+              <Label class="text-[11px]">Poll Interval (sec)</Label>
+              <Input v-model.number="automation.rss_interval_secs" type="number" min="60" max="86400" class="h-8 text-xs" />
+            </div>
+            <div class="space-y-1">
+              <Label class="text-[11px]">Max Import Retries</Label>
+              <Input v-model.number="automation.max_import_retries" type="number" min="1" max="20" class="h-8 text-xs" />
+            </div>
+          </div>
+
+          <div class="space-y-2 rounded-lg border bg-background/50 p-3">
+            <label class="flex cursor-pointer items-center gap-2 font-medium">
+              <input v-model="automation.sweep_enabled" type="checkbox" class="accent-primary" />
+              Missing &amp; Upgrade Sweep (Opt-in)
+            </label>
+            <div class="grid grid-cols-2 gap-2">
+              <div class="space-y-1">
+                <Label class="text-[11px]">Interval (sec)</Label>
+                <Input v-model.number="automation.sweep_interval_secs" type="number" min="300" max="604800" class="h-8 text-xs" />
+              </div>
+              <div class="space-y-1">
+                <Label class="text-[11px]">Batch Size</Label>
+                <Input v-model.number="automation.sweep_batch_size" type="number" min="1" max="100" class="h-8 text-xs" />
+              </div>
+              <div class="space-y-1">
+                <Label class="text-[11px]">Max Active Queue</Label>
+                <Input v-model.number="automation.max_active_downloads" type="number" min="1" max="500" class="h-8 text-xs" />
+              </div>
+              <div class="space-y-1">
+                <Label class="text-[11px]">Max Grabs / Hour</Label>
+                <Input v-model.number="automation.max_auto_grabs_per_hour" type="number" min="1" max="500" class="h-8 text-xs" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+
     <!-- Scheduled Tasks -->
     <Card>
       <CardHeader>
@@ -250,6 +370,7 @@ function copyText(text: string) {
             <div class="flex items-center gap-2 font-medium">
               {{ t.name }}
               <Badge variant="outline" class="text-[10px] uppercase">{{ t.status }}</Badge>
+              <span class="font-mono text-[11px] font-normal text-muted-foreground">every {{ t.interval_secs }}s</span>
             </div>
             <p class="text-xs text-muted-foreground">{{ t.description }}</p>
             <p v-if="t.last_message" class="mt-0.5 font-mono text-xs text-muted-foreground">

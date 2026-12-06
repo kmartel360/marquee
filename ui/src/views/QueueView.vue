@@ -4,17 +4,23 @@ import {
   Ban,
   CircleCheck,
   Download,
+  ExternalLink,
+  FolderInput,
+  History,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Trash2,
+  X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppShell from '@/components/AppShell.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent } from '@/components/ui/card'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
 import { formatBytes, formatRelativeDate } from '@/lib/libraryView'
 
@@ -58,8 +64,53 @@ interface BlocklistItem {
   created_at: string
 }
 
-const activeTab = ref<'active' | 'completed' | 'blocklist'>('active')
+interface TrackedDownloadItem {
+  id: string
+  client_id: string
+  client_name: string | null
+  external_id: string | null
+  protocol: string
+  category: string | null
+  release_title: string
+  indexer_name: string | null
+  media_item_id: string | null
+  media_title: string | null
+  version_target_id: string | null
+  episode_ids: string[]
+  quality: string | null
+  custom_format_score: number | null
+  size_bytes: number | null
+  state: string
+  status_message: string | null
+  retry_count: number
+  fallback_triggered: boolean
+  grabbed_at: string
+  imported_at: string | null
+  updated_at: string
+}
+
+interface ActivityHistoryItem {
+  id: string
+  event_type: string
+  media_item_id: string | null
+  media_title: string | null
+  version_target_id: string | null
+  episode_id: string | null
+  tracked_download_id: string | null
+  source_title: string
+  quality: string | null
+  custom_format_score: number | null
+  protocol: string | null
+  indexer_name: string | null
+  download_client_name: string | null
+  details: Record<string, unknown>
+  created_at: string
+}
+
+const activeTab = ref<'active' | 'completed' | 'history' | 'blocklist'>('active')
 const queue = ref<QueueResponse | null>(null)
+const tracked = ref<TrackedDownloadItem[]>([])
+const history = ref<ActivityHistoryItem[]>([])
 const blocklist = ref<BlocklistItem[]>([])
 const loading = ref(false)
 const autoRefresh = ref(true)
@@ -68,6 +119,15 @@ const clientFilter = ref('')
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const busyKey = ref<string | null>(null)
+
+// Manual Import Modal
+const manualTarget = ref<TrackedDownloadItem | null>(null)
+const manualSourcePath = ref('')
+const manualVersionTargetId = ref('')
+const manualEpisodeId = ref('')
+const manualMode = ref<'hardlink_or_copy' | 'move' | 'copy'>('hardlink_or_copy')
+const manualSubmitting = ref(false)
+const manualError = ref<string | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -101,6 +161,93 @@ const visibleBlocklist = computed(() => {
   )
 })
 
+const visibleHistory = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  if (!q) return history.value
+  return history.value.filter(
+    (h) =>
+      h.source_title.toLowerCase().includes(q) ||
+      h.event_type.toLowerCase().includes(q) ||
+      (h.media_title || '').toLowerCase().includes(q) ||
+      (h.indexer_name || '').toLowerCase().includes(q),
+  )
+})
+
+const trackedByQueueKey = computed(() => {
+  const map = new Map<string, TrackedDownloadItem>()
+  for (const t of tracked.value) {
+    if (t.external_id) {
+      map.set(`${t.client_id}:${t.external_id}`, t)
+    }
+  }
+  return map
+})
+
+const manualAttentionItems = computed(() =>
+  tracked.value.filter((t) => t.state === 'needs_manual_import'),
+)
+
+function trackedForItem(item: QueueItem): TrackedDownloadItem | undefined {
+  return trackedByQueueKey.value.get(`${item.client_id}:${item.external_id}`)
+}
+
+function trackedStateLabel(state: string): string {
+  switch (state) {
+    case 'queued':
+      return 'Queued'
+    case 'downloading':
+      return 'Downloading'
+    case 'relocating':
+      return 'Relocating'
+    case 'importing':
+      return 'Importing'
+    case 'imported_seeding':
+      return 'Imported (Seeding)'
+    case 'imported':
+      return 'Imported'
+    case 'needs_manual_import':
+      return 'Needs Manual Import'
+    case 'failed':
+      return 'Failed'
+    default:
+      return state
+  }
+}
+
+function trackedStateClass(state: string): string {
+  switch (state) {
+    case 'imported':
+    case 'imported_seeding':
+      return 'bg-emerald-500/15 text-emerald-400'
+    case 'needs_manual_import':
+      return 'bg-amber-500/15 text-amber-300'
+    case 'failed':
+      return 'bg-destructive/15 text-destructive'
+    case 'relocating':
+    case 'importing':
+      return 'bg-sky-500/15 text-sky-400'
+    default:
+      return 'bg-primary/15 text-primary'
+  }
+}
+
+function historyBadgeClass(eventType: string): string {
+  switch (eventType) {
+    case 'imported':
+      return 'bg-emerald-500/15 text-emerald-400'
+    case 'upgraded':
+      return 'bg-violet-500/15 text-violet-300'
+    case 'relocated':
+      return 'bg-sky-500/15 text-sky-400'
+    case 'failed':
+    case 'import_failed':
+    case 'blocklisted':
+      return 'bg-destructive/15 text-destructive'
+    default:
+      return 'bg-primary/15 text-primary'
+  }
+}
+
 const totalSpeedBps = computed(() =>
   activeItems.value.reduce((sum, i) => sum + (i.download_speed_bps || 0), 0),
 )
@@ -131,16 +278,102 @@ async function loadAll(silent = false) {
   if (!silent) loading.value = true
   error.value = null
   try {
-    const [qRes, blRes] = await Promise.all([
+    const [qRes, tRes, hRes, blRes] = await Promise.all([
       apiFetch<QueueResponse>('/api/v1/downloads/queue'),
+      apiFetch<TrackedDownloadItem[]>('/api/v1/downloads/tracked').catch(() => []),
+      apiFetch<ActivityHistoryItem[]>('/api/v1/downloads/history?limit=150').catch(() => []),
       apiFetch<BlocklistItem[]>('/api/v1/downloads/blocklist').catch(() => []),
     ])
     queue.value = qRes
+    tracked.value = tRes
+    history.value = hRes
     blocklist.value = blRes
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download queue'
   } finally {
     if (!silent) loading.value = false
+  }
+}
+
+async function retryTrackedImport(item: TrackedDownloadItem) {
+  busyKey.value = item.id
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<{ message?: string }>(
+      `/api/v1/downloads/tracked/${encodeURIComponent(item.id)}/retry-import`,
+      { method: 'POST' },
+    )
+    notice.value = res.message || `Retried import for "${item.release_title}".`
+    await loadAll(true)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to retry import'
+  } finally {
+    busyKey.value = null
+  }
+}
+
+function openManualImport(item: TrackedDownloadItem, suggestedPath?: string | null) {
+  manualTarget.value = item
+  manualSourcePath.value = suggestedPath || ''
+  manualVersionTargetId.value = item.version_target_id || ''
+  manualEpisodeId.value = item.episode_ids[0] || ''
+  manualMode.value = item.protocol === 'usenet' ? 'move' : 'hardlink_or_copy'
+  manualError.value = null
+}
+
+function closeManualImport() {
+  manualTarget.value = null
+  manualError.value = null
+}
+
+async function submitManualImport() {
+  if (!manualTarget.value) return
+  manualSubmitting.value = true
+  manualError.value = null
+  try {
+    const res = await apiFetch<{ relative_path: string; transfer_method: string }>(
+      `/api/v1/downloads/tracked/${encodeURIComponent(manualTarget.value.id)}/manual-import`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          source_path: manualSourcePath.value.trim(),
+          version_target_id: manualVersionTargetId.value.trim(),
+          episode_id: manualEpisodeId.value.trim() || null,
+          mode: manualMode.value,
+        }),
+      },
+    )
+    notice.value = `Manually imported via ${res.transfer_method} → ${res.relative_path}`
+    closeManualImport()
+    await loadAll(true)
+  } catch (err) {
+    manualError.value = err instanceof ApiError ? err.displayMessage() : 'Manual import failed'
+  } finally {
+    manualSubmitting.value = false
+  }
+}
+
+async function researchFromHistory(entry: ActivityHistoryItem) {
+  if (!entry.media_item_id) return
+  busyKey.value = entry.id
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<{ message: string }>('/api/v1/indexers/auto-search', {
+      method: 'POST',
+      body: JSON.stringify({
+        media_item_id: entry.media_item_id,
+        version_target_id: entry.version_target_id || null,
+        episode_ids: entry.episode_id ? [entry.episode_id] : [],
+      }),
+    })
+    notice.value = res.message
+    await loadAll(true)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Re-search failed'
+  } finally {
+    busyKey.value = null
   }
 }
 
@@ -287,6 +520,16 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 transition-colors"
+            :class="activeTab === 'history' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+            @click="activeTab = 'history'"
+          >
+            <History class="size-3.5" />
+            Activity History
+            <span class="font-mono opacity-80">({{ history.length }})</span>
+          </button>
+          <button
+            type="button"
+            class="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 transition-colors"
             :class="activeTab === 'blocklist' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
             @click="activeTab = 'blocklist'"
           >
@@ -316,8 +559,55 @@ onBeforeUnmount(() => {
         {{ notice }}
       </div>
 
+      <!-- Needs Manual Import Attention Strip -->
+      <div
+        v-if="manualAttentionItems.length > 0 && (activeTab === 'active' || activeTab === 'completed')"
+        class="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs"
+      >
+        <div class="flex items-center gap-2 font-medium text-amber-300">
+          <TriangleAlert class="size-4" />
+          {{ manualAttentionItems.length }} download(s) need manual import
+        </div>
+        <div
+          v-for="t in manualAttentionItems"
+          :key="t.id"
+          class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/60 px-3 py-2"
+        >
+          <div class="min-w-0 space-y-0.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-medium">{{ t.release_title }}</span>
+              <RouterLink
+                v-if="t.media_item_id"
+                :to="`/media/${t.media_item_id}`"
+                class="inline-flex items-center gap-1 text-primary hover:underline"
+              >
+                {{ t.media_title || 'View Media' }}
+                <ExternalLink class="size-3" />
+              </RouterLink>
+            </div>
+            <p v-if="t.status_message" class="text-amber-300/90">{{ t.status_message }}</p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 text-[11px]"
+              :disabled="busyKey === t.id"
+              @click="retryTrackedImport(t)"
+            >
+              <RotateCcw class="size-3" />
+              Retry Import
+            </Button>
+            <Button size="sm" class="h-7 text-[11px]" @click="openManualImport(t)">
+              <FolderInput class="size-3" />
+              Manual Import
+            </Button>
+          </div>
+        </div>
+      </div>
+
       <!-- No Clients Configured -->
-      <Card v-if="!loading && queue && queue.clients.length === 0 && activeTab !== 'blocklist'">
+      <Card v-if="!loading && queue && queue.clients.length === 0 && activeTab !== 'blocklist' && activeTab !== 'history'">
         <CardContent class="flex flex-col items-center justify-center py-14 text-center">
           <Download class="size-9 text-muted-foreground/50" />
           <h2 class="mt-3 text-sm font-medium">No download clients configured</h2>
@@ -359,6 +649,22 @@ onBeforeUnmount(() => {
                   <Badge variant="secondary" class="text-[10px] capitalize" :class="statusBadgeClass(item.status)">
                     {{ item.status }}
                   </Badge>
+                  <Badge
+                    v-if="trackedForItem(item)"
+                    variant="secondary"
+                    class="text-[10px]"
+                    :class="trackedStateClass(trackedForItem(item)!.state)"
+                  >
+                    {{ trackedStateLabel(trackedForItem(item)!.state) }}
+                  </Badge>
+                  <RouterLink
+                    v-if="trackedForItem(item)?.media_item_id"
+                    :to="`/media/${trackedForItem(item)!.media_item_id}`"
+                    class="inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
+                  >
+                    {{ trackedForItem(item)!.media_title || 'View Media' }}
+                    <ExternalLink class="size-3" />
+                  </RouterLink>
                   <Badge variant="outline" class="text-[10px]">{{ item.client_name }}</Badge>
                   <Badge v-if="item.category" variant="secondary" class="font-mono text-[10px]">
                     {{ item.category }}
@@ -367,6 +673,13 @@ onBeforeUnmount(() => {
                 <p v-if="item.error_message" class="flex items-center gap-1.5 text-destructive">
                   <TriangleAlert class="size-3.5 shrink-0" />
                   <span>{{ item.error_message }}</span>
+                </p>
+                <p
+                  v-else-if="trackedForItem(item)?.status_message"
+                  class="flex items-center gap-1.5 text-amber-300"
+                >
+                  <TriangleAlert class="size-3.5 shrink-0" />
+                  <span>{{ trackedForItem(item)!.status_message }}</span>
                 </p>
                 <p v-else-if="item.mapped_output_path || item.remote_output_path" class="truncate font-mono text-[11px] text-muted-foreground">
                   {{ item.mapped_output_path || item.remote_output_path }}
@@ -380,6 +693,16 @@ onBeforeUnmount(() => {
                     {{ formatSpeed(item.download_speed_bps) }} · ETA {{ formatEta(item.eta_seconds) }}
                   </div>
                 </div>
+                <Button
+                  v-if="trackedForItem(item)?.state === 'needs_manual_import'"
+                  size="sm"
+                  variant="secondary"
+                  class="h-7 text-[11px]"
+                  @click="openManualImport(trackedForItem(item)!, item.mapped_output_path || item.remote_output_path)"
+                >
+                  <FolderInput class="size-3" />
+                  Manual Import
+                </Button>
                 <Button
                   size="sm"
                   variant="outline"
@@ -426,6 +749,68 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
+      <!-- Activity History Tab -->
+      <template v-else-if="activeTab === 'history'">
+        <div
+          v-if="visibleHistory.length === 0"
+          class="flex flex-col items-center justify-center rounded-lg border border-dashed py-14 text-center"
+        >
+          <History class="size-8 text-muted-foreground/50" />
+          <p class="mt-2.5 text-sm font-medium">No activity history yet</p>
+          <p class="mt-1 text-xs text-muted-foreground">
+            Grabs, imports, upgrades, relocations, and failures will appear here as Marquee automates your library.
+          </p>
+        </div>
+
+        <div v-else class="divide-y rounded-lg border bg-card text-xs">
+          <div
+            v-for="entry in visibleHistory"
+            :key="entry.id"
+            class="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+          >
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <Badge
+                  variant="secondary"
+                  class="text-[10px] uppercase"
+                  :class="historyBadgeClass(entry.event_type)"
+                >
+                  {{ entry.event_type.replace('_', ' ') }}
+                </Badge>
+                <span class="truncate font-medium">{{ entry.source_title }}</span>
+                <Badge v-if="entry.quality" variant="outline" class="text-[10px]">{{ entry.quality }}</Badge>
+                <RouterLink
+                  v-if="entry.media_item_id"
+                  :to="`/media/${entry.media_item_id}`"
+                  class="inline-flex items-center gap-1 text-primary hover:underline"
+                >
+                  {{ entry.media_title || 'View Media' }}
+                  <ExternalLink class="size-3" />
+                </RouterLink>
+              </div>
+              <p class="text-muted-foreground">
+                <span v-if="entry.indexer_name">{{ entry.indexer_name }} · </span>
+                <span v-if="entry.download_client_name">{{ entry.download_client_name }} · </span>
+                <span>{{ formatRelativeDate(entry.created_at) }}</span>
+              </p>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <Button
+                v-if="entry.media_item_id"
+                size="sm"
+                variant="outline"
+                class="h-7 text-[11px]"
+                :disabled="busyKey === entry.id"
+                @click="researchFromHistory(entry)"
+              >
+                <Search class="size-3" />
+                Re-search
+              </Button>
+            </div>
+          </div>
+        </div>
+      </template>
+
       <!-- Blocklist Tab -->
       <template v-else>
         <div
@@ -466,6 +851,67 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </template>
+      <!-- Manual Import Modal -->
+      <div
+        v-if="manualTarget"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+        @click.self="closeManualImport"
+      >
+        <Card class="w-full max-w-lg shadow-2xl">
+          <CardHeader class="flex-row items-start justify-between gap-3 space-y-0">
+            <div>
+              <CardTitle class="text-base">Manual Import</CardTitle>
+              <CardDescription class="break-all">{{ manualTarget.release_title }}</CardDescription>
+            </div>
+            <Button size="icon" variant="ghost" class="size-8" @click="closeManualImport">
+              <X class="size-4" />
+            </Button>
+          </CardHeader>
+          <CardContent class="space-y-4 text-xs">
+            <div
+              v-if="manualError"
+              class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive"
+            >
+              {{ manualError }}
+            </div>
+            <div class="space-y-1.5">
+              <Label>Local Source Video Path</Label>
+              <Input v-model="manualSourcePath" placeholder="/data/downloads/complete/Movie.mkv" />
+            </div>
+            <div class="space-y-1.5">
+              <Label>Version Target ID</Label>
+              <Input v-model="manualVersionTargetId" placeholder="UUID of target library version" />
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div class="space-y-1.5">
+                <Label>Episode ID (TV/Anime only)</Label>
+                <Input v-model="manualEpisodeId" placeholder="Optional episode UUID" />
+              </div>
+              <div class="space-y-1.5">
+                <Label>Transfer Mode</Label>
+                <select
+                  v-model="manualMode"
+                  class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-xs"
+                >
+                  <option value="hardlink_or_copy">Hardlink (fallback to Copy)</option>
+                  <option value="move">Move</option>
+                  <option value="copy">Copy</option>
+                </select>
+              </div>
+            </div>
+            <div class="flex justify-end gap-2 border-t pt-3">
+              <Button size="sm" variant="ghost" @click="closeManualImport">Cancel</Button>
+              <Button
+                size="sm"
+                :disabled="manualSubmitting || !manualSourcePath.trim() || !manualVersionTargetId.trim()"
+                @click="submitManualImport"
+              >
+                {{ manualSubmitting ? 'Importing…' : 'Import File' }}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
     </div>
   </AppShell>
 </template>

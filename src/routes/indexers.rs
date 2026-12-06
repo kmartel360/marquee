@@ -57,6 +57,28 @@ struct UpsertIndexerRequest {
     use_proxy: bool,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    seed_ratio_limit: Option<f64>,
+    #[serde(default)]
+    seed_time_limit_mins: Option<i32>,
+    #[serde(default)]
+    season_pack_seed_time_mins: Option<i32>,
+    #[serde(default = "default_freeleech_mode")]
+    freeleech_mode: String,
+    #[serde(default)]
+    skip_stalled_strikes: bool,
+}
+
+fn default_freeleech_mode() -> String {
+    "none".to_string()
+}
+
+fn normalize_freeleech_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prefer" => "prefer".to_string(),
+        "only" => "only".to_string(),
+        _ => "none".to_string(),
+    }
 }
 
 fn default_true() -> bool {
@@ -153,6 +175,13 @@ async fn create_indexer(
         last_error: Set(None),
         backoff_until: Set(None),
         last_checked_at: Set(None),
+        seed_ratio_limit: Set(body.seed_ratio_limit.filter(|r| *r >= 0.0)),
+        seed_time_limit_mins: Set(body.seed_time_limit_mins.filter(|m| *m >= 0)),
+        season_pack_seed_time_mins: Set(body.season_pack_seed_time_mins.filter(|m| *m >= 0)),
+        freeleech_mode: Set(normalize_freeleech_mode(&body.freeleech_mode)),
+        skip_stalled_strikes: Set(body.skip_stalled_strikes),
+        last_rss_guid: Set(None),
+        last_rss_pub_date: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -204,6 +233,11 @@ async fn update_indexer(
     active.use_proxy = Set(body.use_proxy);
     active.tags_json =
         Set(serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?);
+    active.seed_ratio_limit = Set(body.seed_ratio_limit.filter(|r| *r >= 0.0));
+    active.seed_time_limit_mins = Set(body.seed_time_limit_mins.filter(|m| *m >= 0));
+    active.season_pack_seed_time_mins = Set(body.season_pack_seed_time_mins.filter(|m| *m >= 0));
+    active.freeleech_mode = Set(normalize_freeleech_mode(&body.freeleech_mode));
+    active.skip_stalled_strikes = Set(body.skip_stalled_strikes);
     active.updated_at = Set(Utc::now().fixed_offset());
 
     let updated = active
@@ -330,30 +364,11 @@ async fn automatic_search(
         &state.secret_key,
         &state.http_client,
         &state.release_tokens,
+        Some(&state.events),
         body,
     )
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
-
-    if let Some(ref grabbed) = resp.grabbed {
-        let db = state.db.clone();
-        let secret_key = state.secret_key.clone();
-        let http = state.http_client.clone();
-        let release_title = grabbed.title.clone();
-        let client_name = grabbed.client_name.clone();
-        tokio::spawn(async move {
-            let payload = crate::notifications::NotificationPayload::new(
-                crate::notifications::NotificationEvent::Grab,
-                format!("Auto-Grabbed: {release_title}"),
-                format!("Automatically sent release to {client_name}."),
-                Some(serde_json::json!({
-                    "title": release_title,
-                    "client_name": client_name,
-                })),
-            );
-            crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
-        });
-    }
 
     Ok(Json(resp))
 }

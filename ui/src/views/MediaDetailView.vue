@@ -306,6 +306,8 @@ const showSearchMenu = ref(false)
 const autoSearching = ref(false)
 const showSearchModal = ref(false)
 const searchContextLabel = ref('')
+const searchTargetVersionId = ref<string | null>(null)
+const searchTargetEpisodeIds = ref<string[]>([])
 const searchingReleases = ref(false)
 const searchResp = ref<InteractiveSearchResponse | null>(null)
 const grabbingToken = ref<string | null>(null)
@@ -843,7 +845,7 @@ async function confirmDeleteMedia() {
 
 async function runAutoSearch(
   vt: VersionTarget,
-  opts?: { season?: number; episode?: number },
+  opts?: { season?: number; episode?: number; episodeId?: string },
 ) {
   if (!item.value) return
   showSearchMenu.value = false
@@ -856,6 +858,8 @@ async function runAutoSearch(
       method: 'POST',
       body: JSON.stringify({
         media_item_id: item.value.id,
+        version_target_id: vt.id,
+        episode_ids: opts?.episodeId ? [opts.episodeId] : [],
         search_type: isMovie.value ? 'movie' : 'tvsearch',
         season: opts?.season,
         episode: opts?.episode,
@@ -877,11 +881,13 @@ async function runAutoSearch(
 
 async function openInteractiveSearch(
   vt: VersionTarget,
-  opts?: { season?: number; episode?: number },
+  opts?: { season?: number; episode?: number; episodeId?: string },
 ) {
   if (!item.value) return
   showSearchMenu.value = false
   showSearchModal.value = true
+  searchTargetVersionId.value = vt.id
+  searchTargetEpisodeIds.value = opts?.episodeId ? [opts.episodeId] : []
   searchingReleases.value = true
   searchResp.value = null
   releaseFilterText.value = ''
@@ -902,6 +908,8 @@ async function openInteractiveSearch(
       method: 'POST',
       body: JSON.stringify({
         media_item_id: item.value.id,
+        version_target_id: vt.id,
+        episode_ids: opts?.episodeId ? [opts.episodeId] : [],
         search_type: isMovie.value ? 'movie' : 'tvsearch',
         season: opts?.season,
         episode: opts?.episode,
@@ -934,6 +942,14 @@ async function grabRelease(rel: ScoredRelease) {
         download_url: rel.release.download_url,
         title: rel.release.title,
         media_type: item.value.media_type,
+        media_item_id: item.value.id,
+        version_target_id: searchTargetVersionId.value || activeVersion.value?.id || undefined,
+        episode_ids: searchTargetEpisodeIds.value,
+        indexer_id: rel.release.indexer_id || undefined,
+        indexer_name: rel.release.indexer_name || undefined,
+        quality: rel.evaluation?.quality || rel.quality || undefined,
+        custom_format_score: rel.evaluation?.custom_format_score ?? undefined,
+        size_bytes: rel.release.size_bytes ?? undefined,
       }),
     })
     notice.value = `Sent '${rel.release.title}' to ${res.client_name}.`
@@ -1866,7 +1882,7 @@ watch(activeVersionId, () => {
                           class="size-6"
                           title="Auto Search for episode"
                           :disabled="autoSearching"
-                          @click="runAutoSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number })"
+                          @click="runAutoSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
                         >
                           <Zap class="size-3 text-amber-400" />
                         </Button>
@@ -1876,7 +1892,7 @@ watch(activeVersionId, () => {
                           variant="ghost"
                           class="size-6"
                           title="Interactive Search for episode"
-                          @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number })"
+                          @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
                         >
                           <Search class="size-3" />
                         </Button>

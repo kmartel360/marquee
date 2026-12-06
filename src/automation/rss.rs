@@ -1,0 +1,572 @@
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+
+use crate::{
+    automation::config::load_automation_config,
+    db::entities::{
+        custom_formats, download_blocklist, episodes, indexers, media_files, media_items,
+        quality_profiles, tracked_downloads, version_target_episodes, version_targets,
+    },
+    downloads::manager::{GrabReleaseRequest, grab_release},
+    indexers::{RawRelease, SearchQueryParams, client, record_failure, record_success},
+    library::{lifecycle::release_matches_edition, parser::parse_release_name},
+    quality::{
+        CustomFormat, QualityProfile, load_global_size_limits, preset_size_limits,
+        resolve_quality_name,
+        scorer::{is_upgrade, score_release},
+    },
+    tasks::TaskDeps,
+};
+
+#[derive(Debug, Default, Clone)]
+pub struct RssSyncSummary {
+    pub disabled: bool,
+    pub indexers_polled: usize,
+    pub releases_seen: usize,
+    pub matched: usize,
+    pub grabbed: usize,
+    pub skipped_backpressure: bool,
+}
+
+impl RssSyncSummary {
+    pub fn to_message(&self) -> String {
+        if self.disabled {
+            return "RSS Sync is disabled in settings.".to_string();
+        }
+        let bp = if self.skipped_backpressure {
+            " (paused grabbing due to queue/hourly cap)"
+        } else {
+            ""
+        };
+        format!(
+            "Polled {} indexer(s): {} new release(s), {} matched, {} grabbed{bp}.",
+            self.indexers_polled, self.releases_seen, self.matched, self.grabbed
+        )
+    }
+}
+
+struct CandidateGrab {
+    release: RawRelease,
+    media_item_id: String,
+    media_type: String,
+    version_target_id: String,
+    episode_id: Option<String>,
+    quality: String,
+    quality_rank: usize,
+    custom_format_score: i32,
+    prefer_freeleech_bonus: bool,
+    indexer_priority: i32,
+}
+
+pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
+    let cfg = load_automation_config(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
+
+    if !cfg.rss_enabled {
+        return Ok(RssSyncSummary {
+            disabled: true,
+            ..Default::default()
+        });
+    }
+
+    let now = Utc::now();
+    let active_indexers = indexers::Entity::find()
+        .filter(indexers::Column::Enabled.eq(true))
+        .filter(indexers::Column::EnableRss.eq(true))
+        .order_by_asc(indexers::Column::Priority)
+        .all(&deps.db)
+        .await?;
+
+    let mut summary = RssSyncSummary::default();
+    let mut new_releases: Vec<(RawRelease, i32, i32, String)> = Vec::new();
+
+    for idx in active_indexers {
+        if let Some(backoff) = idx.backoff_until
+            && backoff.with_timezone(&Utc) > now
+        {
+            continue;
+        }
+
+        let categories: Vec<i32> =
+            serde_json::from_str(&idx.categories_json).unwrap_or_default();
+        let api_key = idx
+            .api_key_enc
+            .as_deref()
+            .and_then(|enc| deps.secret_key.decrypt(enc).ok());
+
+        let params = SearchQueryParams {
+            search_type: "search".to_string(),
+            query: None,
+            categories,
+            limit: Some(100),
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let res = client::search_indexer(&deps.http_client, &idx, api_key.as_deref(), &params).await;
+        let elapsed_ms = start.elapsed().as_millis().min(i32::MAX as u128) as i32;
+        summary.indexers_polled += 1;
+
+        let releases = match res {
+            Ok(list) => {
+                let _ = record_success(&deps.db, &idx.id, elapsed_ms).await;
+                list
+            }
+            Err(err) => {
+                let _ = record_failure(&deps.db, &idx.id, &err.to_string()).await;
+                continue;
+            }
+        };
+
+        let last_guid = idx.last_rss_guid.as_deref();
+        let last_pub = idx.last_rss_pub_date.map(|d| d.with_timezone(&Utc));
+
+        let newest_guid = releases.first().map(|r| r.guid.clone());
+        let newest_pub = releases
+            .first()
+            .and_then(|r| r.publish_date.as_deref())
+            .and_then(parse_pub_date);
+
+        for rel in releases {
+            if last_guid.is_some_and(|g| !g.is_empty() && g == rel.guid) {
+                break;
+            }
+            if let (Some(lp), Some(rp)) = (
+                last_pub,
+                rel.publish_date.as_deref().and_then(parse_pub_date),
+            ) && rp <= lp
+            {
+                break;
+            }
+            new_releases.push((rel, idx.priority, idx.minimum_seeders, idx.freeleech_mode.clone()));
+        }
+
+        // Advance RSS high-water cursor
+        if newest_guid.is_some() || newest_pub.is_some() {
+            let mut active: indexers::ActiveModel = idx.into();
+            if let Some(g) = newest_guid {
+                active.last_rss_guid = Set(Some(g));
+            }
+            if let Some(p) = newest_pub {
+                active.last_rss_pub_date = Set(Some(p.fixed_offset()));
+            }
+            active.updated_at = Set(Utc::now().fixed_offset());
+            let _ = active.update(&deps.db).await;
+        }
+    }
+
+    summary.releases_seen = new_releases.len();
+    if new_releases.is_empty() {
+        return Ok(summary);
+    }
+
+    // Load library & quality context
+    let targets = version_targets::Entity::find()
+        .filter(version_targets::Column::Monitored.eq(true))
+        .all(&deps.db)
+        .await?;
+    if targets.is_empty() {
+        return Ok(summary);
+    }
+
+    let items: HashMap<String, media_items::Model> = media_items::Entity::find()
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|m| (m.id.clone(), m))
+        .collect();
+
+    let all_episodes = episodes::Entity::find().all(&deps.db).await?;
+    let mut episodes_by_item: HashMap<String, Vec<episodes::Model>> = HashMap::new();
+    for ep in all_episodes {
+        episodes_by_item
+            .entry(ep.media_item_id.clone())
+            .or_default()
+            .push(ep);
+    }
+
+    let episode_monitored_overrides: HashMap<(String, String), bool> =
+        version_target_episodes::Entity::find()
+            .all(&deps.db)
+            .await?
+            .into_iter()
+            .map(|r| ((r.version_target_id, r.episode_id), r.monitored))
+            .collect();
+
+    let all_files = media_files::Entity::find().all(&deps.db).await?;
+    let mut files_by_slot: HashMap<(String, Option<String>), media_files::Model> = HashMap::new();
+    for f in all_files {
+        files_by_slot.insert((f.version_target_id.clone(), f.episode_id.clone()), f);
+    }
+
+    let global_limits = load_global_size_limits(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_else(|_| preset_size_limits("trash"));
+    let profiles: HashMap<String, QualityProfile> = quality_profiles::Entity::find()
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|m| {
+            let id = m.id.clone();
+            (id, QualityProfile::from_model(m).with_global_size_limits(&global_limits))
+        })
+        .collect();
+    let formats: Vec<CustomFormat> = custom_formats::Entity::find()
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(CustomFormat::from_model)
+        .collect();
+
+    let blocklisted_titles: HashSet<String> = download_blocklist::Entity::find()
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|b| b.release_title.trim().to_ascii_lowercase())
+        .collect();
+
+    let active_tracked = tracked_downloads::Entity::find()
+        .filter(tracked_downloads::Column::State.is_in([
+            "queued",
+            "downloading",
+            "relocating",
+            "importing",
+        ]))
+        .all(&deps.db)
+        .await?;
+
+    let mut active_count = active_tracked.len();
+    let mut active_slots: HashSet<(String, Option<String>)> = HashSet::new();
+    for t in &active_tracked {
+        if let Some(vt_id) = &t.version_target_id {
+            let ep_ids: Vec<String> =
+                serde_json::from_str(&t.episode_ids_json).unwrap_or_default();
+            if ep_ids.is_empty() {
+                active_slots.insert((vt_id.clone(), None));
+            } else {
+                for eid in ep_ids {
+                    active_slots.insert((vt_id.clone(), Some(eid)));
+                }
+            }
+        }
+    }
+
+    let one_hour_ago = (now - Duration::hours(1)).fixed_offset();
+    let mut recent_grabs = tracked_downloads::Entity::find()
+        .filter(tracked_downloads::Column::GrabbedAt.gte(one_hour_ago))
+        .all(&deps.db)
+        .await?
+        .len();
+
+    let today_str = now.format("%Y-%m-%d").to_string();
+
+    // Group best candidate per (version_target_id, episode_id)
+    let mut best_by_slot: HashMap<(String, Option<String>), CandidateGrab> = HashMap::new();
+
+    for (rel, indexer_priority, min_seeders, freeleech_mode) in new_releases {
+        if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
+            continue;
+        }
+        if rel.protocol == "torznab"
+            && min_seeders > 0
+            && rel.seeders.is_some_and(|s| s < min_seeders)
+        {
+            continue;
+        }
+        if rel.protocol == "torznab" && freeleech_mode == "only" && !rel.is_freeleech {
+            continue;
+        }
+
+        let parsed = parse_release_name(&rel.title);
+        let Some(item) = match_release_to_media_item(&rel, &parsed, &items) else {
+            continue;
+        };
+
+        // Check availability / air date
+        let matched_episode_id: Option<String> = if item.media_type == "movies" {
+            if !movie_is_available(item, &today_str) {
+                continue;
+            }
+            None
+        } else {
+            let Some(item_eps) = episodes_by_item.get(&item.id) else {
+                continue;
+            };
+            let ep = if let (Some(s), Some(e)) = (parsed.season, parsed.episode) {
+                item_eps
+                    .iter()
+                    .find(|ep| ep.season_number == s && ep.episode_number == e)
+            } else if let Some(abs) = parsed.absolute_episode {
+                item_eps.iter().find(|ep| ep.absolute_number == Some(abs))
+            } else {
+                None
+            };
+            let Some(ep) = ep else {
+                continue;
+            };
+            if let Some(air) = ep.air_date.as_deref().filter(|s| !s.is_empty())
+                && air > today_str.as_str()
+            {
+                continue;
+            }
+            Some(ep.id.clone())
+        };
+
+        // Evaluate against each monitored version_target of this media_item
+        for target in targets.iter().filter(|t| t.media_item_id == item.id) {
+            if let Some(ref ep_id) = matched_episode_id
+                && episode_monitored_overrides
+                    .get(&(target.id.clone(), ep_id.clone()))
+                    .copied()
+                    == Some(false)
+            {
+                continue;
+            }
+            let slot_key = (target.id.clone(), matched_episode_id.clone());
+            if active_slots.contains(&slot_key) {
+                continue;
+            }
+
+            if let Some(ed) = target.edition.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !release_matches_edition(&rel.title, ed)
+            {
+                continue;
+            }
+
+            let profile = target
+                .quality_profile_id
+                .as_deref()
+                .and_then(|pid| profiles.get(pid));
+
+            let (quality, quality_rank, cf_score) = if let Some(prof) = profile {
+                let cand_eval =
+                    score_release(&rel.title, rel.size_bytes, item.runtime_mins, prof, &formats);
+                if !cand_eval.accepted {
+                    continue;
+                }
+
+                if let Some(existing_file) = files_by_slot.get(&slot_key) {
+                    let existing_name = existing_file
+                        .original_filename
+                        .as_deref()
+                        .unwrap_or(&existing_file.relative_path);
+                    let cur_eval = score_release(
+                        existing_name,
+                        Some(existing_file.size_bytes.max(0) as u64),
+                        item.runtime_mins,
+                        prof,
+                        &formats,
+                    );
+                    let decision = is_upgrade(&cur_eval, &cand_eval, prof);
+                    if !decision.should_upgrade {
+                        continue;
+                    }
+                }
+
+                (
+                    cand_eval.quality,
+                    cand_eval.quality_rank.unwrap_or(usize::MAX),
+                    cand_eval.custom_format_score,
+                )
+            } else {
+                // Without a quality profile, only grab if missing (don't blindly upgrade)
+                if files_by_slot.contains_key(&slot_key) {
+                    continue;
+                }
+                (resolve_quality_name(&parsed), usize::MAX, 0)
+            };
+
+            summary.matched += 1;
+
+            let cand = CandidateGrab {
+                release: rel.clone(),
+                media_item_id: item.id.clone(),
+                media_type: item.media_type.clone(),
+                version_target_id: target.id.clone(),
+                episode_id: matched_episode_id.clone(),
+                quality,
+                quality_rank,
+                custom_format_score: cf_score,
+                prefer_freeleech_bonus: freeleech_mode == "prefer" && rel.is_freeleech,
+                indexer_priority,
+            };
+
+            let replace = match best_by_slot.get(&slot_key) {
+                None => true,
+                Some(prev) => is_better_candidate(&cand, prev, &cfg.protocol_preference),
+            };
+            if replace {
+                best_by_slot.insert(slot_key, cand);
+            }
+        }
+    }
+
+    // Grab the best eligible candidate per slot, respecting backpressure caps
+    for (slot_key, cand) in best_by_slot {
+        if active_count >= cfg.max_active_downloads || recent_grabs >= cfg.max_auto_grabs_per_hour {
+            summary.skipped_backpressure = true;
+            break;
+        }
+
+        let episode_ids = cand.episode_id.into_iter().collect();
+        match grab_release(
+            &deps.db,
+            &deps.secret_key,
+            &deps.http_client,
+            Some(&deps.events),
+            GrabReleaseRequest {
+                protocol: cand.release.protocol,
+                release_token: None,
+                download_url: cand.release.download_url,
+                title: cand.release.title,
+                media_type: Some(cand.media_type),
+                client_id: None,
+                media_item_id: Some(cand.media_item_id),
+                version_target_id: Some(cand.version_target_id),
+                episode_ids,
+                indexer_id: Some(cand.release.indexer_id),
+                indexer_name: Some(cand.release.indexer_name),
+                quality: Some(cand.quality),
+                custom_format_score: Some(cand.custom_format_score),
+                size_bytes: cand.release.size_bytes.map(|s| s as i64),
+            },
+        )
+        .await
+        {
+            Ok(_) => {
+                summary.grabbed += 1;
+                active_count += 1;
+                recent_grabs += 1;
+                active_slots.insert(slot_key);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "RSS sync grab failed");
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+fn is_better_candidate(a: &CandidateGrab, b: &CandidateGrab, protocol_pref: &str) -> bool {
+    let proto_rank = |p: &str| -> u8 {
+        let is_usenet = matches!(p.to_ascii_lowercase().as_str(), "usenet" | "newznab");
+        let is_torrent = matches!(p.to_ascii_lowercase().as_str(), "torrent" | "torznab");
+        match protocol_pref {
+            "usenet_first" => u8::from(!is_usenet),
+            "torrent_first" => u8::from(!is_torrent),
+            _ => 0,
+        }
+    };
+    (
+        a.quality_rank,
+        std::cmp::Reverse(a.custom_format_score),
+        proto_rank(&a.release.protocol),
+        std::cmp::Reverse(a.prefer_freeleech_bonus),
+        a.indexer_priority,
+        std::cmp::Reverse(a.release.seeders.unwrap_or(0)),
+    ) < (
+        b.quality_rank,
+        std::cmp::Reverse(b.custom_format_score),
+        proto_rank(&b.release.protocol),
+        std::cmp::Reverse(b.prefer_freeleech_bonus),
+        b.indexer_priority,
+        std::cmp::Reverse(b.release.seeders.unwrap_or(0)),
+    )
+}
+
+fn match_release_to_media_item<'a>(
+    rel: &RawRelease,
+    parsed: &crate::library::parser::ParsedRelease,
+    items: &'a HashMap<String, media_items::Model>,
+) -> Option<&'a media_items::Model> {
+    // 1. External ID matching first (TMDB / IMDb / TVDB)
+    if let Some(tmdb) = rel.tmdb_id
+        && let Some(item) = items.values().find(|m| m.tmdb_id == Some(tmdb))
+    {
+        return Some(item);
+    }
+    if let Some(ref imdb) = rel.imdb_id {
+        let norm_imdb = normalize_imdb(imdb);
+        if !norm_imdb.is_empty()
+            && let Some(item) = items.values().find(|m| {
+                m.imdb_id
+                    .as_deref()
+                    .is_some_and(|id| normalize_imdb(id) == norm_imdb)
+            })
+        {
+            return Some(item);
+        }
+    }
+    if let Some(tvdb) = rel.tvdb_id
+        && let Some(item) = items.values().find(|m| m.tvdb_id == Some(tvdb))
+    {
+        return Some(item);
+    }
+
+    // 2. Fallback: parsed title + year
+    let rel_title_norm = normalize_match_title(&parsed.title);
+    if rel_title_norm.is_empty() {
+        return None;
+    }
+
+    items.values().find(|m| {
+        if normalize_match_title(&m.title) != rel_title_norm {
+            return false;
+        }
+        match (parsed.year, m.year) {
+            (Some(ry), Some(my)) => (ry - my).abs() <= 1,
+            _ => true,
+        }
+    })
+}
+
+fn movie_is_available(item: &media_items::Model, today: &str) -> bool {
+    match item.minimum_availability.as_str() {
+        "announced" => true,
+        "in_cinemas" => {
+            item.status.eq_ignore_ascii_case("released")
+                || item
+                    .in_cinemas_date
+                    .as_deref()
+                    .is_some_and(|d| !d.is_empty() && d <= today)
+        }
+        _ => {
+            if item.status.eq_ignore_ascii_case("released") {
+                return true;
+            }
+            if let Some(d) = item.digital_release_date.as_deref().filter(|s| !s.is_empty()) {
+                return d <= today;
+            }
+            if let Some(p) = item.physical_release_date.as_deref().filter(|s| !s.is_empty()) {
+                return p <= today;
+            }
+            false
+        }
+    }
+}
+
+fn parse_pub_date(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(raw)
+        .or_else(|_| DateTime::parse_from_rfc3339(raw))
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn normalize_imdb(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("tt")
+        .trim_start_matches("TT")
+        .to_string()
+}
+
+fn normalize_match_title(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}

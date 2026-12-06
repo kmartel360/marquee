@@ -6,14 +6,20 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    automation::config::load_automation_config,
     crypto::SecretKey,
-    db::entities::{download_blocklist, download_clients, remote_path_mappings},
+    db::entities::{
+        activity_history, download_blocklist, download_clients, indexers, remote_path_mappings,
+        tracked_downloads,
+    },
+    events::{AppEvent, EventBus},
     http_client::HttpClientFactory,
+    notifications::{NotificationEvent, NotificationPayload, dispatch_notification},
 };
 
 use super::{
     AddDownloadRequest, ClientConnection, ClientTestResult, ClientType, QueueItem,
-    apply_remote_path_mappings, clients,
+    TorrentFileEntry, apply_remote_path_mappings, clients,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,10 +38,27 @@ pub struct GrabReleaseRequest {
     pub media_type: Option<String>,
     #[serde(default)]
     pub client_id: Option<String>,
+    #[serde(default)]
+    pub media_item_id: Option<String>,
+    #[serde(default)]
+    pub version_target_id: Option<String>,
+    #[serde(default)]
+    pub episode_ids: Vec<String>,
+    #[serde(default)]
+    pub indexer_id: Option<String>,
+    #[serde(default)]
+    pub indexer_name: Option<String>,
+    #[serde(default)]
+    pub quality: Option<String>,
+    #[serde(default)]
+    pub custom_format_score: Option<i32>,
+    #[serde(default)]
+    pub size_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GrabReleaseResponse {
+    pub tracked_download_id: String,
     pub client_id: String,
     pub client_name: String,
     pub client_type: String,
@@ -96,6 +119,7 @@ pub async fn grab_release(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
     http_factory: &HttpClientFactory,
+    events: Option<&EventBus>,
     req: GrabReleaseRequest,
 ) -> Result<GrabReleaseResponse> {
     if req.download_url.trim().is_empty() {
@@ -137,12 +161,59 @@ pub async fn grab_release(
     };
     let tags: Vec<String> = serde_json::from_str(&client_row.tags_json).unwrap_or_default();
 
+    // Resolve effective torrent seed limits: indexer override -> global fallback -> None
+    let mut indexer_name = req
+        .indexer_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut seed_ratio_limit: Option<f64> = None;
+    let mut seed_time_limit_mins: Option<i32> = None;
+
+    let clean_title = req.title.trim().to_string();
+    let is_tv_season_pack = req.episode_ids.len() > 1
+        || (matches!(req.media_type.as_deref(), Some("tv" | "series" | "anime"))
+            && looks_like_season_pack(&clean_title));
+
+    if let Some(idx_id) = req.indexer_id.as_deref().filter(|s| !s.is_empty())
+        && let Ok(Some(idx_row)) = indexers::Entity::find_by_id(idx_id).one(db).await
+    {
+        if indexer_name.is_none() {
+            indexer_name = Some(idx_row.name);
+        }
+        if protocol == "torrent" {
+            seed_ratio_limit = idx_row.seed_ratio_limit;
+            seed_time_limit_mins = if is_tv_season_pack {
+                idx_row
+                    .season_pack_seed_time_mins
+                    .or(idx_row.seed_time_limit_mins)
+            } else {
+                idx_row.seed_time_limit_mins
+            };
+        }
+    }
+
+    if protocol == "torrent" && (seed_ratio_limit.is_none() || seed_time_limit_mins.is_none()) {
+        let auto_cfg = load_automation_config(db, secret_key)
+            .await
+            .unwrap_or_default();
+        if seed_ratio_limit.is_none() {
+            seed_ratio_limit = auto_cfg.default_seed_ratio_limit;
+        }
+        if seed_time_limit_mins.is_none() {
+            seed_time_limit_mins = auto_cfg.default_seed_time_limit_mins;
+        }
+    }
+
     let add_req = AddDownloadRequest {
         download_url: req.download_url.trim().to_string(),
-        title: req.title.trim().to_string(),
+        title: clean_title.clone(),
         category: category.clone(),
         tags,
         paused: client_row.add_paused,
+        seed_ratio_limit,
+        seed_time_limit_mins,
     };
 
     let external_id = match conn.client_type {
@@ -153,7 +224,88 @@ pub async fn grab_release(
         ClientType::Nzbget => clients::nzbget::add_download(&http, &conn, &add_req).await?,
     };
 
+    let now = Utc::now().fixed_offset();
+    let tracked_id = Uuid::new_v4().to_string();
+    let episode_ids_json =
+        serde_json::to_string(&req.episode_ids).unwrap_or_else(|_| "[]".to_string());
+
+    tracked_downloads::ActiveModel {
+        id: Set(tracked_id.clone()),
+        client_id: Set(client_row.id.clone()),
+        external_id: Set(external_id.clone()),
+        protocol: Set(protocol.to_string()),
+        category: Set(Some(category.clone()).filter(|c| !c.is_empty())),
+        release_title: Set(clean_title.clone()),
+        indexer_id: Set(req.indexer_id.clone()),
+        indexer_name: Set(indexer_name.clone()),
+        media_item_id: Set(req.media_item_id.clone()),
+        version_target_id: Set(req.version_target_id.clone()),
+        episode_ids_json: Set(episode_ids_json),
+        quality: Set(req.quality.clone()),
+        custom_format_score: Set(req.custom_format_score),
+        size_bytes: Set(req.size_bytes),
+        state: Set("queued".to_string()),
+        status_message: Set(None),
+        retry_count: Set(0),
+        fallback_triggered: Set(false),
+        files_checked: Set(false),
+        stalled_since: Set(None),
+        grabbed_at: Set(now),
+        imported_at: Set(None),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await?;
+
+    let details_json = serde_json::json!({
+        "client_id": client_row.id,
+        "client_type": client_row.client_type,
+        "category": category,
+        "external_id": external_id,
+        "seed_ratio_limit": seed_ratio_limit,
+        "seed_time_limit_mins": seed_time_limit_mins,
+    })
+    .to_string();
+
+    let first_episode_id = req.episode_ids.first().cloned();
+    activity_history::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        event_type: Set("grabbed".to_string()),
+        media_item_id: Set(req.media_item_id),
+        version_target_id: Set(req.version_target_id),
+        episode_id: Set(first_episode_id),
+        tracked_download_id: Set(Some(tracked_id.clone())),
+        source_title: Set(clean_title.clone()),
+        quality: Set(req.quality),
+        custom_format_score: Set(req.custom_format_score),
+        protocol: Set(Some(protocol.to_string())),
+        indexer_name: Set(indexer_name),
+        download_client_name: Set(Some(client_row.name.clone())),
+        details_json: Set(details_json),
+        created_at: Set(now),
+    }
+    .insert(db)
+    .await?;
+
+    let payload = NotificationPayload::new(
+        NotificationEvent::Grab,
+        format!("Grabbed: {clean_title}"),
+        format!("Sent release to {}.", client_row.name),
+        Some(serde_json::json!({
+            "title": clean_title,
+            "client_name": client_row.name,
+            "protocol": protocol,
+            "tracked_download_id": tracked_id,
+        })),
+    );
+    dispatch_notification(db, secret_key, http_factory, payload).await;
+
+    if let Some(bus) = events {
+        bus.publish(AppEvent::QueueUpdated);
+    }
+
     Ok(GrabReleaseResponse {
+        tracked_download_id: tracked_id,
         client_id: client_row.id,
         client_name: client_row.name,
         client_type: client_row.client_type,
@@ -321,4 +473,79 @@ pub async fn remove_queue_item(
     }
 
     Ok(())
+}
+
+pub async fn relocate_queue_item(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http_factory: &HttpClientFactory,
+    client_id: &str,
+    external_id: &str,
+    destination_path: &str,
+) -> Result<()> {
+    let client_row = download_clients::Entity::find_by_id(client_id)
+        .one(db)
+        .await?
+        .with_context(|| format!("Download client '{client_id}' not found"))?;
+
+    let conn = connection_from_model(&client_row, secret_key)?;
+    let http = http_factory.build(conn.ignore_tls_errors, None)?;
+
+    match conn.client_type {
+        ClientType::Qbittorrent => {
+            clients::qbittorrent::relocate_download(&http, &conn, external_id, destination_path)
+                .await
+        }
+        ClientType::Transmission => {
+            clients::transmission::relocate_download(&http, &conn, external_id, destination_path)
+                .await
+        }
+        ClientType::Deluge => {
+            clients::deluge::relocate_download(&http, &conn, external_id, destination_path).await
+        }
+        ClientType::Sabnzbd | ClientType::Nzbget => {
+            bail!("Seed relocation is only supported for torrent download clients")
+        }
+    }
+}
+
+pub async fn fetch_torrent_files(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http_factory: &HttpClientFactory,
+    client_id: &str,
+    external_id: &str,
+) -> Result<Vec<TorrentFileEntry>> {
+    let client_row = download_clients::Entity::find_by_id(client_id)
+        .one(db)
+        .await?
+        .with_context(|| format!("Download client '{client_id}' not found"))?;
+
+    let conn = connection_from_model(&client_row, secret_key)?;
+    let http = http_factory.build(conn.ignore_tls_errors, None)?;
+
+    match conn.client_type {
+        ClientType::Qbittorrent => {
+            clients::qbittorrent::fetch_torrent_files(&http, &conn, external_id).await
+        }
+        ClientType::Transmission => {
+            clients::transmission::fetch_torrent_files(&http, &conn, external_id).await
+        }
+        ClientType::Deluge => {
+            clients::deluge::fetch_torrent_files(&http, &conn, external_id).await
+        }
+        ClientType::Sabnzbd | ClientType::Nzbget => Ok(Vec::new()),
+    }
+}
+
+fn looks_like_season_pack(title: &str) -> bool {
+    let parsed = crate::library::parser::parse_release_name(title);
+    if parsed.season.is_some() && parsed.episode.is_none() {
+        return true;
+    }
+    let lower = title.to_ascii_lowercase();
+    lower.contains("complete.series")
+        || lower.contains("complete series")
+        || lower.contains("season.pack")
+        || lower.contains("season pack")
 }

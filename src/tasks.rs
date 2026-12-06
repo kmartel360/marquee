@@ -11,7 +11,11 @@ use tokio::sync::RwLock;
 use crate::{
     auth::session::SessionStore,
     config::Config,
+    crypto::SecretKey,
     db::entities::settings,
+    events::EventBus,
+    http_client::HttpClientFactory,
+    indexers::ReleaseTokenStore,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -58,15 +62,24 @@ pub struct BackupSettingRow {
 }
 
 #[derive(Clone)]
+pub struct TaskDeps {
+    pub db: DatabaseConnection,
+    pub sessions: SessionStore,
+    pub config: Arc<Config>,
+    pub secret_key: Arc<SecretKey>,
+    pub http_client: HttpClientFactory,
+    pub events: EventBus,
+    pub release_tokens: ReleaseTokenStore,
+}
+
+#[derive(Clone)]
 pub struct TaskRegistry {
     tasks: Arc<RwLock<BTreeMap<String, TaskInfo>>>,
-    db: DatabaseConnection,
-    sessions: SessionStore,
-    config: Arc<Config>,
+    deps: TaskDeps,
 }
 
 impl TaskRegistry {
-    pub fn new(db: DatabaseConnection, sessions: SessionStore, config: Arc<Config>) -> Self {
+    pub fn new(deps: TaskDeps) -> Self {
         let now = Utc::now();
         let mut map = BTreeMap::new();
         map.insert(
@@ -96,17 +109,70 @@ impl TaskRegistry {
                 last_message: None,
             },
         );
+        map.insert(
+            "completed_download_handling".to_string(),
+            TaskInfo {
+                id: "completed_download_handling".to_string(),
+                name: "Completed Download Handling".to_string(),
+                description: "Polls download clients to import completed releases, clean up finished seeds, and handle failed downloads."
+                    .to_string(),
+                interval_secs: 60,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(60),
+                last_message: None,
+            },
+        );
+        map.insert(
+            "rss_sync".to_string(),
+            TaskInfo {
+                id: "rss_sync".to_string(),
+                name: "RSS Sync".to_string(),
+                description: "Polls enabled indexers for newly published releases matching monitored library items."
+                    .to_string(),
+                interval_secs: 900,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(900),
+                last_message: None,
+            },
+        );
+        map.insert(
+            "missing_upgrade_sweep".to_string(),
+            TaskInfo {
+                id: "missing_upgrade_sweep".to_string(),
+                name: "Missing & Upgrade Sweep".to_string(),
+                description: "Bounded periodic search for monitored missing or cutoff-unmet library items (opt-in)."
+                    .to_string(),
+                interval_secs: 21_600,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(21_600),
+                last_message: None,
+            },
+        );
 
         Self {
             tasks: Arc::new(RwLock::new(map)),
-            db,
-            sessions,
-            config,
+            deps,
         }
     }
 
     pub async fn list(&self) -> Vec<TaskInfo> {
         self.tasks.read().await.values().cloned().collect()
+    }
+
+    pub async fn set_interval(&self, task_id: &str, interval_secs: u64) {
+        let clamped = interval_secs.max(15);
+        let mut guard = self.tasks.write().await;
+        if let Some(task) = guard.get_mut(task_id) {
+            task.interval_secs = clamped;
+            if let Some(last) = task.last_run_at {
+                task.next_run_at = last + Duration::seconds(clamped as i64);
+            } else {
+                task.next_run_at = Utc::now() + Duration::seconds(clamped as i64);
+            }
+        }
     }
 
     pub async fn run_now(&self, task_id: &str) -> Result<TaskInfo> {
@@ -115,18 +181,35 @@ impl TaskRegistry {
             let Some(task) = guard.get_mut(task_id) else {
                 bail!("Unknown task id: {task_id}");
             };
+            if task.status == TaskStatus::Running {
+                return Ok(task.clone());
+            }
             task.status = TaskStatus::Running;
         }
 
         let outcome: Result<String> = match task_id {
             "session_cleanup" => self
+                .deps
                 .sessions
-                .cleanup_expired(&self.db)
+                .cleanup_expired(&self.deps.db)
                 .await
                 .map(|removed| format!("Removed {removed} expired session(s)")),
-            "config_backup" => create_backup(&self.db, &self.config)
+            "config_backup" => create_backup(&self.deps.db, &self.deps.config)
                 .await
                 .map(|b| format!("Created backup {} ({} bytes)", b.filename, b.size_bytes)),
+            "completed_download_handling" => {
+                crate::automation::cdh::run_completed_download_handling(&self.deps)
+                    .await
+                    .map(|summary| summary.to_message())
+            }
+            "rss_sync" => crate::automation::rss::run_rss_sync(&self.deps)
+                .await
+                .map(|summary| summary.to_message()),
+            "missing_upgrade_sweep" => {
+                crate::automation::sweep::run_missing_upgrade_sweep(&self.deps)
+                    .await
+                    .map(|summary| summary.to_message())
+            }
             _ => bail!("Unknown task id: {task_id}"),
         };
 

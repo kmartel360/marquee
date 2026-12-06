@@ -66,6 +66,7 @@ pub struct DownloadClientView {
     pub remove_failed: bool,
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
+    pub seed_relocate_path: Option<String>,
     pub last_error: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
 }
@@ -91,6 +92,7 @@ impl DownloadClientView {
             remove_failed: m.remove_failed,
             add_paused: m.add_paused,
             ignore_tls_errors: m.ignore_tls_errors,
+            seed_relocate_path: m.seed_relocate_path,
             last_error: m.last_error,
             last_checked_at: m.last_checked_at.map(|dt| dt.with_timezone(&Utc)),
         }
@@ -121,6 +123,14 @@ pub struct AddDownloadRequest {
     pub category: String,
     pub tags: Vec<String>,
     pub paused: bool,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_mins: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,13 +142,18 @@ pub struct QueueItem {
     pub external_id: String,
     pub title: String,
     pub category: Option<String>,
-    /// `queued` | `downloading` | `paused` | `seeding` | `completed` | `failed`
+    /// `queued` | `downloading` | `paused` | `seeding` | `completed` | `failed` | `moving`
     pub status: String,
     pub size_bytes: u64,
     pub remaining_bytes: u64,
     pub progress_pct: f64,
     pub download_speed_bps: u64,
     pub eta_seconds: Option<i64>,
+    pub seed_ratio: Option<f64>,
+    pub seed_time_secs: Option<i64>,
+    pub is_metadata_stalled: bool,
+    pub is_stalled: bool,
+    pub seeder_count: Option<i32>,
     pub remote_output_path: Option<String>,
     pub mapped_output_path: Option<String>,
     pub error_message: Option<String>,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -6,14 +7,17 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post, put},
 };
-use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
-use serde::Deserialize;
+use chrono::{DateTime, Utc};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     auth::extractor::AuthUser,
-    db::entities::{download_blocklist, download_clients, remote_path_mappings},
+    db::entities::{
+        activity_history, download_blocklist, download_clients, media_files, media_items,
+        remote_path_mappings, tracked_downloads, version_targets,
+    },
     downloads::{
         ClientConnection, ClientTestResult, ClientType, DownloadClientView,
         manager::{
@@ -23,6 +27,13 @@ use crate::{
         },
     },
     error::AppError,
+    events::AppEvent,
+    library::{
+        importer::{ImportFileRequest, ImportFileResult, ImportMode, import_downloaded_file},
+        media_management,
+    },
+    media_servers::notify_media_servers_on_import,
+    notifications::{NotificationEvent, NotificationPayload, dispatch_notification},
     routes::AppState,
 };
 
@@ -57,6 +68,8 @@ struct UpsertClientRequest {
     add_paused: bool,
     #[serde(default)]
     ignore_tls_errors: bool,
+    #[serde(default)]
+    seed_relocate_path: Option<String>,
 }
 
 fn default_cat_movies() -> String {
@@ -124,6 +137,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/queue", get(get_queue))
         .route("/queue/{client_id}/{external_id}", delete(delete_queue_item))
         .route("/grab", post(grab))
+        .route("/tracked", get(list_tracked))
+        .route("/tracked/{id}/retry-import", post(retry_tracked_import))
+        .route("/tracked/{id}/manual-import", post(manual_import_tracked))
+        .route("/history", get(list_history))
         .route("/blocklist", get(list_blocklist))
         .route("/blocklist/{id}", delete(delete_blocklist_entry))
 }
@@ -185,6 +202,12 @@ async fn create_client(
         remove_failed: Set(body.remove_failed),
         add_paused: Set(body.add_paused),
         ignore_tls_errors: Set(body.ignore_tls_errors),
+        seed_relocate_path: Set(body
+            .seed_relocate_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)),
         last_error: Set(None),
         last_checked_at: Set(None),
         created_at: Set(now),
@@ -244,6 +267,12 @@ async fn update_client(
     active.remove_failed = Set(body.remove_failed);
     active.add_paused = Set(body.add_paused);
     active.ignore_tls_errors = Set(body.ignore_tls_errors);
+    active.seed_relocate_path = Set(body
+        .seed_relocate_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string));
     active.updated_at = Set(Utc::now().fixed_offset());
 
     let updated = active
@@ -407,6 +436,9 @@ async fn grab(
             if body.title.trim().is_empty() {
                 body.title = target.title;
             }
+            if body.indexer_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                body.indexer_id = Some(target.indexer_id);
+            }
         } else if body.download_url.trim().is_empty() || body.download_url.contains("REDACTED") {
             return Err(AppError::BadRequest(
                 "Release token expired. Please run the search again.".to_string(),
@@ -414,27 +446,15 @@ async fn grab(
         }
     }
 
-    let release_title = body.title.clone();
-    let res = grab_release(&state.db, &state.secret_key, &state.http_client, body)
-        .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
-
-    let db = state.db.clone();
-    let secret_key = state.secret_key.clone();
-    let http = state.http_client.clone();
-    let client_name = res.client_name.clone();
-    tokio::spawn(async move {
-        let payload = crate::notifications::NotificationPayload::new(
-            crate::notifications::NotificationEvent::Grab,
-            format!("Grabbed: {release_title}"),
-            format!("Sent release to {client_name}."),
-            Some(serde_json::json!({
-                "title": release_title,
-                "client_name": client_name,
-            })),
-        );
-        crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
-    });
+    let res = grab_release(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        Some(&state.events),
+        body,
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     Ok((StatusCode::CREATED, Json(res)))
 }
@@ -489,6 +509,418 @@ async fn delete_blocklist_entry(
         return Err(AppError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct TrackedQuery {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TrackedDownloadView {
+    id: String,
+    client_id: String,
+    client_name: Option<String>,
+    external_id: Option<String>,
+    protocol: String,
+    category: Option<String>,
+    release_title: String,
+    indexer_id: Option<String>,
+    indexer_name: Option<String>,
+    media_item_id: Option<String>,
+    media_title: Option<String>,
+    version_target_id: Option<String>,
+    episode_ids: Vec<String>,
+    quality: Option<String>,
+    custom_format_score: Option<i32>,
+    size_bytes: Option<i64>,
+    state: String,
+    status_message: Option<String>,
+    retry_count: i32,
+    fallback_triggered: bool,
+    grabbed_at: DateTime<Utc>,
+    imported_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct ManualImportTrackedRequest {
+    source_path: String,
+    version_target_id: String,
+    #[serde(default)]
+    episode_id: Option<String>,
+    #[serde(default)]
+    mode: Option<ImportMode>,
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    event_type: Option<String>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ActivityHistoryView {
+    id: String,
+    event_type: String,
+    media_item_id: Option<String>,
+    media_title: Option<String>,
+    version_target_id: Option<String>,
+    episode_id: Option<String>,
+    tracked_download_id: Option<String>,
+    source_title: String,
+    quality: Option<String>,
+    custom_format_score: Option<i32>,
+    protocol: Option<String>,
+    indexer_name: Option<String>,
+    download_client_name: Option<String>,
+    details: serde_json::Value,
+    created_at: DateTime<Utc>,
+}
+
+async fn list_tracked(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(q): Query<TrackedQuery>,
+) -> Result<Json<Vec<TrackedDownloadView>>, AppError> {
+    auth.require_permission("queue.view")?;
+
+    let mut query =
+        tracked_downloads::Entity::find().order_by_desc(tracked_downloads::Column::UpdatedAt);
+    if let Some(st) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query = query.filter(tracked_downloads::Column::State.eq(st));
+    }
+
+    let rows = query
+        .limit(200)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let clients_map: HashMap<String, String> = download_clients::Entity::find()
+        .all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, c.name))
+        .collect();
+
+    let media_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.media_item_id.clone())
+        .collect();
+    let media_map: HashMap<String, String> = if media_ids.is_empty() {
+        HashMap::new()
+    } else {
+        media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(media_ids))
+            .all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.id, m.title))
+            .collect()
+    };
+
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let client_name = clients_map.get(&r.client_id).cloned();
+            let media_title = r
+                .media_item_id
+                .as_deref()
+                .and_then(|id| media_map.get(id).cloned());
+            let episode_ids: Vec<String> =
+                serde_json::from_str(&r.episode_ids_json).unwrap_or_default();
+            TrackedDownloadView {
+                id: r.id,
+                client_id: r.client_id,
+                client_name,
+                external_id: r.external_id,
+                protocol: r.protocol,
+                category: r.category,
+                release_title: r.release_title,
+                indexer_id: r.indexer_id,
+                indexer_name: r.indexer_name,
+                media_item_id: r.media_item_id,
+                media_title,
+                version_target_id: r.version_target_id,
+                episode_ids,
+                quality: r.quality,
+                custom_format_score: r.custom_format_score,
+                size_bytes: r.size_bytes,
+                state: r.state,
+                status_message: r.status_message,
+                retry_count: r.retry_count,
+                fallback_triggered: r.fallback_triggered,
+                grabbed_at: r.grabbed_at.with_timezone(&Utc),
+                imported_at: r.imported_at.map(|d| d.with_timezone(&Utc)),
+                updated_at: r.updated_at.with_timezone(&Utc),
+            }
+        })
+        .collect();
+
+    Ok(Json(out))
+}
+
+async fn retry_tracked_import(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require_permission("queue.manage")?;
+
+    let Some(existing) = tracked_downloads::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let mut active: tracked_downloads::ActiveModel = existing.into();
+    active.state = Set("downloading".to_string());
+    active.retry_count = Set(0);
+    active.status_message = Set(None);
+    active.updated_at = Set(Utc::now().fixed_offset());
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let task = state
+        .tasks
+        .run_now("completed_download_handling")
+        .await
+        .map_err(AppError::Internal)?;
+
+    Ok(Json(serde_json::json!({
+        "retried": true,
+        "task_status": task.status,
+        "message": task.last_message,
+    })))
+}
+
+async fn manual_import_tracked(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<ManualImportTrackedRequest>,
+) -> Result<Json<ImportFileResult>, AppError> {
+    auth.require_permission("queue.manage")?;
+
+    let Some(tracked) = tracked_downloads::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let target = version_targets::Entity::find_by_id(&body.version_target_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or_else(|| AppError::BadRequest("Version target not found".to_string()))?;
+
+    let mut existing_q = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&target.id));
+    existing_q = match body.episode_id.as_deref() {
+        Some(ep_id) => existing_q.filter(media_files::Column::EpisodeId.eq(ep_id)),
+        None => existing_q.filter(media_files::Column::EpisodeId.is_null()),
+    };
+    let is_upgrade = existing_q
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .is_some();
+
+    let mm_cfg = media_management::load_config(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let default_mode = if tracked.protocol == "torrent" {
+        ImportMode::HardlinkOrCopy
+    } else {
+        ImportMode::Move
+    };
+
+    let result = import_downloaded_file(
+        &state.db,
+        &mm_cfg,
+        &ImportFileRequest {
+            source_path: body.source_path,
+            version_target_id: target.id.clone(),
+            episode_id: body.episode_id.clone(),
+            mode: Some(body.mode.unwrap_or(default_mode)),
+        },
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    let now = Utc::now().fixed_offset();
+    let next_state = if tracked.protocol == "torrent" {
+        "imported_seeding"
+    } else {
+        "imported"
+    };
+
+    let client_name = download_clients::Entity::find_by_id(&tracked.client_id)
+        .one(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.name);
+
+    let mut active: tracked_downloads::ActiveModel = tracked.clone().into();
+    active.media_item_id = Set(Some(target.media_item_id.clone()));
+    active.version_target_id = Set(Some(target.id.clone()));
+    active.state = Set(next_state.to_string());
+    active.status_message = Set(Some("Manually imported".to_string()));
+    active.imported_at = Set(Some(now));
+    active.updated_at = Set(now);
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let event_type = if is_upgrade { "upgraded" } else { "imported" };
+    let _ = activity_history::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        event_type: Set(event_type.to_string()),
+        media_item_id: Set(Some(target.media_item_id.clone())),
+        version_target_id: Set(Some(target.id.clone())),
+        episode_id: Set(body.episode_id),
+        tracked_download_id: Set(Some(tracked.id.clone())),
+        source_title: Set(tracked.release_title.clone()),
+        quality: Set(tracked.quality.clone()),
+        custom_format_score: Set(tracked.custom_format_score),
+        protocol: Set(Some(tracked.protocol.clone())),
+        indexer_name: Set(tracked.indexer_name.clone()),
+        download_client_name: Set(client_name),
+        details_json: Set(serde_json::json!({
+            "source_path": result.source_path,
+            "destination_path": result.destination_path,
+            "relative_path": result.relative_path,
+            "transfer_method": result.transfer_method,
+            "manual_import": true,
+            "is_upgrade": is_upgrade,
+        })
+        .to_string()),
+        created_at: Set(now),
+    }
+    .insert(&state.db)
+    .await;
+
+    notify_media_servers_on_import(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        Some(&result.destination_path),
+        is_upgrade,
+    )
+    .await;
+
+    let notif_event = if is_upgrade {
+        NotificationEvent::Upgrade
+    } else {
+        NotificationEvent::Import
+    };
+    let payload = NotificationPayload::new(
+        notif_event,
+        format!("Manually Imported: {}", tracked.release_title),
+        format!("Imported to {}", result.relative_path),
+        Some(serde_json::json!({
+            "tracked_download_id": tracked.id,
+            "destination_path": result.destination_path,
+            "transfer_method": result.transfer_method,
+        })),
+    );
+    dispatch_notification(&state.db, &state.secret_key, &state.http_client, payload).await;
+
+    state.events.publish(AppEvent::MediaUpdated {
+        media_item_id: target.media_item_id.clone(),
+        reason: event_type.to_string(),
+    });
+    state.events.publish(AppEvent::QueueUpdated);
+
+    Ok(Json(result))
+}
+
+async fn list_history(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<Vec<ActivityHistoryView>>, AppError> {
+    auth.require_permission("queue.view")?;
+
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let mut query =
+        activity_history::Entity::find().order_by_desc(activity_history::Column::CreatedAt);
+    if let Some(et) = q
+        .event_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        query = query.filter(activity_history::Column::EventType.eq(et));
+    }
+
+    let rows = query
+        .limit(limit)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let media_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.media_item_id.clone())
+        .collect();
+    let media_map: HashMap<String, String> = if media_ids.is_empty() {
+        HashMap::new()
+    } else {
+        media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(media_ids))
+            .all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.id, m.title))
+            .collect()
+    };
+
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let media_title = r
+                .media_item_id
+                .as_deref()
+                .and_then(|id| media_map.get(id).cloned());
+            let details: serde_json::Value =
+                serde_json::from_str(&r.details_json).unwrap_or_else(|_| serde_json::json!({}));
+            ActivityHistoryView {
+                id: r.id,
+                event_type: r.event_type,
+                media_item_id: r.media_item_id,
+                media_title,
+                version_target_id: r.version_target_id,
+                episode_id: r.episode_id,
+                tracked_download_id: r.tracked_download_id,
+                source_title: r.source_title,
+                quality: r.quality,
+                custom_format_score: r.custom_format_score,
+                protocol: r.protocol,
+                indexer_name: r.indexer_name,
+                download_client_name: r.download_client_name,
+                details,
+                created_at: r.created_at.with_timezone(&Utc),
+            }
+        })
+        .collect();
+
+    Ok(Json(out))
 }
 
 fn validate_client_input(body: &UpsertClientRequest) -> Result<ClientType, AppError> {

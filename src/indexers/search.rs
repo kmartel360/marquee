@@ -8,9 +8,14 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOr
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    automation::config::load_automation_config,
     crypto::SecretKey,
-    db::entities::{custom_formats, indexers, media_items, quality_profiles, version_targets},
+    db::entities::{
+        custom_formats, download_blocklist, indexers, media_items, quality_profiles,
+        version_targets,
+    },
     downloads::manager::{GrabReleaseRequest, grab_release},
+    events::EventBus,
     http_client::HttpClientFactory,
     library::parser::{ParsedRelease, parse_release_name},
     quality::{
@@ -30,6 +35,10 @@ pub struct InteractiveSearchRequest {
     pub query: Option<String>,
     #[serde(default)]
     pub media_item_id: Option<String>,
+    #[serde(default)]
+    pub version_target_id: Option<String>,
+    #[serde(default)]
+    pub episode_ids: Vec<String>,
     /// `search` | `movie` | `tvsearch`
     #[serde(default)]
     pub search_type: Option<String>,
@@ -84,6 +93,7 @@ pub struct InteractiveSearchResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutoSearchGrabResult {
+    pub tracked_download_id: String,
     pub title: String,
     pub indexer_name: String,
     pub protocol: String,
@@ -130,9 +140,22 @@ pub async fn run_automatic_search(
     secret_key: &SecretKey,
     http: &HttpClientFactory,
     release_tokens: &ReleaseTokenStore,
+    events: Option<&EventBus>,
     req: InteractiveSearchRequest,
 ) -> Result<AutoSearchResponse> {
+    let media_item_id = req.media_item_id.clone();
+    let episode_ids = req.episode_ids.clone();
+    let mut resolved_version_target_id = req.version_target_id.clone();
+
     let media_type = if let Some(item_id) = req.media_item_id.as_deref().filter(|s| !s.is_empty()) {
+        if resolved_version_target_id.is_none()
+            && let Some(vt) = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(item_id))
+                .one(db)
+                .await?
+        {
+            resolved_version_target_id = Some(vt.id);
+        }
         media_items::Entity::find_by_id(item_id)
             .one(db)
             .await?
@@ -177,10 +200,17 @@ pub async fn run_automatic_search(
         .await
         .ok_or_else(|| anyhow::anyhow!("Failed to resolve release download target"))?;
 
+    let cf_score = best
+        .evaluation
+        .as_ref()
+        .map(|e| e.custom_format_score)
+        .unwrap_or(0);
+
     let grab_res = grab_release(
         db,
         secret_key,
         http,
+        events,
         GrabReleaseRequest {
             protocol: target.protocol.clone(),
             release_token: Some(best.release_token.clone()),
@@ -188,15 +218,18 @@ pub async fn run_automatic_search(
             title: best.release.title.clone(),
             media_type: Some(media_type),
             client_id: None,
+            media_item_id,
+            version_target_id: resolved_version_target_id,
+            episode_ids,
+            indexer_id: Some(best.release.indexer_id.clone()),
+            indexer_name: Some(best.release.indexer_name.clone()),
+            quality: Some(best.quality.clone()),
+            custom_format_score: Some(cf_score),
+            size_bytes: best.release.size_bytes.map(|s| s as i64),
         },
     )
     .await?;
 
-    let cf_score = best
-        .evaluation
-        .as_ref()
-        .map(|e| e.custom_format_score)
-        .unwrap_or(0);
     let message = format!(
         "Grabbed '{}' ({}) from {} → {}.",
         best.release.title, best.quality, best.release.indexer_name, grab_res.client_name
@@ -210,6 +243,7 @@ pub async fn run_automatic_search(
         total_found,
         accepted_count,
         grabbed: Some(AutoSearchGrabResult {
+            tracked_download_id: grab_res.tracked_download_id,
             title: best.release.title.clone(),
             indexer_name: best.release.indexer_name.clone(),
             protocol: best.release.protocol.clone(),
@@ -267,15 +301,31 @@ async fn run_search_internal(
             };
         }
 
-        if resolved_profile_id.is_none()
-            && let Some(vt) = version_targets::Entity::find()
+        if resolved_profile_id.is_none() {
+            if let Some(vt_id) = req.version_target_id.as_deref().filter(|s| !s.is_empty())
+                && let Some(vt) = version_targets::Entity::find_by_id(vt_id).one(db).await?
+            {
+                resolved_profile_id = vt.quality_profile_id;
+            } else if let Some(vt) = version_targets::Entity::find()
                 .filter(version_targets::Column::MediaItemId.eq(&item.id))
                 .one(db)
                 .await?
-        {
-            resolved_profile_id = vt.quality_profile_id;
+            {
+                resolved_profile_id = vt.quality_profile_id;
+            }
         }
     }
+
+    // Load blocklisted releases so neither interactive nor automatic/fallback searches re-grab them
+    let blocklist_rows = download_blocklist::Entity::find().all(db).await?;
+    let blocklisted_titles: HashSet<String> = blocklist_rows
+        .into_iter()
+        .filter(|entry| match (&req.media_item_id, &entry.media_item_id) {
+            (Some(req_mid), Some(entry_mid)) => req_mid == entry_mid,
+            _ => true,
+        })
+        .map(|entry| entry.release_title.trim().to_ascii_lowercase())
+        .collect();
 
     // Load Quality Profile + Global Size Limits + Custom Formats
     let global_limits = crate::quality::load_global_size_limits(db, secret_key)
@@ -316,15 +366,22 @@ async fn run_search_internal(
         .all(db)
         .await?;
 
+    let auto_cfg = load_automation_config(db, secret_key)
+        .await
+        .unwrap_or_default();
+    let protocol_pref = auto_cfg.protocol_preference.as_str();
+
     let now = Utc::now();
     let mut statuses = Vec::new();
     let mut runnable = Vec::new();
     let mut min_seeders_by_indexer: HashMap<String, i32> = HashMap::new();
     let mut priority_by_indexer: HashMap<String, i32> = HashMap::new();
+    let mut freeleech_mode_by_indexer: HashMap<String, String> = HashMap::new();
 
     for idx in active_indexers {
         min_seeders_by_indexer.insert(idx.id.clone(), idx.minimum_seeders);
         priority_by_indexer.insert(idx.id.clone(), idx.priority);
+        freeleech_mode_by_indexer.insert(idx.id.clone(), idx.freeleech_mode.clone());
 
         if let Some(backoff) = idx.backoff_until
             && backoff.with_timezone(&Utc) > now
@@ -418,6 +475,9 @@ async fn run_search_internal(
             .unwrap_or(0);
 
         let mut rejection_reasons = Vec::new();
+        if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
+            rejection_reasons.push("Release is blocklisted".to_string());
+        }
         if rel.protocol == "torznab"
             && min_seeders > 0
             && let Some(seeders) = rel.seeders
@@ -426,6 +486,16 @@ async fn run_search_internal(
             rejection_reasons.push(format!(
                 "Only {seeders} seeder(s); minimum required is {min_seeders}"
             ));
+        }
+
+        let fl_mode = freeleech_mode_by_indexer
+            .get(&rel.indexer_id)
+            .map(String::as_str)
+            .unwrap_or("none");
+        if rel.protocol == "torznab" && fl_mode == "only" && !rel.is_freeleech {
+            rejection_reasons.push(
+                "Non-freeleech release skipped (indexer set to Freeleech Only)".to_string(),
+            );
         }
 
         let evaluation = profile.as_ref().map(|p| {
@@ -489,7 +559,7 @@ async fn run_search_internal(
         });
     }
 
-    // Sort: Edition match -> Accepted -> Quality Tier Rank (lower is better) -> CF Score (higher) -> Indexer Priority (lower) -> Seeders (higher) -> Size (higher)
+    // Sort: Edition match -> Accepted -> Quality Tier Rank (lower is better) -> CF Score (higher) -> Protocol Preference -> Freeleech Prefer -> Indexer Priority (lower) -> Seeders (higher) -> Size (higher)
     scored.sort_by(|a, b| {
         b.edition_match
             .unwrap_or(false)
@@ -513,6 +583,22 @@ async fn run_search_internal(
                 let score_b = b.evaluation.as_ref().map(|e| e.custom_format_score).unwrap_or(0);
                 score_b.cmp(&score_a)
             })
+            .then_with(|| {
+                let pa = protocol_rank(&a.release.protocol, protocol_pref);
+                let pb = protocol_rank(&b.release.protocol, protocol_pref);
+                pa.cmp(&pb)
+            })
+            .then_with(|| {
+                let fl_a = a.release.is_freeleech
+                    && freeleech_mode_by_indexer
+                        .get(&a.release.indexer_id)
+                        .is_some_and(|m| m == "prefer");
+                let fl_b = b.release.is_freeleech
+                    && freeleech_mode_by_indexer
+                        .get(&b.release.indexer_id)
+                        .is_some_and(|m| m == "prefer");
+                fl_b.cmp(&fl_a)
+            })
             .then_with(|| a.indexer_priority.cmp(&b.indexer_priority))
             .then_with(|| b.release.seeders.unwrap_or(0).cmp(&a.release.seeders.unwrap_or(0)))
             .then_with(|| b.release.size_bytes.unwrap_or(0).cmp(&a.release.size_bytes.unwrap_or(0)))
@@ -525,6 +611,28 @@ async fn run_search_internal(
         indexer_statuses: statuses,
         releases: scored,
     })
+}
+
+fn protocol_rank(protocol: &str, preference: &str) -> u8 {
+    let is_usenet = matches!(protocol.to_ascii_lowercase().as_str(), "usenet" | "newznab");
+    let is_torrent = matches!(protocol.to_ascii_lowercase().as_str(), "torrent" | "torznab");
+    match preference {
+        "usenet_first" => {
+            if is_usenet {
+                0
+            } else {
+                1
+            }
+        }
+        "torrent_first" => {
+            if is_torrent {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn resolve_release_languages(indexer_lang: Option<&str>, parsed: &ParsedRelease) -> Vec<String> {

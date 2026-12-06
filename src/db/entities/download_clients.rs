@@ -24,6 +24,7 @@ pub struct Model {
     pub remove_failed: bool,
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
+    pub seed_relocate_path: Option<String>,
     pub last_error: Option<String>,
     pub last_checked_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,

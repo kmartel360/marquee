@@ -2,7 +2,16 @@ use anyhow::{Context, Result, bail};
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde::Deserialize;
 
-use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
+use crate::downloads::{
+    AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
+};
+
+#[derive(Deserialize)]
+struct QbitTorrentFile {
+    name: String,
+    #[serde(default)]
+    size: u64,
+}
 
 #[derive(Deserialize)]
 struct QbitTorrentInfo {
@@ -22,6 +31,12 @@ struct QbitTorrentInfo {
     dlspeed: i64,
     #[serde(default)]
     eta: i64,
+    #[serde(default)]
+    ratio: Option<f64>,
+    #[serde(default)]
+    seeding_time: Option<i64>,
+    #[serde(default)]
+    num_seeds: Option<i32>,
     #[serde(default)]
     content_path: String,
     #[serde(default)]
@@ -108,6 +123,12 @@ pub async fn add_download(
     if add.paused {
         form.push(("paused", "true".to_string()));
     }
+    if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
+        form.push(("ratioLimit", format!("{ratio:.2}")));
+    }
+    if let Some(mins) = add.seed_time_limit_mins.filter(|m| *m >= 0) {
+        form.push(("seedingTimeLimit", mins.to_string()));
+    }
 
     let mut req = http.post(&url).form(&form);
     if let Some(c) = &cookie {
@@ -154,6 +175,8 @@ pub async fn fetch_queue(
     Ok(rows
         .into_iter()
         .map(|t| {
+            let is_metadata_stalled = t.state == "metaDL";
+            let is_stalled = t.state == "stalledDL";
             let status = map_state(&t.state, t.progress);
             let output_path = if !t.content_path.is_empty() {
                 Some(t.content_path)
@@ -189,6 +212,11 @@ pub async fn fetch_queue(
                 } else {
                     None
                 },
+                seed_ratio: t.ratio.filter(|r| *r >= 0.0),
+                seed_time_secs: t.seeding_time.filter(|s| *s >= 0),
+                is_metadata_stalled,
+                is_stalled,
+                seeder_count: t.num_seeds.filter(|s| *s >= 0),
                 remote_output_path: output_path,
                 mapped_output_path: None,
                 error_message,
@@ -219,9 +247,73 @@ pub async fn remove_download(
     Ok(())
 }
 
+pub async fn fetch_torrent_files(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    external_id: &str,
+) -> Result<Vec<TorrentFileEntry>> {
+    let cookie = login(http, conn).await?;
+    let url = format!(
+        "{}/api/v2/torrents/files",
+        conn.base_url.trim_end_matches('/')
+    );
+    let mut req = http.get(&url).query(&[("hash", external_id)]);
+    if let Some(c) = &cookie {
+        req = req.header(COOKIE, c);
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("qBittorrent torrents/files request failed")?;
+    if !res.status().is_success() {
+        bail!("qBittorrent torrents/files returned HTTP {}", res.status());
+    }
+    let rows: Vec<QbitTorrentFile> = res
+        .json()
+        .await
+        .context("Invalid qBittorrent files JSON")?;
+    Ok(rows
+        .into_iter()
+        .map(|f| TorrentFileEntry {
+            path: f.name,
+            size_bytes: f.size,
+        })
+        .collect())
+}
+
+pub async fn relocate_download(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    external_id: &str,
+    destination_path: &str,
+) -> Result<()> {
+    let cookie = login(http, conn).await?;
+    let url = format!(
+        "{}/api/v2/torrents/setLocation",
+        conn.base_url.trim_end_matches('/')
+    );
+    let mut req = http
+        .post(&url)
+        .form(&[("hashes", external_id), ("location", destination_path)]);
+    if let Some(c) = &cookie {
+        req = req.header(COOKIE, c);
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("qBittorrent setLocation failed")?;
+    if !res.status().is_success() {
+        bail!("qBittorrent setLocation returned HTTP {}", res.status());
+    }
+    Ok(())
+}
+
 fn map_state(state: &str, progress: f64) -> &'static str {
     match state {
         "error" | "missingFiles" => "failed",
+        "moving" => "moving",
         "pausedDL" | "stoppedDL" => "paused",
         "pausedUP" | "stoppedUP" => "completed",
         "uploading" | "stalledUP" | "forcedUP" | "queuedUP" => "seeding",

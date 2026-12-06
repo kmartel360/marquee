@@ -325,6 +325,14 @@ describe('MediaDetailView', () => {
           }),
         )
       }
+      if (url.includes('/api/v1/downloads/grab')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ client_name: 'SABnzbd' }), {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+      }
       if (url.includes('/api/v1/indexers/auto-search')) {
         return Promise.resolve(
           new Response(
@@ -527,5 +535,17 @@ describe('MediaDetailView', () => {
     expect(showAllBtn).toBeTruthy()
     await showAllBtn!.trigger('click')
     expect(wrapper.text()).toContain('Dune.Part.Two.2024.720p.HDCAM-BADGRP')
+
+    // Grabbing from Interactive Search passes media_item_id and version_target_id for CDH auto-import
+    const grabBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Grab')
+    expect(grabBtn).toBeTruthy()
+    await grabBtn!.trigger('click')
+    await flushPromises()
+    const grabCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/api/v1/downloads/grab'))
+    expect(grabCall).toBeTruthy()
+    const grabBody = JSON.parse(String((grabCall![1] as RequestInit).body))
+    expect(grabBody.media_item_id).toBe('movie-1')
+    expect(grabBody.version_target_id).toBe('v-4k')
+    expect(grabBody.release_token).toBe('tok-1')
   })
 })

@@ -19,6 +19,11 @@ interface IndexerItem {
   priority: number
   rate_limit_per_min: number
   minimum_seeders: number
+  seed_ratio_limit: number | null
+  seed_time_limit_mins: number | null
+  season_pack_seed_time_mins: number | null
+  freeleech_mode: string
+  skip_stalled_strikes: boolean
   total_queries: number
   total_failures: number
   consecutive_failures: number
@@ -116,6 +121,11 @@ const apiKey = ref('')
 const categoriesText = ref('2000,5000')
 const priority = ref(25)
 const minSeeders = ref(1)
+const seedRatioLimit = ref<string>('')
+const seedTimeLimitMins = ref<string>('')
+const seasonPackSeedTimeMins = ref<string>('')
+const freeleechMode = ref<'none' | 'prefer' | 'only'>('none')
+const skipStalledStrikes = ref(false)
 const testing = ref(false)
 
 // Interactive Search
@@ -279,11 +289,30 @@ async function createIndexer() {
         categories: parseCategories(categoriesText.value),
         priority: Number(priority.value) || 25,
         minimum_seeders: Number(minSeeders.value) || 0,
+        seed_ratio_limit:
+          protocol.value === 'torznab' && seedRatioLimit.value.trim() !== ''
+            ? Number(seedRatioLimit.value)
+            : null,
+        seed_time_limit_mins:
+          protocol.value === 'torznab' && seedTimeLimitMins.value.trim() !== ''
+            ? Number.parseInt(seedTimeLimitMins.value, 10)
+            : null,
+        season_pack_seed_time_mins:
+          protocol.value === 'torznab' && seasonPackSeedTimeMins.value.trim() !== ''
+            ? Number.parseInt(seasonPackSeedTimeMins.value, 10)
+            : null,
+        freeleech_mode: protocol.value === 'torznab' ? freeleechMode.value : 'none',
+        skip_stalled_strikes: protocol.value === 'torznab' ? skipStalledStrikes.value : false,
       }),
     })
     name.value = ''
     baseUrl.value = ''
     apiKey.value = ''
+    seedRatioLimit.value = ''
+    seedTimeLimitMins.value = ''
+    seasonPackSeedTimeMins.value = ''
+    freeleechMode.value = 'none'
+    skipStalledStrikes.value = false
     showAdd.value = false
     notice.value = 'Indexer saved (API key encrypted at rest).'
     await load()
@@ -538,6 +567,35 @@ async function grabRelease(row: ScoredRelease) {
               <Input v-model.number="minSeeders" type="number" min="0" />
             </div>
           </div>
+          <div v-if="protocol === 'torznab'" class="space-y-1.5">
+            <Label>Seed Ratio Limit (Optional)</Label>
+            <Input v-model="seedRatioLimit" type="number" step="0.1" min="0" placeholder="e.g. 2.0" />
+          </div>
+          <div v-if="protocol === 'torznab'" class="space-y-1.5">
+            <Label>Seed Time Limit in Minutes (Optional)</Label>
+            <Input v-model="seedTimeLimitMins" type="number" min="0" placeholder="e.g. 10080 (7 days)" />
+          </div>
+          <div v-if="protocol === 'torznab'" class="space-y-1.5">
+            <Label>Season Pack Seed Time in Minutes (Optional)</Label>
+            <Input v-model="seasonPackSeedTimeMins" type="number" min="0" placeholder="e.g. 20160 (14 days)" />
+          </div>
+          <div v-if="protocol === 'torznab'" class="space-y-1.5">
+            <Label>Freeleech Mode</Label>
+            <select
+              v-model="freeleechMode"
+              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+            >
+              <option value="none">None (all releases)</option>
+              <option value="prefer">Prefer Freeleech</option>
+              <option value="only">Freeleech Only</option>
+            </select>
+          </div>
+          <div v-if="protocol === 'torznab'" class="sm:col-span-2">
+            <label class="flex cursor-pointer items-center gap-2 text-xs">
+              <input v-model="skipStalledStrikes" type="checkbox" class="accent-primary" />
+              Protect private tracker from stalled strikes (never auto-kill slow seeders from this indexer)
+            </label>
+          </div>
         </div>
         <div class="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" :disabled="testing || !baseUrl" @click="testFormConnection">
@@ -571,6 +629,11 @@ async function grabRelease(row: ScoredRelease) {
             <div class="text-xs text-muted-foreground">
               Queries: {{ idx.total_queries }} · Failures: {{ idx.total_failures }} · Avg:
               {{ idx.avg_response_ms }}ms
+              <span v-if="idx.seed_ratio_limit != null"> · Ratio {{ idx.seed_ratio_limit }}</span>
+              <span v-if="idx.seed_time_limit_mins != null"> · Seed {{ idx.seed_time_limit_mins }}m</span>
+              <span v-if="idx.season_pack_seed_time_mins != null"> · Pack {{ idx.season_pack_seed_time_mins }}m</span>
+              <span v-if="idx.freeleech_mode && idx.freeleech_mode !== 'none'"> · FL: {{ idx.freeleech_mode }}</span>
+              <span v-if="idx.skip_stalled_strikes"> · Stalled-Protected</span>
               <span v-if="idx.last_error" class="text-destructive"> — {{ idx.last_error }}</span>
             </div>
           </div>

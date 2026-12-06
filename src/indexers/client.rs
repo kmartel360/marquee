@@ -403,6 +403,7 @@ pub fn parse_rss_xml(
                             seeders,
                             peers,
                             download_volume_factor,
+                            is_freeleech: download_volume_factor.is_some_and(|f| f <= 0.0),
                             language: language.clone(),
                             imdb_id: imdb_id.clone(),
                             tmdb_id,

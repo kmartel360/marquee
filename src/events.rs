@@ -39,6 +39,19 @@ pub enum AppEvent {
         media_item_id: String,
         reason: String,
     },
+    QueueUpdated,
+    DownloadImported {
+        tracked_download_id: String,
+        media_item_id: Option<String>,
+        title: String,
+        is_upgrade: bool,
+    },
+    DownloadFailed {
+        tracked_download_id: String,
+        media_item_id: Option<String>,
+        title: String,
+        reason: String,
+    },
 }
 
 impl AppEvent {
@@ -49,6 +62,9 @@ impl AppEvent {
             Self::ScanCompleted { .. } => "scan_completed",
             Self::ScanFailed { .. } => "scan_failed",
             Self::MediaUpdated { .. } => "media_updated",
+            Self::QueueUpdated => "queue_updated",
+            Self::DownloadImported { .. } => "download_imported",
+            Self::DownloadFailed { .. } => "download_failed",
         }
     }
 }

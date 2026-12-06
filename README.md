@@ -18,11 +18,11 @@
 - **Media Management Core:**
   - Libraries, root folders, virtual libraries, filesystem scanner, filename parser, `ffprobe`/mediainfo inspection, TMDB metadata, naming templates, importer, and media lifecycle tracking.
   - Quality profiles, custom formats, TRaSH-compatible profile/format sync, global size limits, and multi-version targets.
-  - Indexers (native Newznab/Torznab + Prowlarr integration) and release search/grabbing.
-  - Download clients: qBittorrent, SABnzbd, NZBGet, Transmission, and Deluge, plus remote path mappings and blocklists.
+  - Indexers (native Newznab/Torznab + Prowlarr integration), per-indexer torrent seed ratio/time & season-pack limits, freeleech filtering/preference, private-tracker stalled-strike exemption, hybrid Usenet/Torrent protocol preference, blocklist-aware release search, and tracked grabbing.
+  - Download clients: qBittorrent, SABnzbd, NZBGet, Transmission, and Deluge, plus remote path mappings, blocklists, built-in mid-download & pre-import malware/extension blocking (`.rar`-safe), optional stalled/metadata-stuck cleanup, optional Cache → Array torrent seed relocation (`seed_relocate_path`), and autonomous Completed/Failed Download Handling (hardlink-first import, private-tracker post-seed cleanup, manual import fallback, and 1× automatic failure fallback search).
   - Media server integrations (Plex/Jellyfin/Emby refresh) and notification channels.
   - Sonarr/Radarr v3 compatibility endpoints (`/api/v3`, `/radarr/api/v3`, `/sonarr/api/v3`) for external tools such as Recyclarr/Profilarr.
-- **Operations & Realtime:** Server-Sent Events (`/api/v1/events`), background task scheduler (`session_cleanup`, `config_backup`), encrypted settings backups, and live log viewer.
+- **Operations & Realtime:** Server-Sent Events (`/api/v1/events`), background task scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep` with queue backpressure & hourly caps), activity history timeline, encrypted settings backups, and live log viewer.
 
 ---
 

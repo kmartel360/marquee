@@ -11,6 +11,8 @@ mod m20260108_000001_media_servers;
 mod m20260109_000001_notifications;
 mod m20260110_000001_virtual_libraries;
 mod m20260111_000001_user_preferences;
+mod m20260112_000001_tracked_downloads_and_history;
+mod m20260113_000001_queue_hygiene_and_tracker_rules;
 
 pub struct Migrator;
 
@@ -29,6 +31,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20260109_000001_notifications::Migration),
             Box::new(m20260110_000001_virtual_libraries::Migration),
             Box::new(m20260111_000001_user_preferences::Migration),
+            Box::new(m20260112_000001_tracked_downloads_and_history::Migration),
+            Box::new(m20260113_000001_queue_hygiene_and_tracker_rules::Migration),
         ]
     }
 }

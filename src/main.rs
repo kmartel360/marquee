@@ -23,7 +23,7 @@ use marquee::{
     middleware::rate_limit::new_auth_rate_limiter,
     routes::{self, AppState},
     runtime_config::ProxyConfigStore,
-    tasks::TaskRegistry,
+    tasks::{TaskDeps, TaskRegistry},
 };
 
 #[derive(Debug, Parser)]
@@ -101,7 +101,17 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
     proxy_config.load_overrides(&db, &secret_key).await?;
     let config_arc = Arc::new(config);
     let sessions = SessionStore::new();
-    let tasks = TaskRegistry::new(db.clone(), sessions.clone(), config_arc.clone());
+    let events = EventBus::new();
+    let release_tokens = ReleaseTokenStore::new();
+    let tasks = TaskRegistry::new(TaskDeps {
+        db: db.clone(),
+        sessions: sessions.clone(),
+        config: config_arc.clone(),
+        secret_key: secret_key.clone(),
+        http_client: http_client.clone(),
+        events: events.clone(),
+        release_tokens: release_tokens.clone(),
+    });
     tasks.clone().spawn_scheduler();
 
     let state = Arc::new(AppState {
@@ -118,9 +128,9 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
         jwks_cache: JwksCache::new(),
         tasks,
         log_reload,
-        events: EventBus::new(),
+        events,
         scan_jobs: ScanJobStore::new(),
-        release_tokens: ReleaseTokenStore::new(),
+        release_tokens,
     });
 
     let app = routes::build_router(state);

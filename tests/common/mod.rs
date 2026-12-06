@@ -21,7 +21,7 @@ use marquee::{
     middleware::rate_limit::new_auth_rate_limiter,
     routes::{AppState, build_router},
     runtime_config::ProxyConfigStore,
-    tasks::TaskRegistry,
+    tasks::{TaskDeps, TaskRegistry},
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -81,7 +81,17 @@ impl TestApp {
         let proxy_config = ProxyConfigStore::from_env_config(&config);
         let config_arc = Arc::new(config);
         let sessions = SessionStore::new();
-        let tasks = TaskRegistry::new(db.clone(), sessions.clone(), config_arc.clone());
+        let events = EventBus::new();
+        let release_tokens = ReleaseTokenStore::new();
+        let tasks = TaskRegistry::new(TaskDeps {
+            db: db.clone(),
+            sessions: sessions.clone(),
+            config: config_arc.clone(),
+            secret_key: secret_key.clone(),
+            http_client: http_client.clone(),
+            events: events.clone(),
+            release_tokens: release_tokens.clone(),
+        });
 
         let state = Arc::new(AppState {
             config: config_arc,
@@ -97,9 +107,9 @@ impl TestApp {
             jwks_cache: JwksCache::new(),
             tasks,
             log_reload,
-            events: EventBus::new(),
+            events,
             scan_jobs: ScanJobStore::new(),
-            release_tokens: ReleaseTokenStore::new(),
+            release_tokens,
         });
 
         let router = build_router(state.clone());

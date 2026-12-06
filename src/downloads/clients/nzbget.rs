@@ -152,6 +152,11 @@ pub async fn fetch_queue(
                 progress_pct: pct.clamp(0.0, 100.0),
                 download_speed_bps: 0,
                 eta_seconds: None,
+                seed_ratio: None,
+                seed_time_secs: None,
+                is_metadata_stalled: false,
+                is_stalled: false,
+                seeder_count: None,
                 remote_output_path: g
                     .get("DestDir")
                     .and_then(Value::as_str)
@@ -205,6 +210,11 @@ pub async fn fetch_queue(
                 progress_pct: if status == "completed" { 100.0 } else { 0.0 },
                 download_speed_bps: 0,
                 eta_seconds: None,
+                seed_ratio: None,
+                seed_time_secs: None,
+                is_metadata_stalled: false,
+                is_stalled: false,
+                seeder_count: None,
                 remote_output_path: h
                     .get("DestDir")
                     .and_then(Value::as_str)

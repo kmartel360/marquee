@@ -1,3 +1,4 @@
+pub mod activity_history;
 pub mod api_keys;
 pub mod audit_logs;
 pub mod custom_formats;
@@ -19,6 +20,7 @@ pub mod root_folders;
 pub mod seasons;
 pub mod sessions;
 pub mod settings;
+pub mod tracked_downloads;
 pub mod user_identities;
 pub mod user_roles;
 pub mod users;
