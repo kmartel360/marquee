@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowRight, Check, Copy, KeyRound, Plug, Radio, RefreshCw } from 'lucide-vue-next'
+import { ArrowRight, Check, Copy, KeyRound, Plug, Radio, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
@@ -30,6 +30,10 @@ interface ProwlarrSyncResult {
   synced_at: string
 }
 
+interface ProwlarrDeleteResult {
+  removed_indexers: number
+}
+
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
@@ -45,6 +49,9 @@ const prowlarrWarnings = ref<string[]>([])
 const testingProwlarr = ref(false)
 const savingProwlarr = ref(false)
 const syncingProwlarr = ref(false)
+const deletingProwlarr = ref(false)
+const savedProwlarrConfigured = ref(false)
+const confirmDeleteProwlarr = ref(false)
 
 // Copy feedback for Arr v3 URLs
 const copiedKey = ref<string | null>(null)
@@ -80,6 +87,7 @@ async function load() {
       prowlarrSyncClients.value = pw.sync_download_clients
       prowlarrLastSyncAt.value = pw.last_sync_at
       prowlarrLastSummary.value = pw.last_sync_summary
+      savedProwlarrConfigured.value = Boolean(pw.base_url || pw.has_api_key || pw.last_sync_at)
     }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load integration settings'
@@ -103,6 +111,8 @@ async function saveProwlarr() {
     prowlarrUrl.value = saved.base_url
     prowlarrHasKey.value = saved.has_api_key
     prowlarrApiKey.value = ''
+    savedProwlarrConfigured.value = Boolean(saved.base_url || saved.has_api_key || saved.last_sync_at)
+    confirmDeleteProwlarr.value = false
     notice.value = 'Prowlarr settings saved (API key encrypted at rest).'
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Prowlarr settings'
@@ -163,6 +173,35 @@ async function syncProwlarrNow() {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr sync failed'
   } finally {
     syncingProwlarr.value = false
+  }
+}
+
+async function deleteProwlarr() {
+  deletingProwlarr.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<ProwlarrDeleteResult>('/api/v1/indexers/prowlarr', {
+      method: 'DELETE',
+    })
+    prowlarrUrl.value = ''
+    prowlarrApiKey.value = ''
+    prowlarrHasKey.value = false
+    prowlarrSyncIndexers.value = true
+    prowlarrSyncClients.value = true
+    prowlarrLastSyncAt.value = null
+    prowlarrLastSummary.value = null
+    prowlarrWarnings.value = []
+    savedProwlarrConfigured.value = false
+    confirmDeleteProwlarr.value = false
+    notice.value =
+      res.removed_indexers > 0
+        ? `Prowlarr integration deleted and removed ${res.removed_indexers} synced indexer${res.removed_indexers === 1 ? '' : 's'}.`
+        : 'Prowlarr integration deleted.'
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete Prowlarr integration'
+  } finally {
+    deletingProwlarr.value = false
   }
 }
 
@@ -264,12 +303,51 @@ onMounted(load)
           </Button>
           <Button
             size="sm"
-            :disabled="syncingProwlarr || !prowlarrUrl.trim() || (!prowlarrHasKey && !prowlarrApiKey.trim())"
+            :disabled="syncingProwlarr || deletingProwlarr || !prowlarrUrl.trim() || (!prowlarrHasKey && !prowlarrApiKey.trim())"
             @click="syncProwlarrNow"
           >
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
             {{ syncingProwlarr ? 'Syncing…' : 'Sync Now' }}
           </Button>
+          <Button
+            v-if="savedProwlarrConfigured && !confirmDeleteProwlarr"
+            size="sm"
+            variant="outline"
+            class="text-destructive hover:text-destructive"
+            :disabled="deletingProwlarr || syncingProwlarr"
+            @click="confirmDeleteProwlarr = true"
+          >
+            <Trash2 class="size-3.5" />
+            Delete Integration
+          </Button>
+        </div>
+
+        <div
+          v-if="confirmDeleteProwlarr"
+          class="flex flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs sm:flex-row sm:items-center sm:justify-between"
+        >
+          <p class="text-destructive">
+            Delete Prowlarr integration? This will remove the saved Prowlarr URL, API key, and all indexers synced from Prowlarr. Native Marquee indexers and download clients will remain intact.
+          </p>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              :disabled="deletingProwlarr"
+              @click="confirmDeleteProwlarr = false"
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              :disabled="deletingProwlarr"
+              @click="deleteProwlarr"
+            >
+              <Trash2 class="size-3.5" />
+              {{ deletingProwlarr ? 'Deleting…' : 'Confirm Delete' }}
+            </Button>
+          </div>
         </div>
 
         <div v-if="prowlarrLastSummary" class="text-xs text-muted-foreground">

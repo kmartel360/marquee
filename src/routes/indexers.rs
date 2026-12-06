@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -18,8 +18,9 @@ use crate::{
     indexers::{
         IndexerCapabilities, IndexerView, client,
         prowlarr::{
-            self, ProwlarrConfigView, ProwlarrSyncResult, ProwlarrTestResult,
-            SaveProwlarrConfigRequest, SyncProwlarrRequest, TestProwlarrRequest,
+            self, ProwlarrConfigView, ProwlarrDeleteResult, ProwlarrSyncResult,
+            ProwlarrTestResult, SaveProwlarrConfigRequest, SyncProwlarrRequest,
+            TestProwlarrRequest,
         },
         search::{
             AutoSearchResponse, InteractiveSearchRequest, InteractiveSearchResponse,
@@ -115,7 +116,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/test", post(test_indexer_connection))
         .route("/search", post(interactive_search))
         .route("/auto-search", post(automatic_search))
-        .route("/prowlarr", get(get_prowlarr_config).put(save_prowlarr_config))
+        .route(
+            "/prowlarr",
+            get(get_prowlarr_config)
+                .put(save_prowlarr_config)
+                .delete(delete_prowlarr_config),
+        )
         .route("/prowlarr/test", post(test_prowlarr_connection))
         .route("/prowlarr/sync", post(sync_prowlarr))
 }
@@ -407,6 +413,24 @@ async fn save_prowlarr_config(
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
+struct DeleteProwlarrQuery {
+    #[serde(default = "default_true")]
+    remove_synced_indexers: bool,
+}
+
+async fn delete_prowlarr_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<DeleteProwlarrQuery>,
+) -> Result<Json<ProwlarrDeleteResult>, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = prowlarr::delete_config(&state.db, &state.secret_key, query.remove_synced_indexers)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(res))
 }
 
 async fn test_prowlarr_connection(

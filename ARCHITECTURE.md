@@ -132,7 +132,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes/files (including manual episode matching and file deletion) |
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
 | `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles, custom formats, profile sync sources, global size limits |
-| `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync, release search & grab |
+| `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync & removal, release search & grab |
 | `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/retry-import`, `/manual-import`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
 | `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections, Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |
 | `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & test delivery |

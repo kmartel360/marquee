@@ -71,6 +71,7 @@ pub struct IndexerView {
     pub minimum_seeders: i32,
     pub use_proxy: bool,
     pub tags: Vec<String>,
+    pub prowlarr_synced: bool,
     pub seed_ratio_limit: Option<f64>,
     pub seed_time_limit_mins: Option<i32>,
     pub season_pack_seed_time_mins: Option<i32>,
@@ -90,6 +91,7 @@ impl IndexerView {
     pub fn from_model(m: indexers::Model) -> Self {
         let categories: Vec<i32> = serde_json::from_str(&m.categories_json).unwrap_or_default();
         let tags: Vec<String> = serde_json::from_str(&m.tags_json).unwrap_or_default();
+        let prowlarr_synced = tags.iter().any(|t| t.eq_ignore_ascii_case("prowlarr"));
         let backoff_until = m.backoff_until.map(|dt| dt.with_timezone(&Utc));
         let last_checked_at = m.last_checked_at.map(|dt| dt.with_timezone(&Utc));
         let in_backoff = backoff_until.is_some_and(|b| b > Utc::now());
@@ -110,6 +112,7 @@ impl IndexerView {
             minimum_seeders: m.minimum_seeders,
             use_proxy: m.use_proxy,
             tags,
+            prowlarr_synced,
             seed_ratio_limit: m.seed_ratio_limit,
             seed_time_limit_mins: m.seed_time_limit_mins,
             season_pack_seed_time_mins: m.season_pack_seed_time_mins,

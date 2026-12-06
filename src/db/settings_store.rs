@@ -69,3 +69,8 @@ pub async fn set_setting(
 
     Ok(())
 }
+
+pub async fn delete_setting(db: &DatabaseConnection, key: &str) -> Result<()> {
+    settings::Entity::delete_by_id(key).exec(db).await?;
+    Ok(())
+}

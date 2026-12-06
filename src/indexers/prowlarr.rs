@@ -11,7 +11,7 @@ use crate::{
     crypto::SecretKey,
     db::{
         entities::{download_clients, indexers},
-        settings_store::{get_bool_setting, get_setting, set_setting},
+        settings_store::{delete_setting, get_bool_setting, get_setting, set_setting},
     },
     downloads::ClientType,
     http_client::{HttpClientFactory, reject_cloud_metadata_url},
@@ -82,6 +82,11 @@ pub struct ProwlarrSyncResult {
     pub warnings: Vec<String>,
     pub summary: String,
     pub synced_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProwlarrDeleteResult {
+    pub removed_indexers: usize,
 }
 
 fn default_true() -> bool {
@@ -229,6 +234,69 @@ pub async fn save_config(
     .await?;
 
     load_config(db, secret_key).await
+}
+
+pub fn is_prowlarr_synced_indexer(
+    model: &indexers::Model,
+    prowlarr_base_url: Option<&str>,
+) -> bool {
+    let tags: Vec<String> = serde_json::from_str(&model.tags_json).unwrap_or_default();
+    if tags.iter().any(|t| t.eq_ignore_ascii_case("prowlarr")) {
+        return true;
+    }
+
+    if let Some(base) = prowlarr_base_url
+        .map(str::trim)
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        let lower_url = model.base_url.to_ascii_lowercase();
+        let lower_prefix = format!("{}/", base.to_ascii_lowercase());
+        if let Some(rest) = lower_url.strip_prefix(&lower_prefix)
+            && let Some(middle) = rest.strip_suffix("/api")
+            && !middle.is_empty()
+            && middle.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub async fn delete_config(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    remove_synced_indexers: bool,
+) -> Result<ProwlarrDeleteResult> {
+    let prowlarr_url = get_setting(db, secret_key, KEY_PROWLARR_URL)
+        .await?
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut removed_indexers = 0;
+    if remove_synced_indexers {
+        let all_indexers = indexers::Entity::find().all(db).await?;
+        for idx in all_indexers {
+            if is_prowlarr_synced_indexer(&idx, prowlarr_url.as_deref()) {
+                let res = indexers::Entity::delete_by_id(&idx.id).exec(db).await?;
+                removed_indexers += res.rows_affected as usize;
+            }
+        }
+    }
+
+    for key in [
+        KEY_PROWLARR_URL,
+        KEY_PROWLARR_API_KEY,
+        KEY_PROWLARR_SYNC_INDEXERS,
+        KEY_PROWLARR_SYNC_CLIENTS,
+        KEY_PROWLARR_LAST_SYNC_AT,
+        KEY_PROWLARR_LAST_SYNC_SUMMARY,
+    ] {
+        delete_setting(db, key).await?;
+    }
+
+    Ok(ProwlarrDeleteResult { removed_indexers })
 }
 
 async fn resolve_credentials(

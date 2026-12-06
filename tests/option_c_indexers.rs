@@ -624,7 +624,9 @@ async fn prowlarr_pull_sync_imports_indexers_and_download_clients_idempotently()
     assert_eq!(idx_list.as_array().unwrap().len(), 2);
     assert_eq!(idx_list[0]["base_url"], format!("{}/7/api", mock.uri()));
     assert_eq!(idx_list[0]["protocol"], "newznab");
+    assert_eq!(idx_list[0]["prowlarr_synced"], true);
     assert_eq!(idx_list[1]["minimum_seeders"], 5);
+    assert_eq!(idx_list[1]["prowlarr_synced"], true);
 
     let res = app
         .router
@@ -669,4 +671,105 @@ async fn prowlarr_pull_sync_imports_indexers_and_download_clients_idempotently()
     assert_eq!(sync2["indexers_updated"], 2);
     assert_eq!(sync2["clients_created"], 0);
     assert_eq!(sync2["clients_updated"], 2);
+
+    // 5. Add a native Marquee indexer and verify prowlarr_synced is false
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Native NZB",
+                        "protocol": "newznab",
+                        "base_url": "https://native.example",
+                        "api_key": "native-secret",
+                        "categories": [2000]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let native_idx = body_json(res).await;
+    assert_eq!(native_idx["prowlarr_synced"], false);
+
+    // 6. Delete Prowlarr integration -> clears config and removes only Prowlarr-synced indexers
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/v1/indexers/prowlarr")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let del_res = body_json(res).await;
+    assert_eq!(del_res["removed_indexers"], 2);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/indexers/prowlarr")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cleared_cfg = body_json(res).await;
+    assert_eq!(cleared_cfg["base_url"], "");
+    assert_eq!(cleared_cfg["has_api_key"], false);
+    assert!(cleared_cfg["last_sync_at"].is_null());
+    assert!(cleared_cfg["last_sync_summary"].is_null());
+
+    // Native indexer remains; Prowlarr-synced indexers are gone
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/indexers")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let remaining_idx = body_json(res).await;
+    assert_eq!(remaining_idx.as_array().unwrap().len(), 1);
+    assert_eq!(remaining_idx[0]["name"], "Native NZB");
+    assert_eq!(remaining_idx[0]["prowlarr_synced"], false);
+
+    // Download clients remain intact
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/downloads/clients")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let remaining_dc = body_json(res).await;
+    assert_eq!(remaining_dc.as_array().unwrap().len(), 2);
 }

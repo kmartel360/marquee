@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowRight, Check, Download, Plug, Plus, Radio, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,6 +25,7 @@ interface IndexerItem {
   minimum_seeders: number
   use_proxy?: boolean
   tags?: string[]
+  prowlarr_synced?: boolean
   seed_ratio_limit: number | null
   seed_time_limit_mins: number | null
   season_pack_seed_time_mins: number | null
@@ -83,6 +84,15 @@ const indexers = ref<IndexerItem[]>([])
 const profiles = ref<QualityProfileLite[]>([])
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
+
+function isProwlarrSynced(idx: IndexerItem): boolean {
+  return Boolean(
+    idx.prowlarr_synced || (idx.tags ?? []).some((t) => t.toLowerCase() === 'prowlarr'),
+  )
+}
+
+const prowlarrCount = computed(() => indexers.value.filter(isProwlarrSynced).length)
+const nativeCount = computed(() => indexers.value.length - prowlarrCount.value)
 
 // Add Indexer Form
 const showAdd = ref(false)
@@ -358,14 +368,24 @@ async function grabRelease(row: ScoredRelease) {
     <div class="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/20 px-4 py-3 text-sm">
       <div class="flex min-w-0 items-center gap-2.5">
         <Plug class="size-4 shrink-0 text-muted-foreground" />
-        <p class="text-xs text-muted-foreground">
+        <p v-if="prowlarrCount > 0" class="text-xs text-muted-foreground">
+          <span class="font-medium text-foreground">{{ prowlarrCount }}</span>
+          {{ prowlarrCount === 1 ? 'indexer' : 'indexers' }} synced via
+          <span class="font-medium text-foreground">Prowlarr</span>
+          <template v-if="nativeCount > 0">
+            · <span class="font-medium text-foreground">{{ nativeCount }}</span> native to Marquee
+          </template>
+          . Manage or remove the Prowlarr integration under
+          <span class="font-medium text-foreground">Integrations</span>.
+        </p>
+        <p v-else class="text-xs text-muted-foreground">
           Using <span class="font-medium text-foreground">Prowlarr</span>? Sync your indexers and download clients automatically under
           <span class="font-medium text-foreground">Integrations</span>.
         </p>
       </div>
       <Button as-child size="sm" variant="outline" class="shrink-0">
         <RouterLink to="/settings/integrations">
-          Open Prowlarr Sync
+          {{ prowlarrCount > 0 ? 'Manage Prowlarr Sync' : 'Open Prowlarr Sync' }}
           <ArrowRight class="size-3.5" />
         </RouterLink>
       </Button>
@@ -468,6 +488,21 @@ async function grabRelease(row: ScoredRelease) {
             <div class="flex flex-wrap items-center gap-2 font-medium">
               <span class="truncate">{{ idx.name }}</span>
               <Badge variant="outline" class="uppercase text-[10px]">{{ idx.protocol }}</Badge>
+              <Badge
+                v-if="isProwlarrSynced(idx)"
+                variant="outline"
+                class="gap-1 border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-400"
+              >
+                <Plug class="size-2.5" />
+                Prowlarr Synced
+              </Badge>
+              <Badge
+                v-else
+                variant="outline"
+                class="border-sky-500/30 bg-sky-500/10 text-[10px] text-sky-400"
+              >
+                Native
+              </Badge>
               <Badge v-if="!idx.enabled" variant="secondary" class="text-[10px]">Disabled</Badge>
               <Badge :variant="idx.healthy ? 'secondary' : 'destructive'" class="text-[10px]">
                 {{ idx.healthy ? 'Healthy' : 'Backoff' }}
