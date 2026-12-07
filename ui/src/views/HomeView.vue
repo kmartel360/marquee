@@ -288,6 +288,13 @@ function clearSelection() {
   selectedIds.value = new Set()
 }
 
+function onCardLinkClick(item: LibraryMediaItem, e: MouseEvent) {
+  if (selectMode.value) {
+    e.preventDefault()
+    toggleSelected(item.id)
+  }
+}
+
 function handleCardClick(item: LibraryMediaItem, e: MouseEvent) {
   if (selectMode.value) {
     e.preventDefault()
@@ -627,7 +634,7 @@ watch(sortedItems, (visible) => {
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex w-full sm:w-auto flex-wrap items-center gap-2">
           <div class="relative w-full sm:w-60">
             <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2.5 size-3.5 text-muted-foreground" />
             <Input
@@ -640,7 +647,7 @@ watch(sortedItems, (visible) => {
             v-if="canManageLibrary"
             size="sm"
             :variant="selectMode ? 'default' : 'outline'"
-            class="h-9 sm:h-8 text-xs"
+            class="h-10 sm:h-8 text-xs"
             @click="toggleSelectMode"
           >
             <SquareCheck class="size-3.5" />
@@ -650,14 +657,14 @@ watch(sortedItems, (visible) => {
             v-if="canManageLibrary"
             size="sm"
             variant="outline"
-            class="h-9 sm:h-8 text-xs"
+            class="h-10 sm:h-8 text-xs"
             :disabled="scanning"
             @click="scanNow"
           >
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': scanning }" />
             {{ scanning ? 'Scanning…' : 'Scan' }}
           </Button>
-          <Button v-if="canManageLibrary" size="sm" class="h-9 sm:h-8 text-xs" @click="showAddModal = true">
+          <Button v-if="canManageLibrary" size="sm" class="h-10 sm:h-8 text-xs" @click="showAddModal = true">
             <Plus class="size-3.5" />
             Add Title
           </Button>
@@ -665,7 +672,7 @@ watch(sortedItems, (visible) => {
             v-if="canManageSettings"
             to="/settings/libraries"
             aria-label="Manage libraries"
-            class="inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-md bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary/80"
+            class="inline-flex h-10 min-w-10 sm:h-8 sm:min-w-0 items-center justify-center gap-1.5 rounded-md bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary/80"
           >
             <FolderPlus class="size-3.5" />
             <span class="hidden sm:inline">Manage</span>
@@ -709,7 +716,8 @@ watch(sortedItems, (visible) => {
           <Button
             size="sm"
             :variant="showFilters || activeFilterCount > 0 ? 'secondary' : 'outline'"
-            class="h-8 text-xs"
+            class="h-10 sm:h-8 text-xs"
+            :aria-expanded="showFilters"
             @click="showFilters = !showFilters"
           >
             <SlidersHorizontal class="size-3.5" />
@@ -764,17 +772,18 @@ watch(sortedItems, (visible) => {
             </button>
           </div>
 
-          <button
+          <Button
             v-if="activeFilterCount > 0 || search"
-            type="button"
-            class="cursor-pointer px-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            size="sm"
+            variant="ghost"
+            class="h-10 sm:h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
             @click="clearAllFilters"
           >
             Reset
-          </button>
+          </Button>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <!-- Poster Size Slider -->
           <div
             v-if="viewMode === 'poster'"
@@ -797,29 +806,30 @@ watch(sortedItems, (visible) => {
             <Button
               size="sm"
               variant="outline"
-              class="h-8 text-xs"
+              class="h-10 sm:h-8 text-xs"
+              :aria-expanded="showDisplayMenu"
               @click="showDisplayMenu = !showDisplayMenu"
             >
               Options
             </Button>
             <div
               v-if="showDisplayMenu"
-              class="absolute left-0 sm:left-auto sm:right-0 z-40 mt-1.5 w-56 space-y-2.5 rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-lg"
+              class="fixed inset-x-3 top-44 sm:inset-x-auto sm:top-auto sm:absolute sm:right-0 z-40 mt-1.5 sm:w-56 space-y-1.5 rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-lg"
             >
               <p class="border-b pb-1.5 font-semibold">Display Options</p>
-              <label class="flex cursor-pointer items-center justify-between">
+              <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
                 <span>Section Divider Lines</span>
                 <input v-model="displayOpts.groupHeaders" type="checkbox" class="accent-primary" />
               </label>
-              <label class="flex cursor-pointer items-center justify-between">
+              <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
                 <span>Quality & Version Badges</span>
                 <input v-model="displayOpts.showBadges" type="checkbox" class="accent-primary" />
               </label>
-              <label class="flex cursor-pointer items-center justify-between">
+              <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
                 <span>Monitored Indicator</span>
                 <input v-model="displayOpts.showMonitored" type="checkbox" class="accent-primary" />
               </label>
-              <label class="flex cursor-pointer items-center justify-between">
+              <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
                 <span>Side Scrubber Rail</span>
                 <input v-model="displayOpts.showScrubber" type="checkbox" class="accent-primary" />
               </label>
@@ -832,7 +842,8 @@ watch(sortedItems, (visible) => {
               type="button"
               title="Poster Grid"
               aria-label="Poster Grid"
-              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :aria-pressed="viewMode === 'poster'"
+              class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'poster' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'poster'"
             >
@@ -843,7 +854,8 @@ watch(sortedItems, (visible) => {
               type="button"
               title="Overview Cards"
               aria-label="Overview Cards"
-              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :aria-pressed="viewMode === 'overview'"
+              class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'overview' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'overview'"
             >
@@ -854,7 +866,8 @@ watch(sortedItems, (visible) => {
               type="button"
               title="Detail List"
               aria-label="Detail List"
-              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :aria-pressed="viewMode === 'table'"
+              class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'table' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'table'"
             >
@@ -865,7 +878,8 @@ watch(sortedItems, (visible) => {
               type="button"
               title="Compact List"
               aria-label="Compact List"
-              class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
+              :aria-pressed="viewMode === 'compact'"
+              class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'compact' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'compact'"
             >
@@ -879,19 +893,19 @@ watch(sortedItems, (visible) => {
       <!-- Expandable Filter Drawer -->
       <div
         v-if="showFilters"
-        class="flex flex-wrap items-center gap-3 rounded-xl border bg-card/50 px-3.5 py-2.5 text-xs"
+        class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-center rounded-xl border bg-card/50 px-3.5 py-3 text-xs"
       >
-        <label class="flex items-center gap-1.5">
-          <span class="text-muted-foreground">Genre:</span>
-          <select v-model="filters.genre" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
+        <label class="flex min-w-0 items-center gap-1.5">
+          <span class="shrink-0 text-muted-foreground">Genre:</span>
+          <select v-model="filters.genre" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">All Genres</option>
             <option v-for="g in availableGenres" :key="g" :value="g">{{ g }}</option>
           </select>
         </label>
 
-        <label class="flex items-center gap-1.5">
-          <span class="text-muted-foreground">Status:</span>
-          <select v-model="filters.status" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
+        <label class="flex min-w-0 items-center gap-1.5">
+          <span class="shrink-0 text-muted-foreground">Status:</span>
+          <select v-model="filters.status" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">Any Status</option>
             <option value="available">Available / Complete</option>
             <option value="missing">Missing / Incomplete</option>
@@ -900,9 +914,9 @@ watch(sortedItems, (visible) => {
           </select>
         </label>
 
-        <label class="flex items-center gap-1.5">
-          <span class="text-muted-foreground">Quality:</span>
-          <select v-model="filters.quality" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
+        <label class="flex min-w-0 items-center gap-1.5">
+          <span class="shrink-0 text-muted-foreground">Quality:</span>
+          <select v-model="filters.quality" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">Any Quality</option>
             <option value="4K">4K / 2160p</option>
             <option value="1080p">1080p</option>
@@ -910,24 +924,24 @@ watch(sortedItems, (visible) => {
           </select>
         </label>
 
-        <label v-if="availableContentRatings.length > 0" class="flex items-center gap-1.5">
-          <span class="text-muted-foreground">Rating:</span>
-          <select v-model="filters.contentRating" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
+        <label v-if="availableContentRatings.length > 0" class="flex min-w-0 items-center gap-1.5">
+          <span class="shrink-0 text-muted-foreground">Rating:</span>
+          <select v-model="filters.contentRating" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">Any Rating</option>
             <option v-for="cr in availableContentRatings" :key="cr" :value="cr">{{ cr }}</option>
           </select>
         </label>
 
-        <label v-if="hasTvItems" class="flex items-center gap-1.5">
-          <span class="text-muted-foreground">Series:</span>
-          <select v-model="filters.seriesStatus" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
+        <label v-if="hasTvItems" class="flex min-w-0 items-center gap-1.5">
+          <span class="shrink-0 text-muted-foreground">Series:</span>
+          <select v-model="filters.seriesStatus" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">All Series</option>
             <option value="continuing">Continuing</option>
             <option value="ended">Ended</option>
           </select>
         </label>
 
-        <label class="flex cursor-pointer items-center gap-1.5">
+        <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center gap-2 py-1 sm:py-0">
           <input v-model="filters.multiVersion" type="checkbox" class="accent-primary" />
           <span>Multi-Version only</span>
         </label>
@@ -935,14 +949,14 @@ watch(sortedItems, (visible) => {
 
       <!-- Live SSE Scan Progress Banner -->
       <div v-if="scanning" class="space-y-2 rounded-lg border bg-card p-3 text-xs">
-        <div class="flex items-center justify-between">
-          <span class="font-medium">
+        <div class="flex items-center justify-between gap-2">
+          <span class="min-w-0 flex-1 truncate font-medium">
             Scanning {{ scanProgress?.library_name ?? 'Libraries' }}…
             <span v-if="scanProgress?.current_title" class="text-muted-foreground">
               — {{ scanProgress.current_title }}
             </span>
           </span>
-          <span v-if="scanProgress && scanProgress.total > 0" class="font-mono text-muted-foreground">
+          <span v-if="scanProgress && scanProgress.total > 0" class="shrink-0 font-mono text-muted-foreground">
             {{ scanProgress.processed }} / {{ scanProgress.total }}
           </span>
         </div>
@@ -968,43 +982,64 @@ watch(sortedItems, (visible) => {
 
       <div
         v-if="statusNotice"
-        class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+        class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
       >
         {{ statusNotice }}
       </div>
 
+      <!-- Loading State -->
+      <div
+        v-if="loading && items.length === 0"
+        class="flex min-h-[40dvh] items-center justify-center gap-2 text-sm text-muted-foreground"
+      >
+        <RefreshCw class="size-4 animate-spin" />
+        Loading library…
+      </div>
+
       <!-- Empty Library State -->
       <div
-        v-if="!loading && items.length === 0"
-        class="flex min-h-[50dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
+        v-else-if="!loading && items.length === 0"
+        class="flex min-h-[50dvh] flex-col items-center justify-center rounded-xl border border-dashed p-6 sm:p-10 text-center"
       >
         <Film class="size-10 text-muted-foreground/60" />
         <h2 class="mt-3 text-base font-medium">No media items indexed yet</h2>
         <p class="mt-1 max-w-sm text-sm text-muted-foreground">
-          Add your Movies, TV, or Anime root folders in Settings → Libraries and run a read-only scan, or click Add Title above.
+          {{
+            canManageSettings
+              ? 'Add your Movies, TV, or Anime root folders in Settings → Libraries and run a read-only scan, or click Add Title above.'
+              : 'No titles have been added to this library yet.'
+          }}
         </p>
-        <RouterLink to="/settings/libraries" class="mt-4">
-          <Button size="sm">Configure Libraries</Button>
-        </RouterLink>
+        <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+          <Button v-if="canManageLibrary" size="sm" class="h-10 sm:h-8" @click="showAddModal = true">
+            <Plus class="size-3.5" />
+            Add Title
+          </Button>
+          <RouterLink v-if="canManageSettings" to="/settings/libraries">
+            <Button size="sm" :variant="canManageLibrary ? 'outline' : 'default'" class="h-10 sm:h-8">
+              Configure Libraries
+            </Button>
+          </RouterLink>
+        </div>
       </div>
 
       <!-- Empty Filter State -->
       <div
         v-else-if="!loading && sortedItems.length === 0"
-        class="flex min-h-[36dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
+        class="flex min-h-[36dvh] flex-col items-center justify-center rounded-xl border border-dashed p-6 sm:p-10 text-center"
       >
         <h2 class="text-sm font-medium">No matching titles</h2>
         <p class="mt-1 text-xs text-muted-foreground">
           Try clearing one of your active filters or search terms.
         </p>
-        <Button size="sm" variant="outline" class="mt-3" @click="clearAllFilters">
+        <Button size="sm" variant="outline" class="mt-3 h-10 sm:h-8" @click="clearAllFilters">
           Reset Filters
         </Button>
       </div>
 
       <!-- Main Grouped Library Content + Side Scrubber Rail -->
       <div v-else class="flex items-start gap-4">
-        <div class="min-w-0 flex-1 space-y-7 pb-16">
+        <div class="min-w-0 flex-1 space-y-7" :class="selectMode ? 'pb-32 sm:pb-20' : 'pb-16'">
           <section
             v-for="(group, groupIdx) in groupedItems"
             :id="group.anchorId"
@@ -1027,16 +1062,17 @@ watch(sortedItems, (visible) => {
 
             <!-- VIEW 1: POSTER GRID -->
             <div v-if="viewMode === 'poster'" :class="posterGridClass">
-              <div
+              <RouterLink
                 v-for="item in group.items"
                 :key="item.id"
-                class="group relative cursor-pointer overflow-hidden rounded-xl border bg-card transition-colors"
+                :to="`/media/${item.id}`"
+                class="group relative block cursor-pointer overflow-hidden rounded-xl border bg-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 :class="
                   selectedIds.has(item.id)
                     ? 'border-primary ring-2 ring-primary/50'
                     : 'hover:border-primary/50'
                 "
-                @click="handleCardClick(item, $event)"
+                @click="onCardLinkClick(item, $event)"
               >
                 <div class="relative aspect-[2/3] w-full bg-muted">
                   <img
@@ -1056,6 +1092,7 @@ watch(sortedItems, (visible) => {
                       v-if="selectMode"
                       type="checkbox"
                       :checked="selectedIds.has(item.id)"
+                      :aria-label="`Select ${item.title}`"
                       class="size-4 cursor-pointer accent-primary"
                       @click.stop="toggleSelected(item.id)"
                     />
@@ -1063,7 +1100,7 @@ watch(sortedItems, (visible) => {
                       v-if="displayOpts.showMonitored"
                       :title="isItemMonitored(item) ? 'Monitored' : 'Unmonitored'"
                       class="size-2.5 rounded-full border border-black/50 shadow-xs"
-                      :class="isItemMonitored(item) ? 'bg-emerald-400' : 'bg-zinc-500/80'"
+                      :class="isItemMonitored(item) ? 'bg-emerald-500' : 'bg-zinc-500/80'"
                     />
                   </div>
 
@@ -1086,14 +1123,14 @@ watch(sortedItems, (visible) => {
                     <Badge
                       v-if="getItemHdr(item)"
                       variant="secondary"
-                      class="bg-background/85 text-[10px] text-amber-400 backdrop-blur-xs"
+                      class="bg-background/85 text-[10px] text-amber-700 dark:text-amber-400 backdrop-blur-xs"
                     >
                       {{ getItemHdr(item) }}
                     </Badge>
                     <Badge
                       v-if="item.versions.length > 1"
                       variant="secondary"
-                      class="bg-background/85 text-[10px] text-sky-400 backdrop-blur-xs"
+                      class="bg-background/85 text-[10px] text-sky-700 dark:text-sky-400 backdrop-blur-xs"
                     >
                       {{ item.versions.length }} ver
                     </Badge>
@@ -1128,21 +1165,22 @@ watch(sortedItems, (visible) => {
                     <span v-else class="capitalize">{{ item.status || item.media_type }}</span>
                   </div>
                 </div>
-              </div>
+              </RouterLink>
             </div>
 
             <!-- VIEW 2: OVERVIEW CARDS -->
             <div v-else-if="viewMode === 'overview'" class="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
-              <div
+              <RouterLink
                 v-for="item in group.items"
                 :key="item.id"
-                class="flex cursor-pointer gap-4 rounded-xl border bg-card p-3.5 transition-colors"
+                :to="`/media/${item.id}`"
+                class="flex cursor-pointer gap-4 rounded-xl border bg-card p-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 :class="
                   selectedIds.has(item.id)
                     ? 'border-primary ring-1 ring-primary/50'
                     : 'hover:border-primary/50'
                 "
-                @click="handleCardClick(item, $event)"
+                @click="onCardLinkClick(item, $event)"
               >
                 <div class="relative aspect-[2/3] w-20 shrink-0 overflow-hidden rounded-lg bg-muted sm:w-24">
                   <img
@@ -1165,6 +1203,7 @@ watch(sortedItems, (visible) => {
                           v-if="selectMode"
                           type="checkbox"
                           :checked="selectedIds.has(item.id)"
+                          :aria-label="`Select ${item.title}`"
                           class="size-4 cursor-pointer accent-primary"
                           @click.stop="toggleSelected(item.id)"
                         />
@@ -1177,7 +1216,7 @@ watch(sortedItems, (visible) => {
                       <Badge
                         :variant="isItemMonitored(item) ? 'secondary' : 'outline'"
                         class="text-[10px]"
-                        :class="isItemMonitored(item) ? 'text-emerald-400' : 'text-muted-foreground'"
+                        :class="isItemMonitored(item) ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
                       >
                         {{ isItemMonitored(item) ? 'Monitored' : 'Unmonitored' }}
                       </Badge>
@@ -1214,22 +1253,22 @@ watch(sortedItems, (visible) => {
                     </div>
                   </div>
                 </div>
-              </div>
+              </RouterLink>
             </div>
 
             <!-- VIEW 3: DETAIL LIST (TABLE) -->
-            <div v-else-if="viewMode === 'table'" class="overflow-x-auto">
+            <div v-else-if="viewMode === 'table'" class="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
               <table class="w-full border-collapse text-left text-xs">
                 <thead v-if="groupIdx === 0">
                   <tr class="text-muted-foreground">
                     <th v-if="selectMode" class="w-9 py-2 pl-3 pr-1" />
                     <th class="px-3 py-2 font-medium">Title</th>
-                    <th class="px-3 py-2 font-medium">Year</th>
-                    <th class="px-3 py-2 font-medium">Rating</th>
-                    <th class="px-3 py-2 font-medium">{{ hasTvItems ? 'Versions / Progress' : 'Versions / Quality' }}</th>
-                    <th class="px-3 py-2 font-medium">Size</th>
-                    <th class="px-3 py-2 font-medium">Added</th>
-                    <th class="px-3 py-2 text-right font-medium">Status</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">Year</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">Rating</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ hasTvItems ? 'Versions / Progress' : 'Versions / Quality' }}</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">Size</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">Added</th>
+                    <th class="px-3 py-2 text-right font-medium whitespace-nowrap">Status</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1244,6 +1283,7 @@ watch(sortedItems, (visible) => {
                       <input
                         type="checkbox"
                         :checked="selectedIds.has(item.id)"
+                        :aria-label="`Select ${item.title}`"
                         class="cursor-pointer accent-primary"
                         @click.stop="toggleSelected(item.id)"
                       />
@@ -1259,15 +1299,21 @@ watch(sortedItems, (visible) => {
                         />
                         <div v-else class="h-9 w-6 shrink-0 rounded bg-muted" />
                         <div class="min-w-0">
-                          <p class="max-w-[240px] truncate font-medium text-foreground">{{ item.title }}</p>
+                          <RouterLink
+                            :to="`/media/${item.id}`"
+                            class="block max-w-[240px] truncate font-medium text-foreground hover:underline"
+                            @click.stop="onCardLinkClick(item, $event)"
+                          >
+                            {{ item.title }}
+                          </RouterLink>
                           <p class="max-w-[240px] truncate text-[11px] text-muted-foreground">
                             {{ item.genres.slice(0, 3).join(', ') || item.media_type }}
                           </p>
                         </div>
                       </div>
                     </td>
-                    <td class="px-3 py-2 font-mono text-muted-foreground">{{ item.year || '—' }}</td>
-                    <td class="px-3 py-2 font-mono text-muted-foreground">{{ item.content_rating || 'NR' }}</td>
+                    <td class="px-3 py-2 whitespace-nowrap font-mono text-muted-foreground">{{ item.year || '—' }}</td>
+                    <td class="px-3 py-2 whitespace-nowrap font-mono text-muted-foreground">{{ item.content_rating || 'NR' }}</td>
                     <td class="px-3 py-2">
                       <div v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0" class="w-32 space-y-1">
                         <div class="flex justify-between font-mono text-[11px]">
@@ -1277,7 +1323,7 @@ watch(sortedItems, (visible) => {
                         <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                           <div
                             class="h-full"
-                            :class="getEpisodeProgressPct(item) === 100 ? 'bg-emerald-400' : 'bg-amber-400'"
+                            :class="getEpisodeProgressPct(item) === 100 ? 'bg-emerald-500' : 'bg-amber-500'"
                             :style="{ width: `${getEpisodeProgressPct(item)}%` }"
                           />
                         </div>
@@ -1293,17 +1339,17 @@ watch(sortedItems, (visible) => {
                         </Badge>
                       </div>
                     </td>
-                    <td class="px-3 py-2 font-mono text-muted-foreground">
+                    <td class="px-3 py-2 whitespace-nowrap font-mono text-muted-foreground">
                       {{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : '—' }}
                     </td>
-                    <td class="px-3 py-2 text-muted-foreground">
+                    <td class="px-3 py-2 whitespace-nowrap text-muted-foreground">
                       {{ formatRelativeDate(item.created_at) }}
                     </td>
-                    <td class="rounded-r-lg px-3 py-2 text-right">
+                    <td class="rounded-r-lg px-3 py-2 whitespace-nowrap text-right">
                       <Badge
                         :variant="isItemMissing(item) ? 'destructive' : 'secondary'"
                         class="text-[10px]"
-                        :class="!isItemMissing(item) ? 'text-emerald-400' : ''"
+                        :class="!isItemMissing(item) ? 'text-emerald-700 dark:text-emerald-400' : ''"
                       >
                         {{ isItemMissing(item) ? 'Missing' : 'Available' }}
                       </Badge>
@@ -1315,24 +1361,26 @@ watch(sortedItems, (visible) => {
 
             <!-- VIEW 4: COMPACT LIST -->
             <div v-else class="space-y-0.5">
-              <div
+              <RouterLink
                 v-for="item in group.items"
                 :key="item.id"
-                class="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-xs transition-colors hover:bg-accent/50"
+                :to="`/media/${item.id}`"
+                class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2.5 sm:py-1.5 text-xs transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 :class="selectedIds.has(item.id) ? 'bg-accent/70' : ''"
-                @click="handleCardClick(item, $event)"
+                @click="onCardLinkClick(item, $event)"
               >
                 <div class="flex min-w-0 items-center gap-2.5">
                   <input
                     v-if="selectMode"
                     type="checkbox"
                     :checked="selectedIds.has(item.id)"
+                    :aria-label="`Select ${item.title}`"
                     class="cursor-pointer accent-primary"
                     @click.stop="toggleSelected(item.id)"
                   />
                   <span
                     class="size-2 shrink-0 rounded-full"
-                    :class="isItemMonitored(item) ? 'bg-emerald-400' : 'bg-muted-foreground/40'"
+                    :class="isItemMonitored(item) ? 'bg-emerald-500' : 'bg-muted-foreground/40'"
                   />
                   <span class="truncate font-medium">{{ item.title }}</span>
                   <span v-if="item.year" class="shrink-0 font-mono text-muted-foreground">{{ item.year }}</span>
@@ -1345,7 +1393,7 @@ watch(sortedItems, (visible) => {
                   <span v-else>{{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : '—' }}</span>
                   <span class="w-10 text-right">{{ item.content_rating || 'NR' }}</span>
                 </div>
-              </div>
+              </RouterLink>
             </div>
           </section>
         </div>
@@ -1363,30 +1411,30 @@ watch(sortedItems, (visible) => {
     <!-- Floating Bulk Action Bar -->
     <div
       v-if="selectMode"
-      class="fixed inset-x-0 bottom-0 z-40 border-t bg-card/95 px-4 py-2.5 backdrop-blur-xs transition-[left] duration-200"
+      class="fixed inset-x-0 bottom-0 z-40 border-t bg-card/95 px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] backdrop-blur-xs transition-[left] duration-200"
       :class="shell.sidebarCollapsed ? 'lg:left-16' : 'lg:left-60'"
     >
       <div class="flex w-full flex-wrap items-center justify-between gap-2 text-xs">
-        <div class="flex items-center gap-3">
+        <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold">{{ selectedIds.size }} selected</span>
-          <button type="button" class="cursor-pointer text-primary hover:underline" @click="selectAllVisible">
+          <Button size="sm" variant="ghost" class="h-10 sm:h-8 px-2 text-xs text-primary" @click="selectAllVisible">
             Select all ({{ sortedItems.length }})
-          </button>
-          <button type="button" class="cursor-pointer text-muted-foreground hover:underline" @click="clearSelection">
+          </Button>
+          <Button size="sm" variant="ghost" class="h-10 sm:h-8 px-2 text-xs text-muted-foreground" @click="clearSelection">
             Clear
-          </button>
+          </Button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" class="h-7 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(true)">
+          <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(true)">
             Monitor
           </Button>
-          <Button size="sm" variant="outline" class="h-7 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(false)">
+          <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(false)">
             Unmonitor
           </Button>
-          <Button size="sm" variant="outline" class="h-7 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkRefreshMetadata">
+          <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkRefreshMetadata">
             Refresh Metadata
           </Button>
-          <Button size="sm" variant="ghost" class="h-7 text-xs" @click="toggleSelectMode">
+          <Button size="sm" variant="ghost" class="h-10 sm:h-8 text-xs" @click="toggleSelectMode">
             Done
           </Button>
         </div>

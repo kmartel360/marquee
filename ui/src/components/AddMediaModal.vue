@@ -642,7 +642,7 @@ onBeforeUnmount(() => {
           variant="ghost"
           class="size-10 shrink-0 sm:size-8"
           aria-label="Close add title modal"
-          @click="emit('close')"
+          @click="requestClose"
         >
           <X class="size-4" />
         </Button>
@@ -653,7 +653,7 @@ onBeforeUnmount(() => {
         <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
           <!-- Media Type Segmented Pills -->
           <div
-            class="inline-flex shrink-0 items-center self-start rounded-md border bg-background p-0.5"
+            class="inline-flex max-w-full shrink-0 items-center self-start overflow-x-auto rounded-md border bg-background p-0.5"
             role="tablist"
             aria-label="Search media type"
           >
@@ -663,7 +663,7 @@ onBeforeUnmount(() => {
               type="button"
               role="tab"
               :aria-selected="searchMediaType === opt.value"
-              class="flex h-9 cursor-pointer items-center gap-1.5 rounded px-3 text-xs font-medium transition-colors sm:h-8"
+              class="flex h-10 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded px-3 text-xs font-medium transition-colors sm:h-8"
               :class="
                 searchMediaType === opt.value
                   ? 'bg-primary text-primary-foreground'
@@ -699,7 +699,7 @@ onBeforeUnmount(() => {
               v-if="searchQuery.length > 0"
               type="button"
               aria-label="Clear search query"
-              class="absolute right-2 top-1/2 flex size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground sm:size-6"
+              class="absolute right-1 top-1/2 flex size-9 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground sm:size-7"
               @click="clearSearchQuery"
             >
               <X class="size-3.5" />
@@ -737,7 +737,7 @@ onBeforeUnmount(() => {
 
         <div
           v-else-if="tmdbError"
-          class="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300"
+          class="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
         >
           TMDB search unavailable: {{ tmdbError }}
         </div>
@@ -822,7 +822,7 @@ onBeforeUnmount(() => {
               <Badge
                 v-if="item.library_item_id"
                 variant="secondary"
-                class="gap-1 bg-emerald-500/15 text-[11px] text-emerald-400"
+                class="gap-1 bg-emerald-500/15 text-[11px] text-emerald-700 dark:text-emerald-400"
               >
                 <Check class="size-3" />
                 In Library
@@ -933,7 +933,7 @@ onBeforeUnmount(() => {
               v-if="matchingLibraries.length > 0"
               size="sm"
               variant="outline"
-              class="h-9 text-xs sm:h-7"
+              class="h-10 text-xs sm:h-8"
               @click="addAnotherTarget"
             >
               <Plus class="size-3" />
@@ -949,7 +949,7 @@ onBeforeUnmount(() => {
             <RouterLink
               to="/settings/libraries"
               class="ml-1 font-medium text-foreground underline underline-offset-2"
-              @click="emit('close')"
+              @click="requestClose"
             >
               Create a library in Settings → Libraries
             </RouterLink>
@@ -962,12 +962,12 @@ onBeforeUnmount(() => {
               :key="draft.key"
               class="space-y-3 rounded-lg border bg-background/50 p-3"
             >
-              <div class="flex items-center justify-between gap-2">
-                <Badge variant="secondary" class="text-[10px]">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <Badge variant="secondary" class="max-w-full truncate text-[10px]">
                   {{ profileNameFor(draft.quality_profile_id) }}{{ draft.edition.trim() ? ` · ${draft.edition.trim()}` : '' }}
                 </Badge>
-                <div class="flex items-center gap-3">
-                  <label class="flex cursor-pointer items-center gap-1.5 text-xs">
+                <div class="flex shrink-0 items-center gap-3">
+                  <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center gap-1.5 text-xs">
                     <input v-model="draft.monitored" type="checkbox" class="accent-primary" />
                     Monitored
                   </label>
@@ -975,7 +975,7 @@ onBeforeUnmount(() => {
                     v-if="targets.length > 1"
                     size="icon"
                     variant="ghost"
-                    class="size-8 sm:size-6"
+                    class="size-10 sm:size-8"
                     aria-label="Remove version target"
                     @click="removeTarget(idx)"
                   >
@@ -985,9 +985,10 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="grid gap-2.5 sm:grid-cols-2">
-                <div class="space-y-1">
-                  <Label class="text-[11px] text-muted-foreground">Library</Label>
+                <div class="min-w-0 space-y-1">
+                  <Label :for="`add-lib-${draft.key}`" class="text-[11px] text-muted-foreground">Library</Label>
                   <select
+                    :id="`add-lib-${draft.key}`"
                     v-model="draft.library_id"
                     class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                     @change="onLibraryChange(draft)"
@@ -998,9 +999,10 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
 
-                <div class="space-y-1">
-                  <Label class="text-[11px] text-muted-foreground">Quality Profile</Label>
+                <div class="min-w-0 space-y-1">
+                  <Label :for="`add-prof-${draft.key}`" class="text-[11px] text-muted-foreground">Quality Profile</Label>
                   <select
+                    :id="`add-prof-${draft.key}`"
                     v-model="draft.quality_profile_id"
                     class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                   >
@@ -1010,9 +1012,10 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
 
-                <div v-if="rootFoldersFor(draft.library_id).length !== 1" class="space-y-1 sm:col-span-2">
-                  <Label class="text-[11px] text-muted-foreground">Root Folder</Label>
+                <div v-if="rootFoldersFor(draft.library_id).length !== 1" class="min-w-0 space-y-1 sm:col-span-2">
+                  <Label :for="`add-rf-${draft.key}`" class="text-[11px] text-muted-foreground">Root Folder</Label>
                   <select
+                    :id="`add-rf-${draft.key}`"
                     v-model="draft.root_folder_id"
                     class="flex h-10 w-full rounded-md border border-input bg-background px-2 font-mono text-base sm:h-8 sm:text-[11px]"
                   >
@@ -1029,15 +1032,15 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
 
-                <div v-if="isMovie" class="space-y-1.5 sm:col-span-2">
+                <div v-if="isMovie" class="min-w-0 space-y-1.5 sm:col-span-2">
                   <div class="flex flex-wrap items-center justify-between gap-1.5">
-                    <Label class="text-[11px] text-muted-foreground">Edition (optional)</Label>
+                    <Label :for="`add-ed-${draft.key}`" class="text-[11px] text-muted-foreground">Edition (optional)</Label>
                     <div class="flex flex-wrap gap-1">
                       <button
                         v-for="preset in EDITION_PRESETS"
                         :key="preset"
                         type="button"
-                        class="cursor-pointer rounded border px-1.5 py-0.5 text-[10px] transition-colors"
+                        class="min-h-9 sm:min-h-0 cursor-pointer rounded border px-2.5 py-1 sm:px-1.5 sm:py-0.5 text-xs sm:text-[10px] transition-colors"
                         :class="
                           draft.edition === preset
                             ? 'border-primary bg-primary text-primary-foreground'
@@ -1050,15 +1053,17 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                   <Input
+                    :id="`add-ed-${draft.key}`"
                     v-model="draft.edition"
                     class="h-10 text-base sm:h-8 sm:text-xs"
                     placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)"
                   />
                 </div>
 
-                <div v-else class="space-y-1 sm:col-span-2">
-                  <Label class="text-[11px] text-muted-foreground">Monitor Preset</Label>
+                <div v-else class="min-w-0 space-y-1 sm:col-span-2">
+                  <Label :for="`add-mon-${draft.key}`" class="text-[11px] text-muted-foreground">Monitor Preset</Label>
                   <select
+                    :id="`add-mon-${draft.key}`"
                     v-model="draft.monitor_preset"
                     class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                   >
@@ -1077,7 +1082,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="sameFolderCollisionWarning"
-            class="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-300"
+            class="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-300"
           >
             <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
             <span>
@@ -1122,8 +1127,8 @@ onBeforeUnmount(() => {
                 </option>
               </select>
             </div>
-            <div class="flex items-end pb-1.5">
-              <label class="flex cursor-pointer items-center gap-2 text-xs">
+            <div class="flex items-end pb-1">
+              <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center gap-2 text-xs">
                 <input v-model="useSeasonFolders" type="checkbox" class="accent-primary" />
                 Use Season Folders
               </label>
@@ -1142,7 +1147,7 @@ onBeforeUnmount(() => {
 
         <label
           v-if="canSearchOnAdd"
-          class="flex items-center gap-2 text-xs"
+          class="flex min-h-10 sm:min-h-0 items-center gap-2 text-xs"
           :class="hasMonitoredTarget ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'"
         >
           <input

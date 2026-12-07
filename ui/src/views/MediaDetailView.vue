@@ -30,6 +30,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -1279,9 +1280,44 @@ async function applyOrganize() {
   }
 }
 
+const versionTabs = computed<PageTabItem<string>[]>(() =>
+  (item.value?.versions ?? []).map((v) => ({
+    id: v.id,
+    label: v.edition ? `${v.label} · ${v.edition}` : v.label,
+    icon: Layers,
+    count: versionBytes(v) > 0 ? formatSize(versionBytes(v)) : undefined,
+  })),
+)
+
+const activeVersionTabModel = computed<string>({
+  get: () => activeVersion.value?.id ?? '',
+  set: (id: string) => {
+    activeVersionId.value = id
+  },
+})
+
+const anyModalOpen = computed(
+  () =>
+    Boolean(
+      fileToMatch.value ||
+        fileToDelete.value ||
+        versionToRemove.value ||
+        showDeleteModal.value ||
+        showSearchModal.value,
+    ),
+)
+
+watch(anyModalOpen, (open) => {
+  if (typeof document !== 'undefined') {
+    document.body.style.overflow = open ? 'hidden' : ''
+  }
+})
+
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return
-  if (fileToMatch.value && !savingFileMatch.value) {
+  if (showSearchMenu.value) {
+    showSearchMenu.value = false
+  } else if (fileToMatch.value && !savingFileMatch.value) {
     fileToMatch.value = null
   } else if (fileToDelete.value && !deletingFile.value) {
     fileToDelete.value = null
@@ -1302,6 +1338,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   eventSource?.close()
   window.removeEventListener('keydown', onGlobalKeydown)
+  if (typeof document !== 'undefined') {
+    document.body.style.overflow = ''
+  }
 })
 watch(
   () => route.params.id,
@@ -1341,8 +1380,8 @@ watch(activeVersionId, () => {
         class="rounded-md border p-3 text-sm"
         :class="
           noticeTone === 'info'
-            ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-            : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+            ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+            : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
         "
       >
         {{ notice }}
@@ -1372,11 +1411,11 @@ watch(activeVersionId, () => {
             <div class="absolute inset-0 bg-gradient-to-t from-background via-background/85 to-background/30" />
           </div>
 
-          <div class="relative z-10 p-5 sm:p-6">
-            <div class="mb-5 flex items-center justify-between gap-3">
+          <div class="relative z-10 p-4 sm:p-6">
+            <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
               <RouterLink
                 :to="backToLibraryPath"
-                class="inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-md bg-background/50 px-3 text-xs font-medium text-foreground backdrop-blur-xs transition-colors hover:bg-background/80"
+                class="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-md bg-background/50 px-3 text-xs font-medium text-foreground backdrop-blur-xs transition-colors hover:bg-background/80"
               >
                 <ArrowLeft class="size-4" />
                 Back to Library
@@ -1425,14 +1464,14 @@ watch(activeVersionId, () => {
                   <Badge
                     v-if="isSeries && totalRegularEpisodes > 0"
                     variant="secondary"
-                    class="bg-emerald-500/15 text-emerald-400"
+                    class="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
                   >
                     {{ onDiskRegularEpisodes }} / {{ totalRegularEpisodes }} Episodes On Disk
                   </Badge>
                   <Badge
                     v-else-if="totalFileCount > 0"
                     variant="secondary"
-                    class="bg-emerald-500/15 text-emerald-400"
+                    class="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
                   >
                     Available ({{ versionsWithFiles }} {{ versionsWithFiles === 1 ? 'Version' : 'Versions' }})
                   </Badge>
@@ -1471,24 +1510,24 @@ watch(activeVersionId, () => {
 
                 <!-- Primary Action Bar -->
                 <div class="flex flex-wrap items-center gap-2 pt-1">
-                  <Button v-if="canManage" size="sm" variant="outline" :disabled="refreshing" @click="refreshMetadata">
+                  <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" :disabled="refreshing" @click="refreshMetadata">
                     <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshing }" />
                     Refresh
                   </Button>
-                  <Button v-if="canManage" size="sm" variant="outline" :disabled="rescanning" @click="rescanFolder">
+                  <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" :disabled="rescanning" @click="rescanFolder">
                     <LoaderCircle v-if="rescanning" class="size-3.5 animate-spin" />
                     <FolderSearch v-else class="size-3.5" />
                     {{ rescanning ? 'Rescanning…' : 'Rescan Folder' }}
                   </Button>
-                  <Button v-if="canManage" size="sm" variant="outline" @click="toggleOrganize">
+                  <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" @click="toggleOrganize">
                     <FolderSync class="size-3.5" />
                     Organize / Rename
                   </Button>
-                  <Button v-if="canManage" size="sm" variant="outline" @click="toggleFixMatch">
+                  <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" @click="toggleFixMatch">
                     <Wrench class="size-3.5" />
                     Fix Match
                   </Button>
-                  <Button v-if="canManage" size="sm" variant="outline" @click="toggleEdit">
+                  <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" @click="toggleEdit">
                     <Pencil class="size-3.5" />
                     Edit
                   </Button>
@@ -1496,7 +1535,7 @@ watch(activeVersionId, () => {
                     v-if="canDelete"
                     size="sm"
                     variant="outline"
-                    class="text-destructive hover:text-destructive"
+                    class="h-10 sm:h-8 text-destructive hover:text-destructive"
                     @click="openDeleteModal"
                   >
                     <Trash2 class="size-3.5" />
@@ -1511,21 +1550,22 @@ watch(activeVersionId, () => {
         <!-- Edit Settings Drawer -->
         <Card v-if="showEdit">
           <CardHeader class="flex-row items-start justify-between gap-2 space-y-0">
-            <div>
+            <div class="min-w-0">
               <CardTitle class="text-base">Edit Media Settings</CardTitle>
               <CardDescription>Configure lifecycle flags, availability, and routing tags.</CardDescription>
             </div>
-            <Button size="icon" variant="ghost" @click="showEdit = false">
+            <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close edit settings" @click="showEdit = false">
               <X class="size-4" />
             </Button>
           </CardHeader>
           <CardContent class="space-y-4">
             <div class="grid gap-3 sm:grid-cols-2">
-              <div v-if="isMovie" class="space-y-1">
-                <Label class="text-xs">Minimum Availability</Label>
+              <div v-if="isMovie" class="min-w-0 space-y-1">
+                <Label for="edit-min-avail" class="text-xs">Minimum Availability</Label>
                 <select
+                  id="edit-min-avail"
                   v-model="editMinAvail"
-                  class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                  class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
                 >
                   <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
                     {{ opt.label }}
@@ -1533,32 +1573,33 @@ watch(activeVersionId, () => {
                 </select>
               </div>
               <template v-else>
-                <div class="space-y-1">
-                  <Label class="text-xs">Series Type</Label>
+                <div class="min-w-0 space-y-1">
+                  <Label for="edit-series-type" class="text-xs">Series Type</Label>
                   <select
+                    id="edit-series-type"
                     v-model="editSeriesType"
-                    class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                    class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
                   >
                     <option v-for="opt in SERIES_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
                       {{ opt.label }}
                     </option>
                   </select>
                 </div>
-                <div class="flex items-end pb-2">
-                  <label class="flex items-center gap-2 text-sm cursor-pointer">
+                <div class="flex items-end pb-1">
+                  <label class="flex min-h-10 sm:min-h-0 items-center gap-2 text-sm cursor-pointer">
                     <input v-model="editSeasonFolders" type="checkbox" class="accent-primary" />
                     Use Season Folders
                   </label>
                 </div>
               </template>
-              <div class="space-y-1 sm:col-span-2">
-                <Label class="text-xs">Tags (comma-separated)</Label>
-                <Input v-model="editTags" placeholder="e.g. hdr, family, anime" />
+              <div class="min-w-0 space-y-1 sm:col-span-2">
+                <Label for="edit-tags" class="text-xs">Tags (comma-separated)</Label>
+                <Input id="edit-tags" v-model="editTags" class="h-10 sm:h-9 text-base sm:text-sm" placeholder="e.g. hdr, family, anime" />
               </div>
             </div>
             <div class="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" @click="showEdit = false">Cancel</Button>
-              <Button size="sm" :disabled="savingEdit" @click="saveEdit">
+              <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showEdit = false">Cancel</Button>
+              <Button size="sm" class="h-10 sm:h-8" :disabled="savingEdit" @click="saveEdit">
                 {{ savingEdit ? 'Saving…' : 'Save Changes' }}
               </Button>
             </div>
@@ -1710,18 +1751,18 @@ watch(activeVersionId, () => {
         <!-- Fix Match Drawer -->
         <Card v-if="showFixMatch">
           <CardHeader class="flex-row items-start justify-between gap-2 space-y-0">
-            <div>
+            <div class="min-w-0">
               <CardTitle class="text-base">Fix TMDB Match</CardTitle>
               <CardDescription>Search TMDB to re-link this title and refresh metadata/episodes.</CardDescription>
             </div>
-            <Button size="icon" variant="ghost" @click="showFixMatch = false">
+            <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close fix match" @click="showFixMatch = false">
               <X class="size-4" />
             </Button>
           </CardHeader>
           <CardContent class="space-y-3">
-            <div class="flex gap-2">
-              <Input v-model="matchQuery" @keyup.enter="searchFixMatch" />
-              <Button size="sm" @click="searchFixMatch">
+            <div class="flex flex-col sm:flex-row gap-2">
+              <Input v-model="matchQuery" class="h-10 sm:h-9 flex-1 text-base sm:text-sm" aria-label="Search TMDB title" @keyup.enter="searchFixMatch" />
+              <Button size="sm" class="h-10 sm:h-9 shrink-0" @click="searchFixMatch">
                 <Search class="size-3.5" />
                 Search
               </Button>
@@ -1732,12 +1773,12 @@ watch(activeVersionId, () => {
                 :key="r.tmdb_id"
                 class="flex items-center justify-between gap-3 px-3 py-2"
               >
-                <div>
-                  <span class="font-medium">{{ r.title }}</span>
+                <div class="min-w-0 flex-1">
+                  <span class="font-medium break-words">{{ r.title }}</span>
                   <span v-if="r.year" class="ml-1.5 text-xs text-muted-foreground">({{ r.year }})</span>
                   <span class="ml-2 font-mono text-xs text-muted-foreground">#{{ r.tmdb_id }}</span>
                 </div>
-                <Button size="sm" variant="outline" :disabled="matching" @click="applyFixMatch(r.tmdb_id)">
+                <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0" :disabled="matching" @click="applyFixMatch(r.tmdb_id)">
                   <Check class="size-3.5" />
                   Select
                 </Button>
@@ -1751,58 +1792,40 @@ watch(activeVersionId, () => {
           <div class="min-w-0 space-y-6">
             <!-- Version Target Switcher + Active Version Files -->
             <section class="space-y-3">
-              <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <button
-                    v-for="v in item.versions"
-                    :key="v.id"
-                    type="button"
-                    class="inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
-                    :class="
-                      activeVersion?.id === v.id
-                        ? 'border-primary bg-primary text-primary-foreground'
-                        : 'bg-card text-muted-foreground hover:text-foreground'
-                    "
-                    @click="activeVersionId = v.id"
-                  >
-                    <Layers class="size-3.5" />
-                    <span>{{ v.label }}</span>
-                    <span v-if="v.edition" class="opacity-80">· {{ v.edition }}</span>
-                    <span
-                      v-if="versionBytes(v) > 0"
-                      class="rounded-full px-1.5 py-0.5 text-[10px]"
-                      :class="
-                        activeVersion?.id === v.id
-                          ? 'bg-primary-foreground/20 text-primary-foreground'
-                          : 'bg-muted text-muted-foreground'
-                      "
-                    >
-                      {{ formatSize(versionBytes(v)) }}
-                    </span>
-                  </button>
-                </div>
-
-                <Button v-if="canManage" size="sm" variant="outline" class="h-7 text-xs" @click="openAddVersion">
-                  <Plus class="size-3" />
-                  Add Version
-                </Button>
-              </div>
+              <PageTabs
+                v-model="activeVersionTabModel"
+                :tabs="versionTabs"
+                aria-label="Version targets"
+              >
+                <template v-if="canManage" #actions>
+                  <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs shrink-0" @click="openAddVersion">
+                    <Plus class="size-3.5" />
+                    Add Version
+                  </Button>
+                </template>
+              </PageTabs>
 
               <!-- Add Version Drawer -->
               <Card v-if="showAddVersion">
-                <CardHeader class="py-3">
-                  <CardTitle class="text-sm">Add Version Target</CardTitle>
-                  <CardDescription>
-                    Track an additional quality tier (e.g. 4K HDR) or movie edition on this title.
-                  </CardDescription>
+                <CardHeader class="flex-row items-start justify-between gap-2 space-y-0 py-3">
+                  <div class="min-w-0">
+                    <CardTitle class="text-sm">Add Version Target</CardTitle>
+                    <CardDescription>
+                      Track an additional quality tier (e.g. 4K HDR) or movie edition on this title.
+                    </CardDescription>
+                  </div>
+                  <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close add version" @click="showAddVersion = false">
+                    <X class="size-4" />
+                  </Button>
                 </CardHeader>
                 <CardContent class="space-y-3">
                   <div class="grid gap-3 sm:grid-cols-2">
-                    <div class="space-y-1">
-                      <Label class="text-xs">Library</Label>
+                    <div class="min-w-0 space-y-1">
+                      <Label for="add-ver-lib" class="text-xs">Library</Label>
                       <select
+                        id="add-ver-lib"
                         v-model="newVerLibraryId"
-                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                        class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
                         @change="onNewVerLibraryChange"
                       >
                         <option v-for="lib in matchingLibraries" :key="lib.id" :value="lib.id">
@@ -1810,37 +1833,39 @@ watch(activeVersionId, () => {
                         </option>
                       </select>
                     </div>
-                    <div class="space-y-1">
-                      <Label class="text-xs">Quality Profile</Label>
+                    <div class="min-w-0 space-y-1">
+                      <Label for="add-ver-prof" class="text-xs">Quality Profile</Label>
                       <select
+                        id="add-ver-prof"
                         v-model="newVerProfileId"
-                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                        class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
                       >
                         <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
                           {{ p.name }}
                         </option>
                       </select>
                     </div>
-                    <div v-if="newVerRootFolders.length !== 1" class="space-y-1 sm:col-span-2">
-                      <Label class="text-xs">Root Folder</Label>
+                    <div v-if="newVerRootFolders.length !== 1" class="min-w-0 space-y-1 sm:col-span-2">
+                      <Label for="add-ver-rf" class="text-xs">Root Folder</Label>
                       <select
+                        id="add-ver-rf"
                         v-model="newVerRootFolderId"
-                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 font-mono text-[11px]"
+                        class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 font-mono text-base sm:text-xs"
                       >
                         <option v-for="rf in newVerRootFolders" :key="rf.id" :value="rf.id">
                           {{ rf.path }}
                         </option>
                       </select>
                     </div>
-                    <div v-if="isMovie" class="space-y-1.5 sm:col-span-2">
-                      <div class="flex items-center justify-between">
-                        <Label class="text-xs">Edition (optional)</Label>
+                    <div v-if="isMovie" class="min-w-0 space-y-1.5 sm:col-span-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <Label for="add-ver-ed" class="text-xs">Edition (optional)</Label>
                         <div class="flex flex-wrap gap-1">
                           <button
                             v-for="preset in EDITION_PRESETS"
                             :key="preset"
                             type="button"
-                            class="rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer"
+                            class="min-h-9 sm:min-h-6 rounded border px-2.5 sm:px-2 py-1 sm:py-0.5 text-xs sm:text-[11px] transition-colors cursor-pointer"
                             :class="
                               newVerEdition === preset
                                 ? 'border-primary bg-primary text-primary-foreground'
@@ -1852,21 +1877,22 @@ watch(activeVersionId, () => {
                           </button>
                         </div>
                       </div>
-                      <Input v-model="newVerEdition" class="h-8 text-base sm:text-xs" placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)" />
+                      <Input id="add-ver-ed" v-model="newVerEdition" class="h-10 sm:h-9 text-base sm:text-sm" placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)" />
                       <p
                         v-if="item.versions.some((v) => v.root_folder_id === newVerRootFolderId)"
-                        class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200"
+                        class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
                       >
                         Sharing a root folder with an existing version: if your movie naming template omits
                         <code class="font-mono">{Quality Full}</code> or <code class="font-mono">{edition-{Edition}}</code>,
                         Marquee will automatically append a disambiguating suffix so versions never overwrite each other.
                       </p>
                     </div>
-                    <div v-else class="space-y-1 sm:col-span-2">
-                      <Label class="text-xs">Monitor Preset</Label>
+                    <div v-else class="min-w-0 space-y-1 sm:col-span-2">
+                      <Label for="add-ver-preset" class="text-xs">Monitor Preset</Label>
                       <select
+                        id="add-ver-preset"
                         v-model="newVerPreset"
-                        class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                        class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
                       >
                         <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
                           {{ opt.label }}
@@ -1875,8 +1901,8 @@ watch(activeVersionId, () => {
                     </div>
                   </div>
                   <div class="flex justify-end gap-2">
-                    <Button size="sm" variant="ghost" @click="showAddVersion = false">Cancel</Button>
-                    <Button size="sm" :disabled="addingVersion" @click="submitAddVersion">
+                    <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showAddVersion = false">Cancel</Button>
+                    <Button size="sm" class="h-10 sm:h-8" :disabled="addingVersion" @click="submitAddVersion">
                       {{ addingVersion ? 'Adding…' : 'Add Version Target' }}
                     </Button>
                   </div>
@@ -1884,17 +1910,18 @@ watch(activeVersionId, () => {
               </Card>
 
               <Card v-if="activeVersion">
-                <CardHeader class="space-y-1">
+                <CardHeader class="space-y-1 p-4 sm:p-6">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <CardTitle class="flex flex-wrap items-center gap-2 text-base">
                       <button
                         v-if="canManage"
                         type="button"
-                        class="text-muted-foreground hover:text-foreground cursor-pointer"
+                        class="inline-flex size-10 sm:size-7 -ml-2 sm:-ml-1 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
                         :title="activeVersion.monitored ? 'Monitored (click to unmonitor)' : 'Unmonitored (click to monitor)'"
+                        :aria-label="activeVersion.monitored ? 'Unmonitor version' : 'Monitor version'"
                         @click="patchVersion(activeVersion, { monitored: !activeVersion.monitored })"
                       >
-                        <BookmarkCheck v-if="activeVersion.monitored" class="size-4 text-emerald-400" />
+                        <BookmarkCheck v-if="activeVersion.monitored" class="size-4 text-emerald-600 dark:text-emerald-400" />
                         <Bookmark v-else class="size-4 opacity-50" />
                       </button>
                       <span>{{ activeVersion.label }}</span>
@@ -1904,7 +1931,7 @@ watch(activeVersionId, () => {
                       <Badge
                         :variant="activeVersion.monitored ? 'secondary' : 'outline'"
                         class="text-[10px]"
-                        :class="activeVersion.monitored ? 'bg-emerald-500/15 text-emerald-400' : 'text-muted-foreground'"
+                        :class="activeVersion.monitored ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
                       >
                         {{ activeVersion.monitored ? 'Monitored' : 'Unmonitored' }}
                       </Badge>
@@ -1921,8 +1948,9 @@ watch(activeVersionId, () => {
                       <select
                         v-if="canManage && compatibleProfiles.length > 0"
                         :value="activeVersion.quality_profile_id ?? ''"
-                        class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                        class="h-10 sm:h-8 max-w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                         title="Quality Profile"
+                        aria-label="Quality Profile"
                         @change="patchVersion(activeVersion, { quality_profile_id: ($event.target as HTMLSelectElement).value })"
                       >
                         <option v-if="!activeVersion.quality_profile_id" value="">Select Profile…</option>
@@ -1937,15 +1965,15 @@ watch(activeVersionId, () => {
                         <Button
                           size="sm"
                           variant="outline"
-                          class="h-7 text-xs"
+                          class="h-10 sm:h-8 text-xs"
                           :disabled="autoSearching"
                           @click="showSearchMenu = !showSearchMenu"
                         >
                           <LoaderCircle
                             v-if="autoSearchingKey === `ver:${activeVersion.id}`"
-                            class="size-3 animate-spin"
+                            class="size-3.5 animate-spin"
                           />
-                          <Search v-else class="size-3" />
+                          <Search v-else class="size-3.5" />
                           {{ autoSearchingKey === `ver:${activeVersion.id}` ? 'Searching…' : 'Search' }}
                           <ChevronDown class="size-3 opacity-70" />
                         </Button>
@@ -1963,7 +1991,7 @@ watch(activeVersionId, () => {
                             class="flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent cursor-pointer"
                             @click="runAutoSearch(activeVersion)"
                           >
-                            <Zap class="mt-0.5 size-3.5 shrink-0 text-amber-400" />
+                            <Zap class="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                             <div>
                               <div class="font-medium">Auto Search</div>
                               <div class="text-[11px] text-muted-foreground">
@@ -1990,17 +2018,17 @@ watch(activeVersionId, () => {
                         v-else
                         size="sm"
                         variant="outline"
-                        class="h-7 text-xs"
+                        class="h-10 sm:h-8 text-xs"
                         @click="openInteractiveSearch(activeVersion)"
                       >
-                        <Search class="size-3" />
+                        <Search class="size-3.5" />
                         Interactive Search
                       </Button>
                       <Button
                         v-if="canManage && item.versions.length > 1"
                         size="icon"
                         variant="ghost"
-                        class="size-9 sm:size-7"
+                        class="size-10 sm:size-8"
                         title="Remove version target"
                         aria-label="Remove version target"
                         @click="requestRemoveVersion(activeVersion)"
@@ -2113,8 +2141,9 @@ watch(activeVersionId, () => {
                   <select
                     v-if="canManage && activeVersion"
                     :value="activeVersion.monitor_preset || 'all'"
-                    class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                    class="h-10 sm:h-8 max-w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                     title="Monitor Preset"
+                    aria-label="Monitor Preset"
                     @change="updateMonitoring({ preset: ($event.target as HTMLSelectElement).value })"
                   >
                     <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
@@ -2124,7 +2153,7 @@ watch(activeVersionId, () => {
                   <div class="flex items-center gap-1 rounded-md border bg-card p-0.5 text-xs">
                     <button
                       type="button"
-                      class="rounded px-2 py-1 transition-colors cursor-pointer"
+                      class="min-h-9 sm:min-h-7 rounded px-2.5 sm:px-2 py-1 transition-colors cursor-pointer"
                       :class="episodeFilter === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
                       @click="episodeFilter = 'all'"
                     >
@@ -2132,7 +2161,7 @@ watch(activeVersionId, () => {
                     </button>
                     <button
                       type="button"
-                      class="rounded px-2 py-1 transition-colors cursor-pointer"
+                      class="min-h-9 sm:min-h-7 rounded px-2.5 sm:px-2 py-1 transition-colors cursor-pointer"
                       :class="episodeFilter === 'missing' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
                       @click="episodeFilter = 'missing'"
                     >
@@ -2140,7 +2169,7 @@ watch(activeVersionId, () => {
                     </button>
                     <button
                       type="button"
-                      class="rounded px-2 py-1 transition-colors cursor-pointer"
+                      class="min-h-9 sm:min-h-7 rounded px-2.5 sm:px-2 py-1 transition-colors cursor-pointer"
                       :class="episodeFilter === 'on_disk' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
                       @click="episodeFilter = 'on_disk'"
                     >
@@ -2151,27 +2180,28 @@ watch(activeVersionId, () => {
               </div>
 
               <Card v-for="s in sortedSeasons" :key="s.id">
-                <CardHeader class="py-3">
-                  <div class="flex items-center justify-between gap-2">
-                    <div class="flex items-center gap-2">
+                <CardHeader class="p-4 sm:px-6 sm:py-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex min-w-0 flex-1 items-center gap-1.5">
                       <button
                         v-if="canManage && activeVersion"
                         type="button"
-                        class="text-muted-foreground hover:text-foreground cursor-pointer"
+                        class="inline-flex size-10 sm:size-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
                         :title="seasonAllMonitored(s) ? 'Unmonitor season' : 'Monitor season'"
+                        :aria-label="seasonAllMonitored(s) ? `Unmonitor Season ${s.season_number}` : `Monitor Season ${s.season_number}`"
                         @click.stop="updateMonitoring({ season_number: s.season_number, monitored: !seasonAllMonitored(s) })"
                       >
-                        <BookmarkCheck v-if="seasonAllMonitored(s)" class="size-4 text-emerald-400" />
+                        <BookmarkCheck v-if="seasonAllMonitored(s)" class="size-4 text-emerald-600 dark:text-emerald-400" />
                         <Bookmark v-else class="size-4 opacity-50" />
                       </button>
                       <button
                         type="button"
-                        class="flex items-center gap-1.5 text-left font-semibold text-base hover:text-primary cursor-pointer"
+                        class="flex min-w-0 flex-1 items-center gap-1.5 text-left font-semibold text-base hover:text-primary cursor-pointer"
                         @click="toggleSeason(s.id)"
                       >
-                        <ChevronDown v-if="expandedSeasons[s.id]" class="size-4 text-muted-foreground" />
-                        <ChevronRight v-else class="size-4 text-muted-foreground" />
-                        <span>{{ s.name || (s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`) }}</span>
+                        <ChevronDown v-if="expandedSeasons[s.id]" class="size-4 shrink-0 text-muted-foreground" />
+                        <ChevronRight v-else class="size-4 shrink-0 text-muted-foreground" />
+                        <span class="truncate">{{ s.name || (s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`) }}</span>
                       </button>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
@@ -2182,7 +2212,7 @@ watch(activeVersionId, () => {
                         v-if="canQueueManage && activeVersion"
                         size="icon"
                         variant="ghost"
-                        class="size-9 sm:size-7"
+                        class="size-10 sm:size-7"
                         :title="`Auto Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
                         :aria-label="`Auto Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
                         :disabled="autoSearching"
@@ -2190,15 +2220,15 @@ watch(activeVersionId, () => {
                       >
                         <LoaderCircle
                           v-if="autoSearchingKey === `season:${s.season_number}`"
-                          class="size-3.5 animate-spin text-amber-400"
+                          class="size-3.5 animate-spin text-amber-600 dark:text-amber-400"
                         />
-                        <Zap v-else class="size-3.5 text-amber-400" />
+                        <Zap v-else class="size-3.5 text-amber-600 dark:text-amber-400" />
                       </Button>
                       <Button
                         v-if="activeVersion"
                         size="icon"
                         variant="ghost"
-                        class="size-9 sm:size-7"
+                        class="size-10 sm:size-7"
                         :title="`Interactive Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
                         :aria-label="`Interactive Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
                         @click.stop="openInteractiveSearch(activeVersion, { season: s.season_number })"
@@ -2208,18 +2238,18 @@ watch(activeVersionId, () => {
                     </div>
                   </div>
                 </CardHeader>
-                <CardContent v-if="expandedSeasons[s.id]" class="divide-y text-xs">
+                <CardContent v-if="expandedSeasons[s.id]" class="divide-y p-4 pt-0 sm:p-6 sm:pt-0 text-xs">
                   <div
                     v-for="ep in filteredEpisodesForSeason(s)"
                     :key="ep.id"
                     class="space-y-1.5 py-2.5"
                   >
-                    <div class="flex items-center justify-between gap-3">
-                      <div class="flex min-w-0 items-center gap-2">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div class="flex min-w-0 flex-1 items-center gap-1.5">
                         <button
                           v-if="canManage && activeVersion"
                           type="button"
-                          class="shrink-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                          class="inline-flex size-10 sm:size-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
                           :aria-label="
                             (epStatusForActive(ep)?.monitored ?? true)
                               ? `Unmonitor S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`
@@ -2229,15 +2259,15 @@ watch(activeVersionId, () => {
                         >
                           <BookmarkCheck
                             v-if="epStatusForActive(ep)?.monitored ?? true"
-                            class="size-3.5 text-emerald-400"
+                            class="size-3.5 text-emerald-600 dark:text-emerald-400"
                           />
                           <Bookmark v-else class="size-3.5 opacity-40" />
                         </button>
-                        <div class="min-w-0">
+                        <div class="min-w-0 flex-1">
                           <span class="font-mono text-muted-foreground">
                             S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
                           </span>
-                          <span class="ml-2 font-medium">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
+                          <span class="ml-2 font-medium break-words">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
                           <span
                             v-if="ep.air_date"
                             class="ml-2 text-muted-foreground"
@@ -2249,7 +2279,7 @@ watch(activeVersionId, () => {
                         <Badge
                           v-if="filesForEpisode(ep.id).length > 1"
                           variant="outline"
-                          class="border-amber-500/40 bg-amber-500/10 text-amber-400 text-[10px]"
+                          class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px]"
                         >
                           {{ filesForEpisode(ep.id).length }} files (Duplicate)
                         </Badge>
@@ -2267,7 +2297,7 @@ watch(activeVersionId, () => {
                           v-if="canQueueManage && activeVersion"
                           size="icon"
                           variant="ghost"
-                          class="size-10 sm:size-6"
+                          class="size-10 sm:size-7"
                           title="Auto Search for episode"
                           :aria-label="`Auto Search S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`"
                           :disabled="autoSearching"
@@ -2275,15 +2305,15 @@ watch(activeVersionId, () => {
                         >
                           <LoaderCircle
                             v-if="autoSearchingKey === `ep:${ep.id}`"
-                            class="size-3.5 sm:size-3 animate-spin text-amber-400"
+                            class="size-3.5 sm:size-3 animate-spin text-amber-600 dark:text-amber-400"
                           />
-                          <Zap v-else class="size-3.5 sm:size-3 text-amber-400" />
+                          <Zap v-else class="size-3.5 sm:size-3 text-amber-600 dark:text-amber-400" />
                         </Button>
                         <Button
                           v-if="activeVersion"
                           size="icon"
                           variant="ghost"
-                          class="size-10 sm:size-6"
+                          class="size-10 sm:size-7"
                           title="Interactive Search for episode"
                           :aria-label="`Interactive Search S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`"
                           @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
@@ -2297,11 +2327,11 @@ watch(activeVersionId, () => {
                     <div
                       v-for="f in filesForEpisode(ep.id)"
                       :key="f.id"
-                      class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 pl-6 text-[11px]"
+                      class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 sm:pl-6 text-[11px]"
                     >
-                      <div class="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-muted-foreground">
-                        <FileVideo class="size-3 shrink-0" />
-                        <span class="truncate" :title="f.relative_path">{{ f.relative_path }}</span>
+                      <div class="flex w-full sm:w-auto min-w-0 sm:flex-1 items-start sm:items-center gap-1.5 font-mono text-muted-foreground">
+                        <FileVideo class="mt-0.5 sm:mt-0 size-3 shrink-0" />
+                        <span class="break-all sm:truncate" :title="f.relative_path">{{ activeVersion ? formatRelativeFilePath(f.relative_path, activeVersion.folder_path) : f.relative_path }}</span>
                       </div>
                       <div class="flex flex-wrap items-center gap-1.5">
                         <Badge v-if="f.video_codec" variant="outline" class="px-1.5 py-0 text-[10px]">
@@ -2318,23 +2348,23 @@ watch(activeVersionId, () => {
                           v-if="canManage && hasAnyEpisodes"
                           size="icon"
                           variant="ghost"
-                          class="size-9 sm:size-6"
+                          class="size-10 sm:size-7"
                           aria-label="Reassign file to episode"
                           title="Reassign file to episode"
                           @click="openMatchFile(f)"
                         >
-                          <Link2 class="size-3" />
+                          <Link2 class="size-3.5 sm:size-3" />
                         </Button>
                         <Button
                           v-if="canDelete"
                           size="icon"
                           variant="ghost"
-                          class="size-9 sm:size-6 text-destructive hover:text-destructive"
+                          class="size-10 sm:size-7 text-destructive hover:text-destructive"
                           aria-label="Delete file from disk"
                           title="Delete file from disk"
                           @click="openDeleteFile(f)"
                         >
-                          <Trash2 class="size-3" />
+                          <Trash2 class="size-3.5 sm:size-3" />
                         </Button>
                       </div>
                     </div>
@@ -2453,13 +2483,18 @@ watch(activeVersionId, () => {
         aria-label="Match File to Episode"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
-        <CardHeader class="shrink-0">
-          <CardTitle class="text-base">Match File to Episode</CardTitle>
-          <CardDescription class="font-mono text-xs break-all">
-            {{ fileToMatch.relative_path }}
-          </CardDescription>
+        <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
+          <div class="min-w-0">
+            <CardTitle class="text-base">Match File to Episode</CardTitle>
+            <CardDescription class="font-mono text-xs break-all">
+              {{ fileToMatch.relative_path }}
+            </CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close match file modal" :disabled="savingFileMatch" @click="fileToMatch = null">
+            <X class="size-4" />
+          </Button>
         </CardHeader>
-        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto p-4 sm:p-6">
           <div
             v-if="fileMatchError"
             class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
@@ -2485,13 +2520,13 @@ watch(activeVersionId, () => {
               </optgroup>
             </select>
           </div>
-          <div class="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" :disabled="savingFileMatch" @click="fileToMatch = null">Cancel</Button>
-            <Button size="sm" :disabled="savingFileMatch" @click="saveFileMatch">
-              {{ savingFileMatch ? 'Saving…' : 'Save Match' }}
-            </Button>
-          </div>
         </CardContent>
+        <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="savingFileMatch" @click="fileToMatch = null">Cancel</Button>
+          <Button size="sm" class="min-h-10 sm:min-h-9" :disabled="savingFileMatch" @click="saveFileMatch">
+            {{ savingFileMatch ? 'Saving…' : 'Save Match' }}
+          </Button>
+        </div>
       </Card>
     </div>
 
@@ -2506,18 +2541,23 @@ watch(activeVersionId, () => {
         aria-label="Delete Media File"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
-        <CardHeader class="shrink-0">
-          <CardTitle class="text-base text-destructive">Delete Media File?</CardTitle>
-          <CardDescription>
-            <template v-if="item.recycle_bin_path">
-              This moves the file to your Recycle Bin (<code class="font-mono text-foreground">{{ item.recycle_bin_path }}</code>) and removes it from Marquee.
-            </template>
-            <template v-else>
-              This permanently deletes the file from disk (Recycle Bin is not configured) and removes it from Marquee.
-            </template>
-          </CardDescription>
+        <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
+          <div class="min-w-0">
+            <CardTitle class="text-base text-destructive">Delete Media File?</CardTitle>
+            <CardDescription>
+              <template v-if="item.recycle_bin_path">
+                This moves the file to your Recycle Bin (<code class="font-mono text-foreground">{{ item.recycle_bin_path }}</code>) and removes it from Marquee.
+              </template>
+              <template v-else>
+                This permanently deletes the file from disk (Recycle Bin is not configured) and removes it from Marquee.
+              </template>
+            </CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close delete file modal" :disabled="deletingFile" @click="fileToDelete = null">
+            <X class="size-4" />
+          </Button>
         </CardHeader>
-        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto p-4 sm:p-6">
           <div
             v-if="fileDeleteError"
             class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
@@ -2528,13 +2568,13 @@ watch(activeVersionId, () => {
             <p class="font-mono break-all">{{ fileToDelete.relative_path }}</p>
             <p class="text-muted-foreground">{{ formatSize(fileToDelete.size_bytes) }}</p>
           </div>
-          <div class="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" :disabled="deletingFile" @click="fileToDelete = null">Cancel</Button>
-            <Button size="sm" variant="destructive" :disabled="deletingFile" @click="confirmDeleteFile">
-              {{ deletingFile ? 'Deleting…' : item.recycle_bin_path ? 'Move to Recycle Bin' : 'Delete Permanently' }}
-            </Button>
-          </div>
         </CardContent>
+        <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="deletingFile" @click="fileToDelete = null">Cancel</Button>
+          <Button size="sm" variant="destructive" class="min-h-10 sm:min-h-9" :disabled="deletingFile" @click="confirmDeleteFile">
+            {{ deletingFile ? 'Deleting…' : item.recycle_bin_path ? 'Move to Recycle Bin' : 'Delete Permanently' }}
+          </Button>
+        </div>
       </Card>
     </div>
 
@@ -2549,13 +2589,18 @@ watch(activeVersionId, () => {
         :aria-label="`Remove Version ${versionToRemove.label}`"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
-        <CardHeader class="shrink-0">
-          <CardTitle class="text-base text-destructive">Remove “{{ versionToRemove.label }}”?</CardTitle>
-          <CardDescription>
-            This removes the version target from Marquee without deleting any files on disk.
-          </CardDescription>
+        <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
+          <div class="min-w-0">
+            <CardTitle class="text-base text-destructive">Remove “{{ versionToRemove.label }}”?</CardTitle>
+            <CardDescription>
+              This removes the version target from Marquee without deleting any files on disk.
+            </CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close remove version modal" :disabled="removingVersion" @click="versionToRemove = null">
+            <X class="size-4" />
+          </Button>
         </CardHeader>
-        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto p-4 sm:p-6">
           <div
             v-if="removeVersionError"
             class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
@@ -2568,13 +2613,13 @@ watch(activeVersionId, () => {
               {{ versionToRemove.files.length }} {{ versionToRemove.files.length === 1 ? 'file' : 'files' }} preserved on disk
             </p>
           </div>
-          <div class="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" :disabled="removingVersion" @click="versionToRemove = null">Cancel</Button>
-            <Button size="sm" variant="destructive" :disabled="removingVersion" @click="confirmRemoveVersion">
-              {{ removingVersion ? 'Removing…' : 'Remove Version' }}
-            </Button>
-          </div>
         </CardContent>
+        <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="removingVersion" @click="versionToRemove = null">Cancel</Button>
+          <Button size="sm" variant="destructive" class="min-h-10 sm:min-h-9" :disabled="removingVersion" @click="confirmRemoveVersion">
+            {{ removingVersion ? 'Removing…' : 'Remove Version' }}
+          </Button>
+        </div>
       </Card>
     </div>
 
@@ -2589,20 +2634,25 @@ watch(activeVersionId, () => {
         :aria-label="`Delete ${item.title}`"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
-        <CardHeader class="shrink-0">
-          <CardTitle class="text-base text-destructive">Delete {{ item.title }}?</CardTitle>
-          <CardDescription>
-            This removes the title and all version targets from Marquee.
-          </CardDescription>
+        <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
+          <div class="min-w-0">
+            <CardTitle class="text-base text-destructive">Delete {{ item.title }}?</CardTitle>
+            <CardDescription>
+              This removes the title and all version targets from Marquee.
+            </CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close delete title modal" :disabled="deleting" @click="showDeleteModal = false">
+            <X class="size-4" />
+          </Button>
         </CardHeader>
-        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto p-4 sm:p-6">
           <div
             v-if="deleteModalError"
             class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
           >
             {{ deleteModalError }}
           </div>
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
+          <label class="flex min-h-10 sm:min-h-0 items-center gap-2 text-sm cursor-pointer">
             <input v-model="deleteFiles" type="checkbox" class="accent-destructive" />
             {{ item.recycle_bin_path ? 'Also move media files to Recycle Bin' : 'Also permanently delete media files from disk' }}
           </label>
@@ -2622,25 +2672,25 @@ watch(activeVersionId, () => {
               {{ v.folder_path }} ({{ formatSize(v.total_size_bytes) }})
             </p>
           </div>
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
+          <label class="flex min-h-10 sm:min-h-0 items-center gap-2 text-sm cursor-pointer">
             <input v-model="addExclusion" type="checkbox" class="accent-primary" />
             Prevent re-adding from import lists (add to exclusions)
           </label>
-          <div class="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" :disabled="deleting" @click="showDeleteModal = false">Cancel</Button>
-            <Button size="sm" variant="destructive" :disabled="deleting" @click="confirmDeleteMedia">
-              {{
-                deleting
-                  ? 'Deleting…'
-                  : deleteFiles
-                    ? item.recycle_bin_path
-                      ? 'Delete Title & Recycle Files'
-                      : 'Delete Title & Files'
-                    : 'Remove from Library'
-              }}
-            </Button>
-          </div>
         </CardContent>
+        <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="deleting" @click="showDeleteModal = false">Cancel</Button>
+          <Button size="sm" variant="destructive" class="min-h-10 sm:min-h-9" :disabled="deleting" @click="confirmDeleteMedia">
+            {{
+              deleting
+                ? 'Deleting…'
+                : deleteFiles
+                  ? item.recycle_bin_path
+                    ? 'Delete Title & Recycle Files'
+                    : 'Delete Title & Files'
+                  : 'Remove from Library'
+            }}
+          </Button>
+        </div>
       </Card>
     </div>
 
@@ -2653,13 +2703,13 @@ watch(activeVersionId, () => {
         role="dialog"
         aria-modal="true"
         :aria-label="`Interactive Search — ${searchContextLabel}`"
-        class="flex max-h-[88dvh] w-full max-w-6xl flex-col overflow-hidden shadow-2xl"
+        class="flex max-h-[90dvh] w-full max-w-6xl flex-col overflow-hidden shadow-2xl"
       >
         <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 border-b pb-3">
           <div class="min-w-0 space-y-1">
-            <CardTitle class="text-base">Interactive Search — {{ searchContextLabel }}</CardTitle>
+            <CardTitle class="text-base break-words">Interactive Search — {{ searchContextLabel }}</CardTitle>
             <CardDescription v-if="searchResp" class="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>Query: <span class="font-mono text-foreground">{{ searchResp.query_used }}</span></span>
+              <span>Query: <span class="font-mono break-all text-foreground">{{ searchResp.query_used }}</span></span>
               <span v-if="searchResp.profile_name">· Profile: <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span></span>
               <span>· {{ searchResp.releases.length }} release(s)</span>
             </CardDescription>
@@ -2808,8 +2858,8 @@ watch(activeVersionId, () => {
                       class="px-1.5 py-0 text-[10px] font-semibold uppercase"
                       :class="
                         protocolLabel(rel.release.protocol) === 'NZB'
-                          ? 'border-sky-500/40 bg-sky-500/10 text-sky-400'
-                          : 'border-violet-500/40 bg-violet-500/10 text-violet-400'
+                          ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-400'
+                          : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-400'
                       "
                     >
                       {{ protocolLabel(rel.release.protocol) }}
@@ -2823,7 +2873,7 @@ watch(activeVersionId, () => {
                     <Badge
                       v-if="rel.release.download_volume_factor === 0"
                       variant="secondary"
-                      class="bg-emerald-500/15 px-1 py-0 text-[9px] text-emerald-400"
+                      class="bg-emerald-500/15 px-1 py-0 text-[9px] text-emerald-700 dark:text-emerald-400"
                     >
                       FL
                     </Badge>
@@ -2837,7 +2887,7 @@ watch(activeVersionId, () => {
                       class="font-mono font-semibold"
                       :class="
                         rel.evaluation.custom_format_score > 0
-                          ? 'text-emerald-400'
+                          ? 'text-emerald-600 dark:text-emerald-400'
                           : rel.evaluation.custom_format_score < 0
                             ? 'text-destructive'
                             : 'text-muted-foreground'
@@ -2929,8 +2979,8 @@ watch(activeVersionId, () => {
                               class="px-1.5 py-0 text-[10px] font-semibold uppercase"
                               :class="
                                 protocolLabel(rel.release.protocol) === 'NZB'
-                                  ? 'border-sky-500/40 bg-sky-500/10 text-sky-400'
-                                  : 'border-violet-500/40 bg-violet-500/10 text-violet-400'
+                                  ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-400'
+                                  : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-400'
                               "
                             >
                               {{ protocolLabel(rel.release.protocol) }}
@@ -2944,7 +2994,7 @@ watch(activeVersionId, () => {
                             <Badge
                               v-if="rel.release.download_volume_factor === 0"
                               variant="secondary"
-                              class="bg-emerald-500/15 px-1 py-0 text-[9px] text-emerald-400"
+                              class="bg-emerald-500/15 px-1 py-0 text-[9px] text-emerald-700 dark:text-emerald-400"
                             >
                               FL
                             </Badge>
