@@ -179,6 +179,24 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
         .as_str()
         .unwrap()
         .to_string();
+    let simple_1080 = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "1080p Movies")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let simple_4k = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "4K Movies")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // 1. Create a Movies library (auto-resolves HD-1080p default profile) and a TV library
     let res = app
@@ -728,14 +746,14 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
         "monitor_new=false should leave scanned versions unmonitored"
     );
     assert!(
-        lotr_versions.iter().any(|v| v["quality_profile_id"] == profile_1080 && v["edition"].is_null()),
-        "1080p file should auto-match HD-1080p profile"
+        lotr_versions.iter().any(|v| (v["quality_profile_id"] == simple_1080 || v["quality_profile_id"] == profile_1080) && v["edition"].is_null()),
+        "1080p file should auto-match 1080p Movies / HD-1080p profile"
     );
     assert!(
         lotr_versions
             .iter()
-            .any(|v| v["quality_profile_id"] == profile_4k && v["edition"] == "Extended Super Cut LaLa"),
-        "4K Extended file should auto-match Ultra-HD (4K HDR) and parse custom Plex edition"
+            .any(|v| (v["quality_profile_id"] == simple_4k || v["quality_profile_id"] == profile_4k) && v["edition"] == "Extended Super Cut LaLa"),
+        "4K Extended file should auto-match 4K Movies / Ultra-HD (4K HDR) and parse custom Plex edition"
     );
 
     // 8. Edition matcher helper

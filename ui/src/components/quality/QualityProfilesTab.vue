@@ -1110,6 +1110,7 @@ function sourceBadgeLabel(src: string): string {
   if (src === 'trash') return 'TRaSH'
   if (src === 'profilarr') return 'Profilarr'
   if (src === 'builtin') return 'Built-in'
+  if (src === 'simple') return 'Built-in'
   return 'Custom'
 }
 </script>
@@ -1127,7 +1128,7 @@ function sourceBadgeLabel(src: string): string {
             v-if="modeProfiles.length > 1 && !profilesExpanded"
             :value="selectedId"
             aria-label="Select profile"
-            class="flex h-10 sm:h-8 min-w-[200px] max-w-[300px] rounded-md border border-input bg-background px-2.5 py-1 text-base sm:text-xs font-medium"
+            class="flex h-10 sm:h-8 w-full sm:w-auto sm:min-w-[200px] sm:max-w-[300px] rounded-md border border-input bg-background px-2.5 py-1 text-base sm:text-xs font-medium"
             @change="selectProfileById(($event.target as HTMLSelectElement).value)"
           >
             <option v-for="p in modeProfiles" :key="p.id" :value="p.id">
@@ -1146,12 +1147,12 @@ function sourceBadgeLabel(src: string): string {
             <ChevronRight v-else class="mr-1 size-3.5" />
             {{ profilesExpanded ? 'Collapse List' : `Browse All (${modeProfiles.length})` }}
           </Button>
-          <div v-if="profilesExpanded && modeProfiles.length > 6" class="relative">
-            <Search class="pointer-events-none absolute left-2.5 top-2.5 sm:top-2 h-3.5 w-3.5 text-muted-foreground" />
+          <div v-if="profilesExpanded && modeProfiles.length > 6" class="relative w-full sm:w-48">
+            <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2 h-3.5 w-3.5 text-muted-foreground" />
             <Input
               v-model="profileSearch"
               placeholder="Filter profiles..."
-              class="h-10 sm:h-8 pl-8 text-base sm:text-xs w-48"
+              class="h-10 sm:h-8 pl-8 text-base sm:text-xs w-full"
             />
           </div>
         </div>
@@ -1177,6 +1178,29 @@ function sourceBadgeLabel(src: string): string {
       <!-- Inline New Profile Card -->
       <Card v-if="showNewProfile" class="border-primary/40">
         <CardContent class="p-4 sm:p-5 space-y-3">
+          <div v-if="mode === 'simple'" class="space-y-1.5">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Quick-Fill from Template
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="tpl in ([
+                  { name: '1080p Movies', media: 'movies', preset: 'movie_1080p' },
+                  { name: '4K Movies', media: 'movies', preset: 'movie_4k_only' },
+                  { name: 'Watch ASAP (Movies)', media: 'movies', preset: 'movie_asap' },
+                  { name: '4K Living Room', media: 'movies', preset: 'movie_4k_living' },
+                  { name: 'TV Air-Night', media: 'tv', preset: 'tv_airnight' },
+                  { name: '4K Prestige TV', media: 'tv', preset: 'tv_4k_prestige' },
+                ] as const)"
+                :key="tpl.name"
+                type="button"
+                class="min-h-10 sm:min-h-8 cursor-pointer rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs font-medium hover:border-primary/60 hover:bg-primary/10 transition-colors"
+                @click="newProfileName = tpl.name; newProfileMediaType = tpl.media; newProfilePreset = tpl.preset"
+              >
+                {{ tpl.name }}
+              </button>
+            </div>
+          </div>
           <div class="grid gap-3 sm:grid-cols-3 items-end">
             <div class="space-y-1">
               <Label class="text-xs">Profile Name</Label>
@@ -1229,7 +1253,7 @@ function sourceBadgeLabel(src: string): string {
 
       <!-- Empty State for Simple Tab -->
       <Card v-if="!modeProfiles.length && mode === 'simple'" class="border-dashed">
-        <CardContent class="p-6 space-y-4">
+        <CardContent class="p-4 sm:p-6 space-y-4">
           <div class="space-y-1">
             <h3 class="text-sm font-semibold">Start with a 1-Click Simple Profile</h3>
             <p class="text-xs text-muted-foreground">
@@ -1279,7 +1303,7 @@ function sourceBadgeLabel(src: string): string {
 
       <!-- Empty State for TRaSH / Profilarr Tab -->
       <Card v-else-if="!modeProfiles.length && mode === 'advanced'" class="border-dashed">
-        <CardContent class="p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <CardContent class="p-4 sm:p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div class="space-y-1">
             <h3 class="text-sm font-semibold">No TRaSH / Profilarr Profiles Yet</h3>
             <p class="text-xs text-muted-foreground">
@@ -1682,7 +1706,7 @@ function sourceBadgeLabel(src: string): string {
                   <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
                     <select
                       v-model="badGroupsSource"
-                      class="flex h-10 sm:h-8 flex-1 rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
+                      class="flex h-10 sm:h-8 w-full min-w-0 sm:flex-1 rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
                       :disabled="refreshingBadGroups"
                       @change="onBadGroupsSourceChange"
                     >
@@ -2245,29 +2269,31 @@ function sourceBadgeLabel(src: string): string {
             </CardHeader>
             <CardContent class="space-y-3">
               <!-- Optional Custom Release Input -->
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-1.5">
                 <Input
                   v-model="customReleaseTitle"
                   placeholder="Test any release name..."
-                  class="h-10 sm:h-8 flex-1 text-base sm:text-xs font-mono"
+                  class="h-10 sm:h-8 w-full sm:flex-1 min-w-0 text-base sm:text-xs font-mono"
                   @keyup.enter="runSimulation"
                 />
-                <div class="relative shrink-0">
-                  <Input
-                    v-model="customSizeGb"
-                    type="number"
-                    step="0.5"
-                    class="h-10 sm:h-8 w-20 pr-7 text-base sm:text-xs font-mono"
-                    title="Size in GB"
-                  />
-                  <span class="pointer-events-none absolute right-2 top-2.5 sm:top-2 text-[10px] text-muted-foreground">
-                    GB
-                  </span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <div class="relative flex-1 sm:flex-none">
+                    <Input
+                      v-model="customSizeGb"
+                      type="number"
+                      step="0.5"
+                      class="h-10 sm:h-8 w-full sm:w-20 pr-7 text-base sm:text-xs font-mono"
+                      title="Size in GB"
+                    />
+                    <span class="pointer-events-none absolute right-2 top-3 sm:top-2 text-[10px] text-muted-foreground">
+                      GB
+                    </span>
+                  </div>
+                  <Button size="sm" variant="outline" class="h-10 sm:h-8 px-3 sm:px-2.5 shrink-0 text-xs" @click="runSimulation">
+                    <FlaskConical class="mr-1 h-3.5 w-3.5" />
+                    Test
+                  </Button>
                 </div>
-                <Button size="sm" variant="outline" class="h-10 sm:h-8 px-2.5 shrink-0 text-xs" @click="runSimulation">
-                  <FlaskConical class="mr-1 h-3.5 w-3.5" />
-                  Test
-                </Button>
               </div>
 
               <!-- Best Pick Callout -->
@@ -2364,7 +2390,7 @@ function sourceBadgeLabel(src: string): string {
             type="button"
             size="sm"
             variant="outline"
-            class="h-10 sm:h-8"
+            class="h-10 sm:h-8 flex-1 sm:flex-none"
             :disabled="saving"
             @click="discardChanges"
           >
@@ -2373,7 +2399,7 @@ function sourceBadgeLabel(src: string): string {
           <Button
             type="button"
             size="sm"
-            class="h-10 sm:h-8"
+            class="h-10 sm:h-8 flex-1 sm:flex-none"
             :disabled="saving"
             @click="saveProfile"
           >

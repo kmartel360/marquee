@@ -48,7 +48,7 @@ const filtered = computed(() => {
 function sourceBadgeLabel(src: string): string {
   if (src === 'trash') return 'TRaSH'
   if (src === 'profilarr') return 'Profilarr'
-  if (src === 'builtin') return 'Built-in'
+  if (src === 'builtin' || src === 'simple') return 'Built-in'
   return 'Custom'
 }
 
@@ -152,7 +152,7 @@ async function deleteProfile(p: QualityProfile) {
           ] as const)"
           :key="pill.key"
           type="button"
-          class="min-h-9 sm:min-h-7 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
+          class="min-h-10 sm:min-h-7 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
           :class="
             filterMode === pill.key
               ? 'border-primary bg-primary text-primary-foreground'
@@ -213,7 +213,7 @@ async function deleteProfile(p: QualityProfile) {
             <Button
               size="sm"
               variant="outline"
-              class="h-9 sm:h-8 text-xs"
+              class="h-10 sm:h-8 text-xs"
               :disabled="busyId === p.id"
               @click="emit('edit', p)"
             >
@@ -223,7 +223,7 @@ async function deleteProfile(p: QualityProfile) {
             <Button
               size="sm"
               variant="ghost"
-              class="h-9 sm:h-8 text-xs"
+              class="h-10 sm:h-8 text-xs"
               :disabled="busyId === p.id"
               :title="
                 p.simple_config?.enabled
@@ -238,7 +238,7 @@ async function deleteProfile(p: QualityProfile) {
             <Button
               size="icon"
               variant="ghost"
-              class="size-9 sm:size-8 text-destructive hover:text-destructive"
+              class="size-10 sm:size-8 text-destructive hover:text-destructive"
               :aria-label="`Delete ${p.name}`"
               :disabled="busyId === p.id"
               @click="deleteProfile(p)"

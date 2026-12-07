@@ -92,10 +92,11 @@ impl Default for SimpleProfileConfig {
 
 impl SimpleProfileConfig {
     /// Default mode for a profile when no explicit `SimpleProfileConfig` has been saved yet:
-    /// preserves Custom Format scoring for synced (`profilarr`/`trash`), seeded (`builtin`),
-    /// or manually CF-scored profiles, and enables Simple Lifecycle Mode for fresh custom profiles.
+    /// enables Simple Lifecycle Mode for `simple` and fresh `custom` profiles, while preserving
+    /// Custom Format scoring for synced (`profilarr`/`trash`), seeded (`builtin`), or CF-scored profiles.
     pub fn for_profile(source: &str, has_format_scores: bool) -> Self {
-        let use_simple = source.eq_ignore_ascii_case("custom") && !has_format_scores;
+        let use_simple = source.eq_ignore_ascii_case("simple")
+            || (source.eq_ignore_ascii_case("custom") && !has_format_scores);
         Self {
             enabled: use_simple,
             ..Self::default()

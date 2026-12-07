@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, PaginatorTrait, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -917,11 +917,11 @@ pub fn normalize_external_quality(raw: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
-/// Seed sensible built-in Custom Formats and Quality Profiles on first run.
+/// Seed sensible built-in Custom Formats, classic Quality Profiles, and Simple Lifecycle Profiles on first run.
 pub async fn seed_defaults(db: &DatabaseConnection) -> Result<()> {
     let existing = quality_profiles::Entity::find().count(db).await?;
     if existing > 0 {
-        return Ok(());
+        return seed_simple_defaults(db).await;
     }
 
     let now = Utc::now().fixed_offset();
@@ -1102,6 +1102,118 @@ pub async fn seed_defaults(db: &DatabaseConnection) -> Result<()> {
         .insert(db)
         .await?;
     }
+
+    seed_simple_defaults(db).await
+}
+
+/// One-time idempotent seed of ready-to-use Simple Lifecycle Profiles (runs on fresh installs and upgrades).
+async fn seed_simple_defaults(db: &DatabaseConnection) -> Result<()> {
+    const SIMPLE_SEEDED_KEY: &str = "quality.simple_defaults_seeded";
+    if crate::db::entities::settings::Entity::find_by_id(SIMPLE_SEEDED_KEY)
+        .one(db)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let now = Utc::now().fixed_offset();
+    let make_tiers = |allowed_names: &[&str]| -> Vec<QualityTierConfig> {
+        CANONICAL_QUALITIES
+            .iter()
+            .map(|q| QualityTierConfig {
+                name: (*q).to_string(),
+                allowed: allowed_names.contains(q),
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+            })
+            .collect()
+    };
+
+    let simple_starters = vec![
+        (
+            "1080p Movies",
+            "movies",
+            "Bluray-1080p",
+            make_tiers(&["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"]),
+        ),
+        (
+            "4K Movies",
+            "movies",
+            "Bluray-2160p",
+            make_tiers(&["Bluray-2160p", "WEBDL-2160p", "WEBRip-2160p"]),
+        ),
+        (
+            "Watch ASAP (Movies)",
+            "movies",
+            "WEBDL-1080p",
+            make_tiers(&[
+                "WEBDL-1080p",
+                "WEBRip-1080p",
+                "Bluray-720p",
+                "WEBDL-720p",
+                "WEBRip-720p",
+                "HDTV-720p",
+                "SD",
+                "Telesync",
+                "CAM",
+            ]),
+        ),
+        (
+            "TV Air-Night (1080p)",
+            "tv",
+            "WEBDL-1080p",
+            make_tiers(&[
+                "WEBDL-1080p",
+                "WEBRip-1080p",
+                "HDTV-1080p",
+                "Bluray-720p",
+                "WEBDL-720p",
+                "WEBRip-720p",
+            ]),
+        ),
+    ];
+
+    for (name, media_type, cutoff, tiers) in simple_starters {
+        let exists = quality_profiles::Entity::find()
+            .filter(quality_profiles::Column::Name.eq(name))
+            .one(db)
+            .await?
+            .is_some();
+        if exists {
+            continue;
+        }
+        quality_profiles::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            name: Set(name.to_string()),
+            media_type: Set(media_type.to_string()),
+            upgrade_allowed: Set(true),
+            cutoff_quality: Set(cutoff.to_string()),
+            min_format_score: Set(0),
+            cutoff_format_score: Set(10000),
+            min_upgrade_increment: Set(1),
+            qualities_json: Set(serde_json::to_string(&tiers)?),
+            format_scores_json: Set("{}".to_string()),
+            source: Set("simple".to_string()),
+            external_id: Set(Some(format!(
+                "simple:{}",
+                name.to_ascii_lowercase().replace([' ', '(', ')'], "-")
+            ))),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await?;
+    }
+
+    let _ = crate::db::entities::settings::ActiveModel {
+        key: Set(SIMPLE_SEEDED_KEY.to_string()),
+        value: Set("true".to_string()),
+        encrypted: Set(false),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await;
 
     Ok(())
 }
