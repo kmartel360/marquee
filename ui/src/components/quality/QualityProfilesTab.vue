@@ -57,6 +57,7 @@ const dirty = ref(false)
 const saving = ref(false)
 const showRawScores = ref(false)
 const profileSearch = ref('')
+const profilesExpanded = ref(false)
 
 // Step 2 Custom Format filtering & collapsible category accordions
 type FormatFilterMode = 'active' | 'preferred' | 'blocked' | 'all'
@@ -161,15 +162,15 @@ const MOVIE_STAGES: LifecycleStage[] = [
     shortLabel: '1080p WEB',
     hint: 'Streaming release (Netflix, Apple, Amazon)',
     canonical: 'WEBDL-1080p',
-    tiers: ['WEBDL-1080p', 'WEBRip-1080p', 'HDTV-1080p'],
+    tiers: ['WEBDL-1080p', 'WEBRip-1080p'],
   },
   {
     id: '1080p_bluray',
     label: '1080p Blu-ray',
     shortLabel: '1080p Disc',
-    hint: 'Physical disc encode or Remux',
+    hint: 'Physical disc encode',
     canonical: 'Bluray-1080p',
-    tiers: ['Remux-1080p', 'Bluray-1080p'],
+    tiers: ['Bluray-1080p'],
   },
   {
     id: '4k_web',
@@ -644,7 +645,13 @@ watch(
       selectedId.value = ''
       draft.value = null
       simulation.value = null
+      profilesExpanded.value = false
       return
+    }
+    if (list.length <= 4 && !selectedId.value) {
+      profilesExpanded.value = true
+    } else if (list.length > 4 && !selectedId.value) {
+      profilesExpanded.value = false
     }
     const requested = initId ? list.find((p) => p.id === initId) : undefined
     const existing = list.find((p) => p.id === selectedId.value)
@@ -669,10 +676,39 @@ function selectProfile(p: QualityProfile) {
   draft.value = cloneProfile(p)
   dirty.value = false
   formatSearch.value = ''
+  if (modeProfiles.value.length > 4) {
+    profilesExpanded.value = false
+  }
   const activeCount = Object.values(p.format_scores).filter((s) => s !== 0).length
   formatFilter.value = activeCount > 0 ? 'active' : 'all'
   resetExpandedGroupsForCount(activeCount)
   void runSimulation()
+}
+
+function selectProfileById(id: string) {
+  const found = modeProfiles.value.find((p) => p.id === id)
+  if (found) selectProfile(found)
+}
+
+function discardChanges() {
+  const original = modeProfiles.value.find((p) => p.id === selectedId.value)
+  if (!original) return
+  draft.value = cloneProfile(original)
+  dirty.value = false
+  void runSimulation()
+}
+
+function formatMediaType(mt: string): string {
+  switch (mt.toLowerCase()) {
+    case 'tv':
+      return 'TV'
+    case 'movies':
+      return 'Movies'
+    case 'anime':
+      return 'Anime'
+    default:
+      return 'Movies & TV'
+  }
 }
 
 function resetExpandedGroupsForCount(activeCount: number) {
@@ -1083,16 +1119,39 @@ function sourceBadgeLabel(src: string): string {
     <!-- Top Profile Selector Bar -->
     <div class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            {{ mode === 'simple' ? 'Simple Profiles' : 'TRaSH / Profilarr Profiles' }} ({{ modeProfiles.length }})
+            {{ mode === 'simple' ? 'Simple Profiles' : 'TRaSH / Profilarr' }} ({{ modeProfiles.length }})
           </span>
-          <div v-if="modeProfiles.length > 6" class="relative">
-            <Search class="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+          <select
+            v-if="modeProfiles.length > 1 && !profilesExpanded"
+            :value="selectedId"
+            aria-label="Select profile"
+            class="flex h-10 sm:h-8 min-w-[200px] max-w-[300px] rounded-md border border-input bg-background px-2.5 py-1 text-base sm:text-xs font-medium"
+            @change="selectProfileById(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="p in modeProfiles" :key="p.id" :value="p.id">
+              {{ p.name }} ({{ formatMediaType(p.media_type) }})
+            </option>
+          </select>
+          <Button
+            v-if="modeProfiles.length > 1"
+            type="button"
+            size="sm"
+            variant="outline"
+            class="h-10 sm:h-8 text-xs"
+            @click="profilesExpanded = !profilesExpanded"
+          >
+            <ChevronDown v-if="profilesExpanded" class="mr-1 size-3.5" />
+            <ChevronRight v-else class="mr-1 size-3.5" />
+            {{ profilesExpanded ? 'Collapse List' : `Browse All (${modeProfiles.length})` }}
+          </Button>
+          <div v-if="profilesExpanded && modeProfiles.length > 6" class="relative">
+            <Search class="pointer-events-none absolute left-2.5 top-2.5 sm:top-2 h-3.5 w-3.5 text-muted-foreground" />
             <Input
               v-model="profileSearch"
               placeholder="Filter profiles..."
-              class="h-9 sm:h-7 pl-8 text-base sm:text-xs w-48"
+              class="h-10 sm:h-8 pl-8 text-base sm:text-xs w-48"
             />
           </div>
         </div>
@@ -1234,13 +1293,13 @@ function sourceBadgeLabel(src: string): string {
         </CardContent>
       </Card>
 
-      <!-- Profile Cards Grid -->
-      <div v-else class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+      <!-- Collapsible Profile Cards Grid -->
+      <div v-else-if="profilesExpanded" class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         <button
           v-for="p in filteredProfiles"
           :key="p.id"
           type="button"
-          class="text-left rounded-xl border p-3 transition-colors"
+          class="text-left rounded-xl border p-3 transition-colors cursor-pointer"
           :class="
             selectedId === p.id
               ? 'border-primary bg-primary/5 ring-1 ring-primary'
@@ -1268,7 +1327,7 @@ function sourceBadgeLabel(src: string): string {
           </div>
           <div class="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
             <span class="truncate">{{ profileCardTargetLabel(p) }}</span>
-            <span class="shrink-0 capitalize">{{ p.media_type }}</span>
+            <span class="shrink-0">{{ formatMediaType(p.media_type) }}</span>
           </div>
         </button>
       </div>
@@ -1283,7 +1342,7 @@ function sourceBadgeLabel(src: string): string {
             <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <CardTitle class="text-lg break-words">{{ draft.name }}</CardTitle>
-                <Badge variant="outline" class="text-xs capitalize">{{ draft.media_type }}</Badge>
+                <Badge variant="outline" class="text-xs">{{ formatMediaType(draft.media_type) }}</Badge>
                 <Badge variant="secondary" class="text-xs">{{ sourceBadgeLabel(draft.source) }}</Badge>
               </div>
               <CardDescription class="text-sm">
@@ -1291,6 +1350,16 @@ function sourceBadgeLabel(src: string): string {
               </CardDescription>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
+              <Button
+                v-if="dirty"
+                size="sm"
+                variant="outline"
+                class="h-10 sm:h-8"
+                :disabled="saving"
+                @click="discardChanges"
+              >
+                Discard
+              </Button>
               <Button v-if="dirty" size="sm" class="h-10 sm:h-8" :disabled="saving" @click="saveProfile">
                 <Save class="mr-1.5 h-3.5 w-3.5" />
                 Save Changes
@@ -1383,7 +1452,7 @@ function sourceBadgeLabel(src: string): string {
               </CardHeader>
               <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
                 <!-- 1-Click Presets -->
-                <div class="flex flex-wrap gap-1.5">
+                <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
                   <button
                     v-for="preset in activePresets"
                     :key="preset.id"
@@ -2176,22 +2245,28 @@ function sourceBadgeLabel(src: string): string {
             </CardHeader>
             <CardContent class="space-y-3">
               <!-- Optional Custom Release Input -->
-              <div class="flex gap-1.5">
+              <div class="flex items-center gap-1.5">
                 <Input
                   v-model="customReleaseTitle"
                   placeholder="Test any release name..."
-                  class="h-9 sm:h-8 text-base sm:text-xs font-mono"
+                  class="h-10 sm:h-8 flex-1 text-base sm:text-xs font-mono"
                   @keyup.enter="runSimulation"
                 />
-                <Input
-                  v-model="customSizeGb"
-                  type="number"
-                  step="0.5"
-                  class="h-9 sm:h-8 w-20 sm:w-16 text-base sm:text-xs font-mono"
-                  title="Size in GB"
-                />
-                <Button size="sm" variant="outline" class="h-8 px-2.5" @click="runSimulation">
-                  <FlaskConical class="h-3.5 w-3.5" />
+                <div class="relative shrink-0">
+                  <Input
+                    v-model="customSizeGb"
+                    type="number"
+                    step="0.5"
+                    class="h-10 sm:h-8 w-20 pr-7 text-base sm:text-xs font-mono"
+                    title="Size in GB"
+                  />
+                  <span class="pointer-events-none absolute right-2 top-2.5 sm:top-2 text-[10px] text-muted-foreground">
+                    GB
+                  </span>
+                </div>
+                <Button size="sm" variant="outline" class="h-10 sm:h-8 px-2.5 shrink-0 text-xs" @click="runSimulation">
+                  <FlaskConical class="mr-1 h-3.5 w-3.5" />
+                  Test
                 </Button>
               </div>
 
@@ -2269,6 +2344,42 @@ function sourceBadgeLabel(src: string): string {
               </div>
             </CardContent>
           </Card>
+        </div>
+      </div>
+      <!-- Sticky Bottom Explicit Save / Discard Bar (always visible while editing) -->
+      <div
+        v-if="dirty"
+        role="region"
+        aria-label="Unsaved profile changes"
+        class="sticky bottom-3 z-30 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-xl border border-primary/50 bg-card/95 backdrop-blur px-4 py-3 shadow-lg"
+      >
+        <div class="min-w-0">
+          <div class="text-xs font-semibold">Unsaved changes to “{{ draft.name }}”</div>
+          <div class="text-[11px] text-muted-foreground">
+            Click Save Changes to apply these rules to automatic searches and upgrades.
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            class="h-10 sm:h-8"
+            :disabled="saving"
+            @click="discardChanges"
+          >
+            Discard
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            class="h-10 sm:h-8"
+            :disabled="saving"
+            @click="saveProfile"
+          >
+            <Save class="mr-1.5 h-3.5 w-3.5" />
+            Save Changes
+          </Button>
         </div>
       </div>
     </template>

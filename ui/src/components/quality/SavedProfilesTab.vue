@@ -52,6 +52,19 @@ function sourceBadgeLabel(src: string): string {
   return 'Custom'
 }
 
+function formatMediaType(mt: string): string {
+  switch (mt.toLowerCase()) {
+    case 'tv':
+      return 'TV'
+    case 'movies':
+      return 'Movies'
+    case 'anime':
+      return 'Anime'
+    default:
+      return 'Movies & TV'
+  }
+}
+
 function targetSummary(p: QualityProfile): string {
   const allowed = p.qualities.filter((q) => q.allowed)
   if (!allowed.length) return 'No qualities allowed'
@@ -186,8 +199,8 @@ async function deleteProfile(p: QualityProfile) {
               <Badge variant="secondary" class="text-[10px]">
                 {{ sourceBadgeLabel(p.source) }}
               </Badge>
-              <Badge variant="outline" class="text-[10px] capitalize">
-                {{ p.media_type }}
+              <Badge variant="outline" class="text-[10px]">
+                {{ formatMediaType(p.media_type) }}
               </Badge>
             </div>
             <div class="text-xs text-muted-foreground">
