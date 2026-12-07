@@ -371,11 +371,21 @@ impl TaskRegistry {
                             .map(|summary| summary.to_message())
                     }
                     "profile_sync" => {
-                        crate::quality::sync::run_all_enabled_sync_sources(
+                        let res = crate::quality::sync::run_all_enabled_sync_sources(
                             &deps.db,
                             &deps.http_client,
                         )
+                        .await;
+                        if let Err(err) = crate::quality::simple::refresh_bad_groups_feed(
+                            &deps.db,
+                            &deps.secret_key,
+                            &deps.http_client,
+                        )
                         .await
+                        {
+                            tracing::warn!(error = ?err, "bad-groups community feed refresh failed");
+                        }
+                        res
                     }
                     "prowlarr_sync" => {
                         crate::indexers::prowlarr::run_scheduled_sync(

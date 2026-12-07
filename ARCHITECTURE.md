@@ -69,7 +69,7 @@ Incoming HTTP Request
 | `src/middleware/` | `proxy.rs`, `security.rs`, `rate_limit.rs`, `request_id.rs` |
 | `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/default delay profile), `settings_store.rs`, `entities/` (31 SeaORM entity modules) |
 | `src/library/` | `scanner.rs`, `parser.rs`, `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs`, `tvmaze.rs`, `fs.rs` |
-| `src/quality/` | `mod.rs`, `scorer.rs` (custom format & quality scoring), `sync.rs` (TRaSH-style profile/format sync) |
+| `src/quality/` | `mod.rs`, `scorer.rs` (custom format & quality scoring), `simple.rs` (Simple Lifecycle Mode rules & auto-updating TRaSH/Dictionarry/custom bad-groups feed), `sync.rs` (TRaSH/Profilarr profile & format sync) |
 | `src/indexers/` | `client.rs` (Newznab/Torznab), `prowlarr.rs`, `search.rs`, `ReleaseTokenStore` |
 | `src/downloads/` | `manager.rs` + `clients/` (`qbittorrent.rs` (cookie + v5.2+ API key), `transmission.rs`, `deluge.rs`, `rtorrent.rs`, `blackhole.rs`, `sabnzbd.rs`, `nzbget.rs`) |
 | `src/media_servers/` | Media server integration client (`client.rs`) for library refresh / connectivity, plus `plex_discovery.rs` (`PlexDiscoveryStore`) for Plex.tv PIN OAuth & server discovery |
@@ -137,7 +137,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes/files (including manual episode matching and file deletion) |
 | `/api/v1/calendar/*` | `routes/calendar.rs` | Unified release & episode air-date calendar (`GET /api/v1/calendar`) and iCal subscription feed (`GET /api/v1/calendar/feed.ics`) |
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
-| `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles, custom formats, profile sync sources, global size limits |
+| `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles (Simple Lifecycle Mode + TRaSH/Profilarr advanced), custom formats, community bad-groups feed (`/bad-groups`), profile sync sources, global size limits, live simulator |
 | `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync & removal, release search & grab |
 | `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/candidates`, `/retry-import`, `/manual-import`, `/dismiss`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
 | `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections, Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |

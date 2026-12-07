@@ -1,4 +1,5 @@
 pub mod scorer;
+pub mod simple;
 pub mod sync;
 
 use std::collections::BTreeMap;
@@ -32,6 +33,8 @@ pub const CANONICAL_QUALITIES: &[&str] = &[
     "HDTV-1080p",
     "HDTV-720p",
     "SD",
+    "Telesync",
+    "CAM",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -70,6 +73,8 @@ pub fn preset_size_limits(preset: &str) -> GlobalSizeLimits {
             ("HDTV-1080p", 10.0, Some(80.0)),
             ("HDTV-720p", 8.0, Some(50.0)),
             ("SD", 2.0, Some(30.0)),
+            ("Telesync", 0.5, Some(30.0)),
+            ("CAM", 0.5, Some(25.0)),
         ],
         "compact" => &[
             ("Remux-2160p", 150.0, Some(400.0)),
@@ -86,6 +91,8 @@ pub fn preset_size_limits(preset: &str) -> GlobalSizeLimits {
             ("HDTV-1080p", 8.0, Some(50.0)),
             ("HDTV-720p", 5.0, Some(30.0)),
             ("SD", 1.5, Some(20.0)),
+            ("Telesync", 0.5, Some(25.0)),
+            ("CAM", 0.5, Some(20.0)),
         ],
         // Exact TRaSH Guides recommended quality definitions (MB/min)
         _ => &[
@@ -103,6 +110,8 @@ pub fn preset_size_limits(preset: &str) -> GlobalSizeLimits {
             ("HDTV-1080p", 15.0, Some(137.3)),
             ("HDTV-720p", 10.0, Some(68.0)),
             ("SD", 2.0, Some(40.0)),
+            ("Telesync", 0.5, Some(30.0)),
+            ("CAM", 0.5, Some(25.0)),
         ],
     };
 
@@ -183,12 +192,24 @@ pub struct QualityProfile {
     pub format_scores: BTreeMap<String, i32>,
     pub source: String,
     pub external_id: Option<String>,
+    #[serde(default)]
+    pub simple_config: Option<simple::SimpleProfileConfig>,
 }
 
 impl QualityProfile {
     pub fn from_model(m: quality_profiles::Model) -> Self {
-        let qualities: Vec<QualityTierConfig> =
+        let mut qualities: Vec<QualityTierConfig> =
             serde_json::from_str(&m.qualities_json).unwrap_or_else(|_| default_all_tiers(false));
+        for extra in ["Telesync", "CAM"] {
+            if !qualities.iter().any(|q| q.name.eq_ignore_ascii_case(extra)) {
+                qualities.push(QualityTierConfig {
+                    name: extra.to_string(),
+                    allowed: false,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                });
+            }
+        }
         let format_scores: BTreeMap<String, i32> =
             serde_json::from_str(&m.format_scores_json).unwrap_or_default();
         Self {
@@ -204,7 +225,13 @@ impl QualityProfile {
             format_scores,
             source: m.source,
             external_id: m.external_id,
+            simple_config: None,
         }
+    }
+
+    pub fn with_simple_config(mut self, cfg: simple::SimpleProfileConfig) -> Self {
+        self.simple_config = Some(cfg);
+        self
     }
 
     /// Return a copy of this profile where any tier missing an explicit min/max MB/min
@@ -401,6 +428,8 @@ pub fn quality_display_label(canonical: &str) -> String {
         "HDTV-1080p" => "1080p HDTV".to_string(),
         "HDTV-720p" => "720p HDTV".to_string(),
         "SD" => "SD / DVD".to_string(),
+        "Telesync" => "Telesync / Screener".to_string(),
+        "CAM" => "CAM / Workprint".to_string(),
         other => other.to_string(),
     }
 }
@@ -464,12 +493,45 @@ pub fn build_profile_summary(
 
     let mut preferred: Vec<(i32, String)> = Vec::new();
     let mut hard_blocked: Vec<(i32, String)> = Vec::new();
-    for cf in formats {
-        let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
-        if score <= -5000 {
-            hard_blocked.push((score, cf.name.clone()));
-        } else if score > 0 {
-            preferred.push((score, cf.name.clone()));
+    if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
+        if simple_cfg.prefer_hdr {
+            preferred.push((200, "HDR".to_string()));
+        }
+        if simple_cfg.prefer_surround {
+            preferred.push((150, "Surround / Atmos".to_string()));
+        }
+        match simple_cfg.codec.as_str() {
+            "h264" => preferred.push((150, "H.264".to_string())),
+            "h265" => preferred.push((150, "H.265 / HEVC".to_string())),
+            "h264_only" => {
+                preferred.push((150, "H.264".to_string()));
+                hard_blocked.push((-10000, "H.265 / HEVC".to_string()));
+            }
+            _ => {}
+        }
+        if simple_cfg.avoid_incompatible {
+            hard_blocked.push((-10000, "AV1 & DV-only".to_string()));
+        }
+        if simple_cfg.block_junk {
+            hard_blocked.push((-10000, "Hardcoded subs & 3D".to_string()));
+        }
+        if simple_cfg.block_known_bad_groups {
+            hard_blocked.push((-10000, "Community bad groups".to_string()));
+        }
+        if !simple_cfg.avoid_groups.is_empty() {
+            hard_blocked.push((-10000, format!("{} custom avoided group(s)", simple_cfg.avoid_groups.len())));
+        }
+        if simple_cfg.language == "english_only" {
+            hard_blocked.push((-10000, "Foreign-only releases".to_string()));
+        }
+    } else {
+        for cf in formats {
+            let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
+            if score <= -5000 {
+                hard_blocked.push((score, cf.name.clone()));
+            } else if score > 0 {
+                preferred.push((score, cf.name.clone()));
+            }
         }
     }
     // Sort preferred by highest score first, and blocked by most-negative score first.
@@ -556,62 +618,145 @@ pub fn simulate_profile(
     extra_size_gb: Option<f64>,
     runtime_mins: i32,
 ) -> SimulationResponse {
+    simulate_profile_with_bad_groups(
+        profile,
+        formats,
+        global_limits,
+        extra_title,
+        extra_size_gb,
+        runtime_mins,
+        &[],
+    )
+}
+
+pub fn simulate_profile_with_bad_groups(
+    profile: &QualityProfile,
+    formats: &[CustomFormat],
+    global_limits: &GlobalSizeLimits,
+    extra_title: Option<&str>,
+    extra_size_gb: Option<f64>,
+    runtime_mins: i32,
+    community_bad_groups: &[String],
+) -> SimulationResponse {
     let effective = profile.with_global_size_limits(global_limits);
     let summary = build_profile_summary(&effective, formats);
 
-    let mut samples: Vec<(String, String, f64)> = vec![
-        (
-            "4K Remux + DV/HDR10 + TrueHD Atmos".to_string(),
-            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR"
-                .to_string(),
-            68.5,
-        ),
-        (
-            "4K Blu-ray + DV/HDR10 + Atmos".to_string(),
-            "Dune.Part.Two.2024.2160p.UHD.BluRay.DV.HDR10.TrueHD.Atmos.x265-DON".to_string(),
-            26.2,
-        ),
-        (
-            "4K WEB-DL + DV/HDR10 (Safe Hybrid)".to_string(),
-            "Dune.Part.Two.2024.2160p.MA.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX".to_string(),
-            17.8,
-        ),
-        (
-            "4K WEB-DL (Dolby Vision only, no HDR10)".to_string(),
-            "Dune.Part.Two.2024.2160p.ATVP.WEB-DL.DDP5.1.DV.H.265-NTb".to_string(),
-            15.6,
-        ),
-        (
-            "1080p Blu-ray (IMAX, Trusted Group)".to_string(),
-            "Dune.Part.Two.2024.IMAX.1080p.BluRay.DDP5.1.x264-SPARKS".to_string(),
-            14.5,
-        ),
-        (
-            "1080p Blu-ray (Compact x265)".to_string(),
-            "Dune.Part.Two.2024.1080p.BluRay.x265.10bit.AAC5.1-QxR".to_string(),
-            4.8,
-        ),
-        (
-            "1080p WEB-DL (Amazon, Repack)".to_string(),
-            "Dune.Part.Two.2024.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb.REPACK".to_string(),
-            9.2,
-        ),
-        (
-            "1080p WEBRip (Micro-encode / YTS)".to_string(),
-            "Dune.Part.Two.2024.1080p.WEBRip.x264-YTS".to_string(),
-            1.6,
-        ),
-        (
-            "720p HDTV Broadcast".to_string(),
-            "Dune.Part.Two.2024.720p.HDTV.x264-KILLERS".to_string(),
-            2.4,
-        ),
-        (
-            "CAM / Telesync Junk".to_string(),
-            "Dune.Part.Two.2024.HDTS.CAM.x264-COLLECTiVE".to_string(),
-            1.3,
-        ),
-    ];
+    let is_tv = profile.media_type.eq_ignore_ascii_case("tv")
+        || profile.media_type.eq_ignore_ascii_case("anime");
+    let effective_runtime = if is_tv && runtime_mins == 120 {
+        50
+    } else {
+        runtime_mins.max(1)
+    };
+
+    let mut samples: Vec<(String, String, f64)> = if is_tv {
+        vec![
+            (
+                "4K Blu-ray + DV/HDR10 + Atmos".to_string(),
+                "Severance.S02E01.2160p.UHD.BluRay.DV.HDR10.TrueHD.Atmos.x265-DON".to_string(),
+                9.8,
+            ),
+            (
+                "4K WEB-DL + DV/HDR10 (Apple TV+)".to_string(),
+                "Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX".to_string(),
+                6.2,
+            ),
+            (
+                "4K WEB-DL (Dolby Vision only, no HDR10)".to_string(),
+                "Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.DV.H.265-NTb".to_string(),
+                5.9,
+            ),
+            (
+                "1080p Blu-ray (Season Boxset)".to_string(),
+                "Severance.S02E01.1080p.BluRay.DDP5.1.x264-SPARKS".to_string(),
+                4.4,
+            ),
+            (
+                "1080p WEB-DL (Apple TV+, H.264)".to_string(),
+                "Severance.S02E01.1080p.ATVP.WEB-DL.DDP5.1.H.264-NTb".to_string(),
+                2.8,
+            ),
+            (
+                "1080p WEB-DL (Compact x265)".to_string(),
+                "Severance.S02E01.1080p.WEB-DL.x265.10bit.AAC5.1-QxR".to_string(),
+                1.4,
+            ),
+            (
+                "1080p HDTV (Air-Night Broadcast)".to_string(),
+                "Severance.S02E01.1080p.HDTV.x264-KILLERS".to_string(),
+                2.1,
+            ),
+            (
+                "720p WEB-DL (Low-Quality Group)".to_string(),
+                "Severance.S02E01.720p.WEB-DL.x264-MeGusta".to_string(),
+                0.7,
+            ),
+            (
+                "720p HDTV Broadcast".to_string(),
+                "Severance.S02E01.720p.HDTV.x264-SYNCOPY".to_string(),
+                0.9,
+            ),
+        ]
+    } else {
+        vec![
+            (
+                "4K Remux + DV/HDR10 + TrueHD Atmos".to_string(),
+                "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR"
+                    .to_string(),
+                68.5,
+            ),
+            (
+                "4K Blu-ray + DV/HDR10 + Atmos".to_string(),
+                "Dune.Part.Two.2024.2160p.UHD.BluRay.DV.HDR10.TrueHD.Atmos.x265-DON".to_string(),
+                26.2,
+            ),
+            (
+                "4K WEB-DL + DV/HDR10 (Safe Hybrid)".to_string(),
+                "Dune.Part.Two.2024.2160p.MA.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX".to_string(),
+                17.8,
+            ),
+            (
+                "4K WEB-DL (Dolby Vision only, no HDR10)".to_string(),
+                "Dune.Part.Two.2024.2160p.ATVP.WEB-DL.DDP5.1.DV.H.265-NTb".to_string(),
+                15.6,
+            ),
+            (
+                "1080p Blu-ray (IMAX, Trusted Group)".to_string(),
+                "Dune.Part.Two.2024.IMAX.1080p.BluRay.DDP5.1.x264-SPARKS".to_string(),
+                14.5,
+            ),
+            (
+                "1080p Blu-ray (Compact x265)".to_string(),
+                "Dune.Part.Two.2024.1080p.BluRay.x265.10bit.AAC5.1-QxR".to_string(),
+                4.8,
+            ),
+            (
+                "1080p WEB-DL (Amazon, Repack)".to_string(),
+                "Dune.Part.Two.2024.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb.REPACK".to_string(),
+                9.2,
+            ),
+            (
+                "1080p WEBRip (Micro-encode / YTS)".to_string(),
+                "Dune.Part.Two.2024.1080p.WEBRip.x264-YTS".to_string(),
+                1.6,
+            ),
+            (
+                "720p HDTV Broadcast".to_string(),
+                "Dune.Part.Two.2024.720p.HDTV.x264-KILLERS".to_string(),
+                2.4,
+            ),
+            (
+                "Telesync / Screener".to_string(),
+                "Dune.Part.Two.2024.HDTS.x264-COLLECTiVE".to_string(),
+                1.8,
+            ),
+            (
+                "CAM / Workprint".to_string(),
+                "Dune.Part.Two.2024.HDCAM.x264-COLLECTiVE".to_string(),
+                1.3,
+            ),
+        ]
+    };
 
     if let Some(custom) = extra_title.map(str::trim).filter(|s| !s.is_empty()) {
         samples.insert(
@@ -628,12 +773,13 @@ pub fn simulate_profile(
         .into_iter()
         .map(|(label, title, size_gb)| {
             let size_bytes = (size_gb * 1024.0 * 1024.0 * 1024.0) as u64;
-            let eval = scorer::score_release(
+            let eval = scorer::score_release_with_bad_groups(
                 &title,
                 Some(size_bytes),
-                Some(runtime_mins.max(1)),
+                Some(effective_runtime),
                 &effective,
                 formats,
+                community_bad_groups,
             );
             let verdict = SimulatedReleaseVerdict {
                 label,
@@ -703,6 +849,16 @@ pub fn resolve_quality_name(parsed: &ParsedRelease) -> String {
     let res = parsed.resolution.as_deref().unwrap_or("");
     let src = parsed.quality_source.as_deref().unwrap_or("");
 
+    if src.eq_ignore_ascii_case("CAM") {
+        return "CAM".to_string();
+    }
+    if src.eq_ignore_ascii_case("Telesync") {
+        return "Telesync".to_string();
+    }
+    if src.eq_ignore_ascii_case("DVD") {
+        return "SD".to_string();
+    }
+
     match (res, src) {
         ("2160p", "REMUX") => "Remux-2160p".to_string(),
         ("2160p", "BluRay") => "Bluray-2160p".to_string(),
@@ -753,6 +909,9 @@ pub fn normalize_external_quality(raw: &str) -> Option<String> {
         "hdtv-1080p" => "HDTV-1080p",
         "hdtv-720p" => "HDTV-720p",
         "sd" | "dvd" | "sdtv" | "webdl-480p" | "webrip-480p" | "bluray-480p" => "SD",
+        "telesync" | "ts" | "hdts" | "tsrip" | "telecine" | "tc" | "hdtc" | "dvdscr" | "bdscr"
+        | "webscr" | "screener" | "scr" => "Telesync",
+        "cam" | "hdcam" | "camrip" | "workprint" | "wp" => "CAM",
         _ => return None,
     };
     Some(mapped.to_string())

@@ -20,7 +20,7 @@ use crate::{
     library::parser::{ParsedRelease, parse_release_name},
     quality::{
         CustomFormat, QualityProfile, resolve_quality_name,
-        scorer::{ReleaseEvaluation, is_upgrade, score_release},
+        scorer::{ReleaseEvaluation, is_upgrade, score_release_with_bad_groups},
     },
 };
 
@@ -218,8 +218,24 @@ pub async fn run_automatic_search(
                     .await
                     .unwrap_or_else(|_| crate::quality::preset_size_limits("trash"));
                 if let Some(prof_model) = quality_profiles::Entity::find_by_id(pid).one(db).await? {
-                    let profile =
+                    let simple_map = crate::quality::simple::load_simple_profile_configs(db, secret_key)
+                        .await
+                        .unwrap_or_default();
+                    let bad_groups = crate::quality::simple::load_bad_groups_feed(db, secret_key)
+                        .await
+                        .unwrap_or_default();
+                    let mut profile =
                         QualityProfile::from_model(prof_model).with_global_size_limits(&global_limits);
+                    let simple_cfg = simple_map
+                        .get(&profile.id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            crate::quality::simple::SimpleProfileConfig::for_profile(
+                                &profile.source,
+                                !profile.format_scores.is_empty(),
+                            )
+                        });
+                    profile.simple_config = Some(simple_cfg);
                     let formats: Vec<CustomFormat> = custom_formats::Entity::find()
                         .all(db)
                         .await?
@@ -230,12 +246,13 @@ pub async fn run_automatic_search(
                         .original_filename
                         .as_deref()
                         .unwrap_or(&existing.relative_path);
-                    let current_eval = score_release(
+                    let current_eval = score_release_with_bad_groups(
                         fname,
                         Some(existing.size_bytes.max(0) as u64),
                         slot_runtime_mins,
                         &profile,
                         &formats,
+                        &bad_groups.groups,
                     );
                     Some((current_eval, profile))
                 } else {
@@ -476,11 +493,30 @@ async fn run_search_internal(
     let global_limits = crate::quality::load_global_size_limits(db, secret_key)
         .await
         .unwrap_or_else(|_| crate::quality::preset_size_limits("trash"));
+    let simple_map = crate::quality::simple::load_simple_profile_configs(db, secret_key)
+        .await
+        .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(db, secret_key)
+        .await
+        .unwrap_or_default();
     let profile: Option<QualityProfile> = if let Some(pid) = &resolved_profile_id {
         quality_profiles::Entity::find_by_id(pid)
             .one(db)
             .await?
-            .map(|m| QualityProfile::from_model(m).with_global_size_limits(&global_limits))
+            .map(|m| {
+                let mut p = QualityProfile::from_model(m).with_global_size_limits(&global_limits);
+                let cfg = simple_map
+                    .get(&p.id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        crate::quality::simple::SimpleProfileConfig::for_profile(
+                            &p.source,
+                            !p.format_scores.is_empty(),
+                        )
+                    });
+                p.simple_config = Some(cfg);
+                p
+            })
     } else {
         None
     };
@@ -712,12 +748,13 @@ async fn run_search_internal(
         };
 
         let evaluation = profile.as_ref().map(|p| {
-            let eval = score_release(
+            let eval = score_release_with_bad_groups(
                 &rel.title,
                 rel.size_bytes,
                 effective_runtime_mins,
                 p,
                 &formats,
+                &bad_groups.groups,
             );
             rejection_reasons.extend(eval.rejection_reasons.clone());
             eval

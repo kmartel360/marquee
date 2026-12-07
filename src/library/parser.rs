@@ -94,16 +94,43 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
         None
     };
 
-    let quality_source = if upper.contains("REMUX") {
+    let quality_source = if has_token(&upper, "CAM")
+        || has_token(&upper, "HDCAM")
+        || has_token(&upper, "CAMRIP")
+        || has_token(&upper, "WORKPRINT")
+    {
+        Some("CAM".to_string())
+    } else if has_token(&upper, "HDTS")
+        || has_token(&upper, "TSRIP")
+        || has_token(&upper, "TELESYNC")
+        || has_token(&upper, "TELECINE")
+        || has_token(&upper, "HDTC")
+        || has_token(&upper, "DVDSCR")
+        || has_token(&upper, "BDSCR")
+        || has_token(&upper, "WEBSCR")
+        || has_token(&upper, "SCREENER")
+    {
+        Some("Telesync".to_string())
+    } else if upper.contains("REMUX") {
         Some("REMUX".to_string())
-    } else if upper.contains("BLURAY") || upper.contains("BLU-RAY") || upper.contains("BDRIP") {
+    } else if upper.contains("BLURAY")
+        || upper.contains("BLU-RAY")
+        || upper.contains("BDRIP")
+        || upper.contains("BRRIP")
+    {
         Some("BluRay".to_string())
     } else if upper.contains("WEB-DL") || upper.contains("WEBDL") {
         Some("WEB-DL".to_string())
     } else if upper.contains("WEBRIP") || upper.contains("WEB-RIP") {
         Some("WEBRip".to_string())
-    } else if upper.contains("HDTV") {
+    } else if upper.contains("HDTV") || has_token(&upper, "PDTV") || has_token(&upper, "TVRIP") {
         Some("HDTV".to_string())
+    } else if upper.contains("DVDRIP") || has_token(&upper, "DVD") || has_token(&upper, "SDTV") {
+        Some("DVD".to_string())
+    } else if has_token(&upper, "WP") {
+        Some("CAM".to_string())
+    } else if has_token(&upper, "TS") || has_token(&upper, "TC") || has_token(&upper, "SCR") {
+        Some("Telesync".to_string())
     } else {
         None
     };

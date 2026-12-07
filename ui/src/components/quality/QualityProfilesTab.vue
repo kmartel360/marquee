@@ -4,14 +4,18 @@ import {
   ChevronDown,
   ChevronRight,
   FlaskConical,
+  Layers,
   Plus,
+  RefreshCw,
   Save,
   Search,
+  ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -19,13 +23,16 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { apiFetch } from '@/lib/api'
 import {
+  type BadGroupsFeed,
   CATEGORY_LABELS,
   CATEGORY_ORDER,
   type CustomFormat,
   type GlobalSizeLimits,
   type QualityProfile,
   STANCES,
+  type SimpleProfileConfig,
   type SimulationResponse,
+  defaultSimpleProfileConfig,
   formatSizeFromMbMin,
   qualityDisplayLabel,
   scoreToStance,
@@ -67,8 +74,545 @@ const simRuntimeMins = ref(120)
 // New Profile modal/card
 const showNewProfile = ref(false)
 const newProfileName = ref('')
-const newProfileMediaType = ref('any')
-const newProfileCutoff = ref('Bluray-1080p')
+const newProfileMediaType = ref<'movies' | 'tv' | 'anime' | 'any'>('movies')
+const newProfileMode = ref<'simple' | 'advanced'>('simple')
+const newProfilePreset = ref('movie_1080p')
+
+// Simple Lifecycle Mode — Community Bad-Groups Feed & Group Chip inputs
+const badGroupsFeed = ref<BadGroupsFeed>({
+  source: 'trash',
+  custom_url: null,
+  groups: [],
+  last_synced_at: null,
+  last_error: null,
+})
+const badGroupsSource = ref<string>('trash')
+const badGroupsCustomUrl = ref<string>('')
+const refreshingBadGroups = ref(false)
+const avoidGroupInput = ref('')
+const preferGroupInput = ref('')
+
+// Canonical tiers ordered highest -> lowest (matches backend CANONICAL_QUALITIES)
+const CANONICAL_ORDER = [
+  'Remux-2160p',
+  'Bluray-2160p',
+  'WEBDL-2160p',
+  'WEBRip-2160p',
+  'Remux-1080p',
+  'Bluray-1080p',
+  'WEBDL-1080p',
+  'WEBRip-1080p',
+  'Bluray-720p',
+  'WEBDL-720p',
+  'WEBRip-720p',
+  'HDTV-1080p',
+  'HDTV-720p',
+  'SD',
+  'Telesync',
+  'CAM',
+] as const
+
+interface LifecycleStage {
+  id: string
+  label: string
+  shortLabel: string
+  hint: string
+  /** Canonical tier representing this stage as a Start or Target */
+  canonical: string
+  /** All canonical tiers grouped into this stage (ordered highest -> lowest) */
+  tiers: string[]
+}
+
+const MOVIE_STAGES: LifecycleStage[] = [
+  {
+    id: 'cam',
+    label: 'CAM / Workprint',
+    shortLabel: 'CAM / WP',
+    hint: 'Rough theater / workprint rips',
+    canonical: 'CAM',
+    tiers: ['CAM'],
+  },
+  {
+    id: 'telesync',
+    label: 'Telesync / Screener',
+    shortLabel: 'TS / Screener',
+    hint: 'TS, TC, DVDSCR early leaks',
+    canonical: 'Telesync',
+    tiers: ['Telesync'],
+  },
+  {
+    id: 'sd',
+    label: 'SD / DVD',
+    shortLabel: 'SD / DVD',
+    hint: '480p / DVD releases',
+    canonical: 'SD',
+    tiers: ['SD'],
+  },
+  {
+    id: '720p',
+    label: '720p HD',
+    shortLabel: '720p',
+    hint: '720p WEB / Blu-ray / HDTV',
+    canonical: 'WEBDL-720p',
+    tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p', 'HDTV-720p'],
+  },
+  {
+    id: '1080p_web',
+    label: '1080p WEB-DL',
+    shortLabel: '1080p WEB',
+    hint: 'Streaming release (Netflix, Apple, Amazon)',
+    canonical: 'WEBDL-1080p',
+    tiers: ['WEBDL-1080p', 'WEBRip-1080p', 'HDTV-1080p'],
+  },
+  {
+    id: '1080p_bluray',
+    label: '1080p Blu-ray',
+    shortLabel: '1080p Disc',
+    hint: 'Physical disc encode or Remux',
+    canonical: 'Bluray-1080p',
+    tiers: ['Remux-1080p', 'Bluray-1080p'],
+  },
+  {
+    id: '4k_web',
+    label: '4K WEB-DL',
+    shortLabel: '4K WEB',
+    hint: '4K HDR streaming release',
+    canonical: 'WEBDL-2160p',
+    tiers: ['WEBDL-2160p', 'WEBRip-2160p'],
+  },
+  {
+    id: '4k_bluray',
+    label: '4K Blu-ray',
+    shortLabel: '4K Disc',
+    hint: 'UHD Blu-ray encode',
+    canonical: 'Bluray-2160p',
+    tiers: ['Bluray-2160p'],
+  },
+  {
+    id: '4k_remux',
+    label: '4K Remux',
+    shortLabel: '4K Remux',
+    hint: 'Lossless untouched UHD disc',
+    canonical: 'Remux-2160p',
+    tiers: ['Remux-2160p'],
+  },
+]
+
+const TV_STAGES: LifecycleStage[] = [
+  {
+    id: 'sd_tv',
+    label: 'SD / 720p HDTV',
+    shortLabel: 'SD / HDTV',
+    hint: 'Fastest broadcast capture',
+    canonical: 'HDTV-720p',
+    tiers: ['HDTV-720p', 'SD'],
+  },
+  {
+    id: '720p_web',
+    label: '720p WEB-DL',
+    shortLabel: '720p WEB',
+    hint: 'Compact 720p streaming',
+    canonical: 'WEBDL-720p',
+    tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p'],
+  },
+  {
+    id: '1080p_hdtv',
+    label: '1080p HDTV',
+    shortLabel: '1080p TV',
+    hint: 'Air-night 1080p broadcast',
+    canonical: 'HDTV-1080p',
+    tiers: ['HDTV-1080p'],
+  },
+  {
+    id: '1080p_web',
+    label: '1080p WEB-DL',
+    shortLabel: '1080p WEB',
+    hint: 'Clean streaming episode (recommended)',
+    canonical: 'WEBDL-1080p',
+    tiers: ['WEBDL-1080p', 'WEBRip-1080p'],
+  },
+  {
+    id: '1080p_bluray',
+    label: '1080p Blu-ray',
+    shortLabel: '1080p Disc',
+    hint: 'Season boxset Blu-ray upgrade',
+    canonical: 'Bluray-1080p',
+    tiers: ['Remux-1080p', 'Bluray-1080p'],
+  },
+  {
+    id: '4k_web',
+    label: '4K WEB-DL',
+    shortLabel: '4K WEB',
+    hint: '4K HDR streaming (Apple TV+, Netflix, HBO)',
+    canonical: 'WEBDL-2160p',
+    tiers: ['WEBDL-2160p', 'WEBRip-2160p'],
+  },
+  {
+    id: '4k_bluray',
+    label: '4K Blu-ray',
+    shortLabel: '4K Disc',
+    hint: '4K UHD season boxset',
+    canonical: 'Bluray-2160p',
+    tiers: ['Remux-2160p', 'Bluray-2160p'],
+  },
+]
+
+interface SimplePreset {
+  id: string
+  label: string
+  desc: string
+  startStage: string
+  targetStage: string
+  media: 'movies' | 'tv'
+}
+
+const MOVIE_PRESETS: SimplePreset[] = [
+  {
+    id: 'movie_asap',
+    label: 'Watch ASAP',
+    desc: 'CAM → 1080p WEB-DL',
+    startStage: 'cam',
+    targetStage: '1080p_web',
+    media: 'movies',
+  },
+  {
+    id: 'movie_1080p',
+    label: '1080p Only',
+    desc: '1080p WEB-DL → 1080p Blu-ray',
+    startStage: '1080p_web',
+    targetStage: '1080p_bluray',
+    media: 'movies',
+  },
+  {
+    id: 'movie_4k_only',
+    label: '4K Only',
+    desc: '4K WEB-DL → 4K Blu-ray',
+    startStage: '4k_web',
+    targetStage: '4k_bluray',
+    media: 'movies',
+  },
+  {
+    id: 'movie_4k_living',
+    label: '4K Living Room',
+    desc: '1080p WEB-DL → 4K WEB-DL',
+    startStage: '1080p_web',
+    targetStage: '4k_web',
+    media: 'movies',
+  },
+  {
+    id: 'movie_collector',
+    label: 'Collector',
+    desc: '1080p WEB-DL → 4K Remux',
+    startStage: '1080p_web',
+    targetStage: '4k_remux',
+    media: 'movies',
+  },
+]
+
+const TV_PRESETS: SimplePreset[] = [
+  {
+    id: 'tv_airnight',
+    label: 'Air-Night Fast',
+    desc: '720p WEB / HDTV → 1080p WEB-DL',
+    startStage: '720p_web',
+    targetStage: '1080p_web',
+    media: 'tv',
+  },
+  {
+    id: 'tv_1080p_stream',
+    label: '1080p Streaming',
+    desc: '1080p WEB-DL only',
+    startStage: '1080p_web',
+    targetStage: '1080p_web',
+    media: 'tv',
+  },
+  {
+    id: 'tv_1080p_archive',
+    label: '1080p Archive',
+    desc: '1080p WEB-DL → 1080p Blu-ray',
+    startStage: '1080p_web',
+    targetStage: '1080p_bluray',
+    media: 'tv',
+  },
+  {
+    id: 'tv_4k_prestige',
+    label: '4K Prestige TV',
+    desc: '1080p WEB-DL → 4K WEB-DL',
+    startStage: '1080p_web',
+    targetStage: '4k_web',
+    media: 'tv',
+  },
+]
+
+const isTvProfile = computed(() => {
+  const mt = draft.value?.media_type?.toLowerCase() ?? 'any'
+  return mt === 'tv' || mt === 'anime'
+})
+
+const activeStages = computed(() => (isTvProfile.value ? TV_STAGES : MOVIE_STAGES))
+const activePresets = computed(() => (isTvProfile.value ? TV_PRESETS : MOVIE_PRESETS))
+const newProfilePresets = computed(() =>
+  newProfileMediaType.value === 'tv' || newProfileMediaType.value === 'anime'
+    ? TV_PRESETS
+    : MOVIE_PRESETS,
+)
+
+watch(newProfileMediaType, (mt) => {
+  newProfilePreset.value = mt === 'tv' || mt === 'anime' ? 'tv_airnight' : 'movie_1080p'
+})
+
+const isSimpleMode = computed(() => Boolean(draft.value?.simple_config?.enabled))
+
+function ensureSimpleConfig(p: QualityProfile): SimpleProfileConfig {
+  if (!p.simple_config) {
+    p.simple_config = defaultSimpleProfileConfig(p.source)
+  }
+  return p.simple_config
+}
+
+function setScoringMode(simple: boolean) {
+  if (!draft.value) return
+  const cfg = ensureSimpleConfig(draft.value)
+  if (cfg.enabled === simple) return
+  cfg.enabled = simple
+  dirty.value = true
+  scheduleSimulation()
+}
+
+function stageIndexForTier(stages: LifecycleStage[], tierName: string): number {
+  const lower = tierName.toLowerCase()
+  const idx = stages.findIndex((s) => s.tiers.some((t) => t.toLowerCase() === lower))
+  return idx >= 0 ? idx : Math.min(3, stages.length - 1)
+}
+
+const currentStartStageId = computed(() => {
+  if (!draft.value) return activeStages.value[0].id
+  const allowed = draft.value.qualities.filter((q) => q.allowed)
+  if (!allowed.length) return activeStages.value[0].id
+  // Lowest allowed quality is the last allowed item in canonical highest->lowest order
+  const lowestAllowed = allowed[allowed.length - 1]
+  let lowestIdx = activeStages.value.length - 1
+  for (const q of allowed) {
+    const idx = activeStages.value.findIndex((s) =>
+      s.tiers.some((t) => t.toLowerCase() === q.name.toLowerCase()),
+    )
+    if (idx >= 0 && idx < lowestIdx) lowestIdx = idx
+  }
+  const fallback = stageIndexForTier(activeStages.value, lowestAllowed.name)
+  return activeStages.value[Math.min(lowestIdx, fallback)]?.id ?? activeStages.value[0].id
+})
+
+const currentTargetStageId = computed(() => {
+  if (!draft.value) return activeStages.value[activeStages.value.length - 1].id
+  const idx = stageIndexForTier(activeStages.value, draft.value.cutoff_quality)
+  return activeStages.value[idx]?.id ?? activeStages.value[0].id
+})
+
+function applyLifecycleRangeToQualities(
+  qualities: QualityProfile['qualities'],
+  stages: LifecycleStage[],
+  startStageId: string,
+  targetStageId: string,
+): { qualities: QualityProfile['qualities']; cutoff: string } {
+  let startIdx = stages.findIndex((s) => s.id === startStageId)
+  let targetIdx = stages.findIndex((s) => s.id === targetStageId)
+  if (startIdx < 0) startIdx = 0
+  if (targetIdx < 0) targetIdx = stages.length - 1
+  if (startIdx > targetIdx) {
+    targetIdx = startIdx
+  }
+
+  const allowedSet = new Set<string>()
+  for (let i = startIdx; i <= targetIdx; i++) {
+    for (const t of stages[i].tiers) {
+      allowedSet.add(t.toLowerCase())
+    }
+  }
+
+  const nextQualities = qualities.map((q) => ({
+    ...q,
+    allowed: allowedSet.has(q.name.toLowerCase()),
+  }))
+
+  // Ensure any canonical tiers missing from the profile are present
+  for (const name of CANONICAL_ORDER) {
+    if (!nextQualities.some((q) => q.name.toLowerCase() === name.toLowerCase())) {
+      nextQualities.push({
+        name,
+        allowed: allowedSet.has(name.toLowerCase()),
+        min_mb_per_min: null,
+        max_mb_per_min: null,
+      })
+    }
+  }
+
+  return {
+    qualities: nextQualities,
+    cutoff: stages[targetIdx].canonical,
+  }
+}
+
+function applyLifecycleRange(startStageId: string, targetStageId: string) {
+  if (!draft.value) return
+  const stages = activeStages.value
+  const res = applyLifecycleRangeToQualities(
+    draft.value.qualities,
+    stages,
+    startStageId,
+    targetStageId,
+  )
+  draft.value.qualities = res.qualities
+  draft.value.cutoff_quality = res.cutoff
+  dirty.value = true
+  scheduleSimulation()
+}
+
+function onStartStageChange(nextStart: string) {
+  const stages = activeStages.value
+  const sIdx = stages.findIndex((s) => s.id === nextStart)
+  const tIdx = stages.findIndex((s) => s.id === currentTargetStageId.value)
+  const effectiveTarget = sIdx > tIdx ? nextStart : currentTargetStageId.value
+  applyLifecycleRange(nextStart, effectiveTarget)
+}
+
+function onTargetStageChange(nextTarget: string) {
+  const stages = activeStages.value
+  const sIdx = stages.findIndex((s) => s.id === currentStartStageId.value)
+  const tIdx = stages.findIndex((s) => s.id === nextTarget)
+  const effectiveStart = tIdx < sIdx ? nextTarget : currentStartStageId.value
+  applyLifecycleRange(effectiveStart, nextTarget)
+}
+
+function applySimplePreset(preset: SimplePreset) {
+  if (!draft.value) return
+  draft.value.upgrade_allowed = preset.startStage !== preset.targetStage
+  applyLifecycleRange(preset.startStage, preset.targetStage)
+}
+
+function stageState(stageId: string): 'blocked' | 'start' | 'upgrade' | 'target' | 'single' {
+  const stages = activeStages.value
+  const idx = stages.findIndex((s) => s.id === stageId)
+  const sIdx = stages.findIndex((s) => s.id === currentStartStageId.value)
+  const tIdx = stages.findIndex((s) => s.id === currentTargetStageId.value)
+  if (idx < sIdx || idx > tIdx) return 'blocked'
+  if (sIdx === tIdx && idx === sIdx) return 'single'
+  if (idx === sIdx) return 'start'
+  if (idx === tIdx) return 'target'
+  return 'upgrade'
+}
+
+function onStagePillClick(stageId: string) {
+  const stages = activeStages.value
+  const idx = stages.findIndex((s) => s.id === stageId)
+  const sIdx = stages.findIndex((s) => s.id === currentStartStageId.value)
+  const tIdx = stages.findIndex((s) => s.id === currentTargetStageId.value)
+  if (idx < sIdx) {
+    applyLifecycleRange(stageId, currentTargetStageId.value)
+  } else if (idx > tIdx) {
+    applyLifecycleRange(currentStartStageId.value, stageId)
+  } else if (idx === sIdx && sIdx < tIdx) {
+    applyLifecycleRange(stages[sIdx + 1].id, currentTargetStageId.value)
+  } else if (idx === tIdx && tIdx > sIdx) {
+    applyLifecycleRange(currentStartStageId.value, stages[tIdx - 1].id)
+  } else {
+    applyLifecycleRange(stageId, stageId)
+  }
+}
+
+function addGroupChip(listKey: 'avoid_groups' | 'prefer_groups') {
+  if (!draft.value) return
+  const cfg = ensureSimpleConfig(draft.value)
+  const raw = listKey === 'avoid_groups' ? avoidGroupInput.value : preferGroupInput.value
+  const entries = raw
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!entries.length) return
+  for (const name of entries) {
+    if (!cfg[listKey].some((g) => g.toLowerCase() === name.toLowerCase())) {
+      cfg[listKey].push(name)
+    }
+  }
+  if (listKey === 'avoid_groups') avoidGroupInput.value = ''
+  else preferGroupInput.value = ''
+  dirty.value = true
+  scheduleSimulation()
+}
+
+function removeGroupChip(listKey: 'avoid_groups' | 'prefer_groups', name: string) {
+  if (!draft.value) return
+  const cfg = ensureSimpleConfig(draft.value)
+  cfg[listKey] = cfg[listKey].filter((g) => g !== name)
+  dirty.value = true
+  scheduleSimulation()
+}
+
+async function loadBadGroupsFeed() {
+  try {
+    const feed = await apiFetch<BadGroupsFeed>('/api/v1/quality/bad-groups')
+    badGroupsFeed.value = feed
+    badGroupsSource.value = feed.source || 'trash'
+    badGroupsCustomUrl.value = feed.custom_url ?? ''
+  } catch {
+    // Non-fatal; fallback stays displayed
+  }
+}
+
+async function onBadGroupsSourceChange() {
+  if (badGroupsSource.value === 'custom' && !badGroupsCustomUrl.value.trim()) {
+    return
+  }
+  await saveAndRefreshBadGroups()
+}
+
+async function saveAndRefreshBadGroups() {
+  refreshingBadGroups.value = true
+  try {
+    const feed = await apiFetch<BadGroupsFeed>('/api/v1/quality/bad-groups', {
+      method: 'PUT',
+      body: JSON.stringify({
+        source: badGroupsSource.value,
+        custom_url: badGroupsSource.value === 'custom' ? badGroupsCustomUrl.value.trim() : null,
+        refresh: true,
+      }),
+    })
+    badGroupsFeed.value = feed
+    if (feed.last_error) {
+      emit('error', `Blocklist sync warning: ${feed.last_error}`)
+    } else {
+      emit('notify', `Synced ${feed.groups.length} community bad groups.`)
+    }
+    void runSimulation()
+  } catch (err) {
+    emit('error', err instanceof Error ? err.message : 'Failed to update bad-groups feed')
+  } finally {
+    refreshingBadGroups.value = false
+  }
+}
+
+async function refreshBadGroupsNow() {
+  refreshingBadGroups.value = true
+  try {
+    const feed = await apiFetch<BadGroupsFeed>('/api/v1/quality/bad-groups/refresh', {
+      method: 'POST',
+    })
+    badGroupsFeed.value = feed
+    if (feed.last_error) {
+      emit('error', `Blocklist sync warning: ${feed.last_error}`)
+    } else {
+      emit('notify', `Refreshed ${feed.groups.length} community bad groups.`)
+    }
+    void runSimulation()
+  } catch (err) {
+    emit('error', err instanceof Error ? err.message : 'Failed to refresh bad-groups feed')
+  } finally {
+    refreshingBadGroups.value = false
+  }
+}
+
+onMounted(() => {
+  void loadBadGroupsFeed()
+})
 
 // New Custom Format (Advanced)
 const showNewFormat = ref(false)
@@ -90,7 +634,11 @@ const filteredProfiles = computed(() => {
 })
 
 function cloneProfile(p: QualityProfile): QualityProfile {
-  return JSON.parse(JSON.stringify(p)) as QualityProfile
+  const cloned = JSON.parse(JSON.stringify(p)) as QualityProfile
+  if (!cloned.simple_config) {
+    cloned.simple_config = defaultSimpleProfileConfig(cloned.source)
+  }
+  return cloned
 }
 
 watch(
@@ -371,6 +919,7 @@ async function saveProfile() {
         min_upgrade_increment: draft.value.min_upgrade_increment,
         qualities: draft.value.qualities,
         format_scores: draft.value.format_scores,
+        simple_config: draft.value.simple_config ?? defaultSimpleProfileConfig(draft.value.source),
       }),
     })
     dirty.value = false
@@ -387,24 +936,45 @@ async function createNewProfile() {
   if (!newProfileName.value.trim()) return
   saving.value = true
   try {
+    const isTv = newProfileMediaType.value === 'tv' || newProfileMediaType.value === 'anime'
+    const stages = isTv ? TV_STAGES : MOVIE_STAGES
+    const presets = isTv ? TV_PRESETS : MOVIE_PRESETS
+    const chosen = presets.find((p) => p.id === newProfilePreset.value) ?? presets[0]
+    const baseTiers = CANONICAL_ORDER.map((name) => ({
+      name,
+      allowed: false,
+      min_mb_per_min: null,
+      max_mb_per_min: null,
+    }))
+    const { qualities, cutoff } = applyLifecycleRangeToQualities(
+      baseTiers,
+      stages,
+      chosen.startStage,
+      chosen.targetStage,
+    )
+    const simpleCfg: SimpleProfileConfig = {
+      ...defaultSimpleProfileConfig('custom'),
+      enabled: newProfileMode.value === 'simple',
+    }
     const created = await apiFetch<QualityProfile>('/api/v1/quality/profiles', {
       method: 'POST',
       body: JSON.stringify({
         name: newProfileName.value.trim(),
         media_type: newProfileMediaType.value,
-        upgrade_allowed: true,
-        cutoff_quality: newProfileCutoff.value,
+        upgrade_allowed: chosen.startStage !== chosen.targetStage,
+        cutoff_quality: cutoff,
         min_format_score: 0,
         cutoff_format_score: 10000,
         min_upgrade_increment: 1,
-        qualities: [],
+        qualities,
         format_scores: {},
+        simple_config: simpleCfg,
       }),
     })
     showNewProfile.value = false
     newProfileName.value = ''
     selectedId.value = created.id
-    draft.value = created
+    draft.value = cloneProfile(created)
     dirty.value = false
     emit('notify', `Created profile '${created.name}'.`)
     emit('reload')
@@ -517,7 +1087,10 @@ function sourceBadgeLabel(src: string): string {
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <label class="flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-md border border-border bg-card cursor-pointer select-none">
+          <label
+            v-if="!isSimpleMode"
+            class="flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-md border border-border bg-card cursor-pointer select-none"
+          >
             <input v-model="showRawScores" type="checkbox" class="accent-primary" />
             <span>Show Raw TRaSH / Profilarr Scores</span>
           </label>
@@ -534,30 +1107,63 @@ function sourceBadgeLabel(src: string): string {
 
       <!-- Inline New Profile Card -->
       <Card v-if="showNewProfile" class="border-primary/40">
-        <CardContent class="pt-4 grid gap-3 sm:grid-cols-4 items-end">
-          <div class="sm:col-span-2 space-y-1">
-            <Label class="text-xs">Profile Name</Label>
-            <Input v-model="newProfileName" placeholder="e.g. 4K Streaming (Family)" />
+        <CardContent class="p-4 sm:p-5 space-y-3">
+          <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 items-end">
+            <div class="space-y-1">
+              <Label class="text-xs">Profile Name</Label>
+              <Input
+                v-model="newProfileName"
+                placeholder="e.g. 1080p Movies, 4K Movies, TV Air-Night"
+                class="h-10 sm:h-9 text-base sm:text-sm"
+                @keyup.enter="createNewProfile"
+              />
+            </div>
+            <div class="space-y-1">
+              <Label class="text-xs">Media Type</Label>
+              <select
+                v-model="newProfileMediaType"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+              >
+                <option value="movies">Movies</option>
+                <option value="tv">TV Shows</option>
+                <option value="anime">Anime</option>
+                <option value="any">Movies &amp; TV</option>
+              </select>
+            </div>
+            <div class="space-y-1">
+              <Label class="text-xs">Starting Preset</Label>
+              <select
+                v-model="newProfilePreset"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+              >
+                <option v-for="pr in newProfilePresets" :key="pr.id" :value="pr.id">
+                  {{ pr.label }} ({{ pr.desc }})
+                </option>
+              </select>
+            </div>
+            <div class="space-y-1">
+              <Label class="text-xs">Scoring Mode</Label>
+              <select
+                v-model="newProfileMode"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+              >
+                <option value="simple">Simple Lifecycle (Recommended)</option>
+                <option value="advanced">TRaSH / Profilarr Advanced</option>
+              </select>
+            </div>
           </div>
-          <div class="space-y-1">
-            <Label class="text-xs">Media Type</Label>
-            <select
-              v-model="newProfileMediaType"
-              class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
-            >
-              <option value="any">Movies &amp; TV</option>
-              <option value="movies">Movies</option>
-              <option value="tv">TV Shows</option>
-              <option value="anime">Anime</option>
-            </select>
-          </div>
-          <div class="flex gap-2">
-            <Button size="sm" class="flex-1" :disabled="saving" @click="createNewProfile">
-              Create
-            </Button>
-            <Button size="sm" variant="ghost" @click="showNewProfile = false">
-              <X class="h-4 w-4" />
-            </Button>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/60">
+            <p class="text-xs text-muted-foreground">
+              Tip: Create separate profiles like <strong>1080p Movies</strong> and <strong>4K Movies</strong> — you can assign either one, or keep <strong>both versions</strong> on any movie or show.
+            </p>
+            <div class="flex items-center gap-2 shrink-0">
+              <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showNewProfile = false">
+                Cancel
+              </Button>
+              <Button size="sm" class="h-10 sm:h-8" :disabled="saving || !newProfileName.trim()" @click="createNewProfile">
+                Create Profile
+              </Button>
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -578,12 +1184,21 @@ function sourceBadgeLabel(src: string): string {
         >
           <div class="flex items-center justify-between gap-2">
             <span class="text-sm font-semibold truncate">{{ p.name }}</span>
-            <Badge
-              :variant="p.source === 'trash' || p.source === 'profilarr' ? 'default' : 'secondary'"
-              class="text-[10px] shrink-0"
-            >
-              {{ sourceBadgeLabel(p.source) }}
-            </Badge>
+            <div class="flex items-center gap-1 shrink-0">
+              <Badge
+                v-if="p.simple_config?.enabled"
+                variant="outline"
+                class="text-[10px] border-emerald-500/40 text-emerald-700 dark:text-emerald-400"
+              >
+                Simple
+              </Badge>
+              <Badge
+                :variant="p.source === 'trash' || p.source === 'profilarr' ? 'default' : 'secondary'"
+                class="text-[10px]"
+              >
+                {{ sourceBadgeLabel(p.source) }}
+              </Badge>
+            </div>
           </div>
           <div class="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
             <span class="truncate">{{ profileCardTargetLabel(p) }}</span>
@@ -625,6 +1240,48 @@ function sourceBadgeLabel(src: string): string {
               >
                 <Trash2 class="h-4 w-4" />
               </Button>
+            </div>
+          </div>
+
+          <!-- Scoring Mode Switcher -->
+          <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-lg border border-border bg-muted/20 p-2.5">
+            <div class="min-w-0">
+              <div class="text-xs font-semibold">Profile Scoring Mode</div>
+              <p class="text-[11px] text-muted-foreground">
+                {{
+                  isSimpleMode
+                    ? 'Plain-English lifecycle timeline, codec, language, and auto-updating bad-group protection (ignores TRaSH/Profilarr point math).'
+                    : 'Full TRaSH Guides / Profilarr Custom Format point scoring and tier controls.'
+                }}
+              </p>
+            </div>
+            <div class="inline-flex shrink-0 rounded-md border border-border bg-background p-0.5">
+              <button
+                type="button"
+                class="flex min-h-9 sm:min-h-7 cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
+                :class="
+                  isSimpleMode
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="setScoringMode(true)"
+              >
+                <SlidersHorizontal class="size-3.5" />
+                Simple Lifecycle
+              </button>
+              <button
+                type="button"
+                class="flex min-h-9 sm:min-h-7 cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
+                :class="
+                  !isSimpleMode
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="setScoringMode(false)"
+              >
+                <Layers class="size-3.5" />
+                TRaSH / Profilarr
+              </button>
             </div>
           </div>
         </CardHeader>
@@ -671,9 +1328,412 @@ function sourceBadgeLabel(src: string): string {
         </CardContent>
       </Card>
 
-      <!-- Two-Column Workspace: Left = Step 1 + Step 2, Right = Live Release Simulator -->
+      <!-- Two-Column Workspace: Left = Simple Lifecycle OR Advanced Step 1+2, Right = Live Release Simulator -->
       <div class="grid gap-5 lg:grid-cols-12 items-start">
         <div class="lg:col-span-7 space-y-5">
+          <!-- ==================== SIMPLE LIFECYCLE MODE ==================== -->
+          <template v-if="isSimpleMode && draft.simple_config">
+            <!-- Card 1: Movie / TV Lifecycle Timeline -->
+            <Card>
+              <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <Badge variant="secondary">Step 1</Badge>
+                    <CardTitle class="text-sm">
+                      {{ isTvProfile ? 'TV Episode Upgrade Lifecycle' : 'Movie Upgrade Lifecycle' }}
+                    </CardTitle>
+                  </div>
+                  <label class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+                    <input
+                      v-model="draft.upgrade_allowed"
+                      type="checkbox"
+                      class="accent-primary"
+                      @change="dirty = true; scheduleSimulation()"
+                    />
+                    Auto-upgrade over time
+                  </label>
+                </div>
+                <CardDescription class="text-xs">
+                  Pick a quick preset or choose where Marquee should <strong>start grabbing</strong> and where it should <strong>stop upgrading</strong>.
+                </CardDescription>
+              </CardHeader>
+              <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
+                <!-- 1-Click Presets -->
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="preset in activePresets"
+                    :key="preset.id"
+                    type="button"
+                    class="min-h-9 sm:min-h-8 cursor-pointer rounded-lg border border-border bg-muted/20 px-2.5 py-1 text-left transition-colors hover:border-primary/60 hover:bg-primary/5"
+                    @click="applySimplePreset(preset)"
+                  >
+                    <div class="text-xs font-semibold">{{ preset.label }}</div>
+                    <div class="text-[10px] text-muted-foreground">{{ preset.desc }}</div>
+                  </button>
+                </div>
+
+                <!-- Visual Stage Timeline -->
+                <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <button
+                    v-for="stage in activeStages"
+                    :key="stage.id"
+                    type="button"
+                    class="min-h-14 cursor-pointer rounded-lg border p-2 text-left transition-colors"
+                    :class="
+                      stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
+                        ? 'border-emerald-500/60 bg-emerald-500/10'
+                        : stageState(stage.id) === 'start'
+                          ? 'border-primary bg-primary/10'
+                          : stageState(stage.id) === 'upgrade'
+                            ? 'border-primary/40 bg-primary/5'
+                            : 'border-dashed border-border/70 opacity-55 hover:opacity-85'
+                    "
+                    :title="stage.hint"
+                    @click="onStagePillClick(stage.id)"
+                  >
+                    <div class="flex items-center justify-between gap-1">
+                      <span class="text-xs font-semibold truncate">{{ stage.shortLabel }}</span>
+                      <span
+                        class="text-[10px] font-medium shrink-0"
+                        :class="
+                          stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : stageState(stage.id) === 'start'
+                              ? 'text-primary'
+                              : stageState(stage.id) === 'upgrade'
+                                ? 'text-primary/80'
+                                : 'text-muted-foreground'
+                        "
+                      >
+                        {{
+                          stageState(stage.id) === 'single'
+                            ? '★ Only'
+                            : stageState(stage.id) === 'target'
+                              ? '★ Finish'
+                              : stageState(stage.id) === 'start'
+                                ? 'Start'
+                                : stageState(stage.id) === 'upgrade'
+                                  ? '↑ Step'
+                                  : 'Skip'
+                        }}
+                      </span>
+                    </div>
+                    <div class="mt-0.5 text-[10px] text-muted-foreground truncate">
+                      {{ stage.hint }}
+                    </div>
+                  </button>
+                </div>
+
+                <!-- Start & Finish Line Dropdowns -->
+                <div class="grid gap-3 sm:grid-cols-2 pt-1">
+                  <div class="space-y-1">
+                    <Label class="text-xs font-medium">Start grabbing as soon as available</Label>
+                    <select
+                      :value="currentStartStageId"
+                      class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                      @change="onStartStageChange(($event.target as HTMLSelectElement).value)"
+                    >
+                      <option v-for="stage in activeStages" :key="stage.id" :value="stage.id">
+                        {{ stage.label }}
+                      </option>
+                    </select>
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-xs font-medium">Upgrade up to (Finish line)</Label>
+                    <select
+                      :value="currentTargetStageId"
+                      class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                      @change="onTargetStageChange(($event.target as HTMLSelectElement).value)"
+                    >
+                      <option v-for="stage in activeStages" :key="stage.id" :value="stage.id">
+                        {{ stage.label }}
+                      </option>
+                    </select>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
+            <!-- Card 2: Video Format, Language & Compatibility -->
+            <Card>
+              <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
+                <div class="flex items-center gap-2">
+                  <Badge variant="secondary">Step 2</Badge>
+                  <CardTitle class="text-sm">Video Format, Language &amp; Compatibility</CardTitle>
+                </div>
+                <CardDescription class="text-xs">
+                  Keep playback smooth on every TV and streaming box without touching regexes.
+                </CardDescription>
+              </CardHeader>
+              <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div class="space-y-1">
+                    <Label class="text-xs font-medium">Video Encoding</Label>
+                    <select
+                      v-model="draft.simple_config.codec"
+                      class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                      @change="dirty = true; scheduleSimulation()"
+                    >
+                      <option value="any">Any (H.264 or H.265 / HEVC)</option>
+                      <option value="h264">Prefer H.264 (Best compatibility)</option>
+                      <option value="h265">Prefer H.265 / HEVC (Smaller files)</option>
+                      <option value="h264_only">H.264 Only (Block H.265 / HEVC)</option>
+                    </select>
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-xs font-medium">Audio Language</Label>
+                    <select
+                      v-model="draft.simple_config.language"
+                      class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                      @change="dirty = true; scheduleSimulation()"
+                    >
+                      <option value="english_prefer">Prefer English</option>
+                      <option value="english_only">English Only (Block foreign-only)</option>
+                      <option value="original">Original / Dual Audio</option>
+                      <option value="any">Any language</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="grid gap-2.5 sm:grid-cols-2">
+                  <label class="flex items-start gap-2.5 rounded-lg border border-border bg-muted/15 p-3 cursor-pointer">
+                    <input
+                      v-model="draft.simple_config.prefer_hdr"
+                      type="checkbox"
+                      class="mt-0.5 accent-primary"
+                      @change="dirty = true; scheduleSimulation()"
+                    />
+                    <div class="min-w-0">
+                      <div class="text-xs font-semibold">Prefer HDR</div>
+                      <div class="text-[11px] text-muted-foreground">Boost HDR10 &amp; Dolby Vision releases when available.</div>
+                    </div>
+                  </label>
+
+                  <label class="flex items-start gap-2.5 rounded-lg border border-border bg-muted/15 p-3 cursor-pointer">
+                    <input
+                      v-model="draft.simple_config.avoid_incompatible"
+                      type="checkbox"
+                      class="mt-0.5 accent-primary"
+                      @change="dirty = true; scheduleSimulation()"
+                    />
+                    <div class="min-w-0">
+                      <div class="text-xs font-semibold">Avoid AV1 &amp; DV-Only</div>
+                      <div class="text-[11px] text-muted-foreground">Blocks AV1 and Dolby Vision without HDR10 fallback (prevents purple tint).</div>
+                    </div>
+                  </label>
+
+                  <label class="flex items-start gap-2.5 rounded-lg border border-border bg-muted/15 p-3 cursor-pointer">
+                    <input
+                      v-model="draft.simple_config.prefer_surround"
+                      type="checkbox"
+                      class="mt-0.5 accent-primary"
+                      @change="dirty = true; scheduleSimulation()"
+                    />
+                    <div class="min-w-0">
+                      <div class="text-xs font-semibold">Prefer Surround / Atmos</div>
+                      <div class="text-[11px] text-muted-foreground">Boost TrueHD Atmos, DTS-HD MA, and Dolby Digital Plus 5.1.</div>
+                    </div>
+                  </label>
+
+                  <label class="flex items-start gap-2.5 rounded-lg border border-border bg-muted/15 p-3 cursor-pointer">
+                    <input
+                      v-model="draft.simple_config.block_junk"
+                      type="checkbox"
+                      class="mt-0.5 accent-primary"
+                      @change="dirty = true; scheduleSimulation()"
+                    />
+                    <div class="min-w-0">
+                      <div class="text-xs font-semibold">Block Hardcoded Subs, 3D &amp; Disc ISOs</div>
+                      <div class="text-[11px] text-muted-foreground">Automatically skips HC, KORSUB, 3D, and raw BR-DISK / ISO images.</div>
+                    </div>
+                  </label>
+                </div>
+              </CardContent>
+            </Card>
+
+            <!-- Card 3: Release Groups & Auto-Updating Community Blocklist -->
+            <Card>
+              <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
+                <div class="flex items-center gap-2">
+                  <Badge variant="secondary">Step 3</Badge>
+                  <CardTitle class="text-sm">Release Groups &amp; Bad-Group Protection</CardTitle>
+                </div>
+                <CardDescription class="text-xs">
+                  Automatically skip known low-quality or broken re-encodes using an auto-updating community feed, plus your own custom overrides.
+                </CardDescription>
+              </CardHeader>
+              <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
+                <!-- Community Blocklist Source Selector -->
+                <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-3">
+                  <label class="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      v-model="draft.simple_config.block_known_bad_groups"
+                      type="checkbox"
+                      class="mt-0.5 accent-primary"
+                      @change="dirty = true; scheduleSimulation()"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-xs font-semibold">Auto-block known low-quality release groups</span>
+                        <Badge variant="outline" class="text-[10px]">
+                          <ShieldAlert class="mr-1 size-3" />
+                          {{ badGroupsFeed.groups.length }} groups active
+                        </Badge>
+                      </div>
+                      <p class="text-[11px] text-muted-foreground mt-0.5">
+                        Synced automatically during Profile Auto-Sync. Choose which community list Marquee pulls from:
+                      </p>
+                    </div>
+                  </label>
+
+                  <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <select
+                      v-model="badGroupsSource"
+                      class="flex h-10 sm:h-8 flex-1 rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
+                      :disabled="refreshingBadGroups"
+                      @change="onBadGroupsSourceChange"
+                    >
+                      <option value="trash">TRaSH Guides (Recommended — LQ + Bad Dual Groups)</option>
+                      <option value="dictionarry">Dictionarry / Profilarr (Stricter Banned Groups)</option>
+                      <option value="both">Both Combined (Strictest)</option>
+                      <option value="custom">Custom URL (JSON, YAML, or plain text)</option>
+                    </select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-10 sm:h-8 shrink-0 text-xs"
+                      :disabled="refreshingBadGroups"
+                      @click="refreshBadGroupsNow"
+                    >
+                      <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': refreshingBadGroups }" />
+                      Refresh Now
+                    </Button>
+                  </div>
+
+                  <div v-if="badGroupsSource === 'custom'" class="flex flex-col gap-2 sm:flex-row">
+                    <Input
+                      v-model="badGroupsCustomUrl"
+                      placeholder="https://raw.githubusercontent.com/.../groups.txt"
+                      class="h-10 sm:h-8 flex-1 text-base sm:text-xs font-mono"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      class="h-10 sm:h-8 shrink-0 text-xs"
+                      :disabled="refreshingBadGroups || !badGroupsCustomUrl.trim()"
+                      @click="saveAndRefreshBadGroups"
+                    >
+                      Save &amp; Sync
+                    </Button>
+                  </div>
+
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span>
+                      {{
+                        badGroupsFeed.last_synced_at
+                          ? `Last synced: ${new Date(badGroupsFeed.last_synced_at).toLocaleString()}`
+                          : 'Using built-in seed until first sync — click Refresh Now to pull live.'
+                      }}
+                    </span>
+                    <span v-if="badGroupsFeed.last_error" class="text-destructive">
+                      {{ badGroupsFeed.last_error }}
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Custom Avoid & Prefer Group Chips -->
+                <div class="grid gap-4 sm:grid-cols-2">
+                  <div class="space-y-2">
+                    <Label class="text-xs font-medium">Extra Groups to Always Avoid</Label>
+                    <div class="flex gap-1.5">
+                      <Input
+                        v-model="avoidGroupInput"
+                        placeholder="e.g. YTS, MeGusta"
+                        class="h-10 sm:h-8 text-base sm:text-xs"
+                        @keyup.enter="addGroupChip('avoid_groups')"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        class="h-10 sm:h-8 shrink-0 text-xs"
+                        @click="addGroupChip('avoid_groups')"
+                      >
+                        Add
+                      </Button>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <Badge
+                        v-for="grp in draft.simple_config.avoid_groups"
+                        :key="grp"
+                        variant="outline"
+                        class="gap-1 border-destructive/40 text-destructive text-[11px]"
+                      >
+                        <span>{{ grp }}</span>
+                        <button
+                          type="button"
+                          class="cursor-pointer hover:opacity-75"
+                          :aria-label="`Remove ${grp}`"
+                          @click="removeGroupChip('avoid_groups', grp)"
+                        >
+                          <X class="size-3" />
+                        </button>
+                      </Badge>
+                      <span v-if="!draft.simple_config.avoid_groups.length" class="text-[11px] text-muted-foreground">
+                        None added
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="space-y-2">
+                    <Label class="text-xs font-medium">Favorite Groups to Prefer</Label>
+                    <div class="flex gap-1.5">
+                      <Input
+                        v-model="preferGroupInput"
+                        placeholder="e.g. FLUX, NTb, FraMeSToR"
+                        class="h-10 sm:h-8 text-base sm:text-xs"
+                        @keyup.enter="addGroupChip('prefer_groups')"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        class="h-10 sm:h-8 shrink-0 text-xs"
+                        @click="addGroupChip('prefer_groups')"
+                      >
+                        Add
+                      </Button>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <Badge
+                        v-for="grp in draft.simple_config.prefer_groups"
+                        :key="grp"
+                        variant="outline"
+                        class="gap-1 border-emerald-500/40 text-emerald-700 dark:text-emerald-400 text-[11px]"
+                      >
+                        <span>{{ grp }}</span>
+                        <button
+                          type="button"
+                          class="cursor-pointer hover:opacity-75"
+                          :aria-label="`Remove ${grp}`"
+                          @click="removeGroupChip('prefer_groups', grp)"
+                        >
+                          <X class="size-3" />
+                        </button>
+                      </Badge>
+                      <span v-if="!draft.simple_config.prefer_groups.length" class="text-[11px] text-muted-foreground">
+                        Overrides community blocklist if needed
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          </template>
+
+          <!-- ==================== ADVANCED TRaSH / PROFILARR MODE ==================== -->
+          <template v-else>
           <!-- Step 1: Allowed Qualities & Upgrade Target -->
           <Card>
             <CardHeader class="pb-3">
@@ -1072,6 +2132,7 @@ function sourceBadgeLabel(src: string): string {
               </div>
             </CardContent>
           </Card>
+          </template>
         </div>
 
         <!-- Right Column: Live Release Simulator -->

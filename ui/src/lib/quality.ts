@@ -5,6 +5,43 @@ export interface QualityTierConfig {
   max_mb_per_min: number | null
 }
 
+export interface SimpleProfileConfig {
+  enabled: boolean
+  codec: 'any' | 'h264' | 'h265' | 'h264_only'
+  language: 'english_prefer' | 'english_only' | 'original' | 'any'
+  prefer_hdr: boolean
+  avoid_incompatible: boolean
+  prefer_surround: boolean
+  block_junk: boolean
+  block_known_bad_groups: boolean
+  avoid_groups: string[]
+  prefer_groups: string[]
+}
+
+export interface BadGroupsFeed {
+  source: 'trash' | 'dictionarry' | 'both' | 'custom' | string
+  custom_url: string | null
+  groups: string[]
+  last_synced_at: string | null
+  last_error: string | null
+}
+
+export function defaultSimpleProfileConfig(source?: string): SimpleProfileConfig {
+  const isExternal = source === 'profilarr' || source === 'trash'
+  return {
+    enabled: !isExternal,
+    codec: 'any',
+    language: 'english_prefer',
+    prefer_hdr: true,
+    avoid_incompatible: true,
+    prefer_surround: false,
+    block_junk: true,
+    block_known_bad_groups: true,
+    avoid_groups: [],
+    prefer_groups: [],
+  }
+}
+
 export interface QualityProfile {
   id: string
   name: string
@@ -18,6 +55,7 @@ export interface QualityProfile {
   format_scores: Record<string, number>
   source: string
   external_id: string | null
+  simple_config?: SimpleProfileConfig | null
 }
 
 export interface FormatCondition {
@@ -184,6 +222,10 @@ export function qualityDisplayLabel(canonical: string): string {
       return '720p HDTV'
     case 'SD':
       return 'SD / DVD'
+    case 'Telesync':
+      return 'Telesync / Screener'
+    case 'CAM':
+      return 'CAM / Workprint'
     default:
       return canonical
   }

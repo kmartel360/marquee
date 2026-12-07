@@ -20,8 +20,15 @@ use crate::{
         CANONICAL_QUALITIES, CustomFormat, FormatCondition, GlobalSizeLimits, QualityProfile,
         QualityTierConfig, SimulationResponse, default_all_tiers, load_global_size_limits,
         preset_size_limits, save_global_size_limits,
-        scorer::{ReleaseEvaluation, UpgradeDecision, is_upgrade, score_release},
-        simulate_profile,
+        scorer::{
+            ReleaseEvaluation, UpgradeDecision, is_upgrade, score_release_with_bad_groups,
+        },
+        simple::{
+            BadGroupsFeed, SimpleProfileConfig, delete_simple_profile_config, load_bad_groups_feed,
+            load_simple_profile_configs, refresh_bad_groups_feed, save_bad_groups_feed,
+            save_simple_profile_config,
+        },
+        simulate_profile_with_bad_groups,
         sync::{
             CatalogProfileEntry, SyncSummary, import_catalog_profiles, import_raw_payload,
             list_catalog_profiles, run_sync_source,
@@ -48,6 +55,8 @@ struct UpsertProfileRequest {
     qualities: Vec<QualityTierConfig>,
     #[serde(default)]
     format_scores: BTreeMap<String, i32>,
+    #[serde(default)]
+    simple_config: Option<SimpleProfileConfig>,
 }
 
 fn default_any() -> String {
@@ -128,6 +137,15 @@ struct ApplySizePresetRequest {
 }
 
 #[derive(Deserialize)]
+struct UpdateBadGroupsFeedRequest {
+    source: String,
+    #[serde(default)]
+    custom_url: Option<String>,
+    #[serde(default = "default_true")]
+    refresh: bool,
+}
+
+#[derive(Deserialize)]
 struct SimulateProfileRequest {
     #[serde(default)]
     profile_id: Option<String>,
@@ -183,6 +201,8 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_size_limits).put(update_size_limits),
         )
         .route("/size-limits/preset", post(apply_size_limits_preset))
+        .route("/bad-groups", get(get_bad_groups_feed).put(update_bad_groups_feed))
+        .route("/bad-groups/refresh", post(refresh_bad_groups_feed_route))
         .route("/simulate", post(simulate_profile_route))
         .route("/evaluate", post(evaluate_release))
         .route("/import", post(import_payload))
@@ -218,8 +238,23 @@ async fn list_profiles(
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+    let simple_map = load_simple_profile_configs(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
     Ok(Json(
-        rows.into_iter().map(QualityProfile::from_model).collect(),
+        rows.into_iter()
+            .map(|row| {
+                let mut p = QualityProfile::from_model(row);
+                let cfg = simple_map
+                    .get(&p.id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        SimpleProfileConfig::for_profile(&p.source, !p.format_scores.is_empty())
+                    });
+                p.simple_config = Some(cfg);
+                p
+            })
+            .collect(),
     ))
 }
 
@@ -267,7 +302,16 @@ async fn create_profile(
         AppError::BadRequest("Failed to create quality profile (name may already exist)".to_string())
     })?;
 
-    Ok((StatusCode::CREATED, Json(QualityProfile::from_model(inserted))))
+    let mut profile = QualityProfile::from_model(inserted);
+    let simple_cfg = body.simple_config.unwrap_or_else(|| {
+        SimpleProfileConfig::for_profile(&profile.source, !profile.format_scores.is_empty())
+    });
+    save_simple_profile_config(&state.db, &state.secret_key, &profile.id, &simple_cfg)
+        .await
+        .map_err(AppError::Internal)?;
+    profile.simple_config = Some(simple_cfg);
+
+    Ok((StatusCode::CREATED, Json(profile)))
 }
 
 async fn update_profile(
@@ -315,7 +359,23 @@ async fn update_profile(
             AppError::BadRequest("Failed to update quality profile".to_string())
         })?;
 
-    Ok(Json(QualityProfile::from_model(updated)))
+    let mut profile = QualityProfile::from_model(updated);
+    if let Some(simple_cfg) = body.simple_config {
+        save_simple_profile_config(&state.db, &state.secret_key, &profile.id, &simple_cfg)
+            .await
+            .map_err(AppError::Internal)?;
+        profile.simple_config = Some(simple_cfg);
+    } else {
+        let simple_map = load_simple_profile_configs(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+        let cfg = simple_map.get(&profile.id).cloned().unwrap_or_else(|| {
+            SimpleProfileConfig::for_profile(&profile.source, !profile.format_scores.is_empty())
+        });
+        profile.simple_config = Some(cfg);
+    }
+
+    Ok(Json(profile))
 }
 
 async fn delete_profile(
@@ -348,6 +408,7 @@ async fn delete_profile(
         .filter(crate::db::entities::libraries::Column::DefaultQualityProfileId.eq(&id))
         .exec(&state.db)
         .await;
+    let _ = delete_simple_profile_config(&state.db, &state.secret_key, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -445,6 +506,7 @@ async fn delete_format(
     if res.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    let _ = delete_simple_profile_config(&state.db, &state.secret_key, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -465,7 +527,21 @@ async fn evaluate_release(
     let global_limits = load_global_size_limits(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?;
-    let profile = QualityProfile::from_model(profile_row).with_global_size_limits(&global_limits);
+    let simple_map = load_simple_profile_configs(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let bad_groups_feed = load_bad_groups_feed(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let mut profile =
+        QualityProfile::from_model(profile_row).with_global_size_limits(&global_limits);
+    let simple_cfg = simple_map
+        .get(&profile.id)
+        .cloned()
+        .unwrap_or_else(|| {
+            SimpleProfileConfig::for_profile(&profile.source, !profile.format_scores.is_empty())
+        });
+    profile.simple_config = Some(simple_cfg);
     let formats: Vec<CustomFormat> = custom_formats::Entity::find()
         .all(&state.db)
         .await
@@ -474,16 +550,24 @@ async fn evaluate_release(
         .map(CustomFormat::from_model)
         .collect();
 
-    let evaluation = score_release(
+    let evaluation = score_release_with_bad_groups(
         &body.release_title,
         body.size_bytes,
         body.runtime_mins,
         &profile,
         &formats,
+        &bad_groups_feed.groups,
     );
 
     let upgrade_decision = body.current_release_title.as_deref().map(|cur| {
-        let cur_eval = score_release(cur, body.current_size_bytes, body.runtime_mins, &profile, &formats);
+        let cur_eval = score_release_with_bad_groups(
+            cur,
+            body.current_size_bytes,
+            body.runtime_mins,
+            &profile,
+            &formats,
+            &bad_groups_feed.groups,
+        );
         is_upgrade(&cur_eval, &evaluation, &profile)
     });
 
@@ -554,6 +638,74 @@ async fn apply_size_limits_preset(
     Ok(Json(limits))
 }
 
+async fn get_bad_groups_feed(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<BadGroupsFeed>, AppError> {
+    auth.require_permission("library.view")?;
+    let feed = load_bad_groups_feed(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(feed))
+}
+
+async fn update_bad_groups_feed(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpdateBadGroupsFeedRequest>,
+) -> Result<Json<BadGroupsFeed>, AppError> {
+    auth.require_permission("system.settings")?;
+    let source = body.source.trim().to_ascii_lowercase();
+    if !matches!(source.as_str(), "trash" | "dictionarry" | "both" | "custom") {
+        return Err(AppError::BadRequest(
+            "Invalid bad-groups source (expected 'trash', 'dictionarry', 'both', or 'custom')"
+                .to_string(),
+        ));
+    }
+    let custom_url = body
+        .custom_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if source == "custom" {
+        let Some(ref url) = custom_url else {
+            return Err(AppError::BadRequest(
+                "Custom URL is required when source is 'custom'".to_string(),
+            ));
+        };
+        crate::http_client::reject_cloud_metadata_url(url)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+
+    let mut feed = load_bad_groups_feed(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    feed.source = source;
+    feed.custom_url = custom_url;
+    save_bad_groups_feed(&state.db, &state.secret_key, &feed)
+        .await
+        .map_err(AppError::Internal)?;
+
+    if body.refresh {
+        let refreshed = refresh_bad_groups_feed(&state.db, &state.secret_key, &state.http_client)
+            .await
+            .map_err(AppError::Internal)?;
+        return Ok(Json(refreshed));
+    }
+
+    Ok(Json(feed))
+}
+
+async fn refresh_bad_groups_feed_route(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<BadGroupsFeed>, AppError> {
+    auth.require_permission("system.settings")?;
+    let refreshed = refresh_bad_groups_feed(&state.db, &state.secret_key, &state.http_client)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(refreshed))
+}
+
 async fn simulate_profile_route(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -561,7 +713,7 @@ async fn simulate_profile_route(
 ) -> Result<Json<SimulationResponse>, AppError> {
     auth.require_permission("library.view")?;
 
-    let profile = if let Some(draft) = body.draft_profile {
+    let mut profile = if let Some(draft) = body.draft_profile {
         draft
     } else if let Some(pid) = body.profile_id.as_deref() {
         let Some(row) = quality_profiles::Entity::find_by_id(pid)
@@ -578,9 +730,22 @@ async fn simulate_profile_route(
         ));
     };
 
+    if profile.simple_config.is_none() {
+        let simple_map = load_simple_profile_configs(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+        let cfg = simple_map.get(&profile.id).cloned().unwrap_or_else(|| {
+            SimpleProfileConfig::for_profile(&profile.source, !profile.format_scores.is_empty())
+        });
+        profile.simple_config = Some(cfg);
+    }
+
     let global_limits = load_global_size_limits(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?;
+    let bad_groups_feed = load_bad_groups_feed(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
     let formats: Vec<CustomFormat> = custom_formats::Entity::find()
         .all(&state.db)
         .await
@@ -589,13 +754,14 @@ async fn simulate_profile_route(
         .map(CustomFormat::from_model)
         .collect();
 
-    let result = simulate_profile(
+    let result = simulate_profile_with_bad_groups(
         &profile,
         &formats,
         &global_limits,
         body.custom_release_title.as_deref(),
         body.custom_size_gb,
         body.runtime_mins,
+        &bad_groups_feed.groups,
     );
     Ok(Json(result))
 }
@@ -756,6 +922,7 @@ async fn delete_sync_source(
     if res.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    let _ = delete_simple_profile_config(&state.db, &state.secret_key, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

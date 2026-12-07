@@ -1099,6 +1099,7 @@ async fn quality_profile_schema(
         format_scores: BTreeMap::new(),
         source: "profilarr".to_string(),
         external_id: None,
+        simple_config: None,
     };
     let mut arr = profile_to_arr(&blank, &all_cfs);
     arr.id = 0;

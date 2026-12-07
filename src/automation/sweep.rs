@@ -16,7 +16,7 @@ use crate::{
     indexers::search::{InteractiveSearchRequest, run_automatic_search},
     quality::{
         CustomFormat, QualityProfile, load_global_size_limits, preset_size_limits,
-        scorer::score_release,
+        scorer::score_release_with_bad_groups,
     },
     tasks::TaskDeps,
 };
@@ -169,16 +169,30 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
     let global_limits = load_global_size_limits(&deps.db, &deps.secret_key)
         .await
         .unwrap_or_else(|_| preset_size_limits("trash"));
+    let simple_map = crate::quality::simple::load_simple_profile_configs(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
     let profiles: HashMap<String, QualityProfile> = quality_profiles::Entity::find()
         .all(&deps.db)
         .await?
         .into_iter()
         .map(|m| {
             let id = m.id.clone();
-            (
-                id,
-                QualityProfile::from_model(m).with_global_size_limits(&global_limits),
-            )
+            let mut p = QualityProfile::from_model(m).with_global_size_limits(&global_limits);
+            let cfg = simple_map
+                .get(&p.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::quality::simple::SimpleProfileConfig::for_profile(
+                        &p.source,
+                        !p.format_scores.is_empty(),
+                    )
+                });
+            p.simple_config = Some(cfg);
+            (id, p)
         })
         .collect();
     let formats: Vec<CustomFormat> = custom_formats::Entity::find()
@@ -271,12 +285,13 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                         .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
                     existing.iter().any(|f| {
                         let fname = f.original_filename.as_deref().unwrap_or(&f.relative_path);
-                        let eval = score_release(
+                        let eval = score_release_with_bad_groups(
                             fname,
                             Some(f.size_bytes.max(0) as u64),
                             item.runtime_mins,
                             prof,
                             &formats,
+                            &bad_groups.groups,
                         );
                         let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
                         let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);
@@ -388,12 +403,13 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                         .original_filename
                         .as_deref()
                         .unwrap_or(&existing_file.relative_path);
-                    let eval = score_release(
+                    let eval = score_release_with_bad_groups(
                         fname,
                         Some(existing_file.size_bytes.max(0) as u64),
                         ep.runtime_mins.or(item.runtime_mins),
                         prof,
                         &formats,
+                        &bad_groups.groups,
                     );
                     let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
                     let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);

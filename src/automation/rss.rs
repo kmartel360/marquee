@@ -24,7 +24,7 @@ use crate::{
     quality::{
         CustomFormat, QualityProfile, load_global_size_limits, preset_size_limits,
         resolve_quality_name,
-        scorer::{is_upgrade, score_release},
+        scorer::{is_upgrade, score_release_with_bad_groups},
     },
     tasks::TaskDeps,
 };
@@ -284,13 +284,30 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
     let global_limits = load_global_size_limits(&deps.db, &deps.secret_key)
         .await
         .unwrap_or_else(|_| preset_size_limits("trash"));
+    let simple_map = crate::quality::simple::load_simple_profile_configs(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
     let profiles: HashMap<String, QualityProfile> = quality_profiles::Entity::find()
         .all(&deps.db)
         .await?
         .into_iter()
         .map(|m| {
             let id = m.id.clone();
-            (id, QualityProfile::from_model(m).with_global_size_limits(&global_limits))
+            let mut p = QualityProfile::from_model(m).with_global_size_limits(&global_limits);
+            let cfg = simple_map
+                .get(&p.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::quality::simple::SimpleProfileConfig::for_profile(
+                        &p.source,
+                        !p.format_scores.is_empty(),
+                    )
+                });
+            p.simple_config = Some(cfg);
+            (id, p)
         })
         .collect();
     let formats: Vec<CustomFormat> = custom_formats::Entity::find()
@@ -465,8 +482,14 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             let (quality, quality_rank, cf_score, meets_cutoff, cutoff_quality_name) =
                 if let Some(prof) = profile {
                     let effective_runtime = matched_episode_runtime.or(item.runtime_mins);
-                    let cand_eval =
-                        score_release(&rel.title, rel.size_bytes, effective_runtime, prof, &formats);
+                    let cand_eval = score_release_with_bad_groups(
+                        &rel.title,
+                        rel.size_bytes,
+                        effective_runtime,
+                        prof,
+                        &formats,
+                        &bad_groups.groups,
+                    );
                     if !cand_eval.accepted {
                         continue;
                     }
@@ -476,12 +499,13 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                             .original_filename
                             .as_deref()
                             .unwrap_or(&existing_file.relative_path);
-                        let cur_eval = score_release(
+                        let cur_eval = score_release_with_bad_groups(
                             existing_name,
                             Some(existing_file.size_bytes.max(0) as u64),
                             effective_runtime,
                             prof,
                             &formats,
+                            &bad_groups.groups,
                         );
                         let decision = is_upgrade(&cur_eval, &cand_eval, prof);
                         if !decision.should_upgrade {

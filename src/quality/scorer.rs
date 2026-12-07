@@ -40,6 +40,18 @@ pub fn score_release(
     profile: &QualityProfile,
     formats: &[CustomFormat],
 ) -> ReleaseEvaluation {
+    score_release_with_bad_groups(raw_title, size_bytes, runtime_mins, profile, formats, &[])
+}
+
+/// Evaluate a release name with an explicit list of community bad release groups (for Simple Lifecycle Mode).
+pub fn score_release_with_bad_groups(
+    raw_title: &str,
+    size_bytes: Option<u64>,
+    runtime_mins: Option<i32>,
+    profile: &QualityProfile,
+    formats: &[CustomFormat],
+    community_bad_groups: &[String],
+) -> ReleaseEvaluation {
     let parsed = parse_release_name(raw_title);
     let quality = resolve_quality_name(&parsed);
 
@@ -92,27 +104,35 @@ pub fn score_release(
         }
     };
 
-    // 2. Evaluate Custom Formats
+    // 2. Evaluate either Simple Lifecycle Mode rules OR full Custom Formats
     let mut matched_formats = Vec::new();
     let mut custom_format_score = 0;
 
-    for cf in formats {
-        if matches_custom_format(raw_title, &parsed, cf) {
-            let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
-            custom_format_score += score;
-            matched_formats.push(MatchedFormat {
-                id: cf.id.clone(),
-                name: cf.name.clone(),
-                score,
-            });
+    if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
+        let (s_score, s_matched, s_rejections) =
+            super::simple::evaluate_simple_rules(raw_title, &parsed, simple_cfg, community_bad_groups);
+        custom_format_score = s_score;
+        matched_formats = s_matched;
+        rejection_reasons.extend(s_rejections);
+    } else {
+        for cf in formats {
+            if matches_custom_format(raw_title, &parsed, cf) {
+                let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
+                custom_format_score += score;
+                matched_formats.push(MatchedFormat {
+                    id: cf.id.clone(),
+                    name: cf.name.clone(),
+                    score,
+                });
+            }
         }
-    }
 
-    if custom_format_score < profile.min_format_score {
-        rejection_reasons.push(format!(
-            "Custom format score ({custom_format_score}) is below minimum ({})",
-            profile.min_format_score
-        ));
+        if custom_format_score < profile.min_format_score {
+            rejection_reasons.push(format!(
+                "Custom format score ({custom_format_score}) is below minimum ({})",
+                profile.min_format_score
+            ));
+        }
     }
 
     let accepted = rejection_reasons.is_empty();
@@ -417,5 +437,107 @@ mod tests {
                 .as_deref(),
             Some("BluRay")
         );
+    }
+
+    #[test]
+    fn simple_lifecycle_mode_cam_codec_and_bad_groups() {
+        let mut qualities = crate::quality::default_all_tiers(false);
+        for q in &mut qualities {
+            if matches!(q.name.as_str(), "CAM" | "WEBDL-1080p" | "Bluray-1080p") {
+                q.allowed = true;
+            }
+        }
+        let cfg = crate::quality::simple::SimpleProfileConfig {
+            enabled: true,
+            codec: "h264_only".to_string(),
+            prefer_groups: vec!["YTS".to_string()],
+            ..Default::default()
+        };
+
+        let profile = QualityProfile {
+            id: "simple-test".to_string(),
+            name: "Watch ASAP".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities,
+            format_scores: std::collections::BTreeMap::new(),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: Some(cfg),
+        };
+
+        let bad_groups = vec!["YTS".to_string(), "MeGusta".to_string()];
+
+        // 1. CAM / Workprint tier is allowed when enabled; Telesync is separate
+        let cam = score_release_with_bad_groups(
+            "Dune.Part.Two.2024.WORKPRINT.x264-COLLECTiVE",
+            None,
+            None,
+            &profile,
+            &[],
+            &bad_groups,
+        );
+        assert_eq!(cam.quality, "CAM");
+        assert!(cam.accepted);
+
+        let ts = score_release_with_bad_groups(
+            "Dune.Part.Two.2024.DVDSCR.x264-COLLECTiVE",
+            None,
+            None,
+            &profile,
+            &[],
+            &bad_groups,
+        );
+        assert_eq!(ts.quality, "Telesync");
+        assert!(!ts.accepted);
+
+        // BR-DISK / raw disc images are blocked when block_junk is on
+        let brdisk = score_release_with_bad_groups(
+            "Dune.Part.Two.2024.1080p.BluRay.BDMV.x264-FOO",
+            None,
+            None,
+            &profile,
+            &[],
+            &bad_groups,
+        );
+        assert!(!brdisk.accepted);
+
+        // 2. H.265 blocked under h264_only
+        let hevc = score_release_with_bad_groups(
+            "Dune.Part.Two.2024.1080p.WEB-DL.x265-NTb",
+            None,
+            None,
+            &profile,
+            &[],
+            &bad_groups,
+        );
+        assert!(!hevc.accepted);
+
+        // 3. Community bad group MeGusta is blocked
+        let bad = score_release_with_bad_groups(
+            "Dune.Part.Two.2024.1080p.WEB-DL.x264-MeGusta",
+            None,
+            None,
+            &profile,
+            &[],
+            &bad_groups,
+        );
+        assert!(!bad.accepted);
+
+        // 4. Favorite group YTS overrides community bad group block
+        let favorite = score_release_with_bad_groups(
+            "Dune.Part.Two.2024.1080p.WEB-DL.x264-YTS",
+            None,
+            None,
+            &profile,
+            &[],
+            &bad_groups,
+        );
+        assert!(favorite.accepted);
+        assert!(favorite.custom_format_score > 0);
     }
 }
