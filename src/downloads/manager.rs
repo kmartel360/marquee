@@ -214,6 +214,7 @@ pub async fn grab_release(
         .map(str::to_string);
     let mut seed_ratio_limit: Option<f64> = None;
     let mut seed_time_limit_mins: Option<i32> = None;
+    let mut indexer_allow_insecure_tls = false;
 
     let clean_title = req.title.trim().to_string();
     let is_tv_season_pack = req.episode_ids.len() > 1
@@ -223,6 +224,7 @@ pub async fn grab_release(
     if let Some(idx_id) = req.indexer_id.as_deref().filter(|s| !s.is_empty())
         && let Ok(Some(idx_row)) = indexers::Entity::find_by_id(idx_id).one(db).await
     {
+        indexer_allow_insecure_tls = idx_row.allow_insecure_tls;
         if indexer_name.is_none() {
             indexer_name = Some(idx_row.name);
         }
@@ -255,8 +257,26 @@ pub async fn grab_release(
         crate::http_client::reject_cloud_metadata_url(trimmed_download_url)?;
     }
 
+    let (resolved_url, torrent_bytes) = if protocol == "torrent" {
+        match clients::resolve_torrent_payload(
+            http_factory,
+            trimmed_download_url,
+            indexer_allow_insecure_tls,
+        )
+        .await?
+        {
+            clients::ResolvedTorrentPayload::Url(u) => (u, None),
+            clients::ResolvedTorrentPayload::TorrentBytes(bytes) => {
+                (trimmed_download_url.to_string(), Some(bytes))
+            }
+        }
+    } else {
+        (trimmed_download_url.to_string(), None)
+    };
+
     let add_req = AddDownloadRequest {
-        download_url: trimmed_download_url.to_string(),
+        download_url: resolved_url,
+        torrent_bytes,
         title: clean_title.clone(),
         category: category.clone(),
         tags,
@@ -271,7 +291,10 @@ pub async fn grab_release(
         ClientType::Deluge => clients::deluge::add_download(&http, &conn, &add_req).await?,
         ClientType::Rtorrent => clients::rtorrent::add_download(&http, &conn, &add_req).await?,
         ClientType::TorrentBlackhole | ClientType::UsenetBlackhole => {
-            clients::blackhole::add_download(&http, &conn, &add_req).await?
+            // Blackhole follows redirects manually so it can enforce per-hop SSRF checks
+            // and capture HTTP -> magnet: redirects.
+            let bh_http = http_factory.build_no_redirects(conn.ignore_tls_errors, None)?;
+            clients::blackhole::add_download(&bh_http, &conn, &add_req).await?
         }
         ClientType::Sabnzbd => clients::sabnzbd::add_download(&http, &conn, &add_req).await?,
         ClientType::Nzbget => clients::nzbget::add_download(&http, &conn, &add_req).await?,

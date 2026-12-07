@@ -49,6 +49,17 @@ pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns true iff both URLs parse cleanly and share the exact same scheme, host, and effective port.
+/// Used to prevent test endpoints from sending stored encrypted secrets to an overridden destination host.
+pub fn same_url_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a.trim()), Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
 /// Shared outbound HTTP client factory supporting:
 /// - Standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` (including SOCKS5 for Gluetun/VPN)
 /// - Automatic loading of custom CA certificates (`.pem` / `.crt`) from `$CONFIG_DIR/certs/`

@@ -53,7 +53,7 @@ pub fn inspect_file_paths(paths: &[&str], cfg: &AutomationConfig) -> HygieneVerd
             }
         }
 
-        if is_video_file(p) {
+        if is_video_file(p) && !is_in_extra_subdir(p) {
             video_count += 1;
         }
     }
@@ -72,12 +72,27 @@ pub fn inspect_file_paths(paths: &[&str], cfg: &AutomationConfig) -> HygieneVerd
     HygieneVerdict::Clean
 }
 
+fn is_in_extra_subdir(p: &Path) -> bool {
+    p.parent().is_some_and(|parent| {
+        parent.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .map(|s| s.to_ascii_lowercase())
+                .is_some_and(|s| {
+                    matches!(s.as_str(), "sample" | "samples" | "extras" | "featurettes")
+                })
+        })
+    })
+}
+
 pub fn is_archive_extension(dot_ext: &str) -> bool {
-    if matches!(dot_ext, ".rar" | ".zip" | ".7z" | ".tar") {
+    if matches!(dot_ext, ".rar" | ".zip" | ".7z" | ".tar" | ".iso" | ".001") {
         return true;
     }
-    // Split RAR volumes: .r00 .. .r99
-    if let Some(rest) = dot_ext.strip_prefix(".r")
+    // Split RAR volumes: .r00 .. .r99 and .s00 .. .s99
+    if let Some(rest) = dot_ext
+        .strip_prefix(".r")
+        .or_else(|| dot_ext.strip_prefix(".s"))
         && rest.len() == 2
         && rest.chars().all(|c| c.is_ascii_digit())
     {

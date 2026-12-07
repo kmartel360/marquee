@@ -107,7 +107,11 @@ pub async fn add_download(
     let is_magnet = |u: &str| u.len() >= 7 && u[..7].eq_ignore_ascii_case("magnet:");
 
     let (ext, bytes): (&str, Vec<u8>) =
-        if conn.client_type == ClientType::TorrentBlackhole && is_magnet(url) {
+        if conn.client_type == ClientType::TorrentBlackhole
+            && let Some(prefetched) = &add.torrent_bytes
+        {
+            ("torrent", prefetched.clone())
+        } else if conn.client_type == ClientType::TorrentBlackhole && is_magnet(url) {
             ("magnet", url.as_bytes().to_vec())
         } else {
             // Manually follow up to 10 redirects so we can enforce SSRF checks on every HTTP(S) hop

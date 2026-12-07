@@ -247,11 +247,24 @@ pub async fn import_downloaded_file(
         edition: resolved_edition.clone(),
         season: ep.as_ref().map(|e| e.season_number).or(parsed.season),
         episode: ep.as_ref().map(|e| e.episode_number).or(parsed.episode),
-        episodes: ep
-            .as_ref()
-            .map(|e| vec![e.episode_number])
-            .or_else(|| parsed.episode.map(|e| vec![e]))
-            .unwrap_or_default(),
+        episodes: if parsed.episodes.len() > 1
+            && ep
+                .as_ref()
+                .is_none_or(|e| parsed.episodes.contains(&e.episode_number))
+        {
+            parsed.episodes.clone()
+        } else {
+            ep.as_ref()
+                .map(|e| vec![e.episode_number])
+                .or_else(|| {
+                    if !parsed.episodes.is_empty() {
+                        Some(parsed.episodes.clone())
+                    } else {
+                        parsed.episode.map(|e| vec![e])
+                    }
+                })
+                .unwrap_or_default()
+        },
         absolute_episode: ep
             .as_ref()
             .and_then(|e| e.absolute_number)
@@ -318,6 +331,26 @@ pub async fn import_downloaded_file(
     let fs_config = config.clone();
     let (transfer_method, sidecars_imported, size_bytes) =
         tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>, i64)> {
+            // Reject symlinked source files to prevent exfiltrating files outside download dirs.
+            let src_lmeta = std::fs::symlink_metadata(&fs_source)
+                .with_context(|| format!("failed to inspect source file {}", fs_source.display()))?;
+            if src_lmeta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "Refusing to import symlinked source file: {}",
+                    fs_source.display()
+                );
+            }
+
+            // Ensure destination stays strictly inside the library root folder.
+            let canon_root = crate::routes::media_management::canonicalize_or_normalize(&fs_root);
+            let canon_dest = crate::routes::media_management::canonicalize_or_normalize(&fs_dest);
+            if !canon_dest.starts_with(&canon_root) || canon_dest == canon_root {
+                anyhow::bail!(
+                    "Refusing import destination outside library root folder: {}",
+                    fs_dest.display()
+                );
+            }
+
             if fs_config.minimum_free_space_mb > 0 {
                 let min_bytes = fs_config.minimum_free_space_mb.saturating_mul(1024 * 1024);
                 let health = crate::library::fs::inspect_path(&fs_root.to_string_lossy());
@@ -406,6 +439,8 @@ pub async fn import_downloaded_file(
     )
     .await;
 
+    let resolved_episode_id = ep.as_ref().map(|e| e.id.clone());
+
     let media_file_id = if let Some(row) = existing {
         let id = row.id.clone();
         let tier = crate::library::lifecycle::derive_quality_tier(
@@ -416,7 +451,7 @@ pub async fn import_downloaded_file(
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok());
         let mut active: media_files::ActiveModel = row.into();
-        active.episode_id = Set(req.episode_id.clone());
+        active.episode_id = Set(resolved_episode_id.clone());
         active.size_bytes = Set(size_bytes);
         active.resolution = Set(resolution);
         active.video_codec = Set(video_codec);
@@ -444,7 +479,7 @@ pub async fn import_downloaded_file(
         media_files::ActiveModel {
             id: Set(id.clone()),
             version_target_id: Set(req.version_target_id.clone()),
-            episode_id: Set(req.episode_id.clone()),
+            episode_id: Set(resolved_episode_id.clone()),
             relative_path: Set(rel.clone()),
             size_bytes: Set(size_bytes),
             resolution: Set(resolution),
@@ -465,6 +500,61 @@ pub async fn import_downloaded_file(
         .await?;
         id
     };
+
+    // Quality upgrade cleanup: remove any superseded media_files rows for the same
+    // (version_target_id, episode_id) slot whose relative_path differs from the newly imported file,
+    // and recycle/remove those old files + matching sidecars on disk.
+    let mut superseded_query = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(&req.version_target_id))
+        .filter(media_files::Column::Id.ne(&media_file_id));
+    superseded_query = match resolved_episode_id.as_deref() {
+        Some(ep_id) => superseded_query.filter(media_files::Column::EpisodeId.eq(ep_id)),
+        None => superseded_query.filter(media_files::Column::EpisodeId.is_null()),
+    };
+    if let Ok(superseded_rows) = superseded_query.all(db).await
+        && !superseded_rows.is_empty()
+    {
+        let mut old_paths: Vec<PathBuf> = Vec::new();
+        for old_row in superseded_rows {
+            if old_row.relative_path != rel {
+                old_paths.push(root_path.join(&old_row.relative_path));
+                let _ = media_files::Entity::delete_by_id(&old_row.id)
+                    .exec(db)
+                    .await;
+            }
+        }
+        if !old_paths.is_empty() {
+            let cleanup_root = root_path.clone();
+            let cleanup_dest = dest_path.clone();
+            let cleanup_cfg = config.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let canon_root =
+                    crate::routes::media_management::canonicalize_or_normalize(&cleanup_root);
+                for old_path in old_paths {
+                    if same_path(&old_path, &cleanup_dest) {
+                        continue;
+                    }
+                    let canon_old =
+                        crate::routes::media_management::canonicalize_or_normalize(&old_path);
+                    if !canon_old.starts_with(&canon_root) || canon_old == canon_root {
+                        continue;
+                    }
+                    for (sc_path, _) in
+                        find_matching_sidecars(&old_path, &cleanup_cfg.extra_file_extensions)
+                    {
+                        let _ = recycle_or_remove(&sc_path, &cleanup_cfg);
+                    }
+                    let _ = recycle_or_remove(&old_path, &cleanup_cfg);
+                    if cleanup_cfg.delete_empty_folders
+                        && let Some(parent) = old_path.parent()
+                    {
+                        cleanup_empty_parents(parent, &cleanup_root);
+                    }
+                }
+            })
+            .await;
+        }
+    }
 
     Ok(ImportFileResult {
         media_file_id,
@@ -656,10 +746,21 @@ pub async fn preview_organize(
                 .or(parsed.edition),
             season: ep.map(|e| e.season_number).or(parsed.season),
             episode: ep.map(|e| e.episode_number).or(parsed.episode),
-            episodes: ep
-                .map(|e| vec![e.episode_number])
-                .or_else(|| parsed.episode.map(|e| vec![e]))
-                .unwrap_or_default(),
+            episodes: if parsed.episodes.len() > 1
+                && ep.is_none_or(|e| parsed.episodes.contains(&e.episode_number))
+            {
+                parsed.episodes.clone()
+            } else {
+                ep.map(|e| vec![e.episode_number])
+                    .or_else(|| {
+                        if !parsed.episodes.is_empty() {
+                            Some(parsed.episodes.clone())
+                        } else {
+                            parsed.episode.map(|e| vec![e])
+                        }
+                    })
+                    .unwrap_or_default()
+            },
             absolute_episode: ep
                 .and_then(|e| e.absolute_number)
                 .or(parsed.absolute_episode),
@@ -860,53 +961,71 @@ pub async fn execute_organize(
         let cur_rel = plan.current_relative_path.clone();
         let tgt_rel = plan.target_relative_path.clone();
 
-        let move_outcome = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-            // Verify both source and destination stay strictly inside the library root folder.
-            let canon_root = crate::routes::media_management::canonicalize_or_normalize(&fs_root);
-            let canon_src = crate::routes::media_management::canonicalize_or_normalize(&fs_src);
-            let canon_dst = crate::routes::media_management::canonicalize_or_normalize(&fs_dst);
-            if !canon_src.starts_with(&canon_root) || !canon_dst.starts_with(&canon_root) {
-                return Err(format!(
-                    "Refusing organize move outside root folder for {media_title}"
-                ));
-            }
-
-            if let Some(parent) = fs_dst.parent() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    return Err(format!("Failed creating directory for {media_title}: {err}"));
-                }
-                apply_permissions(parent, &fs_config, true);
-            }
-
-            if needs_video_move {
-                // Re-check destination right before move to prevent TOCTOU overwrites.
-                if fs_dst.exists() && !is_case_only_rename(&fs_src, &fs_dst) {
+        let move_outcome =
+            tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, PathBuf)>, String> {
+                // Verify both source and destination stay strictly inside the library root folder.
+                let canon_root =
+                    crate::routes::media_management::canonicalize_or_normalize(&fs_root);
+                let canon_src =
+                    crate::routes::media_management::canonicalize_or_normalize(&fs_src);
+                let canon_dst =
+                    crate::routes::media_management::canonicalize_or_normalize(&fs_dst);
+                if !canon_src.starts_with(&canon_root) || !canon_dst.starts_with(&canon_root) {
                     return Err(format!(
-                        "Destination already exists for {media_title}: {tgt_rel}"
+                        "Refusing organize move outside root folder for {media_title}"
                     ));
                 }
-                if let Err(err) = safe_move_file(&fs_src, &fs_dst) {
-                    return Err(format!("Failed moving {cur_rel} -> {tgt_rel}: {err}"));
-                }
-                apply_permissions(&fs_dst, &fs_config, false);
-            }
 
-            let mut moved_sidecars = 0usize;
-            for (sc_src, sc_dst) in sidecar_pairs {
-                if sc_src.exists()
-                    && (!sc_dst.exists() || is_case_only_rename(&sc_src, &sc_dst))
-                    && safe_move_file(&sc_src, &sc_dst).is_ok()
-                {
-                    apply_permissions(&sc_dst, &fs_config, false);
-                    moved_sidecars += 1;
+                if let Some(parent) = fs_dst.parent() {
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        return Err(format!(
+                            "Failed creating directory for {media_title}: {err}"
+                        ));
+                    }
+                    apply_permissions(parent, &fs_config, true);
                 }
-            }
-            Ok(moved_sidecars)
-        })
-        .await;
 
-        match move_outcome {
-            Ok(Ok(sc_count)) => result.sidecars_moved += sc_count,
+                if needs_video_move {
+                    // Re-check destination right before move to prevent TOCTOU overwrites.
+                    if fs_dst.exists() && !is_case_only_rename(&fs_src, &fs_dst) {
+                        return Err(format!(
+                            "Destination already exists for {media_title}: {tgt_rel}"
+                        ));
+                    }
+                    if let Err(err) = safe_move_file(&fs_src, &fs_dst) {
+                        return Err(format!("Failed moving {cur_rel} -> {tgt_rel}: {err}"));
+                    }
+                    apply_permissions(&fs_dst, &fs_config, false);
+                }
+
+                let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+                for (sc_src, sc_dst) in sidecar_pairs {
+                    let canon_sc_src =
+                        crate::routes::media_management::canonicalize_or_normalize(&sc_src);
+                    let canon_sc_dst =
+                        crate::routes::media_management::canonicalize_or_normalize(&sc_dst);
+                    if !canon_sc_src.starts_with(&canon_root)
+                        || !canon_sc_dst.starts_with(&canon_root)
+                    {
+                        continue;
+                    }
+                    if sc_src.exists()
+                        && (!sc_dst.exists() || is_case_only_rename(&sc_src, &sc_dst))
+                        && safe_move_file(&sc_src, &sc_dst).is_ok()
+                    {
+                        apply_permissions(&sc_dst, &fs_config, false);
+                        moved_sidecars.push((sc_src, sc_dst));
+                    }
+                }
+                Ok(moved_sidecars)
+            })
+            .await;
+
+        let moved_sidecars = match move_outcome {
+            Ok(Ok(pairs)) => {
+                result.sidecars_moved += pairs.len();
+                pairs
+            }
             Ok(Err(msg)) => {
                 result.failed += 1;
                 result.errors.push(msg);
@@ -919,9 +1038,9 @@ pub async fn execute_organize(
                     .push(format!("Organize filesystem task panicked: {join_err}"));
                 continue;
             }
-        }
+        };
 
-        // Update DB `media_files.relative_path`; attempt disk rollback on DB failure.
+        // Update DB `media_files.relative_path`; attempt disk rollback (including sidecars) on DB failure.
         if needs_video_move {
             let db_update_err: Option<String> = match media_files::Entity::find_by_id(&plan.media_file_id)
                 .one(db)
@@ -938,7 +1057,14 @@ pub async fn execute_organize(
             if let Some(err) = db_update_err {
                 let rb_dst = dst.clone();
                 let rb_src = src.clone();
-                let _ = tokio::task::spawn_blocking(move || safe_move_file(&rb_dst, &rb_src)).await;
+                let rb_sidecars = moved_sidecars;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = safe_move_file(&rb_dst, &rb_src);
+                    for (sc_src, sc_dst) in rb_sidecars {
+                        let _ = safe_move_file(&sc_dst, &sc_src);
+                    }
+                })
+                .await;
                 result.failed += 1;
                 result.errors.push(format!(
                     "DB update failed for file {} (rolled back move): {err}",
@@ -1337,14 +1463,34 @@ pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
                 {
                     let _ = std::fs::remove_dir(&p);
                 }
-            } else if ft.is_file()
-                && let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && let Ok(age) = now.duration_since(modified)
-                && age >= max_age
-                && std::fs::remove_file(&p).is_ok()
-            {
-                *removed += 1;
+            } else if ft.is_file() {
+                // Prefer the `YYYYMMDDHHMMSS_` recycle timestamp prefix over file mtime, because
+                // same-filesystem renames preserve the library file's original mtime.
+                let recycled_at = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|name| {
+                        let prefix = name.get(..14)?;
+                        if name.as_bytes().get(14) != Some(&b'_') {
+                            return None;
+                        }
+                        let naive =
+                            chrono::NaiveDateTime::parse_from_str(prefix, "%Y%m%d%H%M%S").ok()?;
+                        let ts = naive.and_utc().timestamp();
+                        if ts >= 0 {
+                            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts as u64))
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| entry.metadata().ok().and_then(|m| m.modified().ok()));
+                if let Some(ts) = recycled_at
+                    && let Ok(age) = now.duration_since(ts)
+                    && age >= max_age
+                    && std::fs::remove_file(&p).is_ok()
+                {
+                    *removed += 1;
+                }
             }
         }
     }
@@ -1370,8 +1516,14 @@ pub fn find_matching_sidecars(video_path: &Path, allowed_exts: &[String]) -> Vec
     let mut found = Vec::new();
 
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let p = entry.path();
-        if !p.is_file() || p == video_path {
+        if p == video_path {
             continue;
         }
         let Some(ext) = p.extension().and_then(|e| e.to_str()) else {

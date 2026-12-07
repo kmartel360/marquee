@@ -78,17 +78,19 @@ onMounted(() => load(currentPath.value))
     <div class="flex items-center gap-2">
       <Input
         v-model="manualPath"
+        aria-label="Directory path"
         placeholder="/data/media/movies"
-        class="h-9 sm:h-8 font-mono text-base sm:text-xs"
+        class="min-w-0 flex-1 h-10 sm:h-8 font-mono text-base sm:text-xs"
         @keyup.enter="load(manualPath)"
       />
-      <Button size="sm" variant="outline" :disabled="loading" @click="load(manualPath)">
+      <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0" :disabled="loading" @click="load(manualPath)">
         Go
       </Button>
       <Button
         v-if="data?.parent_path"
         size="sm"
         variant="outline"
+        class="h-10 sm:h-8 shrink-0"
         title="Parent directory"
         aria-label="Parent directory"
         @click="load(data.parent_path)"
@@ -144,9 +146,10 @@ onMounted(() => load(currentPath.value))
     </div>
 
     <div class="flex justify-end gap-2">
-      <Button size="sm" variant="ghost" @click="emit('cancel')">Cancel</Button>
+      <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="emit('cancel')">Cancel</Button>
       <Button
         size="sm"
+        class="h-10 sm:h-8"
         :disabled="!data?.health.exists || !data?.health.is_dir || !data?.health.readable"
         @click="emit('select', currentPath)"
       >

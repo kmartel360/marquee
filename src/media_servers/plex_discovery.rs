@@ -152,7 +152,7 @@ pub async fn create_discovery_pin(
         .await
         .map_err(AppError::Internal)?;
 
-    let client = http.default_client().map_err(AppError::Internal)?;
+    let client = http.build_no_redirects(false, None).map_err(AppError::Internal)?;
     let base = cfg.api_base_url.trim_end_matches('/').to_string();
     let url = format!("{base}/api/v2/pins?strong=true");
 
@@ -226,7 +226,7 @@ pub async fn poll_discovery_pin(
         ));
     }
 
-    let client = http.default_client().map_err(AppError::Internal)?;
+    let client = http.build_no_redirects(false, None).map_err(AppError::Internal)?;
     let pin_url = format!("{}/api/v2/pins/{pin_id}", pending.api_base_url);
 
     let pin_res = client

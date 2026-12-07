@@ -61,6 +61,7 @@ url = "2.5"
 reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "json",
+    "multipart",
     "socks",
 ] }
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }

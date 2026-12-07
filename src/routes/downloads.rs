@@ -762,6 +762,16 @@ async fn retry_tracked_import(
         return Err(AppError::NotFound);
     };
 
+    if !matches!(
+        existing.state.as_str(),
+        "needs_manual_import" | "failed" | "importing" | "relocating" | "downloading"
+    ) {
+        return Err(AppError::BadRequest(format!(
+            "Cannot retry import for download in state '{}'",
+            existing.state
+        )));
+    }
+
     let mut active: tracked_downloads::ActiveModel = existing.into();
     active.state = Set("downloading".to_string());
     active.retry_count = Set(0);
@@ -851,19 +861,23 @@ async fn manual_import_tracked(
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
+    let client_row = download_clients::Entity::find_by_id(&tracked.client_id)
+        .one(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let client_name = client_row.as_ref().map(|c| c.name.clone());
+    let client_remove_completed = client_row.as_ref().is_some_and(|c| c.remove_completed);
+
     let now = Utc::now().fixed_offset();
-    let next_state = if tracked.protocol == "torrent" {
+    let next_state = if tracked.protocol == "torrent"
+        && tracked.external_id.is_some()
+        && client_remove_completed
+    {
         "imported_seeding"
     } else {
         "imported"
     };
-
-    let client_name = download_clients::Entity::find_by_id(&tracked.client_id)
-        .one(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .map(|c| c.name);
 
     let mut active: tracked_downloads::ActiveModel = tracked.clone().into();
     active.media_item_id = Set(Some(target.media_item_id.clone()));

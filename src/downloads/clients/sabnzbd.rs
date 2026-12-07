@@ -79,6 +79,9 @@ pub async fn add_download(
     }
 
     let val = sab_get(http, conn, &params).await?;
+    if val.get("status").and_then(Value::as_bool) == Some(false) {
+        bail!("SABnzbd rejected NZB URL");
+    }
     let nzo_id = val
         .get("nzo_ids")
         .and_then(Value::as_array)
@@ -140,8 +143,8 @@ pub async fn fetch_queue(
                 category: s.get("cat").and_then(Value::as_str).map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
-                size_bytes: (mb * 1024.0 * 1024.0) as u64,
-                remaining_bytes: (mbleft * 1024.0 * 1024.0) as u64,
+                size_bytes: (mb.max(0.0) * 1024.0 * 1024.0) as u64,
+                remaining_bytes: (mbleft.max(0.0) * 1024.0 * 1024.0) as u64,
                 progress_pct: pct.clamp(0.0, 100.0),
                 download_speed_bps: if status == "downloading" { speed_bps } else { 0 },
                 eta_seconds: None,

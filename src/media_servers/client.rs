@@ -24,8 +24,9 @@ pub async fn test_connection(
         bail!("API token is required");
     }
 
-    let client = http.build(allow_insecure_tls, None)?;
     let base = base_url.trim().trim_end_matches('/');
+    crate::http_client::reject_cloud_metadata_url(base)?;
+    let client = http.build_no_redirects(allow_insecure_tls, None)?;
 
     match server_type {
         MediaServerType::Plex => test_plex(&client, base, token).await,
@@ -50,8 +51,9 @@ pub async fn refresh_library(
         bail!("API token is not configured for this media server");
     }
 
-    let client = http.build(allow_insecure_tls, None)?;
     let base = base_url.trim().trim_end_matches('/');
+    crate::http_client::reject_cloud_metadata_url(base)?;
+    let client = http.build_no_redirects(allow_insecure_tls, None)?;
 
     match server_type {
         MediaServerType::Plex => refresh_plex(&client, base, token, mapped_path).await,

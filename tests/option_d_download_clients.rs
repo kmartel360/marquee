@@ -794,3 +794,342 @@ async fn qbittorrent_api_key_rtorrent_and_blackhole_clients_work() {
             .any(|i| i["external_id"] == "Finished.Movie.2025.mkv" && i["status"] == "completed")
     );
 }
+
+#[tokio::test]
+async fn qbittorrent_uses_multipart_and_resolves_prowlarr_torrent_and_magnet_redirects() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock = MockServer::start().await;
+
+    // 1. Prowlarr endpoint serving a real bencoded .torrent file
+    Mock::given(method("GET"))
+        .and(path("/prowlarr/1/download"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/x-bittorrent")
+                .set_body_bytes(b"d8:announce20:http://tracker.local4:infod4:name4:testee".to_vec()),
+        )
+        .mount(&mock)
+        .await;
+
+    // 2. Prowlarr endpoint returning 302 redirect to a magnet URI
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=RedirectShow";
+    Mock::given(method("GET"))
+        .and(path("/prowlarr/2/download"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", magnet))
+        .mount(&mock)
+        .await;
+
+    // Mock qBittorrent auth
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=qbit_mp_sid; Path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&mock)
+        .await;
+
+    // Expect multipart .torrent upload for download #1
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .and(wiremock::matchers::body_string_contains("name=\"torrents\""))
+        .and(wiremock::matchers::body_string_contains("application/x-bittorrent"))
+        .and(wiremock::matchers::body_string_contains("http://tracker.local"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Expect multipart magnet URL upload for download #2
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .and(wiremock::matchers::body_string_contains("name=\"urls\""))
+        .and(wiremock::matchers::body_string_contains(magnet))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Register qBittorrent client
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "qBit Multipart",
+                        "client_type": "qbittorrent",
+                        "base_url": format!("{}/qbit", mock.uri()),
+                        "username": "admin",
+                        "secret": "pass",
+                        "enabled": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // Grab #1: Prowlarr serves .torrent bytes -> qBit receives multipart `torrents` file
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/grab")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "protocol": "torrent",
+                        "download_url": format!("{}/prowlarr/1/download", mock.uri()),
+                        "title": "Test.Show.S01E01.1080p.WEB-DL",
+                        "media_type": "tv"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // Grab #2: Prowlarr 302 redirects to magnet -> qBit receives multipart `urls` magnet & infohash
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/grab")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "protocol": "torrent",
+                        "download_url": format!("{}/prowlarr/2/download", mock.uri()),
+                        "title": "Redirect.Show.S01E01.1080p.WEB-DL",
+                        "media_type": "tv"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = body_json(res).await;
+    assert_eq!(
+        body["external_id"],
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+}
+
+#[tokio::test]
+async fn transmission_deluge_rtorrent_upload_prefetched_torrent_bytes_and_ssrf_redirect_blocked() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock = MockServer::start().await;
+
+    let raw_torrent = b"d8:announce20:http://tracker.local4:infod4:name4:testee";
+    let expected_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        raw_torrent,
+    );
+
+    // Prowlarr .torrent download endpoint
+    Mock::given(method("GET"))
+        .and(path("/prowlarr/torrent/download"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/x-bittorrent")
+                .set_body_bytes(raw_torrent.to_vec()),
+        )
+        .mount(&mock)
+        .await;
+
+    // Malicious SSRF redirect to AWS/cloud metadata endpoint
+    Mock::given(method("GET"))
+        .and(path("/prowlarr/ssrf/download"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/latest/meta-data/"),
+        )
+        .mount(&mock)
+        .await;
+
+    // 1. Transmission mock expecting `metainfo` base64
+    Mock::given(method("POST"))
+        .and(path("/trans/transmission/rpc"))
+        .and(wiremock::matchers::body_string_contains("\"metainfo\""))
+        .and(wiremock::matchers::body_string_contains(expected_b64.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": { "torrent-added": { "hashString": "transhash1" } }
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/trans/transmission/rpc"))
+        .and(wiremock::matchers::body_string_contains("\"torrent-set\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": {}
+        })))
+        .mount(&mock)
+        .await;
+
+    // 2. Deluge mock expecting `core.add_torrent_file` with base64
+    Mock::given(method("POST"))
+        .and(path("/deluge/json"))
+        .and(wiremock::matchers::body_string_contains("\"auth.login\""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "_session_id=deluge_sid; Path=/")
+                .set_body_json(json!({ "result": true, "error": null })),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/deluge/json"))
+        .and(wiremock::matchers::body_string_contains("\"core.add_torrent_file\""))
+        .and(wiremock::matchers::body_string_contains(expected_b64.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "delugehash1",
+            "error": null
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/deluge/json"))
+        .and(wiremock::matchers::body_string_contains("\"label."))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null,
+            "error": null
+        })))
+        .mount(&mock)
+        .await;
+
+    // 3. rTorrent mock expecting `load.raw_start` with `<base64>`
+    Mock::given(method("POST"))
+        .and(path("/rtorrent/RPC2"))
+        .and(wiremock::matchers::body_string_contains(
+            "<methodName>load.raw_start</methodName>",
+        ))
+        .and(wiremock::matchers::body_string_contains(format!(
+            "<base64>{expected_b64}</base64>"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<?xml version=\"1.0\"?><methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>",
+        ))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Register Transmission, Deluge, rTorrent
+    let mut client_ids = Vec::new();
+    for (name, ctype, subpath) in [
+        ("Trans Raw", "transmission", "/trans"),
+        ("Deluge Raw", "deluge", "/deluge"),
+        ("rTorrent Raw", "rtorrent", "/rtorrent/RPC2"),
+    ] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/downloads/clients")
+                    .header("content-type", "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        json!({
+                            "name": name,
+                            "client_type": ctype,
+                            "base_url": format!("{}{}", mock.uri(), subpath),
+                            "username": "admin",
+                            "secret": "pass",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        client_ids.push(body_json(res).await["id"].as_str().unwrap().to_string());
+    }
+
+    // Grab into each client -> all 3 must receive pre-fetched base64 torrent bytes
+    for cid in &client_ids {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/downloads/grab")
+                    .header("content-type", "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        json!({
+                            "protocol": "torrent",
+                            "client_id": cid,
+                            "download_url": format!("{}/prowlarr/torrent/download", mock.uri()),
+                            "title": "Prefetched.Show.S01E01",
+                            "media_type": "tv"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    // SSRF redirect to 169.254.169.254 must be hard-blocked with 400
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/grab")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "protocol": "torrent",
+                        "client_id": &client_ids[0],
+                        "download_url": format!("{}/prowlarr/ssrf/download", mock.uri()),
+                        "title": "Evil.SSRF.Redirect",
+                        "media_type": "tv"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}

@@ -353,15 +353,22 @@ pub(crate) fn validate_import_source_path(
     let src = std::path::Path::new(trimmed);
     let canonical_src = canonicalize_or_normalize(src);
 
-    if let Ok(canonical_cfg) = std::fs::canonicalize(config_dir)
-        && canonical_src.starts_with(&canonical_cfg)
-    {
+    if canonical_src.parent().is_none() {
+        return Err(AppError::Forbidden(
+            "Importing from the filesystem root is not allowed".to_string(),
+        ));
+    }
+
+    let canonical_cfg = canonicalize_or_normalize(config_dir);
+    if canonical_src.starts_with(&canonical_cfg) {
         return Err(AppError::Forbidden(
             "Importing files from the Marquee config directory is not allowed".to_string(),
         ));
     }
 
-    const BLOCKED_PREFIXES: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/root", "/var/run"];
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "/etc", "/proc", "/sys", "/dev", "/root", "/run", "/var/run",
+    ];
     for prefix in BLOCKED_PREFIXES {
         if canonical_src.starts_with(std::path::Path::new(prefix)) {
             return Err(AppError::Forbidden(

@@ -83,13 +83,14 @@ const showSecondarySecret = ref(false)
 const showTriggersSection = ref(false)
 const showAdvancedSection = ref(false)
 
-// Card states
-const testingId = ref<string | null>(null)
-const togglingId = ref<string | null>(null)
+// Card states (per-card maps so concurrent actions don't clobber each other)
+const testingIds = ref<Record<string, boolean>>({})
+const togglingIds = ref<Record<string, boolean>>({})
 
 // Delete confirmation modal
 const deleteTarget = ref<NotificationChannel | null>(null)
 const deleting = ref(false)
+const deleteError = ref<string | null>(null)
 
 const form = ref({
   name: '',
@@ -328,6 +329,7 @@ function buildPayload() {
 }
 
 async function testFormChannel() {
+  if (testing.value || saving.value) return
   testing.value = true
   modalError.value = null
   modalNotice.value = null
@@ -344,6 +346,9 @@ async function testFormChannel() {
       }),
     })
     modalNotice.value = 'Test notification delivered successfully!'
+    if (editingId.value) {
+      await load()
+    }
   } catch (err) {
     modalError.value = err instanceof ApiError ? err.displayMessage() : 'Test notification failed'
   } finally {
@@ -352,7 +357,8 @@ async function testFormChannel() {
 }
 
 async function testSavedChannel(ch: NotificationChannel) {
-  testingId.value = ch.id
+  if (testingIds.value[ch.id]) return
+  testingIds.value = { ...testingIds.value, [ch.id]: true }
   error.value = null
   notice.value = null
   try {
@@ -366,12 +372,15 @@ async function testSavedChannel(ch: NotificationChannel) {
     error.value = err instanceof ApiError ? err.displayMessage() : `Test failed for "${ch.name}"`
     await load()
   } finally {
-    testingId.value = null
+    const next = { ...testingIds.value }
+    delete next[ch.id]
+    testingIds.value = next
   }
 }
 
 async function toggleEnabled(ch: NotificationChannel) {
-  togglingId.value = ch.id
+  if (togglingIds.value[ch.id]) return
+  togglingIds.value = { ...togglingIds.value, [ch.id]: true }
   error.value = null
   notice.value = null
   try {
@@ -399,11 +408,14 @@ async function toggleEnabled(ch: NotificationChannel) {
     error.value =
       err instanceof ApiError ? err.displayMessage() : `Failed to update "${ch.name}"`
   } finally {
-    togglingId.value = null
+    const next = { ...togglingIds.value }
+    delete next[ch.id]
+    togglingIds.value = next
   }
 }
 
 async function saveChannel() {
+  if (saving.value || testing.value) return
   saving.value = true
   modalError.value = null
   modalNotice.value = null
@@ -435,9 +447,9 @@ async function saveChannel() {
 }
 
 async function confirmDeleteChannel() {
-  if (!deleteTarget.value) return
+  if (!deleteTarget.value || deleting.value) return
   deleting.value = true
-  error.value = null
+  deleteError.value = null
   notice.value = null
   const target = deleteTarget.value
   try {
@@ -446,7 +458,7 @@ async function confirmDeleteChannel() {
     notice.value = `Removed "${target.name}".`
     await load()
   } catch (err) {
-    error.value =
+    deleteError.value =
       err instanceof ApiError ? err.displayMessage() : 'Failed to delete notification channel'
   } finally {
     deleting.value = false
@@ -659,17 +671,17 @@ onMounted(() => {
                 size="sm"
                 variant="outline"
                 class="h-10 sm:h-8"
-                :disabled="testingId === ch.id"
+                :disabled="Boolean(testingIds[ch.id])"
                 @click="testSavedChannel(ch)"
               >
                 <Send class="size-3.5" />
-                {{ testingId === ch.id ? 'Sending…' : 'Test' }}
+                {{ testingIds[ch.id] ? 'Sending…' : 'Test' }}
               </Button>
               <Button
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
-                :disabled="togglingId === ch.id"
+                :disabled="Boolean(togglingIds[ch.id])"
                 :aria-label="`${ch.enabled ? 'Disable' : 'Enable'} ${ch.name}`"
                 @click="toggleEnabled(ch)"
               >
@@ -696,7 +708,7 @@ onMounted(() => {
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
                 :aria-label="`Delete ${ch.name}`"
-                @click="deleteTarget = ch"
+                @click="deleteError = null; deleteTarget = ch"
               >
                 <Trash2 class="size-4 text-destructive sm:size-3.5" />
               </Button>
@@ -1306,7 +1318,7 @@ onMounted(() => {
               form="notification-channel-form"
               size="sm"
               class="h-10 sm:h-8"
-              :disabled="saving"
+              :disabled="saving || testing"
             >
               {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Add Channel' }}
             </Button>
@@ -1336,10 +1348,18 @@ onMounted(() => {
             </p>
           </div>
         </div>
-        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-sm sm:px-5">
-          Are you sure you want to remove
-          <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>? This deletes its
-          stored webhook URL, tokens, and signing secrets.
+        <div class="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 text-sm sm:px-5">
+          <div
+            v-if="deleteError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {{ deleteError }}
+          </div>
+          <p>
+            Are you sure you want to remove
+            <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>? This deletes its
+            stored webhook URL, tokens, and signing secrets.
+          </p>
         </div>
         <div class="flex items-center justify-end gap-2 border-t bg-muted/20 px-4 py-3 sm:px-5">
           <Button

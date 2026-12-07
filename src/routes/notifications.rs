@@ -257,19 +257,28 @@ async fn test_channel(
                 || body.config.is_some()
                 || body.secrets.is_some()
                 || body.allow_insecure_tls.is_some();
-            let pub_cfg = body.config.unwrap_or_else(|| {
-                serde_json::from_str(&existing.config_json).unwrap_or_default()
-            });
-            let mut sec_cfg: ChannelSecretConfig = if existing.channel_type == ct.as_str() {
-                existing
-                    .secret_config_enc
-                    .as_deref()
-                    .and_then(|enc| state.secret_key.decrypt(enc).ok())
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default()
-            } else {
-                ChannelSecretConfig::default()
+            let existing_pub: ChannelPublicConfig =
+                serde_json::from_str(&existing.config_json).unwrap_or_default();
+            let pub_cfg = body.config.unwrap_or_else(|| existing_pub.clone());
+            let url_origin_matches = match (
+                pub_cfg.url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                existing_pub.url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (None, None) => true,
+                (Some(a), Some(b)) => crate::http_client::same_url_origin(a, b),
+                _ => false,
             };
+            let mut sec_cfg: ChannelSecretConfig =
+                if existing.channel_type == ct.as_str() && url_origin_matches {
+                    existing
+                        .secret_config_enc
+                        .as_deref()
+                        .and_then(|enc| state.secret_key.decrypt(enc).ok())
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default()
+                } else {
+                    ChannelSecretConfig::default()
+                };
             if let Some(incoming) = body.secrets {
                 sec_cfg.merge_from(&incoming);
             }

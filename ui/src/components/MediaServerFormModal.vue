@@ -482,6 +482,7 @@ function removeMapping(idx: number) {
 }
 
 async function testFormConnection() {
+  if (testing.value || saving.value) return
   testing.value = true
   modalError.value = null
   modalNotice.value = null
@@ -512,6 +513,7 @@ async function testFormConnection() {
 }
 
 async function saveServer() {
+  if (saving.value || testing.value) return
   saving.value = true
   modalError.value = null
   modalNotice.value = null
@@ -983,11 +985,13 @@ async function saveServer() {
               >
                 <Input
                   v-model="mapping.local_prefix"
+                  aria-label="Marquee local path prefix"
                   class="text-base sm:text-sm"
                   placeholder="Marquee path (e.g. /data/movies)"
                 />
                 <Input
                   v-model="mapping.remote_prefix"
+                  aria-label="Media server remote path prefix"
                   class="text-base sm:text-sm"
                   placeholder="Server path (e.g. /movies)"
                 />
@@ -1054,7 +1058,7 @@ async function saveServer() {
             form="media-server-form"
             size="sm"
             class="h-10 sm:h-8"
-            :disabled="saving"
+            :disabled="saving || testing"
           >
             {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Add Server' }}
           </Button>

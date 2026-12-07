@@ -361,11 +361,13 @@ async fn torrent_happy_path_seed_limits_hardlink_import_and_post_seed_cleanup() 
     .await
     .unwrap();
 
-    // Mock qBit /torrents/add asserting ratioLimit=2.00 and seedingTimeLimit=10080
+    // Mock qBit /torrents/add asserting multipart ratioLimit=2.00 and seedingTimeLimit=10080
     Mock::given(method("POST"))
         .and(path("/qbit/api/v2/torrents/add"))
-        .and(body_string_contains("ratioLimit=2.00"))
-        .and(body_string_contains("seedingTimeLimit=10080"))
+        .and(body_string_contains("name=\"ratioLimit\""))
+        .and(body_string_contains("2.00"))
+        .and(body_string_contains("name=\"seedingTimeLimit\""))
+        .and(body_string_contains("10080"))
         .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
         .expect(1)
         .mount(&mock)

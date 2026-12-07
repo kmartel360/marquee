@@ -72,15 +72,16 @@ const notice = ref<string | null>(null)
 const showForm = ref(false)
 const editingServer = ref<MediaServer | null>(null)
 
-// Card action states
-const refreshingId = ref<string | null>(null)
+// Card action states (per-card maps so concurrent actions don't clobber each other)
+const refreshingIds = ref<Record<string, boolean>>({})
 const refreshingAll = ref(false)
-const testingCardId = ref<string | null>(null)
-const togglingId = ref<string | null>(null)
+const testingCardIds = ref<Record<string, boolean>>({})
+const togglingIds = ref<Record<string, boolean>>({})
 
 // Delete confirmation dialog
 const deleteTarget = ref<MediaServer | null>(null)
 const deleting = ref(false)
+const deleteError = ref<string | null>(null)
 
 const enabledServersCount = computed(() => servers.value.filter((s) => s.enabled).length)
 
@@ -140,7 +141,8 @@ async function onMediaServerSaved(msg: string) {
 }
 
 async function testSavedServer(srv: MediaServer) {
-  testingCardId.value = srv.id
+  if (testingCardIds.value[srv.id]) return
+  testingCardIds.value = { ...testingCardIds.value, [srv.id]: true }
   error.value = null
   notice.value = null
   try {
@@ -155,12 +157,15 @@ async function testSavedServer(srv: MediaServer) {
       err instanceof ApiError ? err.displayMessage() : `Connection test failed for ${srv.name}`
     await load()
   } finally {
-    testingCardId.value = null
+    const next = { ...testingCardIds.value }
+    delete next[srv.id]
+    testingCardIds.value = next
   }
 }
 
 async function toggleEnabled(srv: MediaServer) {
-  togglingId.value = srv.id
+  if (togglingIds.value[srv.id]) return
+  togglingIds.value = { ...togglingIds.value, [srv.id]: true }
   error.value = null
   notice.value = null
   try {
@@ -186,14 +191,16 @@ async function toggleEnabled(srv: MediaServer) {
     error.value =
       err instanceof ApiError ? err.displayMessage() : `Failed to update ${srv.name}`
   } finally {
-    togglingId.value = null
+    const next = { ...togglingIds.value }
+    delete next[srv.id]
+    togglingIds.value = next
   }
 }
 
 async function confirmDeleteServer() {
-  if (!deleteTarget.value) return
+  if (!deleteTarget.value || deleting.value) return
   deleting.value = true
-  error.value = null
+  deleteError.value = null
   notice.value = null
   const target = deleteTarget.value
   try {
@@ -202,7 +209,7 @@ async function confirmDeleteServer() {
     notice.value = `Removed "${target.name}".`
     await load()
   } catch (err) {
-    error.value =
+    deleteError.value =
       err instanceof ApiError ? err.displayMessage() : 'Failed to delete media server'
   } finally {
     deleting.value = false
@@ -210,7 +217,8 @@ async function confirmDeleteServer() {
 }
 
 async function refreshNow(srv: MediaServer) {
-  refreshingId.value = srv.id
+  if (refreshingIds.value[srv.id] || refreshingAll.value) return
+  refreshingIds.value = { ...refreshingIds.value, [srv.id]: true }
   error.value = null
   notice.value = null
   try {
@@ -225,7 +233,9 @@ async function refreshNow(srv: MediaServer) {
       err instanceof ApiError ? err.displayMessage() : `Refresh failed for ${srv.name}`
     await load()
   } finally {
-    refreshingId.value = null
+    const next = { ...refreshingIds.value }
+    delete next[srv.id]
+    refreshingIds.value = next
   }
 }
 
@@ -444,25 +454,25 @@ onMounted(() => {
                 size="sm"
                 variant="outline"
                 class="h-10 sm:h-8"
-                :disabled="testingCardId === srv.id"
+                :disabled="Boolean(testingCardIds[srv.id])"
                 @click="testSavedServer(srv)"
               >
                 <FlaskConical
                   class="size-3.5"
-                  :class="{ 'animate-pulse': testingCardId === srv.id }"
+                  :class="{ 'animate-pulse': Boolean(testingCardIds[srv.id]) }"
                 />
-                {{ testingCardId === srv.id ? 'Testing…' : 'Test' }}
+                {{ testingCardIds[srv.id] ? 'Testing…' : 'Test' }}
               </Button>
               <Button
                 size="sm"
                 variant="outline"
                 class="h-10 sm:h-8"
-                :disabled="refreshingId === srv.id"
+                :disabled="Boolean(refreshingIds[srv.id]) || refreshingAll"
                 @click="refreshNow(srv)"
               >
                 <RefreshCw
                   class="size-3.5"
-                  :class="{ 'animate-spin': refreshingId === srv.id }"
+                  :class="{ 'animate-spin': Boolean(refreshingIds[srv.id]) }"
                 />
                 Refresh
               </Button>
@@ -470,7 +480,7 @@ onMounted(() => {
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
-                :disabled="togglingId === srv.id"
+                :disabled="Boolean(togglingIds[srv.id])"
                 :aria-label="`${srv.enabled ? 'Disable' : 'Enable'} ${srv.name}`"
                 @click="toggleEnabled(srv)"
               >
@@ -493,7 +503,7 @@ onMounted(() => {
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
                 :aria-label="`Delete ${srv.name}`"
-                @click="deleteTarget = srv"
+                @click="deleteError = null; deleteTarget = srv"
               >
                 <Trash2 class="size-4 text-destructive sm:size-3.5" />
               </Button>
@@ -533,10 +543,18 @@ onMounted(() => {
             </p>
           </div>
         </div>
-        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-sm sm:px-5">
-          Are you sure you want to remove
-          <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>? This deletes its
-          stored credentials and path mappings.
+        <div class="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 text-sm sm:px-5">
+          <div
+            v-if="deleteError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {{ deleteError }}
+          </div>
+          <p>
+            Are you sure you want to remove
+            <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>? This deletes its
+            stored credentials and path mappings.
+          </p>
         </div>
         <div class="flex items-center justify-end gap-2 border-t bg-muted/20 px-4 py-3 sm:px-5">
           <Button

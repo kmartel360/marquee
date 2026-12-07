@@ -22,11 +22,11 @@ const emit = defineEmits<{
 
 <template>
   <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
-    <div class="scrollbar-none max-w-full overflow-x-auto">
+    <div class="scrollbar-none min-w-0 max-w-full overflow-x-auto">
       <div
         role="tablist"
         :aria-label="ariaLabel || 'Section tabs'"
-        class="inline-flex items-center gap-1.5 whitespace-nowrap"
+        class="flex w-max items-center gap-1.5 whitespace-nowrap pr-1"
       >
         <Button
           v-for="tab in tabs"
@@ -36,7 +36,7 @@ const emit = defineEmits<{
           role="tab"
           :aria-selected="modelValue === tab.id"
           :variant="modelValue === tab.id ? 'default' : 'ghost'"
-          class="h-9 sm:h-8"
+          class="h-10 sm:h-8 shrink-0"
           @click="emit('update:modelValue', tab.id)"
         >
           <component :is="tab.icon" v-if="tab.icon" class="size-4 shrink-0" />

@@ -44,7 +44,11 @@ async fn rpc_call(
         bail!("NZBGet RPC '{method}' returned HTTP {}", res.status());
     }
 
-    let parsed: NzbgetRpcResponse = res.json().await.context("Invalid NZBGet JSON")?;
+    let parsed: NzbgetRpcResponse = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid NZBGet JSON")?;
     if let Some(err) = parsed.error {
         bail!("NZBGet RPC '{method}' error: {err}");
     }

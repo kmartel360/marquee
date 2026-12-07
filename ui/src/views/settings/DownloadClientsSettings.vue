@@ -145,6 +145,8 @@ const downloadClientTabs = computed<PageTabItem<DownloadClientsTab>[]>(() => [
 
 function selectTab(next: DownloadClientsTab) {
   activeTab.value = next
+  error.value = null
+  notice.value = null
   if (next === 'queue') {
     refreshQueue()
   }
@@ -601,8 +603,10 @@ function requestRemoveClient(c: DownloadClientItem) {
 
 async function removeClient(id: string) {
   error.value = null
+  notice.value = null
   try {
     await apiFetch(`/api/v1/downloads/clients/${id}`, { method: 'DELETE' })
+    notice.value = 'Download client deleted.'
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete client'
@@ -617,6 +621,7 @@ async function addMapping() {
   }
   savingMapping.value = true
   error.value = null
+  notice.value = null
   try {
     await apiFetch('/api/v1/downloads/mappings', {
       method: 'POST',
@@ -646,8 +651,10 @@ function requestRemoveMapping(m: RemoteMapping) {
 
 async function removeMapping(id: string) {
   error.value = null
+  notice.value = null
   try {
     await apiFetch(`/api/v1/downloads/mappings/${id}`, { method: 'DELETE' })
+    notice.value = 'Remote path mapping deleted.'
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove mapping'
@@ -668,6 +675,7 @@ function requestRemoveQueue(item: QueueItem, blocklistItem: boolean) {
 
 async function removeQueue(item: QueueItem, blocklistItem: boolean) {
   error.value = null
+  notice.value = null
   const params = new URLSearchParams({
     delete_files: deleteQueueFiles.value ? 'true' : 'false',
     blocklist: blocklistItem ? 'true' : 'false',
@@ -697,8 +705,10 @@ function requestRemoveBlocklistEntry(b: BlocklistItem) {
 
 async function removeBlocklistEntry(id: string) {
   error.value = null
+  notice.value = null
   try {
     await apiFetch(`/api/v1/downloads/blocklist/${id}`, { method: 'DELETE' })
+    notice.value = 'Blocklist entry removed.'
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove blocklist entry'

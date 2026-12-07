@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
@@ -53,15 +54,29 @@ fn xml_unescape(input: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn build_xmlrpc_call(method: &str, params: &[&str]) -> String {
+enum XmlParam<'a> {
+    Str(&'a str),
+    Base64(String),
+}
+
+fn build_xmlrpc_call_typed(method: &str, params: &[XmlParam<'_>]) -> String {
     let mut xml = format!(
         "<?xml version=\"1.0\"?><methodCall><methodName>{}</methodName><params>",
         xml_escape(method)
     );
     for p in params {
-        xml.push_str("<param><value><string>");
-        xml.push_str(&xml_escape(p));
-        xml.push_str("</string></value></param>");
+        match p {
+            XmlParam::Str(s) => {
+                xml.push_str("<param><value><string>");
+                xml.push_str(&xml_escape(s));
+                xml.push_str("</string></value></param>");
+            }
+            XmlParam::Base64(b64) => {
+                xml.push_str("<param><value><base64>");
+                xml.push_str(b64);
+                xml.push_str("</base64></value></param>");
+            }
+        }
     }
     xml.push_str("</params></methodCall>");
     xml
@@ -137,14 +152,14 @@ fn parse_xmlrpc_value(s: &str) -> Option<(XmlVal, &str)> {
     Some((XmlVal::Str(text), &rest[val_end + 8..]))
 }
 
-async fn xmlrpc_call(
+async fn xmlrpc_call_typed(
     http: &reqwest::Client,
     conn: &ClientConnection,
     method: &str,
-    params: &[&str],
+    params: &[XmlParam<'_>],
 ) -> Result<XmlVal> {
     let url = conn.base_url.trim().to_string();
-    let payload = build_xmlrpc_call(method, params);
+    let payload = build_xmlrpc_call_typed(method, params);
 
     let mut req = http
         .post(&url)
@@ -190,6 +205,16 @@ async fn xmlrpc_call(
     Ok(val)
 }
 
+async fn xmlrpc_call(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    method: &str,
+    params: &[&str],
+) -> Result<XmlVal> {
+    let typed: Vec<XmlParam<'_>> = params.iter().copied().map(XmlParam::Str).collect();
+    xmlrpc_call_typed(http, conn, method, &typed).await
+}
+
 pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
     let version = xmlrpc_call(http, conn, "system.client_version", &[])
         .await?
@@ -214,11 +239,6 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let method = if add.paused {
-        "load.normal"
-    } else {
-        "load.start"
-    };
     // Sanitize category to prevent rTorrent inline command chaining (`;` / quotes / control chars).
     let safe_cat: String = add
         .category
@@ -232,12 +252,32 @@ pub async fn add_download(
         None
     };
 
-    let mut params: Vec<&str> = vec!["", add.download_url.as_str()];
-    if let Some(ref cmd) = cat_cmd {
-        params.push(cmd.as_str());
+    if let Some(bytes) = &add.torrent_bytes {
+        let method = if add.paused {
+            "load.raw"
+        } else {
+            "load.raw_start"
+        };
+        let mut params: Vec<XmlParam<'_>> = vec![
+            XmlParam::Str(""),
+            XmlParam::Base64(BASE64_STANDARD.encode(bytes)),
+        ];
+        if let Some(ref cmd) = cat_cmd {
+            params.push(XmlParam::Str(cmd.as_str()));
+        }
+        xmlrpc_call_typed(http, conn, method, &params).await?;
+    } else {
+        let method = if add.paused {
+            "load.normal"
+        } else {
+            "load.start"
+        };
+        let mut params: Vec<&str> = vec!["", add.download_url.as_str()];
+        if let Some(ref cmd) = cat_cmd {
+            params.push(cmd.as_str());
+        }
+        xmlrpc_call(http, conn, method, &params).await?;
     }
-
-    xmlrpc_call(http, conn, method, &params).await?;
     Ok(crate::downloads::clients::extract_magnet_infohash(
         &add.download_url,
     ))

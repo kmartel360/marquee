@@ -20,7 +20,7 @@ pub async fn send_notification(
     allow_insecure_tls: bool,
     payload: &NotificationPayload,
 ) -> Result<()> {
-    let client = http.build(allow_insecure_tls, None)?;
+    let client = http.build_no_redirects(allow_insecure_tls, None)?;
 
     match channel_type {
         ChannelType::Discord => send_discord(&client, pub_cfg, sec_cfg, payload).await,

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,7 +51,11 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
         .find(|pair| pair.starts_with("_session_id="))
         .map(str::to_string);
 
-    let parsed: DelugeRpcResponse = res.json().await.context("Invalid Deluge auth JSON")?;
+    let parsed: DelugeRpcResponse = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid Deluge auth JSON")?;
     if parsed.error.is_some() || parsed.result == Some(Value::Bool(false)) {
         bail!("Deluge rejected password");
     }
@@ -119,20 +124,40 @@ pub async fn add_download(
     let cookie = login(http, conn).await?;
     let options = json!({ "add_paused": add.paused });
 
-    let method = if add.download_url.trim().to_ascii_lowercase().starts_with("magnet:") {
-        "core.add_torrent_magnet"
+    let (method, params) = if let Some(bytes) = &add.torrent_bytes {
+        let safe_name: String = add
+            .title
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(120)
+            .collect();
+        let filename = if safe_name.trim().is_empty() {
+            "release.torrent".to_string()
+        } else {
+            format!("{}.torrent", safe_name.trim())
+        };
+        (
+            "core.add_torrent_file",
+            json!([filename, BASE64_STANDARD.encode(bytes), options]),
+        )
+    } else if add
+        .download_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("magnet:")
+    {
+        ("core.add_torrent_magnet", json!([add.download_url, options]))
     } else {
-        "core.add_torrent_url"
+        ("core.add_torrent_url", json!([add.download_url, options]))
     };
 
-    let hash_val = rpc_call(
-        http,
-        conn,
-        cookie.as_deref(),
-        method,
-        json!([add.download_url, options]),
-    )
-    .await?;
+    let hash_val = rpc_call(http, conn, cookie.as_deref(), method, params).await?;
 
     let hash = hash_val.as_str().map(str::to_string);
     if let Some(ref h) = hash {

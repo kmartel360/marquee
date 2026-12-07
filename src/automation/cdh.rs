@@ -462,6 +462,17 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                         );
                     }
                 }
+            } else if (Utc::now() - tracked.updated_at.with_timezone(&Utc)) > Duration::minutes(10) {
+                let msg = format!(
+                    "Torrent relocation to '{}' did not complete within 10 minutes (current path: '{}').",
+                    reloc_target.unwrap_or(""),
+                    q_item.remote_output_path.as_deref().unwrap_or("unknown")
+                );
+                if let Ok(ImportOutcome::NeedsManual) =
+                    record_import_retry(&deps.db, &cfg, &tracked, &msg).await
+                {
+                    summary.needs_manual += 1;
+                }
             }
             continue;
         }
@@ -522,11 +533,17 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                             summary.relocating += 1;
                         }
                         Err(err) => {
+                            let msg = format!("Failed to relocate completed torrent to '{reloc_path}': {err}");
                             tracing::warn!(
                                 tracked_id = %tracked.id,
                                 error = %err,
                                 "failed to relocate completed torrent"
                             );
+                            if let Ok(ImportOutcome::NeedsManual) =
+                                record_import_retry(&deps.db, &cfg, &tracked, &msg).await
+                            {
+                                summary.needs_manual += 1;
+                            }
                         }
                     }
                     continue;
@@ -737,8 +754,36 @@ async fn handle_completed_download(
         .await;
     };
 
+    if let Err(err) = crate::routes::media_management::validate_import_source_path(
+        local_path_str,
+        &deps.config.config_dir,
+    ) {
+        let msg = format!("Refusing to import from blocked path '{local_path_str}': {err:?}");
+        mark_needs_manual(&deps.db, tracked, client_row, &msg).await?;
+        deps.events.publish(AppEvent::QueueUpdated);
+        return Ok(ImportOutcome::NeedsManual);
+    }
+
     let local_path = PathBuf::from(local_path_str);
-    if !local_path.exists() {
+    let lp_check = local_path.clone();
+    let (path_exists, has_unpack, all_disk_files) = tokio::task::spawn_blocking(move || {
+        let exists = std::fs::symlink_metadata(&lp_check)
+            .map(|m| !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !exists {
+            return (false, false, Vec::new());
+        }
+        let unpack = has_active_unpack_markers(&lp_check);
+        if unpack {
+            return (true, true, Vec::new());
+        }
+        let files = discover_all_files(&lp_check);
+        (true, false, files)
+    })
+    .await
+    .unwrap_or((false, false, Vec::new()));
+
+    if !path_exists {
         return record_import_retry(
             &deps.db,
             cfg,
@@ -751,7 +796,7 @@ async fn handle_completed_download(
         .await;
     }
 
-    if has_active_unpack_markers(&local_path) {
+    if has_unpack {
         return record_import_retry(
             &deps.db,
             cfg,
@@ -762,7 +807,6 @@ async fn handle_completed_download(
     }
 
     // Hook 2: Pre-import disk hygiene check (Usenet + Torrents)
-    let all_disk_files = discover_all_files(&local_path);
     if cfg.malware_blocker_enabled && !all_disk_files.is_empty() {
         let disk_strs: Vec<String> = all_disk_files
             .iter()
@@ -804,8 +848,11 @@ async fn handle_completed_download(
     // Transition to importing
     let importing_row = update_tracked_state(&deps.db, tracked, "importing", None).await?;
 
-    // Discover importable video files
-    let video_files = discover_video_files(&local_path);
+    // Discover importable video files (off Tokio worker thread)
+    let lp_vid = local_path.clone();
+    let video_files = tokio::task::spawn_blocking(move || discover_video_files(&lp_vid))
+        .await
+        .unwrap_or_default();
     if video_files.is_empty() {
         let msg = format!(
             "No importable video files found in '{}'.",
@@ -856,7 +903,14 @@ async fn handle_completed_download(
     };
 
     // Match files to (path, Option<episode_id>) before touching disk
-    let plan = match build_import_plan(&deps.db, &media_item, &video_files).await? {
+    let plan = match build_import_plan(
+        &deps.db,
+        &media_item,
+        &video_files,
+        Some(&importing_row.release_title),
+    )
+    .await?
+    {
         Ok(pairs) => pairs,
         Err(ambiguity_msg) => {
             mark_needs_manual(&deps.db, &importing_row, client_row, &ambiguity_msg).await?;
@@ -882,6 +936,27 @@ async fn handle_completed_download(
     let mut imported_count = 0usize;
 
     for (file_path, episode_id) in plan {
+        // On retry of a partially imported multi-file torrent, skip files whose slot was
+        // already imported from this same release so we don't re-import them as false upgrades.
+        if importing_row.retry_count > 0
+            && let Some(existing_file) =
+                find_existing_media_file(&deps.db, &version_target_id, episode_id.as_deref()).await?
+        {
+            let file_base = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let same_release = existing_file.original_filename.as_deref().is_some_and(|orig| {
+                (!importing_row.release_title.trim().is_empty()
+                    && orig.eq_ignore_ascii_case(importing_row.release_title.trim()))
+                    || orig.eq_ignore_ascii_case(file_base)
+            });
+            if same_release {
+                imported_count += 1;
+                continue;
+            }
+        }
+
         let is_upgrade = detect_existing_media_file(
             &deps.db,
             &version_target_id,
@@ -1048,7 +1123,7 @@ async fn handle_completed_download(
     } else if client_row.remove_completed
         && is_seeding_finished(q_item, &importing_row, cfg, indexer_opt)
     {
-        if let Err(err) = remove_queue_item(
+        match remove_queue_item(
             &deps.db,
             &deps.secret_key,
             &deps.http_client,
@@ -1061,13 +1136,16 @@ async fn handle_completed_download(
         )
         .await
         {
-            tracing::warn!(
-                tracked_id = %importing_row.id,
-                error = %err,
-                "failed to remove already-finished torrent from client"
-            );
+            Ok(()) => "imported",
+            Err(err) => {
+                tracing::warn!(
+                    tracked_id = %importing_row.id,
+                    error = %err,
+                    "failed to remove already-finished torrent from client; keeping imported_seeding for retry"
+                );
+                "imported_seeding"
+            }
         }
-        "imported"
     } else if client_row.remove_completed && q_item.status == "seeding" {
         // Private tracker / seeding torrent: wait until client finishes seeding before removing
         "imported_seeding"
@@ -1082,7 +1160,7 @@ async fn handle_completed_download(
     active.updated_at = Set(now);
     active.update(&deps.db).await?;
 
-    // Optional Cross-Seed webhook notification (best-effort after torrent import)
+    // Optional Cross-Seed webhook notification (bounded to 5s so an offline host cannot stall CDH)
     if importing_row.protocol == "torrent"
         && let Some(cs_url) = cfg
             .cross_seed_webhook_url
@@ -1090,13 +1168,16 @@ async fn handle_completed_download(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        dispatch_cross_seed_webhook(
-            &deps.db,
-            &deps.secret_key,
-            &deps.http_client,
-            cs_url,
-            &q_item.external_id,
-            local_path_str,
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dispatch_cross_seed_webhook(
+                &deps.db,
+                &deps.secret_key,
+                &deps.http_client,
+                cs_url,
+                &q_item.external_id,
+                local_path_str,
+            ),
         )
         .await;
     }
@@ -1113,7 +1194,11 @@ pub(crate) async fn dispatch_cross_seed_webhook(
     info_hash: &str,
     local_path: &str,
 ) {
-    let Ok(client) = http_client.default_client() else {
+    if let Err(err) = crate::http_client::reject_cloud_metadata_url(webhook_url) {
+        tracing::warn!(info_hash, error = %err, "cross-seed webhook URL blocked by SSRF policy");
+        return;
+    }
+    let Ok(client) = http_client.build_no_redirects(false, None) else {
         return;
     };
     let api_key = load_cross_seed_api_key(db, secret_key)
@@ -1347,6 +1432,7 @@ async fn build_import_plan(
     db: &DatabaseConnection,
     media_item: &media_items::Model,
     video_files: &[PathBuf],
+    release_title: Option<&str>,
 ) -> Result<std::result::Result<Vec<(PathBuf, Option<String>)>, String>> {
     if media_item.media_type == "movies" {
         if video_files.len() == 1 {
@@ -1365,6 +1451,10 @@ async fn build_import_plan(
         .all(db)
         .await?;
 
+    let release_season = release_title
+        .map(parse_release_name)
+        .and_then(|p| p.season);
+
     let mut pairs = Vec::with_capacity(video_files.len());
     let mut matched_ep_ids: HashSet<String> = HashSet::new();
 
@@ -1374,12 +1464,32 @@ async fn build_import_plan(
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         let parsed = parse_release_name(fname);
+        let parent_season = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(|dir| parse_release_name(dir).season);
+        let effective_season = parsed.season.or(parent_season).or(release_season);
+        let effective_ep = parsed.episode.or(parsed.absolute_episode);
 
-        let matched = if let (Some(s), Some(e)) = (parsed.season, parsed.episode) {
+        let matched = if let (Some(s), Some(e)) = (effective_season, parsed.episode) {
             eps.iter()
                 .find(|ep| ep.season_number == s && ep.episode_number == e)
         } else if let Some(abs) = parsed.absolute_episode {
-            eps.iter().find(|ep| ep.absolute_number == Some(abs))
+            eps.iter()
+                .find(|ep| ep.absolute_number == Some(abs))
+                .or_else(|| {
+                    effective_season.and_then(|s| {
+                        eps.iter()
+                            .find(|ep| ep.season_number == s && ep.episode_number == abs)
+                    })
+                })
+        } else if let Some(air_date) = extract_air_date_str(fname) {
+            eps.iter()
+                .find(|ep| ep.air_date.as_deref() == Some(air_date.as_str()))
+        } else if let (Some(s), Some(e)) = (effective_season, effective_ep) {
+            eps.iter()
+                .find(|ep| ep.season_number == s && ep.episode_number == e)
         } else {
             None
         };
@@ -1404,18 +1514,40 @@ async fn build_import_plan(
     Ok(Ok(pairs))
 }
 
-async fn detect_existing_media_file(
+fn extract_air_date_str(fname: &str) -> Option<String> {
+    static RE_DATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:^|[^0-9])((?:19|20)\d{2})[.\-_ ](0[1-9]|1[0-2])[.\-_ ](0[1-9]|[12]\d|3[01])(?:$|[^0-9])",
+        )
+        .unwrap()
+    });
+    RE_DATE
+        .captures(fname)
+        .map(|c| format!("{}-{}-{}", &c[1], &c[2], &c[3]))
+}
+
+async fn find_existing_media_file(
     db: &DatabaseConnection,
     version_target_id: &str,
     episode_id: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<media_files::Model>> {
     let mut q = media_files::Entity::find()
         .filter(media_files::Column::VersionTargetId.eq(version_target_id));
     q = match episode_id {
         Some(ep_id) => q.filter(media_files::Column::EpisodeId.eq(ep_id)),
         None => q.filter(media_files::Column::EpisodeId.is_null()),
     };
-    Ok(q.one(db).await?.is_some())
+    Ok(q.one(db).await?)
+}
+
+async fn detect_existing_media_file(
+    db: &DatabaseConnection,
+    version_target_id: &str,
+    episode_id: Option<&str>,
+) -> Result<bool> {
+    Ok(find_existing_media_file(db, version_target_id, episode_id)
+        .await?
+        .is_some())
 }
 
 async fn record_import_retry(
@@ -1511,7 +1643,13 @@ async fn insert_activity(
 
 fn discover_all_files(path: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if path.is_file() {
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return out;
+    };
+    if root_meta.file_type().is_symlink() {
+        return out;
+    }
+    if root_meta.is_file() {
         out.push(path.to_path_buf());
         return out;
     }
@@ -1522,10 +1660,17 @@ fn discover_all_files(path: &Path) -> Vec<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Never follow symlinks (prevents infinite dir loops and arbitrary file exfiltration).
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 out.push(p);
             }
         }
@@ -1536,7 +1681,13 @@ fn discover_all_files(path: &Path) -> Vec<PathBuf> {
 
 fn discover_video_files(path: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if path.is_file() {
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return out;
+    };
+    if root_meta.file_type().is_symlink() {
+        return out;
+    }
+    if root_meta.is_file() {
         if is_video_file(path) {
             out.push(path.to_path_buf());
         }
@@ -1549,8 +1700,14 @@ fn discover_video_files(path: &Path) -> Vec<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 let name = p
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1560,7 +1717,7 @@ fn discover_video_files(path: &Path) -> Vec<PathBuf> {
                     continue;
                 }
                 stack.push(p);
-            } else if p.is_file() && is_video_file(&p) {
+            } else if ft.is_file() && is_video_file(&p) {
                 out.push(p);
             }
         }
@@ -1569,19 +1726,40 @@ fn discover_video_files(path: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn is_unpack_marker_name(name: &str) -> bool {
+    name.starts_with("_UNPACK_") || name.ends_with(".part") || name.ends_with(".!qB")
+}
+
 fn has_active_unpack_markers(path: &Path) -> bool {
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name.starts_with("_UNPACK_") || name.ends_with(".part") || name.ends_with(".!qB") {
-            return true;
-        }
-    }
-    if path.is_dir()
-        && let Ok(entries) = std::fs::read_dir(path)
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_unpack_marker_name(name)
     {
+        return true;
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return false;
+    }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("_UNPACK_") || name.ends_with(".part") || name.ends_with(".!qB") {
+            if is_unpack_marker_name(&name) {
                 return true;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
             }
         }
     }

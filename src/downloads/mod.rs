@@ -160,6 +160,9 @@ pub struct ClientTestResult {
 #[derive(Debug, Clone)]
 pub struct AddDownloadRequest {
     pub download_url: String,
+    /// Optional raw `.torrent` file bytes pre-fetched by Marquee (e.g. from Prowlarr)
+    /// so download clients behind VPNs/separate networks do not have to reach the indexer.
+    pub torrent_bytes: Option<Vec<u8>>,
     pub title: String,
     pub category: String,
     pub tags: Vec<String>,

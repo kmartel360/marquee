@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -66,7 +67,11 @@ async fn rpc_call(
         bail!("Transmission RPC returned HTTP {}", res.status());
     }
 
-    let parsed: RpcResponse = res.json().await.context("Invalid Transmission JSON")?;
+    let parsed: RpcResponse = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid Transmission JSON")?;
     if parsed.result != "success" {
         bail!("Transmission RPC error: {}", parsed.result);
     }
@@ -93,10 +98,17 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let args = json!({
-        "filename": add.download_url,
-        "paused": add.paused,
-    });
+    let args = if let Some(bytes) = &add.torrent_bytes {
+        json!({
+            "metainfo": BASE64_STANDARD.encode(bytes),
+            "paused": add.paused,
+        })
+    } else {
+        json!({
+            "filename": add.download_url,
+            "paused": add.paused,
+        })
+    };
     let mut labels: Vec<String> = Vec::new();
     let cat = add.category.trim();
     if !cat.is_empty() {

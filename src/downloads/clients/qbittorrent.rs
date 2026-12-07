@@ -136,27 +136,56 @@ pub async fn add_download(
     let auth = authenticate(http, conn).await?;
     let url = format!("{}/api/v2/torrents/add", conn.base_url.trim_end_matches('/'));
 
-    let mut form: Vec<(&str, String)> = vec![("urls", add.download_url.clone())];
+    // qBittorrent WebUI `/api/v2/torrents/add` requires `multipart/form-data`.
+    let mut form = reqwest::multipart::Form::new();
+    let mode = if let Some(bytes) = &add.torrent_bytes {
+        let safe_name: String = add
+            .title
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(120)
+            .collect();
+        let filename = if safe_name.trim().is_empty() {
+            "release.torrent".to_string()
+        } else {
+            format!("{}.torrent", safe_name.trim())
+        };
+        let part = reqwest::multipart::Part::bytes(bytes.clone())
+            .file_name(filename)
+            .mime_str("application/x-bittorrent")
+            .context("Failed to construct .torrent multipart upload")?;
+        form = form.part("torrents", part);
+        "torrent_file"
+    } else {
+        form = form.text("urls", add.download_url.clone());
+        "url"
+    };
+
     if !add.category.trim().is_empty() {
-        form.push(("category", add.category.clone()));
+        form = form.text("category", add.category.clone());
     }
     let clean_tags = crate::downloads::normalize_client_tags(&add.tags);
     if !clean_tags.is_empty() {
-        form.push(("tags", clean_tags.join(",")));
+        form = form.text("tags", clean_tags.join(","));
     }
     if add.paused {
         // qBittorrent v4 uses `paused`, v5+ renamed it to `stopped`.
-        form.push(("paused", "true".to_string()));
-        form.push(("stopped", "true".to_string()));
+        form = form.text("paused", "true").text("stopped", "true");
     }
     if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
-        form.push(("ratioLimit", format!("{ratio:.2}")));
+        form = form.text("ratioLimit", format!("{ratio:.2}"));
     }
     if let Some(mins) = add.seed_time_limit_mins.filter(|m| *m >= 0) {
-        form.push(("seedingTimeLimit", mins.to_string()));
+        form = form.text("seedingTimeLimit", mins.to_string());
     }
 
-    let req = apply_auth(http.post(&url).form(&form), &auth);
+    let req = apply_auth(http.post(&url).multipart(form), &auth);
     let res = req
         .send()
         .await
@@ -167,8 +196,15 @@ pub async fn add_download(
     }
     let body = res.text().await.unwrap_or_default();
     if body.trim().eq_ignore_ascii_case("Fails.") {
-        bail!("qBittorrent rejected torrent URL");
+        bail!("qBittorrent rejected torrent ({mode})");
     }
+    tracing::info!(
+        title = %add.title,
+        category = %add.category,
+        mode,
+        response = %body.trim(),
+        "handed torrent to qBittorrent"
+    );
     Ok(crate::downloads::clients::extract_magnet_infohash(
         &add.download_url,
     ))

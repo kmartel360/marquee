@@ -363,16 +363,18 @@ async fn test_media_server(
                 body.plex_machine_id.as_deref(),
             )
             .await?;
+            let normalized_url = url.trim_end_matches('/').to_string();
+            let origin_matches =
+                crate::http_client::same_url_origin(&normalized_url, &existing.base_url);
             let token = match resolved_incoming {
                 Some(raw) => raw,
-                None if existing.server_type == st.as_str() => existing
+                None if existing.server_type == st.as_str() && origin_matches => existing
                     .api_token_enc
                     .as_deref()
                     .and_then(|enc| state.secret_key.decrypt(enc).ok())
                     .unwrap_or_default(),
                 None => String::new(),
             };
-            let normalized_url = url.trim_end_matches('/').to_string();
             let insecure = body.allow_insecure_tls.unwrap_or(existing.allow_insecure_tls);
             let is_unsaved_override = st.as_str() != existing.server_type
                 || normalized_url != existing.base_url

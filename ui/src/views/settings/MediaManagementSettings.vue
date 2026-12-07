@@ -11,7 +11,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import FolderBrowser from '@/components/FolderBrowser.vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
@@ -20,6 +20,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth'
 
 interface MediaManagementConfig {
   rename_movies: boolean
@@ -142,6 +143,9 @@ type TemplateFieldKey =
 
 const activeTemplateField = ref<TemplateFieldKey>('movie_file_format')
 
+const auth = useAuthStore()
+const canManageLibrary = computed(() => auth.hasPermission('library.manage'))
+
 // Bulk organize state
 const libraries = ref<LibraryOption[]>([])
 const selectedLibraryId = ref('')
@@ -149,6 +153,7 @@ const organizePreview = ref<OrganizePreview | null>(null)
 const previewingOrganize = ref(false)
 const applyingOrganize = ref(false)
 const confirmOrganizeOpen = ref(false)
+const organizeModalError = ref<string | null>(null)
 
 // Import exclusions state
 const exclusions = ref<ImportExclusionItem[]>([])
@@ -160,8 +165,16 @@ const newExclYear = ref('')
 const addingExclusion = ref(false)
 const deletingExclusionId = ref<string | null>(null)
 const confirmExclusion = ref<ImportExclusionItem | null>(null)
+const exclusionModalError = ref<string | null>(null)
 
 let previewTimer: ReturnType<typeof setTimeout> | null = null
+
+// Clear stale preview whenever the selected library changes so Apply can never rename an unpreviewed library.
+watch(selectedLibraryId, () => {
+  organizePreview.value = null
+  confirmOrganizeOpen.value = false
+  organizeModalError.value = null
+})
 
 const isDirty = computed(() => {
   const payload = buildPayload()
@@ -231,6 +244,7 @@ async function load() {
 }
 
 async function addExclusion() {
+  if (addingExclusion.value || !canManageLibrary.value) return
   const tmdbId = Number.parseInt(newExclTmdbId.value.trim(), 10)
   const title = newExclTitle.value.trim()
   if (!Number.isFinite(tmdbId) || tmdbId <= 0) {
@@ -268,7 +282,9 @@ async function addExclusion() {
 }
 
 async function removeExclusion(excl: ImportExclusionItem) {
+  if (deletingExclusionId.value || !canManageLibrary.value) return
   deletingExclusionId.value = excl.id
+  exclusionModalError.value = null
   error.value = null
   notice.value = null
   try {
@@ -276,9 +292,11 @@ async function removeExclusion(excl: ImportExclusionItem) {
       method: 'DELETE',
     })
     exclusions.value = exclusions.value.filter((e) => e.id !== excl.id)
+    confirmExclusion.value = null
     notice.value = `Removed '${excl.title}' from Import Exclusions.`
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove import exclusion'
+    exclusionModalError.value =
+      err instanceof ApiError ? err.displayMessage() : 'Failed to remove import exclusion'
   } finally {
     deletingExclusionId.value = null
   }
@@ -337,6 +355,7 @@ function applyPreset(name: 'trash' | 'plex' | 'jellyfin') {
 }
 
 async function save() {
+  if (saving.value) return
   const payload = buildPayload()
   if (!payload) return
   saving.value = true
@@ -361,7 +380,7 @@ async function save() {
 }
 
 async function runOrganizePreview(preserveBanner = false) {
-  if (!selectedLibraryId.value) return
+  if (!selectedLibraryId.value || previewingOrganize.value || applyingOrganize.value || !canManageLibrary.value) return
   previewingOrganize.value = true
   if (!preserveBanner) {
     error.value = null
@@ -383,9 +402,9 @@ async function runOrganizePreview(preserveBanner = false) {
 }
 
 async function applyOrganize() {
-  if (!selectedLibraryId.value) return
-  confirmOrganizeOpen.value = false
+  if (!selectedLibraryId.value || applyingOrganize.value || !canManageLibrary.value) return
   applyingOrganize.value = true
+  organizeModalError.value = null
   error.value = null
   notice.value = null
   try {
@@ -399,13 +418,16 @@ async function applyOrganize() {
       method: 'POST',
       body: JSON.stringify({ library_id: selectedLibraryId.value }),
     })
+    confirmOrganizeOpen.value = false
     notice.value = `Organized ${res.renamed} file(s) and ${res.sidecars_moved} sidecar(s)${res.failed > 0 ? ` (${res.failed} failed)` : ''}.`
     if (res.errors.length > 0) {
       error.value = res.errors.join(' · ')
     }
+    applyingOrganize.value = false
     await runOrganizePreview(true)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to organize files'
+    organizeModalError.value =
+      err instanceof ApiError ? err.displayMessage() : 'Failed to organize files'
   } finally {
     applyingOrganize.value = false
   }
@@ -419,7 +441,31 @@ const tabs = computed<PageTabItem<'naming' | 'handling' | 'organize' | 'exclusio
   { id: 'exclusions', label: 'Import Exclusions', icon: Ban, count: exclusions.value.length },
 ])
 
-onMounted(load)
+watch(activeTab, () => {
+  error.value = null
+  notice.value = null
+})
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (confirmOrganizeOpen.value && !applyingOrganize.value) {
+    confirmOrganizeOpen.value = false
+    organizeModalError.value = null
+  } else if (confirmExclusion.value && !deletingExclusionId.value) {
+    confirmExclusion.value = null
+    exclusionModalError.value = null
+  }
+}
+
+onMounted(() => {
+  load()
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+
+onBeforeUnmount(() => {
+  if (previewTimer) clearTimeout(previewTimer)
+  window.removeEventListener('keydown', onGlobalKeydown)
+})
 </script>
 
 <template>
@@ -482,15 +528,15 @@ onMounted(load)
         <CardContent class="space-y-5">
           <!-- Toggles & Sanitization -->
           <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <label class="flex items-center gap-2 text-sm">
+            <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input v-model="config.rename_movies" type="checkbox" class="size-4 accent-primary" />
               Rename Movie Files
             </label>
-            <label class="flex items-center gap-2 text-sm">
+            <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input v-model="config.rename_episodes" type="checkbox" class="size-4 accent-primary" />
               Rename Episode Files
             </label>
-            <label class="flex items-center gap-2 text-sm">
+            <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input
                 v-model="config.replace_illegal_characters"
                 type="checkbox"
@@ -505,10 +551,11 @@ onMounted(load)
 
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label>Colon Replacement</Label>
+              <Label for="mm-colon-replacement">Colon Replacement</Label>
               <select
+                id="mm-colon-replacement"
                 v-model="config.colon_replacement"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
               >
                 <option value="smart">Smart Replace (Title: Sub → Title - Sub, 12:30 → 12-30)</option>
                 <option value="space_dash_space">Space Dash Space ( - )</option>
@@ -518,10 +565,11 @@ onMounted(load)
               </select>
             </div>
             <div class="space-y-1.5">
-              <Label>Multi-Episode Style</Label>
+              <Label for="mm-multi-episode-style">Multi-Episode Style</Label>
               <select
+                id="mm-multi-episode-style"
                 v-model="config.multi_episode_style"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
               >
                 <option value="prefixed_range">Prefixed Range (S01E01-E03)</option>
                 <option value="range">Range (S01E01-03)</option>
@@ -565,7 +613,7 @@ onMounted(load)
             <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               TV Shows &amp; Anime
             </h3>
-            <div class="grid gap-3 sm:grid-cols-3">
+            <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div class="space-y-1.5 sm:col-span-1">
                 <Label>Series Folder Format</Label>
                 <Input
@@ -619,30 +667,30 @@ onMounted(load)
 
           <!-- Live Preview -->
           <div v-if="previews" class="space-y-2 rounded-lg border bg-muted/40 p-3.5 text-xs">
-            <div class="flex items-center justify-between">
+            <div class="flex items-center justify-between gap-2">
               <span class="font-semibold text-foreground">Live Preview</span>
-              <Button size="sm" variant="ghost" class="h-7 text-xs" @click="showTokens = !showTokens">
+              <Button size="sm" variant="ghost" class="h-9 sm:h-7 text-xs" @click="showTokens = !showTokens">
                 {{ showTokens ? 'Hide Tokens' : 'Show Available Tokens' }}
               </Button>
             </div>
             <div class="grid gap-1.5 font-mono text-[11px] text-muted-foreground">
-              <div>
+              <div class="min-w-0 break-all">
                 <span class="text-foreground/70">Movie: </span>
                 <span class="text-emerald-300">{{ previews.movie_folder }}/{{ previews.movie_file }}</span>
               </div>
-              <div>
+              <div class="min-w-0 break-all">
                 <span class="text-foreground/70">TV Standard: </span>
                 <span class="text-sky-300">{{ previews.series_folder }}/{{ previews.season_folder }}/{{ previews.standard_episode }}</span>
               </div>
-              <div>
+              <div class="min-w-0 break-all">
                 <span class="text-foreground/70">TV Multi-Ep: </span>
                 <span class="text-sky-300">{{ previews.multi_episode }}</span>
               </div>
-              <div>
+              <div class="min-w-0 break-all">
                 <span class="text-foreground/70">TV Daily: </span>
                 <span class="text-sky-300">{{ previews.daily_episode }}</span>
               </div>
-              <div>
+              <div class="min-w-0 break-all">
                 <span class="text-foreground/70">Anime: </span>
                 <span class="text-violet-300">{{ previews.anime_episode }}</span>
               </div>
@@ -659,10 +707,10 @@ onMounted(load)
                 v-for="t in tokens"
                 :key="t.token"
                 type="button"
-                class="rounded border bg-muted/30 px-2 py-1.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/60 cursor-pointer"
+                class="min-w-0 break-words rounded border bg-muted/30 px-2 py-1.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/60 cursor-pointer"
                 @click="insertToken(t.token)"
               >
-                <div class="font-mono text-[11px] font-medium text-foreground">{{ t.token }}</div>
+                <div class="font-mono text-[11px] font-medium text-foreground break-all">{{ t.token }}</div>
                 <div class="text-[11px] text-muted-foreground">{{ t.description }} ({{ t.example }})</div>
               </button>
             </div>
@@ -775,30 +823,37 @@ onMounted(load)
             </div>
           </div>
 
-          <div class="grid gap-4 sm:grid-cols-3">
-            <div class="space-y-1.5 sm:col-span-2">
-              <Label>Recycling Bin Path (optional)</Label>
+          <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div class="space-y-1.5 lg:col-span-2">
+              <Label for="mm-recycle-path">Recycling Bin Path (optional)</Label>
               <div class="flex gap-2">
                 <Input
+                  id="mm-recycle-path"
                   v-model="recyclePath"
                   placeholder="/data/media/.recycle"
-                  class="font-mono text-base sm:text-xs"
+                  class="min-w-0 flex-1 h-10 sm:h-9 font-mono text-base sm:text-xs"
                 />
-                <Button size="sm" variant="outline" @click="showRecycleBrowser = !showRecycleBrowser">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-9 shrink-0"
+                  @click="showRecycleBrowser = !showRecycleBrowser"
+                >
                   Browse
                 </Button>
               </div>
             </div>
 
             <div class="space-y-1.5">
-              <Label>Recycle Bin Cleanup (Days)</Label>
+              <Label for="mm-recycle-days">Recycle Bin Cleanup (Days)</Label>
               <Input
+                id="mm-recycle-days"
                 v-model.number="config.recycle_bin_cleanup_days"
                 type="number"
                 min="0"
                 :disabled="!recyclePath.trim()"
                 placeholder="7"
-                class="font-mono text-base sm:text-xs"
+                class="h-10 sm:h-9 font-mono text-base sm:text-xs"
               />
               <p class="text-[11px] text-muted-foreground">
                 0 keeps recycled files indefinitely.
@@ -813,8 +868,8 @@ onMounted(load)
             @cancel="showRecycleBrowser = false"
           />
 
-          <div class="grid gap-4 border-t pt-4 sm:grid-cols-3">
-            <label class="flex items-center gap-2 text-sm">
+          <div class="grid gap-4 border-t pt-4 sm:grid-cols-2 lg:grid-cols-3">
+            <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input v-model="config.set_permissions" type="checkbox" class="size-4 accent-primary" />
               Set Unix Permissions (chmod)
             </label>
@@ -864,10 +919,23 @@ onMounted(load)
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
+          <div
+            v-if="!canManageLibrary"
+            class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200"
+          >
+            Your role does not include <code class="font-mono">library.manage</code>, so bulk organize preview and rename are disabled.
+          </div>
+          <div
+            v-if="isDirty"
+            class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200"
+          >
+            You have unsaved naming template edits. Bulk Organize uses your last saved templates — click Save Settings first if you want to organize with your changes.
+          </div>
           <div class="flex flex-wrap items-center gap-2">
             <select
               v-model="selectedLibraryId"
-              class="flex h-9 w-full sm:w-auto sm:min-w-[220px] rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
+              aria-label="Library to organize"
+              class="flex h-10 sm:h-9 w-full sm:w-auto sm:min-w-[220px] rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
             >
               <option v-for="lib in libraries" :key="lib.id" :value="lib.id">
                 {{ lib.name }} ({{ lib.media_type }})
@@ -876,8 +944,9 @@ onMounted(load)
             <Button
               size="sm"
               variant="outline"
-              :disabled="!selectedLibraryId || previewingOrganize"
-              @click="runOrganizePreview"
+              class="h-10 sm:h-9"
+              :disabled="!canManageLibrary || !selectedLibraryId || previewingOrganize || applyingOrganize"
+              @click="runOrganizePreview(false)"
             >
               <FolderSync class="size-3.5" />
               {{ previewingOrganize ? 'Calculating…' : 'Preview Rename' }}
@@ -885,8 +954,9 @@ onMounted(load)
             <Button
               v-if="organizePreview && organizePreview.changes_count > 0"
               size="sm"
-              :disabled="applyingOrganize"
-              @click="confirmOrganizeOpen = true"
+              class="h-10 sm:h-9"
+              :disabled="!canManageLibrary || applyingOrganize || previewingOrganize"
+              @click="organizeModalError = null; confirmOrganizeOpen = true"
             >
               {{ applyingOrganize ? 'Renaming…' : `Apply ${organizePreview.changes_count} Rename(s)` }}
             </Button>
@@ -970,11 +1040,19 @@ onMounted(load)
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+          <div
+            v-if="!canManageLibrary"
+            class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200"
+          >
+            Your role does not include <code class="font-mono">library.manage</code>, so adding or removing import exclusions is disabled.
+          </div>
           <div class="grid grid-cols-1 gap-3 rounded-md border p-3 sm:grid-cols-2 lg:grid-cols-4">
             <div class="space-y-1">
-              <Label class="text-xs">Media Type</Label>
+              <Label for="excl-media-type" class="text-xs">Media Type</Label>
               <select
+                id="excl-media-type"
                 v-model="newExclType"
+                :disabled="!canManageLibrary"
                 class="flex h-10 w-full rounded-md border border-input bg-background px-2.5 text-base sm:h-9 sm:text-sm"
               >
                 <option value="movies">Movies</option>
@@ -983,31 +1061,37 @@ onMounted(load)
               </select>
             </div>
             <div class="space-y-1">
-              <Label class="text-xs">TMDB ID</Label>
+              <Label for="excl-tmdb-id" class="text-xs">TMDB ID</Label>
               <Input
+                id="excl-tmdb-id"
                 v-model="newExclTmdbId"
                 type="number"
                 min="1"
+                :disabled="!canManageLibrary"
                 placeholder="e.g. 27205"
                 class="h-10 text-base sm:h-9 sm:text-sm"
               />
             </div>
             <div class="space-y-1">
-              <Label class="text-xs">Title</Label>
+              <Label for="excl-title" class="text-xs">Title</Label>
               <Input
+                id="excl-title"
                 v-model="newExclTitle"
+                :disabled="!canManageLibrary"
                 placeholder="e.g. Inception"
                 class="h-10 text-base sm:h-9 sm:text-sm"
               />
             </div>
             <div class="flex items-end gap-2">
               <div class="w-24 space-y-1">
-                <Label class="text-xs">Year</Label>
+                <Label for="excl-year" class="text-xs">Year</Label>
                 <Input
+                  id="excl-year"
                   v-model="newExclYear"
                   type="number"
                   min="1880"
                   max="2100"
+                  :disabled="!canManageLibrary"
                   placeholder="2010"
                   class="h-10 text-base sm:h-9 sm:text-sm"
                 />
@@ -1015,7 +1099,7 @@ onMounted(load)
               <Button
                 size="sm"
                 class="h-10 flex-1 sm:h-9"
-                :disabled="addingExclusion || !newExclTmdbId.trim() || !newExclTitle.trim()"
+                :disabled="!canManageLibrary || addingExclusion || !newExclTmdbId.trim() || !newExclTitle.trim()"
                 @click="addExclusion"
               >
                 <Plus class="size-3.5" />
@@ -1049,12 +1133,13 @@ onMounted(load)
                   </p>
                 </div>
                 <Button
+                  v-if="canManageLibrary"
                   size="sm"
                   variant="ghost"
-                  class="shrink-0 text-destructive hover:text-destructive"
+                  class="h-10 sm:h-8 shrink-0 text-destructive hover:text-destructive"
                   :aria-label="`Remove exclusion for ${excl.title}`"
                   :disabled="deletingExclusionId === excl.id"
-                  @click="confirmExclusion = excl"
+                  @click="exclusionModalError = null; confirmExclusion = excl"
                 >
                   <Trash2 class="size-4" />
                   Remove
@@ -1075,19 +1160,40 @@ onMounted(load)
       <!-- Confirm Bulk Organize Modal -->
       <div
         v-if="confirmOrganizeOpen && organizePreview"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="`Apply ${organizePreview.changes_count} renames`"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-        @click.self="confirmOrganizeOpen = false"
+        @click.self="!applyingOrganize && (confirmOrganizeOpen = false)"
       >
-        <Card class="w-full max-w-md shadow-2xl">
-          <CardHeader class="p-4 sm:p-6">
+        <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+          <CardHeader class="shrink-0 p-4 sm:p-6">
             <CardTitle class="text-base">Apply {{ organizePreview.changes_count }} Rename(s)?</CardTitle>
             <CardDescription>
               This will rename and move {{ organizePreview.changes_count }} media file(s) (and any matching sidecars) on disk according to your saved naming templates.
             </CardDescription>
           </CardHeader>
-          <div class="flex justify-end gap-2 border-t p-4 sm:px-6">
-            <Button size="sm" variant="ghost" @click="confirmOrganizeOpen = false">Cancel</Button>
-            <Button size="sm" :disabled="applyingOrganize" @click="applyOrganize">
+          <CardContent v-if="organizeModalError" class="pt-0">
+            <div class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {{ organizeModalError }}
+            </div>
+          </CardContent>
+          <div class="flex shrink-0 justify-end gap-2 border-t p-4 sm:px-6">
+            <Button
+              size="sm"
+              variant="ghost"
+              class="min-h-10 sm:min-h-9"
+              :disabled="applyingOrganize"
+              @click="confirmOrganizeOpen = false"
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              class="min-h-10 sm:min-h-9"
+              :disabled="applyingOrganize"
+              @click="applyOrganize"
+            >
               {{ applyingOrganize ? 'Renaming…' : 'Confirm Rename' }}
             </Button>
           </div>
@@ -1097,25 +1203,42 @@ onMounted(load)
       <!-- Confirm Remove Exclusion Modal -->
       <div
         v-if="confirmExclusion"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Remove Import Exclusion"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-        @click.self="confirmExclusion = null"
+        @click.self="!deletingExclusionId && (confirmExclusion = null)"
       >
-        <Card class="w-full max-w-md shadow-2xl">
-          <CardHeader class="p-4 sm:p-6">
+        <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+          <CardHeader class="shrink-0 p-4 sm:p-6">
             <CardTitle class="text-base text-destructive">Remove Import Exclusion?</CardTitle>
             <CardDescription>
               Remove <span class="font-medium text-foreground">{{ confirmExclusion.title }}</span> (TMDB #{{ confirmExclusion.tmdb_id }}) from Import Exclusions? It will be allowed in future scans and Discover adds.
             </CardDescription>
           </CardHeader>
-          <div class="flex justify-end gap-2 border-t p-4 sm:px-6">
-            <Button size="sm" variant="ghost" @click="confirmExclusion = null">Cancel</Button>
+          <CardContent v-if="exclusionModalError" class="pt-0">
+            <div class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {{ exclusionModalError }}
+            </div>
+          </CardContent>
+          <div class="flex shrink-0 justify-end gap-2 border-t p-4 sm:px-6">
+            <Button
+              size="sm"
+              variant="ghost"
+              class="min-h-10 sm:min-h-9"
+              :disabled="Boolean(deletingExclusionId)"
+              @click="confirmExclusion = null"
+            >
+              Cancel
+            </Button>
             <Button
               size="sm"
               variant="destructive"
+              class="min-h-10 sm:min-h-9"
               :disabled="deletingExclusionId === confirmExclusion.id"
-              @click="async () => { const target = confirmExclusion; confirmExclusion = null; if (target) await removeExclusion(target) }"
+              @click="confirmExclusion && removeExclusion(confirmExclusion)"
             >
-              Remove
+              {{ deletingExclusionId === confirmExclusion.id ? 'Removing…' : 'Remove' }}
             </Button>
           </div>
         </Card>

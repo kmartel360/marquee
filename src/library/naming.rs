@@ -614,7 +614,19 @@ pub fn sanitize_segment(raw: &str, config: &MediaManagementConfig) -> String {
 
     s = RE_MULTI_SPACE.replace_all(&s, " ").into_owned();
     // Trim leading/trailing spaces and trailing dots (Windows/SMB forbids trailing dots/spaces).
-    s = s.trim().trim_end_matches('.').trim().to_string();
+    s = s.trim().trim_end_matches(['.', ' ']).to_string();
+
+    // Cap segment byte length to <= 220 bytes on a UTF-8 char boundary so extensions,
+    // disambiguation suffixes, sidecar extensions, and recycle prefixes stay <= 255 bytes.
+    const MAX_SEGMENT_BYTES: usize = 220;
+    if s.len() > MAX_SEGMENT_BYTES {
+        let mut end = MAX_SEGMENT_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s = s.trim_end_matches(['.', ' ']).to_string();
+    }
 
     // Guard against `.` / `..` and Windows reserved device names.
     if s == "." || s == ".." {
@@ -646,7 +658,12 @@ fn replace_colons(input: &str, mode: ColonReplacement) -> String {
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
     matches!(
         stem.as_str(),
         "CON"
