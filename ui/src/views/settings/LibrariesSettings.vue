@@ -1004,7 +1004,6 @@ async function scanAllLibraries() {
     <div
       v-if="vlModalMode"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="closeVlModal"
     >
       <Card class="flex max-h-[90dvh] w-full max-w-2xl flex-col shadow-2xl">
         <CardHeader class="flex-row items-start justify-between gap-3 shrink-0 border-b p-4 sm:p-6">
@@ -1249,7 +1248,6 @@ async function scanAllLibraries() {
     <div
       v-if="confirmTarget"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="closeConfirm"
     >
       <Card class="w-full max-w-md shadow-2xl">
         <CardHeader class="p-4 sm:p-6">

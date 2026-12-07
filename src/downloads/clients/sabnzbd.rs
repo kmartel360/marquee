@@ -113,6 +113,9 @@ pub async fn fetch_queue(
         .and_then(|q| q.get("slots"))
         .and_then(Value::as_array)
     {
+        // SABnzbd reports one aggregate download speed (`queue.kbpersec`) across the client.
+        // Assign it only to the first actively downloading slot so multi-slot sums don't multiply it.
+        let mut assigned_speed = false;
         for s in slots {
             let nzo_id = s
                 .get("nzo_id")
@@ -128,6 +131,17 @@ pub async fn fetch_queue(
                 "Queued" => "queued",
                 _ => "downloading",
             };
+            let slot_speed = if status == "downloading" && !assigned_speed {
+                assigned_speed = true;
+                speed_bps
+            } else {
+                0
+            };
+            let eta_seconds = s
+                .get("timeleft")
+                .and_then(Value::as_str)
+                .and_then(parse_sab_timeleft)
+                .filter(|&secs| secs > 0);
 
             items.push(QueueItem {
                 client_id: client_id.to_string(),
@@ -146,8 +160,8 @@ pub async fn fetch_queue(
                 size_bytes: (mb.max(0.0) * 1024.0 * 1024.0) as u64,
                 remaining_bytes: (mbleft.max(0.0) * 1024.0 * 1024.0) as u64,
                 progress_pct: pct.clamp(0.0, 100.0),
-                download_speed_bps: if status == "downloading" { speed_bps } else { 0 },
-                eta_seconds: None,
+                download_speed_bps: slot_speed,
+                eta_seconds,
                 seed_ratio: None,
                 seed_time_secs: None,
                 is_metadata_stalled: false,
@@ -184,7 +198,8 @@ pub async fn fetch_queue(
             } else if raw_status.eq_ignore_ascii_case("Completed") {
                 "completed"
             } else {
-                "downloading"
+                // History items in Verifying / Repairing / Extracting / Moving have finished downloading.
+                "unpacking"
             };
             let fail_msg = s
                 .get("fail_message")
@@ -209,7 +224,7 @@ pub async fn fetch_queue(
                 status: status.to_string(),
                 size_bytes: bytes,
                 remaining_bytes: 0,
-                progress_pct: if status == "completed" { 100.0 } else { 0.0 },
+                progress_pct: if status == "failed" { 0.0 } else { 100.0 },
                 download_speed_bps: 0,
                 eta_seconds: None,
                 seed_ratio: None,
@@ -281,4 +296,20 @@ pub async fn remove_download(
 fn parse_f64_field(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
+
+/// Parses SABnzbd's `timeleft` string (`HH:MM:SS` or `D:HH:MM:SS`) into total seconds.
+fn parse_sab_timeleft(raw: &str) -> Option<i64> {
+    let parts: Vec<i64> = raw
+        .trim()
+        .split(':')
+        .map(|p| p.trim().parse::<i64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [h, m, s] => Some(h.saturating_mul(3600) + m.saturating_mul(60) + s),
+        [d, h, m, s] => {
+            Some(d.saturating_mul(86400) + h.saturating_mul(3600) + m.saturating_mul(60) + s)
+        }
+        _ => None,
+    }
 }

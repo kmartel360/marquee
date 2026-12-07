@@ -12,7 +12,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import PageTabs from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
@@ -135,9 +135,17 @@ const hasUnsavedProwlarrChanges = computed(() => {
   )
 })
 
+const prowlarrBusy = computed(
+  () =>
+    testingProwlarr.value ||
+    savingProwlarr.value ||
+    syncingProwlarr.value ||
+    deletingProwlarr.value,
+)
+
 const syncDisabledReason = computed(() => {
   if (!prowlarrUrl.value.trim()) return 'Enter your Prowlarr URL to enable syncing.'
-  if (!prowlarrHasKey.value && !prowlarrApiKey.value.trim()) {
+  if ((!prowlarrHasKey.value || clearProwlarrApiKey.value) && !prowlarrApiKey.value.trim()) {
     return 'Enter your Prowlarr API key to enable syncing.'
   }
   return null
@@ -146,6 +154,7 @@ const syncDisabledReason = computed(() => {
 // Copy feedback for Arr v3 URLs & YAML snippet
 const copiedKey = ref<string | null>(null)
 const copyError = ref<string | null>(null)
+let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 const appOrigin = computed(() => {
   if (typeof window === 'undefined') return ''
@@ -271,17 +280,18 @@ async function testProwlarr() {
 }
 
 async function syncProwlarrNow() {
+  if (prowlarrBusy.value) return
   syncingProwlarr.value = true
   error.value = null
   notice.value = null
   prowlarrWarnings.value = []
   try {
     if (prowlarrUrl.value.trim()) {
-      await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr', {
+      const saved = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr', {
         method: 'PUT',
         body: JSON.stringify({
           base_url: prowlarrUrl.value.trim(),
-          api_key: prowlarrApiKey.value.trim() || null,
+          api_key: clearProwlarrApiKey.value ? '' : prowlarrApiKey.value.trim() || null,
           sync_indexers: prowlarrSyncIndexers.value,
           sync_download_clients: prowlarrSyncClients.value,
           allow_insecure_tls: prowlarrAllowInsecureTls.value,
@@ -290,6 +300,7 @@ async function syncProwlarrNow() {
         }),
       })
       prowlarrApiKey.value = ''
+      applyProwlarrConfig(saved)
     }
     const res = await apiFetch<ProwlarrSyncResult>('/api/v1/indexers/prowlarr/sync', {
       method: 'POST',
@@ -353,8 +364,10 @@ async function copyText(id: string, value: string) {
   try {
     await navigator.clipboard.writeText(value)
     copiedKey.value = id
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
       if (copiedKey.value === id) copiedKey.value = null
+      copyTimer = null
     }, 2000)
   } catch {
     copyError.value = 'Unable to copy to clipboard — please select and copy manually.'
@@ -362,6 +375,9 @@ async function copyText(id: string, value: string) {
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  if (copyTimer) clearTimeout(copyTimer)
+})
 </script>
 
 <template>
@@ -534,7 +550,7 @@ onMounted(load)
                 size="sm"
                 variant="outline"
                 class="h-10 sm:h-8"
-                :disabled="testingProwlarr || !prowlarrUrl.trim()"
+                :disabled="prowlarrBusy || !prowlarrUrl.trim()"
                 @click="testProwlarr"
               >
                 <Radio class="size-3.5" />
@@ -544,7 +560,7 @@ onMounted(load)
                 size="sm"
                 variant="outline"
                 class="h-10 sm:h-8"
-                :disabled="savingProwlarr || !prowlarrUrl.trim()"
+                :disabled="prowlarrBusy || !prowlarrUrl.trim()"
                 @click="saveProwlarr"
               >
                 {{ savingProwlarr ? 'Saving…' : 'Save Settings' }}
@@ -552,12 +568,7 @@ onMounted(load)
               <Button
                 size="sm"
                 class="h-10 sm:h-8"
-                :disabled="
-                  syncingProwlarr ||
-                  deletingProwlarr ||
-                  !prowlarrUrl.trim() ||
-                  (!prowlarrHasKey && !prowlarrApiKey.trim())
-                "
+                :disabled="prowlarrBusy || Boolean(syncDisabledReason)"
                 @click="syncProwlarrNow"
               >
                 <RefreshCw class="size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
@@ -568,7 +579,7 @@ onMounted(load)
                 size="sm"
                 variant="outline"
                 class="h-10 text-destructive hover:text-destructive sm:h-8"
-                :disabled="deletingProwlarr || syncingProwlarr"
+                :disabled="prowlarrBusy"
                 @click="confirmDeleteProwlarr = true"
               >
                 <Trash2 class="size-3.5" />

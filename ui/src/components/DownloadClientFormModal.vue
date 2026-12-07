@@ -165,9 +165,9 @@ const name = ref('qBittorrent')
 const baseUrl = ref('http://qbittorrent:8080')
 const username = ref('')
 const secret = ref('')
-const catMovies = ref('marquee-movies')
-const catTv = ref('marquee-tv')
-const catAnime = ref('marquee-anime')
+const catMovies = ref('')
+const catTv = ref('')
+const catAnime = ref('')
 const tagsText = ref('')
 const priority = ref(1)
 const enabled = ref(true)
@@ -296,9 +296,9 @@ function initForm() {
     seedRelocatePath.value = c.seed_relocate_path ?? ''
   } else {
     selectPreset(props.initialKind ?? 'qbittorrent')
-    catMovies.value = 'marquee-movies'
-    catTv.value = 'marquee-tv'
-    catAnime.value = 'marquee-anime'
+    catMovies.value = ''
+    catTv.value = ''
+    catAnime.value = ''
     tagsText.value = ''
     priority.value = 1
     enabled.value = true
@@ -418,7 +418,6 @@ async function saveClient() {
     aria-modal="true"
     :aria-label="editingClientId ? 'Edit Download Client' : 'Add Download Client'"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-    @click.self="closeModal"
   >
     <Card class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden shadow-2xl">
       <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">

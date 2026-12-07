@@ -172,6 +172,30 @@ const blocklistDeleteTarget = ref<BlocklistItem | null>(null)
 const blocklistDeleteSubmitting = ref(false)
 
 // Manual Import Modal
+interface ManualImportFileCandidate {
+  path: string
+  filename: string
+  size_bytes: number
+}
+
+interface ManualImportEpisodeOption {
+  id: string
+  season_number: number
+  episode_number: number
+  title: string | null
+}
+
+interface ManualImportCandidatesResponse {
+  media_item_id: string | null
+  media_title: string | null
+  media_type: string | null
+  version_target_id: string | null
+  target_label: string | null
+  default_source_path: string | null
+  candidate_files: ManualImportFileCandidate[]
+  episodes: ManualImportEpisodeOption[]
+}
+
 const manualTarget = ref<TrackedDownloadItem | null>(null)
 const manualSourcePath = ref('')
 const manualVersionTargetId = ref('')
@@ -179,6 +203,8 @@ const manualEpisodeId = ref('')
 const manualMode = ref<'hardlink_or_copy' | 'move' | 'copy'>('hardlink_or_copy')
 const manualSubmitting = ref(false)
 const manualError = ref<string | null>(null)
+const manualLoadingCandidates = ref(false)
+const manualCandidates = ref<ManualImportCandidatesResponse | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let loadSeq = 0
@@ -190,7 +216,23 @@ const unhealthyClients = computed(() =>
 
 function isCompletedItem(item: QueueItem): boolean {
   const s = item.status.toLowerCase()
-  return s === 'completed' || s === 'seeding' || s === 'complete' || (item.progress_pct >= 100 && s !== 'failed' && s !== 'error')
+  if (s === 'unpacking' || s === 'moving' || s === 'failed' || s === 'error') return false
+  return s === 'completed' || s === 'seeding' || s === 'complete' || item.progress_pct >= 100
+}
+
+function shouldShowTrackedBadge(item: QueueItem): boolean {
+  const t = trackedForItem(item)
+  if (!t) return false
+  const ts = t.state.toLowerCase()
+  // Only show the secondary Marquee lifecycle pill when it conveys distinct workflow state
+  // (never duplicate Downloading+Downloading, Downloading+Queued, or Completed+Downloading).
+  return (
+    ts === 'needs_manual_import' ||
+    ts === 'importing' ||
+    ts === 'relocating' ||
+    ts === 'imported' ||
+    (ts === 'failed' && item.status.toLowerCase() !== 'failed')
+  )
 }
 
 const allItems = computed(() => queue.value?.items ?? [])
@@ -429,18 +471,40 @@ async function retryTrackedImport(item: TrackedDownloadItem) {
   }
 }
 
-function openManualImport(item: TrackedDownloadItem, suggestedPath?: string | null) {
+async function openManualImport(item: TrackedDownloadItem, suggestedPath?: string | null) {
   manualTarget.value = item
   manualSourcePath.value = suggestedPath || ''
   manualVersionTargetId.value = item.version_target_id || ''
   manualEpisodeId.value = item.episode_ids[0] || ''
   manualMode.value = item.protocol === 'usenet' ? 'move' : 'hardlink_or_copy'
   manualError.value = null
+  manualCandidates.value = null
+  manualLoadingCandidates.value = true
+  try {
+    const res = await apiFetch<ManualImportCandidatesResponse>(
+      `/api/v1/downloads/tracked/${encodeURIComponent(item.id)}/candidates`,
+    )
+    if (manualTarget.value?.id !== item.id) return
+    manualCandidates.value = res
+    if (!manualSourcePath.value && res.default_source_path) {
+      manualSourcePath.value = res.default_source_path
+    } else if (!manualSourcePath.value && res.candidate_files.length > 0) {
+      manualSourcePath.value = res.candidate_files[0]!.path
+    }
+    if (!manualVersionTargetId.value && res.version_target_id) {
+      manualVersionTargetId.value = res.version_target_id
+    }
+  } catch {
+    // Non-fatal: user can still enter/edit the path manually.
+  } finally {
+    manualLoadingCandidates.value = false
+  }
 }
 
 function closeManualImport() {
   if (manualSubmitting.value) return
   manualTarget.value = null
+  manualCandidates.value = null
   manualError.value = null
 }
 
@@ -855,7 +919,7 @@ onBeforeUnmount(() => {
                     {{ item.status }}
                   </Badge>
                   <Badge
-                    v-if="trackedForItem(item)"
+                    v-if="shouldShowTrackedBadge(item)"
                     variant="secondary"
                     class="text-[10px]"
                     :class="trackedStateClass(trackedForItem(item)!.state)"
@@ -1067,7 +1131,6 @@ onBeforeUnmount(() => {
         aria-modal="true"
         :aria-label="removeModalBlocklist ? 'Remove and blocklist release' : 'Remove download from queue'"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-        @click.self="closeRemoveModal"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
@@ -1143,7 +1206,6 @@ onBeforeUnmount(() => {
         aria-modal="true"
         aria-label="Remove blocklist entry"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-        @click.self="!blocklistDeleteSubmitting && (blocklistDeleteTarget = null)"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0">
@@ -1183,7 +1245,6 @@ onBeforeUnmount(() => {
         aria-modal="true"
         aria-label="Manual Import"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-        @click.self="closeManualImport"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
@@ -1209,33 +1270,77 @@ onBeforeUnmount(() => {
             >
               {{ manualError }}
             </div>
-            <div class="space-y-1.5">
-              <Label for="manual-source-path">Local Source Video Path</Label>
-              <Input
-                id="manual-source-path"
-                v-model="manualSourcePath"
-                class="h-10 sm:h-9 text-base sm:text-sm"
-                placeholder="/data/downloads/complete/Movie.mkv"
-              />
+
+            <!-- Target summary -->
+            <div v-if="manualCandidates?.target_label" class="rounded-md border bg-muted/30 px-3 py-2 space-y-0.5">
+              <div class="text-[11px] text-muted-foreground">Import Destination Target</div>
+              <div class="font-medium text-foreground">{{ manualCandidates.target_label }}</div>
             </div>
-            <div class="space-y-1.5">
+            <div v-else class="space-y-1.5">
               <Label for="manual-version-target">Version Target ID</Label>
               <Input
                 id="manual-version-target"
                 v-model="manualVersionTargetId"
-                class="h-10 sm:h-9 text-base sm:text-sm"
+                class="h-10 sm:h-9 text-base sm:text-sm font-mono"
                 placeholder="UUID of target library version"
               />
             </div>
-            <div class="grid gap-3 sm:grid-cols-2">
-              <div class="space-y-1.5">
-                <Label for="manual-episode-id">Episode ID (TV/Anime only)</Label>
-                <Input
-                  id="manual-episode-id"
+
+            <!-- Discovered video candidates -->
+            <div v-if="manualLoadingCandidates" class="text-muted-foreground">
+              Scanning download folder for video files…
+            </div>
+            <div v-else-if="manualCandidates && manualCandidates.candidate_files.length > 0" class="space-y-1.5">
+              <Label>Detected Video Files</Label>
+              <div class="space-y-1.5 max-h-44 overflow-y-auto">
+                <button
+                  v-for="cand in manualCandidates.candidate_files"
+                  :key="cand.path"
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-left transition-colors cursor-pointer"
+                  :class="
+                    manualSourcePath === cand.path
+                      ? 'border-primary bg-primary/10 text-foreground'
+                      : 'bg-background hover:bg-muted/40'
+                  "
+                  @click="manualSourcePath = cand.path"
+                >
+                  <span class="min-w-0 flex-1 break-all font-mono text-[11px]">{{ cand.filename }}</span>
+                  <span class="shrink-0 font-mono text-[11px] text-muted-foreground">{{ formatBytes(cand.size_bytes) }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <Label for="manual-source-path">Source Video File Path</Label>
+              <Input
+                id="manual-source-path"
+                v-model="manualSourcePath"
+                class="h-10 sm:h-9 text-base sm:text-sm font-mono"
+                placeholder="/data/torrents/Release/Movie.mkv"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                The destination folder and filename in your library are generated automatically from your Media Management naming template.
+              </p>
+            </div>
+
+            <div class="grid gap-3" :class="manualCandidates?.episodes?.length ? 'sm:grid-cols-2' : 'grid-cols-1'">
+              <div v-if="manualCandidates?.episodes?.length" class="space-y-1.5">
+                <Label for="manual-episode-select">Episode</Label>
+                <select
+                  id="manual-episode-select"
                   v-model="manualEpisodeId"
-                  class="h-10 sm:h-9 text-base sm:text-sm"
-                  placeholder="Optional episode UUID"
-                />
+                  class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                >
+                  <option value="">Select episode…</option>
+                  <option
+                    v-for="ep in manualCandidates.episodes"
+                    :key="ep.id"
+                    :value="ep.id"
+                  >
+                    S{{ String(ep.season_number).padStart(2, '0') }}E{{ String(ep.episode_number).padStart(2, '0') }}{{ ep.title ? ` — ${ep.title}` : '' }}
+                  </option>
+                </select>
               </div>
               <div class="space-y-1.5">
                 <Label for="manual-transfer-mode">Transfer Mode</Label>

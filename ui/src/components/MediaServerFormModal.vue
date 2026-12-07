@@ -564,7 +564,6 @@ async function saveServer() {
     role="dialog"
     aria-modal="true"
     :aria-label="editingId ? 'Edit Media Server' : 'Add Media Server'"
-    @click.self="closeModal"
   >
     <div
       class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border bg-background shadow-xl"

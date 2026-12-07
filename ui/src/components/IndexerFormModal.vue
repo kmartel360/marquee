@@ -435,7 +435,6 @@ async function saveIndexer() {
     aria-modal="true"
     :aria-label="editingId ? 'Edit Indexer' : 'Add Indexer'"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-    @click.self="closeModal"
   >
     <div class="flex max-h-[90dvh] w-full max-w-2xl flex-col rounded-lg border bg-card shadow-lg">
       <!-- Pinned Header -->

@@ -785,7 +785,6 @@ function overrideCount(user: UserItem): number {
     <div
       v-if="editingUser"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      @click.self="closeUserModal"
     >
       <div class="flex max-h-[90dvh] w-full max-w-xl flex-col rounded-lg border bg-card shadow-lg">
         <div class="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-3">
@@ -917,7 +916,6 @@ function overrideCount(user: UserItem): number {
     <div
       v-if="editingRole"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      @click.self="closeRoleModal"
     >
       <div class="flex max-h-[90dvh] w-full max-w-xl flex-col rounded-lg border bg-card shadow-lg">
         <div class="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-3">

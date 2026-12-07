@@ -472,6 +472,8 @@ struct MediaItemView {
     available_episode_count: usize,
     versions: Vec<VersionTargetView>,
     seasons: Vec<SeasonView>,
+    /// Populated on detail views (`GET /api/v1/library/items/{id}`) when a Recycle Bin path is configured.
+    recycle_bin_path: Option<String>,
 }
 
 pub fn libraries_router() -> Router<Arc<AppState>> {
@@ -4462,6 +4464,7 @@ async fn list_media_items(
             available_episode_count,
             versions,
             seasons: Vec::new(),
+            recycle_bin_path: None,
         };
 
         if let Some((ref vl_mt, ref vl_rules)) = virtual_lib
@@ -4690,6 +4693,17 @@ async fn build_media_item_view(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
+    let recycle_bin_path = if include_seasons {
+        crate::library::media_management::load_config(&state.db, &state.secret_key)
+            .await
+            .ok()
+            .and_then(|cfg| cfg.recycle_bin_path)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     Ok(MediaItemView {
         id: item.id,
         media_type: item.media_type,
@@ -4726,5 +4740,6 @@ async fn build_media_item_view(
         available_episode_count,
         versions,
         seasons: season_views,
+        recycle_bin_path,
     })
 }

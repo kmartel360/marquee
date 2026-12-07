@@ -112,6 +112,7 @@ Wide tables (`MediaDetailView` interactive search, `IndexersSettings`, `Download
 - **Minimum fallback (for matrices/logs):** Wrap in `overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0`, ensure explicit cell padding (`px-3 py-2`), and keep primary actions reachable.
 
 ### 3.6 Modals, Dialogs & Popovers
+- **Never close modals on outside/backdrop click:** Do not attach `@click.self="closeModal"` (or equivalent) to modal backdrops. Modals must require an explicit user action (`Cancel`, `X`, `Escape`, or submit) so users never lose form state from accidental clicks or drag-selecting text past the modal edge. (Slide-over mobile navigation drawers and lightweight dropdown popovers may still dismiss on outside click.)
 - Use `max-h-[90dvh] flex flex-col` on the modal container, with **pinned header**, **`overflow-y-auto flex-1 min-h-0` body**, and **pinned footer** so Save/Cancel buttons never scroll off-screen when a mobile keyboard opens.
 - Lock background body scroll while full-screen drawers/modals are open.
 - Never anchor a rich results popover (like `GlobalSearch`) to a narrow mobile header input (`absolute left-0 right-0`); use viewport-relative positioning on phones (`fixed inset-x-3 top-14 sm:absolute sm:inset-x-0 sm:top-[calc(100%+0.5rem)]`).

@@ -25,6 +25,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth'
 
 type SystemTabId = 'tasks' | 'backups' | 'logs' | 'diagnostics'
 
@@ -83,15 +84,20 @@ interface DiagnosticsPayload {
   suggestions: string[]
 }
 
+const auth = useAuthStore()
+const canManageBackups = computed(() => auth.hasPermission('system.users'))
+const canViewLogs = computed(() => auth.hasPermission('system.audit'))
+
 const activeTab = ref<SystemTabId>('tasks')
 const loading = ref(true)
 const loadedOnce = ref(false)
 const tasks = ref<TaskItem[]>([])
-const runningTaskId = ref<string | null>(null)
+const runningTasks = ref<Record<string, boolean>>({})
 const automation = ref<AutomationConfig | null>(null)
 const savingAutomation = ref(false)
 const backups = ref<BackupItem[]>([])
 const creatingBackup = ref(false)
+const deletingBackup = ref<string | null>(null)
 const confirmRestoreFilename = ref<string | null>(null)
 const confirmDeleteBackup = ref<string | null>(null)
 const pendingUploadFile = ref<File | null>(null)
@@ -101,6 +107,8 @@ const uploadInputEl = ref<HTMLInputElement | null>(null)
 const logLines = ref<string[]>([])
 const logsError = ref<string | null>(null)
 const logLevel = ref('info')
+const savedLogLevel = ref('info')
+const updatingLogLevel = ref(false)
 const logLineCount = ref(100)
 const logFilter = ref('')
 const refreshingLogs = ref(false)
@@ -113,6 +121,10 @@ const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
 let eventSource: EventSource | null = null
+let flashTimer: ReturnType<typeof setTimeout> | null = null
+let copyTimer: ReturnType<typeof setTimeout> | null = null
+let loadSeq = 0
+let logSeq = 0
 
 const tabs = computed<PageTabItem<SystemTabId>[]>(() => [
   { id: 'tasks', label: 'Tasks & Automation', icon: SlidersHorizontal, count: tasks.value.length },
@@ -143,17 +155,27 @@ function formatBytes(bytes: number): string {
 function flash(msg: string) {
   notice.value = msg
   error.value = null
-  setTimeout(() => {
+  if (flashTimer) clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => {
     if (notice.value === msg) notice.value = null
+    flashTimer = null
   }, 4500)
 }
 
 async function fetchLogs() {
+  if (!canViewLogs.value) {
+    logsError.value = 'Viewing application logs requires the system.audit permission.'
+    logLines.value = []
+    return
+  }
+  const seq = ++logSeq
   logsError.value = null
   try {
     const res = await apiFetch<{ lines: string[] }>(`/api/v1/system/logs?lines=${logLineCount.value}`)
+    if (seq !== logSeq) return
     logLines.value = res.lines ?? []
   } catch (err) {
+    if (seq !== logSeq) return
     logsError.value =
       err instanceof ApiError && err.status === 403
         ? 'Viewing application logs requires the system.audit permission.'
@@ -164,28 +186,24 @@ async function fetchLogs() {
   }
 }
 
-async function refreshLogs() {
-  refreshingLogs.value = true
+async function loadTasks() {
   try {
-    await fetchLogs()
-  } finally {
-    refreshingLogs.value = false
+    tasks.value = await apiFetch<TaskItem[]>('/api/v1/system/tasks')
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh tasks'
   }
 }
 
-async function refreshDiagnostics() {
-  refreshingDiag.value = true
-  error.value = null
+async function loadBackups() {
   try {
-    diag.value = await apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics')
+    backups.value = await apiFetch<BackupItem[]>('/api/v1/system/backups')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh diagnostics'
-  } finally {
-    refreshingDiag.value = false
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh backups'
   }
 }
 
 async function loadAll() {
+  const seq = ++loadSeq
   loading.value = true
   error.value = null
   try {
@@ -194,19 +212,26 @@ async function loadAll() {
       apiFetch<BackupItem[]>('/api/v1/system/backups'),
       apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
       apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
-      apiFetch<{ level: string }>('/api/v1/system/logs/level').catch(() => null),
+      canViewLogs.value
+        ? apiFetch<{ level: string }>('/api/v1/system/logs/level').catch(() => null)
+        : Promise.resolve(null),
       fetchLogs(),
     ])
+    if (seq !== loadSeq) return
     tasks.value = t
     backups.value = b
     diag.value = d
     if (auto) automation.value = auto
-    if (lvl?.level) logLevel.value = lvl.level
+    if (lvl?.level) {
+      logLevel.value = lvl.level
+      savedLogLevel.value = lvl.level
+    }
     loadedOnce.value = true
   } catch (err) {
+    if (seq !== loadSeq) return
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load system data'
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -214,20 +239,64 @@ onMounted(loadAll)
 
 onBeforeUnmount(() => {
   eventSource?.close()
+  if (flashTimer) clearTimeout(flashTimer)
+  if (copyTimer) clearTimeout(copyTimer)
 })
 
+function validateInt(val: unknown, label: string, min: number, max: number): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    error.value = `${label} must be a valid number between ${min} and ${max}.`
+    return null
+  }
+  const rounded = Math.trunc(val)
+  if (rounded < min || rounded > max) {
+    error.value = `${label} must be between ${min} and ${max}.`
+    return null
+  }
+  return rounded
+}
+
 async function saveAutomation() {
-  if (!automation.value) return
-  savingAutomation.value = true
+  if (!automation.value || savingAutomation.value) return
   notice.value = null
   error.value = null
+
+  const a = automation.value
+  const cdh_interval_secs = validateInt(a.cdh_interval_secs, 'CDH Poll Interval', 15, 3600)
+  if (cdh_interval_secs === null) return
+  const max_import_retries = validateInt(a.max_import_retries, 'Max Import Retries', 1, 20)
+  if (max_import_retries === null) return
+  const rss_interval_secs = validateInt(a.rss_interval_secs, 'RSS Poll Interval', 60, 86400)
+  if (rss_interval_secs === null) return
+  const sweep_interval_secs = validateInt(a.sweep_interval_secs, 'Sweep Interval', 300, 604800)
+  if (sweep_interval_secs === null) return
+  const sweep_batch_size = validateInt(a.sweep_batch_size, 'Sweep Batch Size', 1, 100)
+  if (sweep_batch_size === null) return
+  const sweep_cooldown_hours = validateInt(a.sweep_cooldown_hours, 'Sweep Cooldown', 0, 168)
+  if (sweep_cooldown_hours === null) return
+  const max_active_downloads = validateInt(a.max_active_downloads, 'Max Active Queue', 1, 500)
+  if (max_active_downloads === null) return
+  const max_auto_grabs_per_hour = validateInt(a.max_auto_grabs_per_hour, 'Max Grabs / Hour', 1, 500)
+  if (max_auto_grabs_per_hour === null) return
+
+  savingAutomation.value = true
   try {
     automation.value = await apiFetch<AutomationConfig>('/api/v1/settings/automation', {
       method: 'PUT',
-      body: JSON.stringify(automation.value),
+      body: JSON.stringify({
+        ...a,
+        cdh_interval_secs,
+        max_import_retries,
+        rss_interval_secs,
+        sweep_interval_secs,
+        sweep_batch_size,
+        sweep_cooldown_hours,
+        max_active_downloads,
+        max_auto_grabs_per_hour,
+      }),
     })
     flash('Automation settings saved and scheduler intervals updated.')
-    await loadAll()
+    await loadTasks()
   } catch (err) {
     error.value =
       err instanceof ApiError ? err.displayMessage() : 'Failed to save automation settings'
@@ -237,28 +306,32 @@ async function saveAutomation() {
 }
 
 async function runTask(id: string) {
+  if (runningTasks.value[id]) return
   notice.value = null
   error.value = null
-  runningTaskId.value = id
+  runningTasks.value = { ...runningTasks.value, [id]: true }
   try {
     const updated = await apiFetch<TaskItem>(`/api/v1/system/tasks/${id}/run`, { method: 'POST' })
     flash(`${updated.name}: ${updated.last_message ?? updated.status}`)
-    await loadAll()
+    await loadTasks()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Task execution failed'
   } finally {
-    runningTaskId.value = null
+    const next = { ...runningTasks.value }
+    delete next[id]
+    runningTasks.value = next
   }
 }
 
 async function createBackup() {
+  if (creatingBackup.value) return
   notice.value = null
   error.value = null
   creatingBackup.value = true
   try {
     const created = await apiFetch<BackupItem>('/api/v1/system/backups', { method: 'POST' })
     flash(`Backup created: ${created.filename}`)
-    await loadAll()
+    await loadBackups()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Backup creation failed'
   } finally {
@@ -267,6 +340,7 @@ async function createBackup() {
 }
 
 async function restoreBackup(filename: string) {
+  if (restoringBackup.value) return
   notice.value = null
   error.value = null
   restoringBackup.value = true
@@ -287,15 +361,19 @@ async function restoreBackup(filename: string) {
 }
 
 async function deleteBackup(filename: string) {
+  if (deletingBackup.value) return
   notice.value = null
   error.value = null
+  deletingBackup.value = filename
   try {
     await apiFetch(`/api/v1/system/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' })
     confirmDeleteBackup.value = null
     flash(`Deleted backup ${filename}.`)
-    await loadAll()
+    await loadBackups()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete backup'
+  } finally {
+    deletingBackup.value = null
   }
 }
 
@@ -330,16 +408,45 @@ async function confirmUploadRestore() {
   }
 }
 
-async function updateLogLevel() {
+async function refreshLogs() {
+  refreshingLogs.value = true
+  try {
+    await fetchLogs()
+  } finally {
+    refreshingLogs.value = false
+  }
+}
+
+async function refreshDiagnostics() {
+  refreshingDiag.value = true
   error.value = null
+  try {
+    diag.value = await apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics')
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh diagnostics'
+  } finally {
+    refreshingDiag.value = false
+  }
+}
+
+async function updateLogLevel() {
+  if (updatingLogLevel.value) return
+  const nextLevel = logLevel.value
+  const prevLevel = savedLogLevel.value
+  error.value = null
+  updatingLogLevel.value = true
   try {
     await apiFetch('/api/v1/system/logs/level', {
       method: 'PUT',
-      body: JSON.stringify({ level: logLevel.value }),
+      body: JSON.stringify({ level: nextLevel }),
     })
-    flash(`Runtime log level set to ${logLevel.value.toUpperCase()} (resets on restart).`)
+    savedLogLevel.value = nextLevel
+    flash(`Runtime log level set to ${nextLevel.toUpperCase()} (resets on restart).`)
   } catch (err) {
+    logLevel.value = prevLevel
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update log level'
+  } finally {
+    updatingLogLevel.value = false
   }
 }
 
@@ -365,8 +472,10 @@ async function copyText(key: string, text: string) {
   try {
     await navigator.clipboard.writeText(text)
     copiedKey.value = key
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null
+      copyTimer = null
     }, 2000)
   } catch {
     error.value = 'Could not copy to clipboard.'
@@ -444,8 +553,9 @@ async function copyText(key: string, text: string) {
                 </label>
                 <div class="grid grid-cols-2 gap-2">
                   <div class="space-y-1">
-                    <Label class="text-[11px]">Poll Interval (sec)</Label>
+                    <Label for="auto-cdh-interval" class="text-[11px]">Poll Interval (sec)</Label>
                     <Input
+                      id="auto-cdh-interval"
                       v-model.number="automation.cdh_interval_secs"
                       type="number"
                       min="15"
@@ -454,8 +564,9 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label class="text-[11px]">Max Import Retries</Label>
+                    <Label for="auto-max-retries" class="text-[11px]">Max Import Retries</Label>
                     <Input
+                      id="auto-max-retries"
                       v-model.number="automation.max_import_retries"
                       type="number"
                       min="1"
@@ -476,8 +587,9 @@ async function copyText(key: string, text: string) {
                   RSS Sync
                 </label>
                 <div class="space-y-1">
-                  <Label class="text-[11px]">Poll Interval (sec)</Label>
+                  <Label for="auto-rss-interval" class="text-[11px]">Poll Interval (sec)</Label>
                   <Input
+                    id="auto-rss-interval"
                     v-model.number="automation.rss_interval_secs"
                     type="number"
                     min="60"
@@ -498,8 +610,9 @@ async function copyText(key: string, text: string) {
                 </label>
                 <div class="grid grid-cols-2 gap-2">
                   <div class="space-y-1">
-                    <Label class="text-[11px]">Interval (sec)</Label>
+                    <Label for="auto-sweep-interval" class="text-[11px]">Interval (sec)</Label>
                     <Input
+                      id="auto-sweep-interval"
                       v-model.number="automation.sweep_interval_secs"
                       type="number"
                       min="300"
@@ -508,8 +621,9 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label class="text-[11px]">Batch Size</Label>
+                    <Label for="auto-sweep-batch" class="text-[11px]">Batch Size</Label>
                     <Input
+                      id="auto-sweep-batch"
                       v-model.number="automation.sweep_batch_size"
                       type="number"
                       min="1"
@@ -518,8 +632,9 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label class="text-[11px]">Cooldown (hrs)</Label>
+                    <Label for="auto-sweep-cooldown" class="text-[11px]">Cooldown (hrs)</Label>
                     <Input
+                      id="auto-sweep-cooldown"
                       v-model.number="automation.sweep_cooldown_hours"
                       type="number"
                       min="0"
@@ -528,8 +643,9 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label class="text-[11px]">Max Active Queue</Label>
+                    <Label for="auto-max-active" class="text-[11px]">Max Active Queue</Label>
                     <Input
+                      id="auto-max-active"
                       v-model.number="automation.max_active_downloads"
                       type="number"
                       min="1"
@@ -538,8 +654,9 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="col-span-2 space-y-1 sm:col-span-1">
-                    <Label class="text-[11px]">Max Grabs / Hour</Label>
+                    <Label for="auto-max-grabs" class="text-[11px]">Max Grabs / Hour</Label>
                     <Input
+                      id="auto-max-grabs"
                       v-model.number="automation.max_auto_grabs_per_hour"
                       type="number"
                       min="1"
@@ -583,12 +700,12 @@ async function copyText(key: string, text: string) {
                 size="sm"
                 variant="outline"
                 class="h-10 shrink-0 sm:h-8"
-                :disabled="runningTaskId === t.id"
+                :disabled="Boolean(runningTasks[t.id])"
                 @click="runTask(t.id)"
               >
-                <RefreshCw v-if="runningTaskId === t.id" class="size-3.5 animate-spin" />
+                <RefreshCw v-if="runningTasks[t.id]" class="size-3.5 animate-spin" />
                 <Play v-else class="size-3.5" />
-                {{ runningTaskId === t.id ? 'Running…' : 'Run Now' }}
+                {{ runningTasks[t.id] ? 'Running…' : 'Run Now' }}
               </Button>
             </div>
           </CardContent>
@@ -608,7 +725,7 @@ async function copyText(key: string, text: string) {
                 Full JSON snapshots (settings, users, roles, libraries, download clients, indexers, media servers, notifications, and quality profiles) stored in <code class="font-mono">$CONFIG_DIR/backups/</code>.
               </CardDescription>
             </div>
-            <div class="flex shrink-0 flex-wrap gap-2">
+            <div v-if="canManageBackups" class="flex shrink-0 flex-wrap gap-2">
               <input
                 ref="uploadInputEl"
                 type="file"
@@ -678,16 +795,28 @@ async function copyText(key: string, text: string) {
                       {{ formatBytes(b.size_bytes) }} · {{ new Date(b.created_at).toLocaleString() }}
                     </div>
                   </div>
-                  <div v-if="confirmDeleteBackup === b.filename" class="flex shrink-0 items-center gap-2">
+                  <div v-if="canManageBackups && confirmDeleteBackup === b.filename" class="flex shrink-0 items-center gap-2">
                     <span class="text-xs font-medium text-destructive">Delete?</span>
-                    <Button size="sm" variant="ghost" class="h-9 sm:h-8" @click="confirmDeleteBackup = null">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      class="h-9 sm:h-8"
+                      :disabled="deletingBackup === b.filename"
+                      @click="confirmDeleteBackup = null"
+                    >
                       Cancel
                     </Button>
-                    <Button size="sm" variant="destructive" class="h-9 sm:h-8" @click="deleteBackup(b.filename)">
-                      Confirm
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      class="h-9 sm:h-8"
+                      :disabled="deletingBackup === b.filename"
+                      @click="deleteBackup(b.filename)"
+                    >
+                      {{ deletingBackup === b.filename ? 'Deleting…' : 'Confirm' }}
                     </Button>
                   </div>
-                  <div v-else class="flex shrink-0 flex-wrap gap-2">
+                  <div v-else-if="canManageBackups" class="flex shrink-0 flex-wrap gap-2">
                     <Button
                       as="a"
                       :href="`${getBasePath()}/api/v1/system/backups/${encodeURIComponent(b.filename)}/download`"
@@ -769,9 +898,9 @@ async function copyText(key: string, text: string) {
                 Re-open the guided Quick or Full setup wizard anytime to configure TMDB, libraries, download clients, indexers, or media servers.
               </CardDescription>
             </div>
-            <RouterLink to="/setup" class="shrink-0">
-              <Button size="sm" variant="outline" class="h-10 sm:h-8">Launch Setup Wizard</Button>
-            </RouterLink>
+            <Button as-child size="sm" variant="outline" class="h-10 shrink-0 sm:h-8">
+              <RouterLink to="/setup">Launch Setup Wizard</RouterLink>
+            </Button>
           </CardHeader>
         </Card>
       </div>
@@ -792,6 +921,7 @@ async function copyText(key: string, text: string) {
             <select
               v-model="logLevel"
               aria-label="Runtime log level"
+              :disabled="updatingLogLevel"
               class="h-10 rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
               @change="updateLogLevel"
             >
@@ -802,6 +932,7 @@ async function copyText(key: string, text: string) {
               <option value="trace">TRACE</option>
             </select>
             <Button
+              v-if="canViewLogs"
               type="button"
               size="sm"
               variant="outline"
@@ -813,6 +944,7 @@ async function copyText(key: string, text: string) {
               Refresh
             </Button>
             <Button
+              v-if="canViewLogs"
               as="a"
               :href="`${getBasePath()}/api/v1/system/logs/download`"
               size="sm"
@@ -834,6 +966,7 @@ async function copyText(key: string, text: string) {
                 <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   v-model="logFilter"
+                  aria-label="Filter log lines"
                   placeholder="Filter log lines…"
                   class="h-10 pl-8 text-base sm:h-8 sm:text-xs"
                 />

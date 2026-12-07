@@ -90,11 +90,8 @@ impl FromRequestParts<Arc<AppState>> for ArrAuth {
 
         // 2. Check `?apikey=` query parameter (used by Profilarr / Recyclarr / Sonarr/Radarr clients)
         if let Some(query) = parts.uri.query() {
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && k.eq_ignore_ascii_case("apikey")
-                    && !v.trim().is_empty()
-                {
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                if k.eq_ignore_ascii_case("apikey") && !v.trim().is_empty() {
                     let user = authenticate_api_key(state, v.trim()).await?;
                     return Ok(Self(user));
                 }
@@ -423,13 +420,66 @@ fn default_release_title_impl() -> String {
     "ReleaseTitleSpecification".to_string()
 }
 
-fn condition_to_arr_impl(cond_type: &str) -> &'static str {
+fn condition_to_arr_impl(cond_type: &str, pattern: &str) -> &'static str {
     match cond_type {
         "release_group" => "ReleaseGroupSpecification",
         "resolution" => "ResolutionSpecification",
-        "source" => "SourceSpecification",
+        "source" => {
+            if pattern.eq_ignore_ascii_case("remux") {
+                "QualityModifierSpecification"
+            } else {
+                "SourceSpecification"
+            }
+        }
         "edition" => "EditionSpecification",
+        "size" => "SizeSpecification",
         _ => "ReleaseTitleSpecification",
+    }
+}
+
+fn condition_to_arr_fields(cond_type: &str, pattern: &str) -> serde_json::Value {
+    match cond_type {
+        "size" => {
+            let parts: Vec<&str> = pattern.split("..").collect();
+            if parts.len() == 2
+                && let (Ok(min), Ok(max)) = (
+                    parts[0].trim().parse::<f64>(),
+                    parts[1].trim().parse::<f64>(),
+                )
+            {
+                return serde_json::json!([
+                    { "name": "min", "value": min },
+                    { "name": "max", "value": max }
+                ]);
+            }
+            serde_json::json!([{ "name": "value", "value": pattern }])
+        }
+        "resolution" => {
+            let stripped = pattern.trim().trim_end_matches(['p', 'P']);
+            if let Ok(num) = stripped.parse::<i64>() {
+                return serde_json::json!([{ "name": "value", "value": num }]);
+            }
+            serde_json::json!([{ "name": "value", "value": pattern }])
+        }
+        "source" => {
+            let lower = pattern.trim().to_ascii_lowercase();
+            let numeric = match lower.as_str() {
+                "cam" => Some(1),
+                "telesync" | "ts" => Some(2),
+                "hdtv" => Some(5),
+                "web-?dl" | "web-dl" | "webdl" => Some(6),
+                "webrip" => Some(7),
+                "bluray" | "blu-ray" => Some(9),
+                "remux" => Some(5),
+                _ => None,
+            };
+            if let Some(n) = numeric {
+                serde_json::json!([{ "name": "value", "value": n }])
+            } else {
+                serde_json::json!([{ "name": "value", "value": pattern }])
+            }
+        }
+        _ => serde_json::json!([{ "name": "value", "value": pattern }]),
     }
 }
 
@@ -442,17 +492,31 @@ fn cf_to_arr(cf: &CustomFormat) -> ArrCustomFormat {
             .conditions
             .iter()
             .map(|c| {
-                let impl_name = condition_to_arr_impl(&c.condition_type);
+                let impl_name = condition_to_arr_impl(&c.condition_type, &c.pattern);
                 ArrSpecification {
                     name: c.name.clone(),
                     implementation: impl_name.to_string(),
                     implementation_name: Some(impl_name.to_string()),
                     negate: c.negate,
                     required: c.required,
-                    fields: serde_json::json!([{ "name": "value", "value": c.pattern }]),
+                    fields: condition_to_arr_fields(&c.condition_type, &c.pattern),
                 }
             })
             .collect(),
+    }
+}
+
+fn extract_arr_field<'a>(fields: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if let Some(arr) = fields.as_array() {
+        arr.iter()
+            .find(|item| {
+                item.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(key))
+            })
+            .and_then(|item| item.get("value"))
+    } else {
+        fields.get(key)
     }
 }
 
@@ -460,17 +524,29 @@ fn arr_specs_to_conditions(specs: &[ArrSpecification]) -> Vec<FormatCondition> {
     specs
         .iter()
         .filter_map(|spec| {
-            let val = if let Some(arr) = spec.fields.as_array() {
-                arr.iter()
-                    .find(|item| {
-                        item.get("name")
-                            .and_then(|n| n.as_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case("value"))
-                    })
-                    .and_then(|item| item.get("value"))
+            let name = if spec.name.trim().is_empty() {
+                spec.implementation.clone()
             } else {
-                spec.fields.get("value")
-            }?;
+                spec.name.clone()
+            };
+
+            if spec.implementation.eq_ignore_ascii_case("SizeSpecification") {
+                let min = extract_arr_field(&spec.fields, "min").and_then(|v| v.as_f64());
+                let max = extract_arr_field(&spec.fields, "max").and_then(|v| v.as_f64());
+                if min.is_some() || max.is_some() {
+                    let min_v = min.unwrap_or(0.0);
+                    let max_v = max.unwrap_or(0.0);
+                    return Some(FormatCondition {
+                        name,
+                        condition_type: "size".to_string(),
+                        pattern: format!("{min_v}..{max_v}"),
+                        negate: spec.negate,
+                        required: spec.required,
+                    });
+                }
+            }
+
+            let val = extract_arr_field(&spec.fields, "value")?;
 
             let pattern = match val {
                 serde_json::Value::String(s) => s.clone(),
@@ -483,11 +559,7 @@ fn arr_specs_to_conditions(specs: &[ArrSpecification]) -> Vec<FormatCondition> {
                 return None;
             }
             Some(FormatCondition {
-                name: if spec.name.trim().is_empty() {
-                    spec.implementation.clone()
-                } else {
-                    spec.name.clone()
-                },
+                name,
                 condition_type: map_trash_implementation(&spec.implementation).to_string(),
                 pattern,
                 negate: spec.negate,

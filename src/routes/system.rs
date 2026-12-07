@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -58,7 +59,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/tasks", get(list_tasks))
         .route("/tasks/{id}/run", post(run_task_now))
         .route("/backups", get(list_backups).post(create_backup))
-        .route("/backups/restore", post(restore_backup_upload))
+        .route(
+            "/backups/restore",
+            post(restore_backup_upload).layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD_BYTES)),
+        )
         .route("/backups/{filename}", delete(delete_backup))
         .route("/backups/{filename}/download", get(download_backup))
         .route("/backups/{filename}/restore", post(restore_backup))
@@ -73,8 +77,14 @@ pub fn router() -> Router<Arc<AppState>> {
 /// with `X-Accel-Buffering: no`.
 pub async fn sse_events(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
-) -> impl IntoResponse {
+    auth: AuthUser,
+) -> Result<Response, AppError> {
+    if !auth.has_permission("library.view") && !auth.has_permission("queue.view") {
+        return Err(AppError::Forbidden(
+            "Requires library.view or queue.view permission".to_string(),
+        ));
+    }
+
     let initial = futures::stream::once(async {
         Ok::<Event, Infallible>(
             Event::default()
@@ -90,7 +100,13 @@ pub async fn sse_events(
             let data = serde_json::to_string(&ev).unwrap_or_default();
             Some(Ok::<Event, Infallible>(Event::default().event(name).data(data)))
         }
-        Err(_) => None,
+        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
+            Some(Ok::<Event, Infallible>(
+                Event::default()
+                    .event("lagged")
+                    .data(serde_json::json!({ "skipped": skipped }).to_string()),
+            ))
+        }
     });
 
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
@@ -111,7 +127,7 @@ pub async fn sse_events(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache"),
     );
-    res
+    Ok(res)
 }
 
 async fn list_tasks(
@@ -390,31 +406,57 @@ fn read_tail_lines(path: &std::path::Path, max_lines: usize, max_bytes: u64) -> 
         lines.remove(0);
     }
     let start = lines.len().saturating_sub(max_lines);
-    lines[start..].to_vec()
+    lines[start..]
+        .iter()
+        .map(|line| crate::routes::logs::redact_secrets(line))
+        .collect()
 }
 
 async fn download_logs(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Response, AppError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     auth.require_permission("system.audit")?;
     let logs_dir = state.log_reload.logs_dir().to_path_buf();
-    let (filename, bytes) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>), AppError> {
-        let Some(latest) = latest_log_file(&logs_dir) else {
-            return Err(AppError::NotFound);
-        };
-        let bytes = std::fs::read(&latest).map_err(|e| AppError::Internal(e.into()))?;
-        let filename = latest
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("marquee.log")
-            .to_string();
-        Ok((filename, bytes))
-    })
-    .await
-    .map_err(|e| AppError::Internal(anyhow::anyhow!("Log download task failed: {e}")))??;
+    let latest = tokio::task::spawn_blocking(move || latest_log_file(&logs_dir))
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Log discovery task failed: {e}")))?
+        .ok_or(AppError::NotFound)?;
 
-    let mut res = (StatusCode::OK, bytes).into_response();
+    let raw_filename = latest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("marquee.log");
+    let safe_filename: String = raw_filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let filename = if safe_filename.is_empty() {
+        "marquee.log".to_string()
+    } else {
+        safe_filename
+    };
+
+    let file = tokio::fs::File::open(&latest)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let reader = BufReader::new(file);
+
+    let stream = futures::stream::unfold(reader, |mut reader| async move {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) => None,
+            Ok(_) => {
+                let redacted = crate::routes::logs::redact_secrets(&line);
+                Some((Ok::<String, std::io::Error>(redacted), reader))
+            }
+            Err(e) => Some((Err(e), reader)),
+        }
+    });
+
+    let mut res = (StatusCode::OK, Body::from_stream(stream)).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),

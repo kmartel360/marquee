@@ -15,8 +15,9 @@ use uuid::Uuid;
 use crate::{
     auth::extractor::AuthUser,
     db::entities::{
-        activity_history, download_blocklist, download_clients, media_files, media_items,
-        pending_delayed_grabs, remote_path_mappings, tracked_downloads, version_targets,
+        activity_history, download_blocklist, download_clients, episodes, media_files, media_items,
+        pending_delayed_grabs, quality_profiles, remote_path_mappings, tracked_downloads,
+        version_targets,
     },
     downloads::{
         ClientConnection, ClientTestResult, ClientType, DownloadClientView,
@@ -140,6 +141,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/queue/{client_id}/{external_id}", delete(delete_queue_item))
         .route("/grab", post(grab))
         .route("/tracked", get(list_tracked))
+        .route("/tracked/{id}/candidates", get(list_tracked_manual_import_candidates))
         .route("/tracked/{id}/retry-import", post(retry_tracked_import))
         .route("/tracked/{id}/manual-import", post(manual_import_tracked))
         .route("/delayed", get(list_delayed_grabs))
@@ -747,6 +749,221 @@ async fn list_tracked(
     Ok(Json(out))
 }
 
+#[derive(Serialize)]
+struct ManualImportFileCandidate {
+    path: String,
+    filename: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct ManualImportEpisodeOption {
+    id: String,
+    season_number: i32,
+    episode_number: i32,
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ManualImportCandidatesResponse {
+    media_item_id: Option<String>,
+    media_title: Option<String>,
+    media_type: Option<String>,
+    version_target_id: Option<String>,
+    target_label: Option<String>,
+    default_source_path: Option<String>,
+    candidate_files: Vec<ManualImportFileCandidate>,
+    episodes: Vec<ManualImportEpisodeOption>,
+}
+
+async fn list_tracked_manual_import_candidates(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<ManualImportCandidatesResponse>, AppError> {
+    auth.require_permission("queue.manage")?;
+
+    let Some(tracked) = tracked_downloads::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let item = if let Some(mid) = tracked.media_item_id.as_deref() {
+        media_items::Entity::find_by_id(mid)
+            .one(&state.db)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+
+    let target = if let Some(vtid) = tracked.version_target_id.as_deref() {
+        version_targets::Entity::find_by_id(vtid)
+            .one(&state.db)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+
+    let profile_name = if let Some(pid) = target.as_ref().and_then(|t| t.quality_profile_id.as_deref()) {
+        quality_profiles::Entity::find_by_id(pid)
+            .one(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.name)
+    } else {
+        None
+    };
+
+    let media_title = item.as_ref().map(|m| match m.year {
+        Some(y) => format!("{} ({y})", m.title),
+        None => m.title.clone(),
+    });
+    let media_type = item.as_ref().map(|m| m.media_type.clone());
+    let target_label = match (&media_title, &profile_name) {
+        (Some(title), Some(prof)) => Some(format!("{title} · {prof}")),
+        (Some(title), None) => Some(title.clone()),
+        (None, Some(prof)) => Some(prof.clone()),
+        (None, None) => None,
+    };
+
+    let episode_options: Vec<ManualImportEpisodeOption> =
+        if let Some(m) = item.as_ref()
+            && matches!(m.media_type.as_str(), "tv" | "anime")
+        {
+            episodes::Entity::find()
+                .filter(episodes::Column::MediaItemId.eq(&m.id))
+                .order_by_asc(episodes::Column::SeasonNumber)
+                .order_by_asc(episodes::Column::EpisodeNumber)
+                .all(&state.db)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ep| ManualImportEpisodeOption {
+                    id: ep.id,
+                    season_number: ep.season_number,
+                    episode_number: ep.episode_number,
+                    title: ep.title,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    // Resolve the download's current mapped path from the live client queue when available.
+    let mut default_source_path: Option<String> = None;
+    if let Ok(queue) = fetch_all_queues(&state.db, &state.secret_key, &state.http_client).await
+        && let Some(q_item) = queue.items.iter().find(|qi| {
+            qi.client_id == tracked.client_id
+                && tracked
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|eid| qi.external_id.eq_ignore_ascii_case(eid))
+        })
+    {
+        default_source_path = q_item
+            .mapped_output_path
+            .clone()
+            .or_else(|| q_item.remote_output_path.clone());
+    }
+
+    let config_dir = state.config.config_dir.clone();
+    let scan_path = default_source_path.clone();
+    let candidate_files = tokio::task::spawn_blocking(move || -> Vec<ManualImportFileCandidate> {
+        let Some(raw) = scan_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        if crate::routes::media_management::validate_import_source_path(raw, &config_dir).is_err() {
+            return Vec::new();
+        }
+        let p = std::path::Path::new(raw);
+        let is_video = |path: &std::path::Path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "mkv" | "mp4" | "avi" | "mov" | "m4v" | "ts" | "webm" | "wmv"
+                    )
+                })
+        };
+        let mut out = Vec::new();
+        if p.is_file() && is_video(p) {
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let filename = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| raw.to_string());
+            out.push(ManualImportFileCandidate {
+                path: p.to_string_lossy().to_string(),
+                filename,
+                size_bytes: size,
+            });
+            return out;
+        }
+        if p.is_dir() {
+            let mut stack = vec![p.to_path_buf()];
+            let mut visited = 0usize;
+            while let Some(dir) = stack.pop() {
+                if visited >= 200 {
+                    break;
+                }
+                visited += 1;
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    let Ok(lmeta) = std::fs::symlink_metadata(&ep) else {
+                        continue;
+                    };
+                    if lmeta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if lmeta.is_dir() {
+                        stack.push(ep);
+                    } else if lmeta.is_file() && is_video(&ep) {
+                        let filename = ep
+                            .strip_prefix(p)
+                            .unwrap_or(&ep)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.push(ManualImportFileCandidate {
+                            path: ep.to_string_lossy().to_string(),
+                            filename,
+                            size_bytes: lmeta.len(),
+                        });
+                    }
+                }
+            }
+            out.sort_by_key(|b| std::cmp::Reverse(b.size_bytes));
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+
+    if candidate_files.len() == 1 {
+        default_source_path = Some(candidate_files[0].path.clone());
+    }
+
+    Ok(Json(ManualImportCandidatesResponse {
+        media_item_id: tracked.media_item_id,
+        media_title,
+        media_type,
+        version_target_id: tracked.version_target_id,
+        target_label,
+        default_source_path,
+        candidate_files,
+        episodes: episode_options,
+    }))
+}
+
 async fn retry_tracked_import(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -1039,12 +1256,13 @@ async fn list_history(
                 .media_item_id
                 .as_deref()
                 .and_then(|id| media_map.get(id).cloned());
+            let live_media_item_id = media_title.as_ref().and_then(|_| r.media_item_id.clone());
             let details: serde_json::Value =
                 serde_json::from_str(&r.details_json).unwrap_or_else(|_| serde_json::json!({}));
             ActivityHistoryView {
                 id: r.id,
                 event_type: r.event_type,
-                media_item_id: r.media_item_id,
+                media_item_id: live_media_item_id,
                 media_title,
                 version_target_id: r.version_target_id,
                 episode_id: r.episode_id,

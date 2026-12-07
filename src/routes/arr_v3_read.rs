@@ -372,6 +372,8 @@ fn build_movie_json(
         .and_then(|t| t.minimum_availability.as_deref())
         .unwrap_or(&item.minimum_availability);
 
+    let today_str = Utc::now().format("%Y-%m-%d").to_string();
+    let is_available = crate::automation::movie_is_available(item, Some(min_avail), &today_str);
     let mut obj = json!({
         "id": arr_id,
         "title": item.title,
@@ -384,7 +386,7 @@ fn build_movie_json(
         "runtime": item.runtime_mins.unwrap_or(0),
         "monitored": target.map(|t| t.monitored).unwrap_or(false),
         "minimumAvailability": min_avail,
-        "isAvailable": true,
+        "isAvailable": is_available,
         "hasFile": has_file,
         "sizeOnDisk": size_on_disk,
         "path": full_dir,
@@ -1064,8 +1066,8 @@ pub struct CalendarQuery {
 
 fn parse_date_prefix(raw: Option<&str>, fallback: chrono::NaiveDate) -> String {
     raw.and_then(|s| s.trim().get(0..10))
-        .filter(|s| s.len() == 10)
-        .map(str::to_string)
+        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| fallback.format("%Y-%m-%d").to_string())
 }
 
@@ -1116,31 +1118,72 @@ pub async fn list_calendar(
         .map(|i| (i.id.clone(), i))
         .collect();
 
-    let targets: HashMap<String, version_targets::Model> = version_targets::Entity::find()
+    let mut targets_by_item: HashMap<String, Vec<version_targets::Model>> = HashMap::new();
+    for t in version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    {
+        targets_by_item
+            .entry(t.media_item_id.clone())
+            .or_default()
+            .push(t);
+    }
+
+    let ep_monitored_overrides: HashMap<(String, String), bool> =
+        crate::db::entities::version_target_episodes::Entity::find()
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .map(|r| ((r.version_target_id, r.episode_id), r.monitored))
+            .collect();
+
+    let file_keys: BTreeSet<(String, String)> = media_files::Entity::find()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?
         .into_iter()
-        .map(|t| (t.media_item_id.clone(), t))
+        .filter_map(|f| f.episode_id.map(|eid| (f.version_target_id, eid)))
         .collect();
 
-    let file_ep_ids: BTreeSet<String> = media_files::Entity::find()
-        .all(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?
-        .into_iter()
-        .filter_map(|f| f.episode_id)
-        .collect();
-
-    let out: Vec<Value> = eps
-        .into_iter()
-        .filter_map(|ep| {
-            let item = items.get(&ep.media_item_id)?;
-            let target = targets.get(&item.id);
-            let series_id = target
-                .map(|t| uuid_to_arr_id(&t.id))
-                .unwrap_or_else(|| uuid_to_arr_id(&item.id));
-            Some(json!({
+    let mut out: Vec<Value> = Vec::new();
+    for ep in eps {
+        let Some(item) = items.get(&ep.media_item_id) else {
+            continue;
+        };
+        if let Some(tlist) = targets_by_item.get(&item.id)
+            && !tlist.is_empty()
+        {
+            for target in tlist {
+                let series_id = uuid_to_arr_id(&target.id);
+                let ep_monitored = ep_monitored_overrides
+                    .get(&(target.id.clone(), ep.id.clone()))
+                    .copied()
+                    .unwrap_or(ep.season_number > 0);
+                let monitored = target.monitored && ep_monitored;
+                let has_file = file_keys.contains(&(target.id.clone(), ep.id.clone()));
+                out.push(json!({
+                    "id": uuid_to_arr_id(&ep.id),
+                    "seriesId": series_id,
+                    "tvdbId": item.tvdb_id.unwrap_or(0),
+                    "seasonNumber": ep.season_number,
+                    "episodeNumber": ep.episode_number,
+                    "title": ep.title.as_deref().unwrap_or(""),
+                    "airDate": ep.air_date,
+                    "airDateUtc": ep.air_timestamp.map(|dt| dt.to_rfc3339()),
+                    "hasFile": has_file,
+                    "monitored": monitored,
+                    "series": {
+                        "id": series_id,
+                        "title": item.title,
+                        "tvdbId": item.tvdb_id.unwrap_or(0),
+                    }
+                }));
+            }
+        } else {
+            let series_id = uuid_to_arr_id(&item.id);
+            out.push(json!({
                 "id": uuid_to_arr_id(&ep.id),
                 "seriesId": series_id,
                 "tvdbId": item.tvdb_id.unwrap_or(0),
@@ -1149,16 +1192,16 @@ pub async fn list_calendar(
                 "title": ep.title.as_deref().unwrap_or(""),
                 "airDate": ep.air_date,
                 "airDateUtc": ep.air_timestamp.map(|dt| dt.to_rfc3339()),
-                "hasFile": file_ep_ids.contains(&ep.id),
-                "monitored": target.map(|t| t.monitored).unwrap_or(false),
+                "hasFile": false,
+                "monitored": false,
                 "series": {
                     "id": series_id,
                     "title": item.title,
                     "tvdbId": item.tvdb_id.unwrap_or(0),
                 }
-            }))
-        })
-        .collect();
+            }));
+        }
+    }
 
     Ok(Json(Value::Array(out)))
 }
@@ -1251,21 +1294,26 @@ pub async fn list_history(
     ArrAuth(auth): ArrAuth,
     Query(query): Query<PagedQuery>,
 ) -> Result<Json<Value>, AppError> {
+    use sea_orm::PaginatorTrait;
+
     auth.require_permission("library.view")?;
-    let all = activity_history::Entity::find()
-        .order_by_desc(activity_history::Column::CreatedAt)
-        .all(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-    let total = all.len();
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 250);
-    let offset = (page - 1).saturating_mul(page_size);
 
-    let records: Vec<Value> = all
+    let paginator = activity_history::Entity::find()
+        .order_by_desc(activity_history::Column::CreatedAt)
+        .paginate(&state.db, page_size as u64);
+    let total = paginator
+        .num_items()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))? as usize;
+    let rows = paginator
+        .fetch_page((page - 1) as u64)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let records: Vec<Value> = rows
         .into_iter()
-        .skip(offset)
-        .take(page_size)
         .map(|h| {
             let arr_event = match h.event_type.as_str() {
                 "grabbed" => "grabbed",

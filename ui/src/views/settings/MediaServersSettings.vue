@@ -529,7 +529,6 @@ onMounted(() => {
       role="dialog"
       aria-modal="true"
       aria-label="Delete Media Server"
-      @click.self="!deleting && (deleteTarget = null)"
     >
       <div
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-lg border bg-background shadow-xl"

@@ -105,11 +105,11 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 | Path | Responsibility |
 | :--- | :--- |
 | `ui/src/main.ts`, `App.vue` | Vue 3 app bootstrap, Pinia, Vue Router |
-| `ui/src/router/index.ts` | Client-side routes (`/`, `/queue`, `/library/:libraryId`, `/virtual-library/:virtualLibraryId`, `/media/:id`, `/search`, `/account/*`, `/settings/*`, `/setup`, `/login`) and auth/setup navigation guards |
+| `ui/src/router/index.ts` | Client-side routes (`/`, `/queue`, `/calendar`, `/library/:libraryId`, `/virtual-library/:virtualLibraryId`, `/media/:id`, `/search`, `/account/*`, `/settings/*`, `/setup`, `/login`) and auth/setup navigation guards |
 | `ui/src/stores/` | Pinia stores: `auth.ts`, `dashboard.ts`, `appearance.ts`, `shell.ts` (+ Vitest specs) |
 | `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
 | `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `LibraryScrubber.vue`, `PageTabs.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
-| `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
+| `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `CalendarView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
 | `ui/vite.config.ts` | Custom Vite plugins (`lucideDirectImports`, `rekaDirectImports`) to avoid Rollup traversing unused barrel modules, plus dev proxy to `127.0.0.1:9898` |
 
 ### Integration Tests (`tests/`)
@@ -117,7 +117,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 End-to-end Rust integration tests boot the real Axum router against temporary SQLite databases (with `wiremock` for external HTTP services) via `tests/common/mod.rs`:
 - `smoke.rs`, `milestone2_auth_proxy.rs`, `milestone3_providers.rs`, `milestone4_settings_ops.rs`, `security_hardening.rs`
 - `phase1a_library.rs`, `option_a_scanner_seasons.rs`, `option_b_quality_profiles.rs`, `option_c_indexers.rs`, `option_d_download_clients.rs`
-- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `notifications.rs`, `autonomous_loop.rs`
+- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `notifications.rs`, `autonomous_loop.rs`, `calendar.rs`
 
 ---
 
@@ -135,6 +135,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), delay profiles (`/settings/delay-profiles`), metadata (TMDB) settings |
 | `/api/v1/system/*`, `/api/v1/logs/*` | `routes/system.rs`, `routes/logs.rs` | Tasks, backups, diagnostics, live logs & client log ingestion |
 | `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes/files (including manual episode matching and file deletion) |
+| `/api/v1/calendar/*` | `routes/calendar.rs` | Unified release & episode air-date calendar (`GET /api/v1/calendar`) and iCal subscription feed (`GET /api/v1/calendar/feed.ics`) |
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
 | `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles, custom formats, profile sync sources, global size limits |
 | `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync & removal, release search & grab |

@@ -568,8 +568,9 @@ pub async fn remove_queue_item(
         }
     }
 
-    // Mark any matching active tracked_downloads row as removed so it stops
-    // consuming max_active_downloads and no longer blocks automated re-grabs.
+    // Mark any matching active/stuck tracked_downloads row as removed so it stops
+    // consuming max_active_downloads, clears stale Needs Manual Import banners,
+    // and no longer blocks automated re-grabs.
     let mut active_rows = tracked_downloads::Entity::find()
         .filter(tracked_downloads::Column::ClientId.eq(client_id))
         .filter(tracked_downloads::Column::ExternalId.eq(external_id))
@@ -578,6 +579,7 @@ pub async fn remove_queue_item(
             "downloading",
             "relocating",
             "importing",
+            "needs_manual_import",
         ]))
         .all(db)
         .await?;
@@ -594,6 +596,8 @@ pub async fn remove_queue_item(
                 "downloading",
                 "relocating",
                 "importing",
+                "needs_manual_import",
+                "failed",
             ]))
             .all(db)
             .await?;
@@ -612,6 +616,12 @@ pub async fn remove_queue_item(
         .iter()
         .find_map(|r| r.indexer_name.clone());
     let first_quality = active_rows.iter().find_map(|r| r.quality.clone());
+    let first_tracked_title = active_rows
+        .iter()
+        .find_map(|r| {
+            let t = r.release_title.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
     let now_fixed = Utc::now().fixed_offset();
     for row in active_rows {
         let mut active: tracked_downloads::ActiveModel = row.into();
@@ -629,8 +639,9 @@ pub async fn remove_queue_item(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(external_id)
-        .to_string();
+        .map(str::to_string)
+        .or(first_tracked_title)
+        .unwrap_or_else(|| external_id.to_string());
     let resolved_reason = reason
         .as_deref()
         .map(str::trim)

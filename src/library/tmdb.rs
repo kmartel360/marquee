@@ -952,6 +952,60 @@ pub async fn tv_season_episodes_with_prefs(
         .collect())
 }
 
+#[derive(Deserialize)]
+struct TmdbFindResponse {
+    #[serde(default)]
+    tv_results: Vec<TmdbMultiRaw>,
+}
+
+/// Look up a TV series on TMDB by its TVDB ID via `/find/{tvdb_id}?external_source=tvdb_id`.
+pub async fn find_tv_by_tvdb_id(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tvdb_id: i32,
+    prefs: &TmdbPreferences,
+) -> Result<Option<TmdbSearchResult>> {
+    let client = http.default_client()?;
+    let url = format!("{}/find/{tvdb_id}", base_url.trim_end_matches('/'));
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[
+            ("external_source", "tvdb_id"),
+            ("language", prefs.language.as_str()),
+        ])
+    })
+    .await
+    .context("TMDB find by TVDB ID failed")?;
+
+    if !res.status().is_success() {
+        return Ok(None);
+    }
+
+    let raw: TmdbFindResponse = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB find JSON")?;
+
+    Ok(raw.tv_results.into_iter().next().map(|r| {
+        let title = r.name.or(r.title).unwrap_or_default();
+        let year = parse_year(r.first_air_date.as_deref().or(r.release_date.as_deref()));
+        TmdbSearchResult {
+            tmdb_id: r.id,
+            title,
+            year,
+            overview: r.overview.filter(|s| !s.is_empty()),
+            poster_url: r
+                .poster_path
+                .map(|p| format!("https://image.tmdb.org/t/p/w500{p}")),
+            backdrop_url: r
+                .backdrop_path
+                .map(|p| format!("https://image.tmdb.org/t/p/w1280{p}")),
+            vote_average: r.vote_average,
+        }
+    }))
+}
+
 fn is_v4_bearer_token(key: &str) -> bool {
     let trimmed = key.trim();
     trimmed.len() > 60 && trimmed.contains('.')

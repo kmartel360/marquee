@@ -1,6 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 import SystemSettings from './SystemSettings.vue'
 
 function makeRouter() {
@@ -101,12 +103,24 @@ describe('SystemSettings', () => {
       fetchMock.mockResolvedValueOnce(res)
     }
 
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    auth.user = {
+      id: 'u1',
+      username: 'admin',
+      email: null,
+      auth_method: 'session',
+      roles: ['Admin'],
+      permissions: ['system.settings', 'system.users', 'system.audit'],
+    }
+
     const router = makeRouter()
     await router.push('/settings/system')
     await router.isReady()
 
     const wrapper = mount(SystemSettings, {
-      global: { plugins: [router] },
+      global: { plugins: [pinia, router] },
     })
     await flushPromises()
 

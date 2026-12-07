@@ -3,6 +3,7 @@ import AppShell from '@/components/AppShell.vue'
 import { getBasePath } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
 import AccountView from '@/views/AccountView.vue'
+import CalendarView from '@/views/CalendarView.vue'
 import DashboardView from '@/views/DashboardView.vue'
 import HomeView from '@/views/HomeView.vue'
 import LoginView from '@/views/LoginView.vue'
@@ -45,6 +46,12 @@ const router = createRouter({
           name: 'queue',
           component: QueueView,
           meta: { title: 'Downloads & Queue', requiredPermission: 'queue.view' },
+        },
+        {
+          path: 'calendar',
+          name: 'calendar',
+          component: CalendarView,
+          meta: { title: 'Calendar', requiredPermission: 'calendar.view' },
         },
         {
           path: 'library/:libraryId',

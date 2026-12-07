@@ -2,6 +2,7 @@
 import {
   ArrowLeft,
   BookOpen,
+  Calendar,
   ChevronDown,
   Clapperboard,
   Download,
@@ -107,6 +108,7 @@ const filteredSettingsGroups = computed(() => {
 })
 
 const canViewQueue = computed(() => !auth.user || auth.hasPermission('queue.view'))
+const canViewCalendar = computed(() => !auth.user || auth.hasPermission('calendar.view'))
 
 async function refreshQueueBadge() {
   if (!auth.hasPermission('queue.view')) {
@@ -463,7 +465,7 @@ async function handleLogout() {
             </div>
 
             <div
-              v-if="canViewQueue"
+              v-if="canViewQueue || canViewCalendar"
               class="pt-3"
               :class="shell.sidebarCollapsed ? 'md:pt-2' : ''"
             >
@@ -478,6 +480,27 @@ async function handleLogout() {
                 Activity
               </p>
               <RouterLink
+                v-if="canViewCalendar"
+                to="/calendar"
+                title="Calendar"
+                aria-label="Calendar"
+                class="relative flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
+                :class="[
+                  route.path === '/calendar'
+                    ? 'bg-accent font-medium text-accent-foreground'
+                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                  shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                ]"
+              >
+                <span class="flex min-w-0 items-center gap-2.5">
+                  <Calendar class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    Calendar
+                  </span>
+                </span>
+              </RouterLink>
+              <RouterLink
+                v-if="canViewQueue"
                 to="/queue"
                 title="Downloads & Queue"
                 aria-label="Downloads & Queue"

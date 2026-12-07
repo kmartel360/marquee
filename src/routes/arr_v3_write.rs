@@ -458,23 +458,49 @@ pub async fn lookup_series(
 
     if let Some(raw_id) = term.strip_prefix("tvdb:").or_else(|| term.strip_prefix("tvdbId:"))
         && let Ok(tvdb_id) = raw_id.trim().parse::<i32>()
-        && let Some(existing) = media_items::Entity::find()
+    {
+        if let Some(existing) = media_items::Entity::find()
             .filter(media_items::Column::MediaType.is_in(["tv", "anime"]))
             .filter(media_items::Column::TvdbId.eq(tvdb_id))
             .one(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?
-    {
-        return Ok(Json(Value::Array(vec![json!({
-            "title": existing.title,
-            "year": existing.year.unwrap_or(0),
-            "tvdbId": tvdb_id,
-            "tmdbId": existing.tmdb_id.unwrap_or(0),
-            "imdbId": existing.imdb_id.unwrap_or_default(),
-            "overview": existing.overview.unwrap_or_default(),
-            "status": existing.status,
-            "remotePoster": existing.poster_url,
-        })])));
+        {
+            return Ok(Json(Value::Array(vec![json!({
+                "title": existing.title,
+                "year": existing.year.unwrap_or(0),
+                "tvdbId": tvdb_id,
+                "tmdbId": existing.tmdb_id.unwrap_or(0),
+                "imdbId": existing.imdb_id.unwrap_or_default(),
+                "overview": existing.overview.unwrap_or_default(),
+                "status": existing.status,
+                "remotePoster": existing.poster_url,
+            })])));
+        }
+
+        // Not in local DB yet: resolve TVDB ID via TMDB /find/{tvdb_id}?external_source=tvdb_id
+        if let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+        {
+            let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+            let prefs = tmdb::load_preferences(&state.db, &state.secret_key)
+                .await
+                .unwrap_or_default();
+            if let Ok(Some(found)) =
+                tmdb::find_tv_by_tvdb_id(&state.http_client, &base, &api_key, tvdb_id, &prefs).await
+            {
+                return Ok(Json(Value::Array(vec![json!({
+                    "title": found.title,
+                    "year": found.year.unwrap_or(0),
+                    "tvdbId": tvdb_id,
+                    "tmdbId": found.tmdb_id,
+                    "overview": found.overview.unwrap_or_default(),
+                    "remotePoster": found.poster_url,
+                })])));
+            }
+        }
+        return Ok(Json(Value::Array(Vec::new())));
     }
 
     if let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
@@ -717,7 +743,7 @@ pub async fn add_movie(
             sort_title: Set(clean_title.to_ascii_lowercase()),
             year: Set(body.year.filter(|&y| y > 0)),
             overview: Set(None),
-            status: Set("released".to_string()),
+            status: Set("announced".to_string()),
             poster_url: Set(None),
             backdrop_url: Set(None),
             runtime_mins: Set(None),
@@ -745,38 +771,83 @@ pub async fn add_movie(
         .map_err(|e| AppError::Internal(e.into()))?
     };
 
-    let folder_name = match item.year {
-        Some(y) => format!("{} ({y})", item.title),
-        None => item.title.clone(),
-    };
-    let vt = version_targets::ActiveModel {
-        id: Set(Uuid::new_v4().to_string()),
-        media_item_id: Set(item.id.clone()),
-        library_id: Set(lib.id.clone()),
-        root_folder_id: Set(rf.id.clone()),
-        label: Set(lib.name.clone()),
-        folder_path: Set(folder_name),
-        quality_profile_id: Set(qp_id.clone()),
-        monitored: Set(body.monitored),
-        monitor_preset: Set(lib.default_monitor_preset.clone()),
-        edition: Set(None),
-        minimum_availability: Set(Some(min_avail.clone())),
-        tags_json: Set(tags_json),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(e.into()))?;
+    // Avoid creating duplicate version_targets on retried Seerr requests.
+    let existing_vt = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
+        .filter(version_targets::Column::LibraryId.eq(&lib.id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
 
-    if body.add_options.search_for_movie && auth.has_permission("queue.manage") {
-        spawn_auto_search(&state, item.id.clone(), vt.id.clone(), None, Vec::new());
+    let (vt, status_code) = if let Some(found_vt) = existing_vt {
+        (found_vt, StatusCode::OK)
+    } else {
+        let mm_cfg = load_mm_config(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+        let naming_ctx = crate::library::naming::NamingContext {
+            title: item.title.clone(),
+            year: item.year,
+            tmdb_id: item.tmdb_id,
+            imdb_id: item.imdb_id.clone(),
+            ..Default::default()
+        };
+        let folder_name = crate::library::naming::render_movie_folder(&mm_cfg, &naming_ctx);
+        let inserted = version_targets::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            media_item_id: Set(item.id.clone()),
+            library_id: Set(lib.id.clone()),
+            root_folder_id: Set(rf.id.clone()),
+            label: Set(lib.name.clone()),
+            folder_path: Set(folder_name),
+            quality_profile_id: Set(qp_id.clone()),
+            monitored: Set(body.monitored),
+            monitor_preset: Set(lib.default_monitor_preset.clone()),
+            edition: Set(None),
+            minimum_availability: Set(Some(min_avail.clone())),
+            tags_json: Set(tags_json),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+        (inserted, StatusCode::CREATED)
+    };
+
+    // Enrich movie metadata (release dates, status, runtime) if TMDB is configured,
+    // then trigger automatic search if requested.
+    let should_search = body.add_options.search_for_movie && auth.has_permission("queue.manage");
+    if item.last_metadata_sync_at.is_none()
+        && let Some(tmdb_id) = item.tmdb_id
+    {
+        spawn_enrich_and_optional_search(
+            &state,
+            item.id.clone(),
+            vt.id.clone(),
+            true,
+            tmdb_id,
+            vt.quality_profile_id.clone(),
+            vt.edition.clone(),
+            should_search,
+        );
+    } else if should_search {
+        spawn_auto_search(
+            &state,
+            item.id.clone(),
+            vt.id.clone(),
+            None,
+            None,
+            Vec::new(),
+            vt.quality_profile_id.clone(),
+            vt.edition.clone(),
+        );
     }
 
     let arr_id = uuid_to_arr_id(&vt.id);
     let tag_ids: Vec<i32> = merged_tags.iter().map(|t| tag_to_arr_id(t)).collect();
     Ok((
-        StatusCode::CREATED,
+        status_code,
         Json(json!({
             "id": arr_id,
             "title": item.title,
@@ -887,38 +958,83 @@ pub async fn add_series(
         .map_err(|e| AppError::Internal(e.into()))?
     };
 
-    let folder_name = match item.year {
-        Some(y) => format!("{} ({y})", item.title),
-        None => item.title.clone(),
-    };
-    let vt = version_targets::ActiveModel {
-        id: Set(Uuid::new_v4().to_string()),
-        media_item_id: Set(item.id.clone()),
-        library_id: Set(lib.id.clone()),
-        root_folder_id: Set(rf.id.clone()),
-        label: Set(lib.name.clone()),
-        folder_path: Set(folder_name),
-        quality_profile_id: Set(qp_id.clone()),
-        monitored: Set(body.monitored),
-        monitor_preset: Set(lib.default_monitor_preset.clone()),
-        edition: Set(None),
-        minimum_availability: Set(None),
-        tags_json: Set(tags_json),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(e.into()))?;
+    // Avoid creating duplicate version_targets on retried Seerr requests.
+    let existing_vt = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
+        .filter(version_targets::Column::LibraryId.eq(&lib.id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
 
-    if body.add_options.search_for_missing_episodes && auth.has_permission("queue.manage") {
-        spawn_auto_search(&state, item.id.clone(), vt.id.clone(), None, Vec::new());
+    let (vt, status_code) = if let Some(found_vt) = existing_vt {
+        (found_vt, StatusCode::OK)
+    } else {
+        let mm_cfg = load_mm_config(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+        let naming_ctx = crate::library::naming::NamingContext {
+            title: item.title.clone(),
+            year: item.year,
+            tmdb_id: item.tmdb_id,
+            tvdb_id: item.tvdb_id,
+            imdb_id: item.imdb_id.clone(),
+            ..Default::default()
+        };
+        let folder_name = crate::library::naming::render_series_folder(&mm_cfg, &naming_ctx);
+        let inserted = version_targets::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            media_item_id: Set(item.id.clone()),
+            library_id: Set(lib.id.clone()),
+            root_folder_id: Set(rf.id.clone()),
+            label: Set(lib.name.clone()),
+            folder_path: Set(folder_name),
+            quality_profile_id: Set(qp_id.clone()),
+            monitored: Set(body.monitored),
+            monitor_preset: Set(lib.default_monitor_preset.clone()),
+            edition: Set(None),
+            minimum_availability: Set(None),
+            tags_json: Set(tags_json),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+        (inserted, StatusCode::CREATED)
+    };
+
+    let should_search =
+        body.add_options.search_for_missing_episodes && auth.has_permission("queue.manage");
+    if item.last_metadata_sync_at.is_none()
+        && let Some(tmdb_id) = item.tmdb_id
+    {
+        spawn_enrich_and_optional_search(
+            &state,
+            item.id.clone(),
+            vt.id.clone(),
+            false,
+            tmdb_id,
+            vt.quality_profile_id.clone(),
+            vt.edition.clone(),
+            should_search,
+        );
+    } else if should_search {
+        spawn_auto_search(
+            &state,
+            item.id.clone(),
+            vt.id.clone(),
+            None,
+            None,
+            Vec::new(),
+            vt.quality_profile_id.clone(),
+            vt.edition.clone(),
+        );
     }
 
     let arr_id = uuid_to_arr_id(&vt.id);
     let tag_ids: Vec<i32> = merged_tags.iter().map(|t| tag_to_arr_id(t)).collect();
     Ok((
-        StatusCode::CREATED,
+        status_code,
         Json(json!({
             "id": arr_id,
             "title": item.title,
@@ -958,12 +1074,111 @@ pub struct ArrCommandRequest {
     pub episode_ids: Vec<i32>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_enrich_and_optional_search(
+    state: &AppState,
+    media_item_id: String,
+    version_target_id: String,
+    is_movie: bool,
+    tmdb_id: i32,
+    quality_profile_id: Option<String>,
+    edition: Option<String>,
+    search_after: bool,
+) {
+    let db = state.db.clone();
+    let secret_key = state.secret_key.clone();
+    let http = state.http_client.clone();
+    let release_tokens = state.release_tokens.clone();
+    let events = state.events.clone();
+    tokio::spawn(async move {
+        if let Ok(Some(api_key)) = tmdb::load_api_key(&db, &secret_key).await {
+            let base = tmdb::load_base_url(&db, &secret_key).await;
+            let prefs = tmdb::load_preferences(&db, &secret_key)
+                .await
+                .unwrap_or_default();
+            if is_movie {
+                if let Err(err) = crate::library::scanner::enrich_movie_details_with_prefs(
+                    &db,
+                    &http,
+                    &base,
+                    &api_key,
+                    &media_item_id,
+                    tmdb_id,
+                    &prefs,
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "Arr v3 movie metadata enrichment failed");
+                }
+            } else {
+                match crate::library::scanner::enrich_tv_details_summary_with_prefs(
+                    &db,
+                    &http,
+                    &base,
+                    &api_key,
+                    &media_item_id,
+                    tmdb_id,
+                    &prefs,
+                )
+                .await
+                {
+                    Ok(seasons) => {
+                        if let Err(err) =
+                            crate::library::scanner::enrich_tv_episodes_for_seasons_with_prefs(
+                                &db,
+                                &http,
+                                &base,
+                                &api_key,
+                                &media_item_id,
+                                tmdb_id,
+                                &seasons,
+                                &prefs,
+                            )
+                            .await
+                        {
+                            tracing::warn!(error = %err, "Arr v3 TV episode enrichment failed");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Arr v3 TV metadata enrichment failed");
+                    }
+                }
+            }
+        }
+        if search_after {
+            let req = InteractiveSearchRequest {
+                query: None,
+                media_item_id: Some(media_item_id),
+                version_target_id: Some(version_target_id),
+                episode_ids: Vec::new(),
+                search_type: None,
+                season: None,
+                episode: None,
+                quality_profile_id,
+                edition,
+                categories: Vec::new(),
+                limit: None,
+            };
+            if let Err(err) =
+                run_automatic_search(&db, &secret_key, &http, &release_tokens, Some(&events), req)
+                    .await
+            {
+                tracing::debug!(error = %err, "Arr v3 triggered automatic search finished without grab");
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_auto_search(
     state: &AppState,
     media_item_id: String,
     version_target_id: String,
     season: Option<i32>,
+    episode: Option<i32>,
     episode_ids: Vec<String>,
+    quality_profile_id: Option<String>,
+    edition: Option<String>,
 ) {
     let db = state.db.clone();
     let secret_key = state.secret_key.clone();
@@ -978,9 +1193,9 @@ fn spawn_auto_search(
             episode_ids,
             search_type: None,
             season,
-            episode: None,
-            quality_profile_id: None,
-            edition: None,
+            episode,
+            quality_profile_id,
+            edition,
             categories: Vec::new(),
             limit: None,
         };
@@ -1018,7 +1233,10 @@ pub async fn run_command(
                         vt.media_item_id.clone(),
                         vt.id.clone(),
                         None,
+                        None,
                         Vec::new(),
+                        vt.quality_profile_id.clone(),
+                        vt.edition.clone(),
                     );
                 }
             }
@@ -1032,7 +1250,10 @@ pub async fn run_command(
                     vt.media_item_id.clone(),
                     vt.id.clone(),
                     body.season_number,
+                    None,
                     Vec::new(),
+                    vt.quality_profile_id.clone(),
+                    vt.edition.clone(),
                 );
             }
         }
@@ -1045,18 +1266,19 @@ pub async fn run_command(
                 .into_iter()
                 .filter(|e| body.episode_ids.contains(&uuid_to_arr_id(&e.id)))
                 .collect();
-            if let Some(first) = matched_eps.first()
-                && let Some(vt) = targets.iter().find(|t| t.media_item_id == first.media_item_id)
-            {
-                let season_num = first.season_number;
-                let ep_uuids: Vec<String> = matched_eps.into_iter().map(|e| e.id).collect();
-                spawn_auto_search(
-                    &state,
-                    vt.media_item_id.clone(),
-                    vt.id.clone(),
-                    Some(season_num),
-                    ep_uuids,
-                );
+            for ep in matched_eps {
+                if let Some(vt) = targets.iter().find(|t| t.media_item_id == ep.media_item_id) {
+                    spawn_auto_search(
+                        &state,
+                        vt.media_item_id.clone(),
+                        vt.id.clone(),
+                        Some(ep.season_number),
+                        Some(ep.episode_number),
+                        vec![ep.id],
+                        vt.quality_profile_id.clone(),
+                        vt.edition.clone(),
+                    );
+                }
             }
         }
         _ => {}

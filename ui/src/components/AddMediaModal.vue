@@ -619,7 +619,6 @@ onBeforeUnmount(() => {
   <div
     v-if="isVisible"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-xs"
-    @click.self="requestClose"
   >
     <!-- STAGE 1: SEARCH TMDB -->
     <Card

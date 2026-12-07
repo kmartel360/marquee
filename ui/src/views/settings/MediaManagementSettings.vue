@@ -726,7 +726,7 @@ onBeforeUnmount(() => {
             File Handling, Hardlinks &amp; Import Hygiene
           </CardTitle>
           <CardDescription>
-            Control how completed downloads are hardlinked/moved into your library, sidecar subtitle handling, MediaInfo verification, and Recycling Bin.
+            Control how completed downloads are hardlinked/moved into your library, sidecar subtitle handling, MediaInfo verification, and Recycle Bin.
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
@@ -825,7 +825,7 @@ onBeforeUnmount(() => {
 
           <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div class="space-y-1.5 lg:col-span-2">
-              <Label for="mm-recycle-path">Recycling Bin Path (optional)</Label>
+              <Label for="mm-recycle-path">Recycle Bin Path (optional)</Label>
               <div class="flex gap-2">
                 <Input
                   id="mm-recycle-path"
@@ -1164,7 +1164,6 @@ onBeforeUnmount(() => {
         aria-modal="true"
         :aria-label="`Apply ${organizePreview.changes_count} renames`"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-        @click.self="!applyingOrganize && (confirmOrganizeOpen = false)"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 p-4 sm:p-6">
@@ -1207,7 +1206,6 @@ onBeforeUnmount(() => {
         aria-modal="true"
         aria-label="Remove Import Exclusion"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-        @click.self="!deletingExclusionId && (confirmExclusion = null)"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 p-4 sm:p-6">

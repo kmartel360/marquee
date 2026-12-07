@@ -16,7 +16,7 @@ use crate::{
         api_keys, custom_formats, delay_profiles, download_clients, indexers, libraries,
         media_servers, notification_channels, profile_sync_sources, quality_profiles,
         remote_path_mappings, roles, root_folders, settings, user_identities, user_roles, users,
-        virtual_libraries,
+        version_targets, virtual_libraries,
     },
     events::EventBus,
     http_client::HttpClientFactory,
@@ -590,10 +590,12 @@ pub fn list_backups(config: &Config) -> Vec<BackupFileInfo> {
 
 pub fn safe_backup_path(config: &Config, filename: &str) -> Result<PathBuf> {
     if filename.is_empty()
-        || filename.contains('/')
-        || filename.contains('\\')
+        || filename.starts_with('.')
         || filename.contains("..")
         || !filename.ends_with(".json")
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         bail!("Invalid backup filename");
     }
@@ -609,7 +611,8 @@ pub async fn restore_backup(
     secret_key: &SecretKey,
     path: &Path,
 ) -> Result<BackupRestoreSummary> {
-    let raw = std::fs::read(path)
+    let raw = tokio::fs::read(path)
+        .await
         .with_context(|| format!("Failed to read backup file {}", path.display()))?;
     restore_backup_bytes(db, secret_key, &raw).await
 }
@@ -621,6 +624,12 @@ pub async fn restore_backup_bytes(
 ) -> Result<BackupRestoreSummary> {
     let bundle: ConfigBackupBundle =
         serde_json::from_slice(raw).context("Invalid backup JSON format")?;
+    if bundle.schema_version == 0 || bundle.schema_version > 2 {
+        bail!(
+            "Unsupported backup schema_version {} (supported: 1..=2)",
+            bundle.schema_version
+        );
+    }
 
     // Verify every encrypted value decrypts with the active secret key BEFORE mutating the DB.
     for row in &bundle.settings {
@@ -711,7 +720,7 @@ pub async fn restore_backup_bytes(
 
     let now = Utc::now().fixed_offset();
 
-    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set, TransactionTrait};
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, PaginatorTrait, Set, TransactionTrait};
     db.transaction::<_, (), sea_orm::DbErr>(|txn| {
         Box::pin(async move {
             // 1. Settings
@@ -763,6 +772,16 @@ pub async fn restore_backup_bytes(
                 {
                     users::Entity::delete_by_id(conflict.id).exec(txn).await?;
                 }
+                if let Some(ref email) = row.email {
+                    if let Some(conflict) = users::Entity::find()
+                        .filter(users::Column::Email.eq(email))
+                        .filter(users::Column::Id.ne(&row.id))
+                        .one(txn)
+                        .await?
+                    {
+                        users::Entity::delete_by_id(conflict.id).exec(txn).await?;
+                    }
+                }
                 let exists = users::Entity::find_by_id(&row.id).one(txn).await?.is_some();
                 let active = row.into_active_model().reset_all();
                 if exists {
@@ -790,6 +809,17 @@ pub async fn restore_backup_bytes(
 
             // 5. User Identities
             for row in bundle.user_identities {
+                if let Some(conflict) = user_identities::Entity::find()
+                    .filter(user_identities::Column::Provider.eq(&row.provider))
+                    .filter(user_identities::Column::ProviderSubject.eq(&row.provider_subject))
+                    .filter(user_identities::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    user_identities::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
                 let exists = user_identities::Entity::find_by_id(&row.id)
                     .one(txn)
                     .await?
@@ -804,6 +834,16 @@ pub async fn restore_backup_bytes(
 
             // 6. API Keys
             for row in bundle.api_keys {
+                if let Some(conflict) = api_keys::Entity::find()
+                    .filter(api_keys::Column::KeyHash.eq(&row.key_hash))
+                    .filter(api_keys::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    api_keys::Entity::delete_by_id(conflict.id)
+                        .exec(txn)
+                        .await?;
+                }
                 let exists = api_keys::Entity::find_by_id(&row.id)
                     .one(txn)
                     .await?
@@ -824,9 +864,22 @@ pub async fn restore_backup_bytes(
                     .one(txn)
                     .await?
                 {
-                    libraries::Entity::delete_by_id(conflict.id)
-                        .exec(txn)
+                    let target_count = version_targets::Entity::find()
+                        .filter(version_targets::Column::LibraryId.eq(&conflict.id))
+                        .count(txn)
                         .await?;
+                    if target_count > 0 {
+                        // Preserve existing media catalog instead of cascade-deleting it.
+                        let suffix = &conflict.id[..conflict.id.len().min(8)];
+                        let preserved_name = format!("{} (preserved-{suffix})", conflict.name);
+                        let mut conflict_active: libraries::ActiveModel = conflict.into();
+                        conflict_active.name = Set(preserved_name);
+                        conflict_active.update(txn).await?;
+                    } else {
+                        libraries::Entity::delete_by_id(conflict.id)
+                            .exec(txn)
+                            .await?;
+                    }
                 }
                 let exists = libraries::Entity::find_by_id(&row.id)
                     .one(txn)
@@ -841,6 +894,28 @@ pub async fn restore_backup_bytes(
             }
 
             for row in bundle.root_folders {
+                if let Some(conflict) = root_folders::Entity::find()
+                    .filter(root_folders::Column::Path.eq(&row.path))
+                    .filter(root_folders::Column::Id.ne(&row.id))
+                    .one(txn)
+                    .await?
+                {
+                    let target_count = version_targets::Entity::find()
+                        .filter(version_targets::Column::RootFolderId.eq(&conflict.id))
+                        .count(txn)
+                        .await?;
+                    if target_count > 0 {
+                        let suffix = &conflict.id[..conflict.id.len().min(8)];
+                        let preserved_path = format!("{} (preserved-{suffix})", conflict.path);
+                        let mut conflict_active: root_folders::ActiveModel = conflict.into();
+                        conflict_active.path = Set(preserved_path);
+                        conflict_active.update(txn).await?;
+                    } else {
+                        root_folders::Entity::delete_by_id(conflict.id)
+                            .exec(txn)
+                            .await?;
+                    }
+                }
                 let exists = root_folders::Entity::find_by_id(&row.id)
                     .one(txn)
                     .await?
@@ -1045,6 +1120,49 @@ pub async fn restore_backup_bytes(
                     active.update(txn).await?;
                 } else {
                     active.insert(txn).await?;
+                }
+            }
+
+            // Guard against last-Admin lockout: if users exist in the DB after restore,
+            // at least one enabled user must retain admin permissions (system.users + system.settings).
+            let all_users = users::Entity::find().all(txn).await?;
+            if !all_users.is_empty() {
+                let all_roles = roles::Entity::find().all(txn).await?;
+                let all_user_roles = user_roles::Entity::find().all(txn).await?;
+                let role_perms: std::collections::HashMap<String, Vec<String>> = all_roles
+                    .into_iter()
+                    .map(|r| {
+                        let perms = serde_json::from_str::<Vec<String>>(&r.permissions)
+                            .unwrap_or_default();
+                        (r.id, perms)
+                    })
+                    .collect();
+
+                let has_enabled_admin = all_users.iter().filter(|u| !u.disabled).any(|u| {
+                    let mut has_users = false;
+                    let mut has_settings = false;
+                    for ur in all_user_roles.iter().filter(|ur| ur.user_id == u.id) {
+                        if let Some(perms) = role_perms.get(&ur.role_id) {
+                            for p in perms {
+                                if p == "*" {
+                                    has_users = true;
+                                    has_settings = true;
+                                } else if p == "system.users" {
+                                    has_users = true;
+                                } else if p == "system.settings" {
+                                    has_settings = true;
+                                }
+                            }
+                        }
+                    }
+                    has_users && has_settings
+                });
+
+                if !has_enabled_admin {
+                    return Err(sea_orm::DbErr::Custom(
+                        "Restore aborted: backup would leave no enabled user with admin permissions (system.users + system.settings)"
+                            .to_string(),
+                    ));
                 }
             }
 

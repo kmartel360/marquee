@@ -140,6 +140,7 @@ interface MediaItemDetail {
   last_metadata_sync_at?: string | null
   versions: VersionTarget[]
   seasons: SeasonItem[]
+  recycle_bin_path?: string | null
 }
 
 interface TmdbResult {
@@ -1131,6 +1132,23 @@ async function grabRelease(rel: ScoredRelease) {
   }
 }
 
+function formatRelativeFilePath(relativePath: string, folderPath: string): string {
+  const normRel = relativePath.replace(/\\/g, '/')
+  const folderName = folderPath.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop()
+  if (folderName && normRel.startsWith(`${folderName}/`)) {
+    return normRel.slice(folderName.length + 1)
+  }
+  return normRel
+}
+
+function splitTitleForWrap(title: string): string[] {
+  return title.split(/(?<=[._])/)
+}
+
+function isMissingClientRejection(rel: ScoredRelease): boolean {
+  return rel.rejection_reasons.some((r) => r.startsWith('No enabled '))
+}
+
 async function searchFixMatch() {
   if (!item.value || !matchQuery.value.trim()) return
   error.value = null
@@ -2011,7 +2029,7 @@ watch(activeVersionId, () => {
                     <div class="flex flex-wrap items-start justify-between gap-2">
                       <div class="flex min-w-0 flex-1 items-start gap-2 font-mono">
                         <FileVideo class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                        <span class="break-all">{{ f.relative_path }}</span>
+                        <span class="break-all" :title="f.relative_path">{{ formatRelativeFilePath(f.relative_path, activeVersion.folder_path) }}</span>
                       </div>
                       <div class="flex shrink-0 items-center gap-1.5">
                         <span class="font-medium text-muted-foreground">
@@ -2428,7 +2446,6 @@ watch(activeVersionId, () => {
     <div
       v-if="fileToMatch && item"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="!savingFileMatch && (fileToMatch = null)"
     >
       <Card
         role="dialog"
@@ -2482,7 +2499,6 @@ watch(activeVersionId, () => {
     <div
       v-if="fileToDelete && item"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="!deletingFile && (fileToDelete = null)"
     >
       <Card
         role="dialog"
@@ -2493,7 +2509,12 @@ watch(activeVersionId, () => {
         <CardHeader class="shrink-0">
           <CardTitle class="text-base text-destructive">Delete Media File?</CardTitle>
           <CardDescription>
-            This permanently deletes the file from disk (or moves it to your Recycle Bin if configured) and removes it from Marquee.
+            <template v-if="item.recycle_bin_path">
+              This moves the file to your Recycle Bin (<code class="font-mono text-foreground">{{ item.recycle_bin_path }}</code>) and removes it from Marquee.
+            </template>
+            <template v-else>
+              This permanently deletes the file from disk (Recycle Bin is not configured) and removes it from Marquee.
+            </template>
           </CardDescription>
         </CardHeader>
         <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
@@ -2510,7 +2531,7 @@ watch(activeVersionId, () => {
           <div class="flex justify-end gap-2">
             <Button size="sm" variant="ghost" :disabled="deletingFile" @click="fileToDelete = null">Cancel</Button>
             <Button size="sm" variant="destructive" :disabled="deletingFile" @click="confirmDeleteFile">
-              {{ deletingFile ? 'Deleting…' : 'Delete File' }}
+              {{ deletingFile ? 'Deleting…' : item.recycle_bin_path ? 'Move to Recycle Bin' : 'Delete Permanently' }}
             </Button>
           </div>
         </CardContent>
@@ -2521,7 +2542,6 @@ watch(activeVersionId, () => {
     <div
       v-if="versionToRemove && item"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="!removingVersion && (versionToRemove = null)"
     >
       <Card
         role="dialog"
@@ -2562,7 +2582,6 @@ watch(activeVersionId, () => {
     <div
       v-if="showDeleteModal && item"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="!deleting && (showDeleteModal = false)"
     >
       <Card
         role="dialog"
@@ -2585,13 +2604,20 @@ watch(activeVersionId, () => {
           </div>
           <label class="flex items-center gap-2 text-sm cursor-pointer">
             <input v-model="deleteFiles" type="checkbox" class="accent-destructive" />
-            Also delete media files from disk
+            {{ item.recycle_bin_path ? 'Also move media files to Recycle Bin' : 'Also permanently delete media files from disk' }}
           </label>
           <div
             v-if="deleteFiles && item.versions.length > 0"
             class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive space-y-1"
           >
-            <p class="font-medium">Indexed files in these folder(s) will be deleted (or moved to Recycle Bin):</p>
+            <p class="font-medium">
+              <template v-if="item.recycle_bin_path">
+                Indexed files in these folder(s) will be moved to your Recycle Bin (<code class="font-mono">{{ item.recycle_bin_path }}</code>):
+              </template>
+              <template v-else>
+                Indexed files in these folder(s) will be permanently deleted from disk (Recycle Bin is not configured):
+              </template>
+            </p>
             <p v-for="v in item.versions" :key="v.id" class="font-mono break-all text-[11px]">
               {{ v.folder_path }} ({{ formatSize(v.total_size_bytes) }})
             </p>
@@ -2603,7 +2629,15 @@ watch(activeVersionId, () => {
           <div class="flex justify-end gap-2">
             <Button size="sm" variant="ghost" :disabled="deleting" @click="showDeleteModal = false">Cancel</Button>
             <Button size="sm" variant="destructive" :disabled="deleting" @click="confirmDeleteMedia">
-              {{ deleting ? 'Deleting…' : deleteFiles ? 'Delete Title & Files' : 'Remove from Library' }}
+              {{
+                deleting
+                  ? 'Deleting…'
+                  : deleteFiles
+                    ? item.recycle_bin_path
+                      ? 'Delete Title & Recycle Files'
+                      : 'Delete Title & Files'
+                    : 'Remove from Library'
+              }}
             </Button>
           </div>
         </CardContent>
@@ -2614,7 +2648,6 @@ watch(activeVersionId, () => {
     <div
       v-if="showSearchModal"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="showSearchModal = false"
     >
       <Card
         role="dialog"
@@ -2651,6 +2684,63 @@ watch(activeVersionId, () => {
           </Button>
         </CardHeader>
 
+        <!-- Pinned Filter & Sort Bar -->
+        <div
+          v-if="!searchingReleases && searchResp && searchResp.releases.length > 0"
+          class="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-4 py-3 sm:px-6"
+        >
+          <div class="flex w-full sm:w-auto flex-wrap items-center gap-2">
+            <Input
+              v-model="releaseFilterText"
+              placeholder="Filter title, indexer, quality, language…"
+              class="h-10 sm:h-8 w-full sm:w-64 text-base sm:text-sm"
+            />
+            <div
+              v-if="searchResp.profile_id"
+              class="flex items-center gap-1 rounded-md border bg-card p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                class="rounded px-2.5 py-1 transition-colors cursor-pointer"
+                :class="
+                  !showAllReleases
+                    ? 'bg-primary text-primary-foreground font-medium'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="showAllReleases = false"
+              >
+                Matching Profile ({{ searchResp.releases.length - rejectedReleaseCount }})
+              </button>
+              <button
+                type="button"
+                class="rounded px-2.5 py-1 transition-colors cursor-pointer"
+                :class="
+                  showAllReleases
+                    ? 'bg-primary text-primary-foreground font-medium'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="showAllReleases = true"
+              >
+                Show All ({{ searchResp.releases.length }})
+              </button>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <span class="text-muted-foreground">Sort:</span>
+            <select
+              v-model="releaseSort"
+              aria-label="Sort releases"
+              class="h-10 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-sm"
+            >
+              <option value="best">Best Match</option>
+              <option value="score">CF Score (High → Low)</option>
+              <option value="size">Size (Large → Small)</option>
+              <option value="age">Age (Newest)</option>
+              <option value="seeders">Seeders (High → Low)</option>
+            </select>
+          </div>
+        </div>
+
         <CardContent class="flex-1 min-h-0 space-y-3 overflow-y-auto pt-4">
           <div
             v-if="searchModalError"
@@ -2668,60 +2758,6 @@ watch(activeVersionId, () => {
           </div>
 
           <template v-else-if="searchResp">
-            <!-- Filter & Sort Bar -->
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex w-full sm:w-auto flex-wrap items-center gap-2">
-                <Input
-                  v-model="releaseFilterText"
-                  placeholder="Filter title, indexer, quality, language…"
-                  class="h-10 sm:h-8 w-full sm:w-64 text-base sm:text-sm"
-                />
-                <div
-                  v-if="searchResp.profile_id"
-                  class="flex items-center gap-1 rounded-md border bg-card p-0.5 text-xs"
-                >
-                  <button
-                    type="button"
-                    class="rounded px-2.5 py-1 transition-colors cursor-pointer"
-                    :class="
-                      !showAllReleases
-                        ? 'bg-primary text-primary-foreground font-medium'
-                        : 'text-muted-foreground hover:text-foreground'
-                    "
-                    @click="showAllReleases = false"
-                  >
-                    Matching Profile ({{ searchResp.releases.length - rejectedReleaseCount }})
-                  </button>
-                  <button
-                    type="button"
-                    class="rounded px-2.5 py-1 transition-colors cursor-pointer"
-                    :class="
-                      showAllReleases
-                        ? 'bg-primary text-primary-foreground font-medium'
-                        : 'text-muted-foreground hover:text-foreground'
-                    "
-                    @click="showAllReleases = true"
-                  >
-                    Show All ({{ searchResp.releases.length }})
-                  </button>
-                </div>
-              </div>
-              <div class="flex items-center gap-2 text-xs">
-                <span class="text-muted-foreground">Sort:</span>
-                <select
-                  v-model="releaseSort"
-                  aria-label="Sort releases"
-                  class="h-10 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-sm"
-                >
-                  <option value="best">Best Match</option>
-                  <option value="score">Score (High → Low)</option>
-                  <option value="size">Size (Large → Small)</option>
-                  <option value="age">Age (Newest)</option>
-                  <option value="seeders">Seeders (High → Low)</option>
-                </select>
-              </div>
-            </div>
-
             <div v-if="displayedReleases.length === 0" class="space-y-2 py-8 text-center text-xs text-muted-foreground">
               <p v-if="searchResp.profile_id && !showAllReleases && rejectedReleaseCount > 0">
                 No releases matched profile <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span>
@@ -2751,8 +2787,8 @@ watch(activeVersionId, () => {
                   :class="!rel.accepted ? 'opacity-75' : ''"
                 >
                   <div class="flex items-start justify-between gap-2">
-                    <p class="min-w-0 flex-1 font-mono font-medium break-all leading-snug">
-                      {{ rel.release.title }}
+                    <p class="min-w-0 flex-1 font-mono font-medium break-words leading-snug">
+                      <template v-for="(seg, sIdx) in splitTitleForWrap(rel.release.title)" :key="sIdx">{{ seg }}<wbr v-if="sIdx < splitTitleForWrap(rel.release.title).length - 1" /></template>
                     </p>
                     <a
                       v-if="rel.release.info_url"
@@ -2827,28 +2863,36 @@ watch(activeVersionId, () => {
                       {{ lang }}
                     </Badge>
                   </div>
-                  <div
+                  <ul
                     v-if="!rel.accepted && rel.rejection_reasons.length > 0"
-                    class="text-[11px] text-destructive"
+                    class="space-y-0.5 pl-3.5 list-disc text-[11px] text-destructive"
                   >
-                    {{ rel.rejection_reasons.join(' · ') }}
-                  </div>
+                    <li v-for="(reason, rIdx) in rel.rejection_reasons" :key="rIdx">{{ reason }}</li>
+                  </ul>
                   <Button
                     v-if="canQueueManage"
                     size="sm"
                     :variant="rel.accepted ? 'default' : 'outline'"
                     class="w-full min-h-10 text-xs"
-                    :disabled="grabbingToken !== null"
-                    :title="rel.accepted ? 'Grab release' : 'Override rejection and grab release'"
+                    :disabled="grabbingToken !== null || isMissingClientRejection(rel)"
+                    :title="
+                      isMissingClientRejection(rel)
+                        ? 'Configure an enabled download client for this protocol in Settings → Download Clients'
+                        : rel.accepted
+                          ? 'Grab release'
+                          : 'Override rejection and grab release'
+                    "
                     @click="grabRelease(rel)"
                   >
                     <Download class="size-3.5" />
                     {{
                       grabbingToken === rel.release_token
                         ? 'Grabbing…'
-                        : rel.accepted
-                          ? 'Grab'
-                          : 'Override'
+                        : isMissingClientRejection(rel)
+                          ? 'No Client'
+                          : rel.accepted
+                            ? 'Grab'
+                            : 'Override'
                     }}
                   </Button>
                 </div>
@@ -2857,7 +2901,7 @@ watch(activeVersionId, () => {
               <!-- Desktop table -->
               <div class="hidden md:block overflow-x-auto rounded-md border">
                 <table class="w-full text-left text-xs">
-                  <thead class="border-b bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground">
+                  <thead class="sticky top-0 z-10 border-b bg-muted/95 backdrop-blur-xs text-[11px] uppercase tracking-wider text-muted-foreground">
                     <tr>
                       <th class="px-3 py-2">Source</th>
                       <th class="px-3 py-2">Age</th>
@@ -2865,7 +2909,7 @@ watch(activeVersionId, () => {
                       <th class="px-3 py-2">Size</th>
                       <th class="px-3 py-2">Language</th>
                       <th class="px-3 py-2">Quality</th>
-                      <th class="px-3 py-2">Score</th>
+                      <th class="px-3 py-2" title="Custom Format Score">CF Score</th>
                       <th v-if="canQueueManage" class="px-3 py-2 text-right">Action</th>
                     </tr>
                   </thead>
@@ -2919,8 +2963,8 @@ watch(activeVersionId, () => {
                       <!-- Title & Details -->
                       <td class="px-3 py-2.5 max-w-md">
                         <div class="flex items-start gap-1.5">
-                          <p class="font-mono font-medium break-all leading-snug" :title="rel.release.title">
-                            {{ rel.release.title }}
+                          <p class="font-mono font-medium break-words leading-snug" :title="rel.release.title">
+                            <template v-for="(seg, sIdx) in splitTitleForWrap(rel.release.title)" :key="sIdx">{{ seg }}<wbr v-if="sIdx < splitTitleForWrap(rel.release.title).length - 1" /></template>
                           </p>
                           <a
                             v-if="rel.release.info_url"
@@ -2948,12 +2992,12 @@ watch(activeVersionId, () => {
                             -{{ rel.parsed.release_group }}
                           </Badge>
                         </div>
-                        <div
+                        <ul
                           v-if="!rel.accepted && rel.rejection_reasons.length > 0"
-                          class="mt-1 text-[11px] text-destructive"
+                          class="mt-1.5 space-y-0.5 pl-3.5 list-disc text-[11px] text-destructive"
                         >
-                          {{ rel.rejection_reasons.join(' · ') }}
-                        </div>
+                          <li v-for="(reason, rIdx) in rel.rejection_reasons" :key="rIdx">{{ reason }}</li>
+                        </ul>
                       </td>
 
                       <!-- Size -->
@@ -2989,7 +3033,7 @@ watch(activeVersionId, () => {
                             class="font-mono font-semibold"
                             :class="
                               rel.evaluation.custom_format_score > 0
-                                ? 'text-emerald-400'
+                                ? 'text-emerald-600 dark:text-emerald-400'
                                 : rel.evaluation.custom_format_score < 0
                                   ? 'text-destructive'
                                   : 'text-muted-foreground'
@@ -2999,13 +3043,13 @@ watch(activeVersionId, () => {
                           </span>
                           <div
                             v-if="rel.evaluation.matched_formats?.length"
-                            class="flex flex-wrap gap-1 max-w-44"
+                            class="flex flex-wrap gap-1 max-w-52"
                           >
                             <Badge
                               v-for="mf in rel.evaluation.matched_formats"
                               :key="mf.id"
                               variant="outline"
-                              class="px-1 py-0 text-[9px]"
+                              class="px-1.5 py-0 text-[10px] whitespace-nowrap"
                               :class="mf.score < 0 ? 'border-destructive/40 text-destructive' : ''"
                             >
                               {{ mf.name }} {{ formatScore(mf.score) }}
@@ -3021,17 +3065,25 @@ watch(activeVersionId, () => {
                           size="sm"
                           :variant="rel.accepted ? 'default' : 'outline'"
                           class="h-7 text-xs"
-                          :disabled="grabbingToken !== null"
-                          :title="rel.accepted ? 'Grab release' : 'Override rejection and grab release'"
+                          :disabled="grabbingToken !== null || isMissingClientRejection(rel)"
+                          :title="
+                            isMissingClientRejection(rel)
+                              ? 'Configure an enabled download client for this protocol in Settings → Download Clients'
+                              : rel.accepted
+                                ? 'Grab release'
+                                : 'Override rejection and grab release'
+                          "
                           @click="grabRelease(rel)"
                         >
                           <Download class="size-3" />
                           {{
                             grabbingToken === rel.release_token
                               ? 'Grabbing…'
-                              : rel.accepted
-                                ? 'Grab'
-                                : 'Override'
+                              : isMissingClientRejection(rel)
+                                ? 'No Client'
+                                : rel.accepted
+                                  ? 'Grab'
+                                  : 'Override'
                           }}
                         </Button>
                       </td>

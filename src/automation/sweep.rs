@@ -303,16 +303,18 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
             if cfg.sweep_enabled {
                 let mut missing_by_season: BTreeMap<i32, Vec<&episodes::Model>> = BTreeMap::new();
                 for ep in item_eps {
-                    if ep.season_number <= 0
+                    if ep.season_number < 0
                         || owned_files_by_ep.contains_key(ep.id.as_str())
                         || active_slots.contains(&(target.id.clone(), Some(ep.id.clone())))
                     {
                         continue;
                     }
+                    // Specials (Season 0) default to unmonitored unless explicitly monitored via override.
+                    let default_monitored = ep.season_number > 0;
                     let is_monitored = ep_monitored_overrides
                         .get(&(target.id.clone(), ep.id.clone()))
                         .copied()
-                        .unwrap_or(true);
+                        .unwrap_or(default_monitored);
                     if !is_monitored {
                         continue;
                     }
@@ -366,15 +368,16 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                     .iter()
                     .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
                 for ep in item_eps {
-                    if ep.season_number <= 0
+                    if ep.season_number < 0
                         || active_slots.contains(&(target.id.clone(), Some(ep.id.clone())))
                     {
                         continue;
                     }
+                    let default_monitored = ep.season_number > 0;
                     let is_monitored = ep_monitored_overrides
                         .get(&(target.id.clone(), ep.id.clone()))
                         .copied()
-                        .unwrap_or(true);
+                        .unwrap_or(default_monitored);
                     if !is_monitored {
                         continue;
                     }

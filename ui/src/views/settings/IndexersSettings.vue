@@ -692,7 +692,6 @@ async function grabRelease(row: ScoredRelease) {
       aria-modal="true"
       aria-label="Delete indexer confirmation"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      @click.self="deleteTarget = null"
     >
       <div class="w-full max-w-md rounded-lg border bg-card p-5 shadow-lg space-y-4">
         <div class="space-y-1">

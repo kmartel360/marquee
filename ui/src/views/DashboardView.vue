@@ -399,30 +399,47 @@ function onDragEnd() {
   dragOverId.value = null
 }
 
+const canManageLibraries = computed(() => auth.hasPermission('library.manage'))
+const canViewQueue = computed(() => auth.hasPermission('queue.view'))
+const canManageSystem = computed(() => auth.hasPermission('system.settings'))
+const runningTaskIds = ref<Record<string, boolean>>({})
+let loadDashboardSeq = 0
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
+
 async function loadDashboard() {
+  const seq = ++loadDashboardSeq
   loading.value = true
   error.value = null
   try {
     const [itemsRes, libsRes, queueRes, idxRes, taskRes] = await Promise.all([
       apiFetch<LibraryMediaItem[]>('/api/v1/library/items').catch(() => []),
       apiFetch<LibraryInfo[]>('/api/v1/libraries').catch(() => []),
-      apiFetch<QueueResponse>('/api/v1/downloads/queue').catch(() => null),
-      apiFetch<IndexerSummary[]>('/api/v1/indexers').catch(() => []),
-      apiFetch<TaskSummary[]>('/api/v1/system/tasks').catch(() => []),
+      canViewQueue.value
+        ? apiFetch<QueueResponse>('/api/v1/downloads/queue').catch(() => null)
+        : Promise.resolve(null),
+      canManageSystem.value
+        ? apiFetch<IndexerSummary[]>('/api/v1/indexers').catch(() => [])
+        : Promise.resolve([]),
+      canManageSystem.value
+        ? apiFetch<TaskSummary[]>('/api/v1/system/tasks').catch(() => [])
+        : Promise.resolve([]),
     ])
+    if (seq !== loadDashboardSeq) return
     items.value = itemsRes
     libraries.value = libsRes
     queue.value = queueRes
     indexers.value = idxRes
     tasks.value = taskRes
   } catch (err) {
+    if (seq !== loadDashboardSeq) return
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load dashboard'
   } finally {
-    loading.value = false
+    if (seq === loadDashboardSeq) loading.value = false
   }
 }
 
 async function scanAll() {
+  if (!canManageLibraries.value || scanning.value) return
   scanning.value = true
   error.value = null
   try {
@@ -434,14 +451,23 @@ async function scanAll() {
 }
 
 async function runTaskNow(task: TaskSummary) {
+  if (!canManageSystem.value || runningTaskIds.value[task.id]) return
+  runningTaskIds.value = { ...runningTaskIds.value, [task.id]: true }
   try {
     await apiFetch(`/api/v1/system/tasks/${encodeURIComponent(task.id)}/run`, { method: 'POST' })
     notice.value = `Started task "${task.name}".`
-    setTimeout(() => {
+    if (noticeTimer) clearTimeout(noticeTimer)
+    noticeTimer = setTimeout(() => {
       notice.value = null
+      noticeTimer = null
     }, 3000)
+    tasks.value = await apiFetch<TaskSummary[]>('/api/v1/system/tasks').catch(() => tasks.value)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : `Failed to run task "${task.name}"`
+  } finally {
+    const next = { ...runningTaskIds.value }
+    delete next[task.id]
+    runningTaskIds.value = next
   }
 }
 
@@ -595,6 +621,7 @@ onBeforeUnmount(() => {
   eventSource?.close()
   recentShelfResizeObserver?.disconnect()
   recentShelfResizeObserver = null
+  if (noticeTimer) clearTimeout(noticeTimer)
 })
 </script>
 
@@ -613,25 +640,32 @@ onBeforeUnmount(() => {
           <Button
             size="sm"
             :variant="customizing ? 'default' : 'outline'"
-            class="h-8 text-xs"
+            class="h-10 sm:h-8 text-xs"
             @click="customizing = !customizing"
           >
             <SlidersHorizontal class="size-3.5" />
             {{ customizing ? 'Done Customizing' : 'Customize' }}
           </Button>
-          <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="scanning" @click="scanAll">
+          <Button
+            v-if="canManageLibraries"
+            size="sm"
+            variant="outline"
+            class="h-10 sm:h-8 text-xs"
+            :disabled="scanning"
+            @click="scanAll"
+          >
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': scanning }" />
             {{ scanning ? 'Scanning…' : 'Scan All' }}
           </Button>
-          <RouterLink to="/queue">
-            <Button size="sm" variant="secondary" class="h-8 text-xs">
+          <Button v-if="canViewQueue" as-child size="sm" variant="secondary" class="h-10 sm:h-8 text-xs">
+            <RouterLink to="/queue">
               <Download class="size-3.5" />
               Queue
               <Badge v-if="activeQueueItems.length > 0" variant="default" class="ml-0.5 h-4 px-1.5 font-mono text-[10px]">
                 {{ activeQueueItems.length }}
               </Badge>
-            </Button>
-          </RouterLink>
+            </RouterLink>
+          </Button>
         </div>
       </div>
 
@@ -651,13 +685,13 @@ onBeforeUnmount(() => {
             </CardDescription>
           </div>
           <div class="flex shrink-0 flex-wrap items-center gap-2">
-            <RouterLink to="/setup">
-              <Button size="sm" variant="outline" class="h-8 text-xs">Open Setup Wizard</Button>
-            </RouterLink>
+            <Button as-child size="sm" variant="outline" class="h-10 sm:h-8 text-xs">
+              <RouterLink to="/setup">Open Setup Wizard</RouterLink>
+            </Button>
             <Button
               size="sm"
               variant="ghost"
-              class="h-8 text-xs text-muted-foreground"
+              class="h-10 sm:h-8 text-xs text-muted-foreground"
               :disabled="dismissingChecklist"
               @click="dismissSetupChecklist"
             >
@@ -688,19 +722,25 @@ onBeforeUnmount(() => {
 
       <!-- Customize Widgets Panel -->
       <Card v-if="customizing" class="border-primary/40 bg-card/80">
-        <CardHeader class="flex-row items-start justify-between gap-3 space-y-0 pb-3">
-          <div>
+        <CardHeader class="flex flex-col gap-3 space-y-0 p-4 pb-3 sm:flex-row sm:items-start sm:justify-between sm:p-6 sm:pb-3">
+          <div class="min-w-0">
             <CardTitle class="text-sm">Customize Dashboard</CardTitle>
             <CardDescription class="text-xs">
               Toggle widgets on or off, drag cards below to reorder, or switch between half and full width.
             </CardDescription>
           </div>
-          <div class="flex items-center gap-2">
-            <Button size="sm" variant="outline" class="h-7 text-xs" @click="dashboard.resetDefaults()">
+          <div class="flex shrink-0 items-center gap-2">
+            <Button size="sm" variant="outline" class="h-10 sm:h-7 text-xs" @click="dashboard.resetDefaults()">
               <RotateCcw class="size-3" />
               Reset Defaults
             </Button>
-            <Button size="icon" variant="ghost" class="size-7" @click="customizing = false">
+            <Button
+              size="icon"
+              variant="ghost"
+              class="size-10 sm:size-7"
+              aria-label="Close customize panel"
+              @click="customizing = false"
+            >
               <X class="size-4" />
             </Button>
           </div>
@@ -771,7 +811,7 @@ onBeforeUnmount(() => {
       <!-- Empty Dashboard State (if user turned off all widgets) -->
       <div
         v-if="dashboard.enabledWidgets.length === 0"
-        class="flex min-h-[35vh] flex-col items-center justify-center rounded-lg border border-dashed p-10 text-center"
+        class="flex min-h-[35dvh] flex-col items-center justify-center rounded-lg border border-dashed p-10 text-center"
       >
         <p class="text-sm font-medium">No dashboard widgets enabled</p>
         <p class="mt-1 text-xs text-muted-foreground">Click Customize above to add widgets to your dashboard.</p>
@@ -807,8 +847,9 @@ onBeforeUnmount(() => {
             <div class="flex items-center gap-1">
               <button
                 type="button"
-                class="cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                 :title="w.width === 'full' ? 'Switch to half width' : 'Switch to full width'"
+                :aria-label="w.width === 'full' ? `Switch ${widgetDef(w.id)?.title} to half width` : `Switch ${widgetDef(w.id)?.title} to full width`"
                 @click="dashboard.setWidgetWidth(w.id, w.width === 'full' ? 'half' : 'full')"
               >
                 <Columns2 v-if="w.width === 'full'" class="size-3.5" />
@@ -816,24 +857,27 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                 title="Move earlier"
+                :aria-label="`Move ${widgetDef(w.id)?.title} earlier`"
                 @click="dashboard.moveWidget(w.id, -1)"
               >
                 <ArrowUp class="size-3.5" />
               </button>
               <button
                 type="button"
-                class="cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                 title="Move later"
+                :aria-label="`Move ${widgetDef(w.id)?.title} later`"
                 @click="dashboard.moveWidget(w.id, 1)"
               >
                 <ArrowDown class="size-3.5" />
               </button>
               <button
                 type="button"
-                class="cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive"
+                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-destructive"
                 title="Hide widget"
+                :aria-label="`Hide ${widgetDef(w.id)?.title}`"
                 @click="dashboard.toggleWidget(w.id)"
               >
                 <X class="size-3.5" />
@@ -1265,8 +1309,7 @@ onBeforeUnmount(() => {
                 <p
                   v-for="idx in indexers.filter((i) => i.enabled && i.last_error)"
                   :key="idx.id"
-                  class="truncate pl-4 text-[11px] text-amber-400"
-                  :title="`${idx.name}: ${idx.last_error}`"
+                  class="line-clamp-2 break-words pl-4 text-[11px] text-amber-400"
                 >
                   {{ idx.name }}: {{ idx.last_error }}
                 </p>
@@ -1300,15 +1343,19 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: BACKGROUND TASKS -->
           <Card v-else-if="w.id === 'activity'">
-            <CardHeader class="flex-row items-center justify-between gap-2 space-y-0 pb-3">
+            <CardHeader class="flex-row items-center justify-between gap-2 space-y-0 p-4 pb-3 sm:p-6 sm:pb-3">
               <CardTitle class="text-sm">Background Tasks</CardTitle>
-              <RouterLink to="/settings/system" class="text-xs text-muted-foreground hover:text-foreground">
+              <RouterLink
+                v-if="canManageSystem"
+                to="/settings/system"
+                class="text-xs text-muted-foreground hover:text-foreground"
+              >
                 System →
               </RouterLink>
             </CardHeader>
-            <CardContent class="space-y-1.5 text-xs">
+            <CardContent class="space-y-1.5 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
               <div v-if="tasks.length === 0" class="py-4 text-center text-muted-foreground">
-                No scheduled tasks reported.
+                {{ canManageSystem ? 'No scheduled tasks reported.' : 'Requires system settings permission.' }}
               </div>
               <div
                 v-for="t in tasks.slice(0, 6)"
@@ -1321,8 +1368,18 @@ onBeforeUnmount(() => {
                     {{ t.last_run_at ? `Last run ${formatRelativeDate(t.last_run_at)}` : 'Never run' }}
                   </p>
                 </div>
-                <Button size="icon" variant="ghost" class="size-7 shrink-0" title="Run now" @click="runTaskNow(t)">
-                  <Play class="size-3.5" />
+                <Button
+                  v-if="canManageSystem"
+                  size="icon"
+                  variant="ghost"
+                  class="size-10 sm:size-7 shrink-0"
+                  title="Run now"
+                  :aria-label="`Run ${t.name} now`"
+                  :disabled="Boolean(runningTaskIds[t.id])"
+                  @click="runTaskNow(t)"
+                >
+                  <RefreshCw v-if="runningTaskIds[t.id]" class="size-3.5 animate-spin" />
+                  <Play v-else class="size-3.5" />
                 </Button>
               </div>
             </CardContent>

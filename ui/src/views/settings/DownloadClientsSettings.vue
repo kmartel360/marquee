@@ -13,6 +13,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import DownloadClientFormModal from '@/components/DownloadClientFormModal.vue'
+import FolderBrowser from '@/components/FolderBrowser.vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -437,9 +438,10 @@ const showClientModal = ref(false)
 const editingClient = ref<DownloadClientItem | null>(null)
 
 // Remote Path Mapping Form
-const mapHost = ref('*')
-const mapRemote = ref('/downloads')
-const mapLocal = ref('/data/downloads')
+const mapHost = ref('')
+const mapRemote = ref('')
+const mapLocal = ref('')
+const showMapLocalBrowser = ref(false)
 
 function openAddModal() {
   editingClient.value = null
@@ -1527,14 +1529,31 @@ function formatSpeed(bps: number): string {
             </div>
             <div class="space-y-1.5">
               <Label for="map-local">Local Path (Marquee sees)</Label>
-              <Input
-                id="map-local"
-                v-model="mapLocal"
-                class="h-10 sm:h-9 text-base sm:text-sm"
-                placeholder="/data/downloads"
-              />
+              <div class="flex gap-2">
+                <Input
+                  id="map-local"
+                  v-model="mapLocal"
+                  class="h-10 sm:h-9 flex-1 text-base sm:text-sm font-mono"
+                  placeholder="/data/usenet/complete"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-9 shrink-0"
+                  @click="showMapLocalBrowser = !showMapLocalBrowser"
+                >
+                  Browse
+                </Button>
+              </div>
             </div>
           </div>
+          <FolderBrowser
+            v-if="showMapLocalBrowser"
+            :initial-path="mapLocal || '/'"
+            @select="(p) => { mapLocal = p; showMapLocalBrowser = false }"
+            @cancel="showMapLocalBrowser = false"
+          />
           <Button
             size="sm"
             class="min-h-10 sm:min-h-9"
@@ -1607,7 +1626,6 @@ function formatSpeed(bps: number): string {
       aria-modal="true"
       :aria-label="confirmDialog.title"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-      @click.self="closeConfirm"
     >
       <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
         <CardHeader class="shrink-0">

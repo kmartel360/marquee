@@ -54,20 +54,26 @@ async fn ingest_client_log(
     ctx: RequestContext,
     Json(entry): Json<ClientLogEntry>,
 ) -> Result<StatusCode, AppError> {
-    let message = truncate(&entry.message, MAX_MSG_LEN);
+    let message = redact_secrets(&truncate(&entry.message, MAX_MSG_LEN));
     if message.trim().is_empty() {
         return Err(AppError::BadRequest("Log message cannot be empty".to_string()));
     }
 
     let source = truncate(&entry.source, MAX_FIELD_LEN);
-    let route = entry.route.as_deref().map(|s| truncate(s, MAX_FIELD_LEN));
-    let stack = entry.stack.as_deref().map(|s| truncate(s, MAX_STACK_LEN));
+    let route = entry
+        .route
+        .as_deref()
+        .map(|s| redact_secrets(&truncate(s, MAX_FIELD_LEN)));
+    let stack = entry
+        .stack
+        .as_deref()
+        .map(|s| redact_secrets(&truncate(s, MAX_STACK_LEN)));
     let req_id = entry
         .request_id
         .as_deref()
         .map(|s| truncate(s, MAX_FIELD_LEN));
     let client_ip = ctx.client_ip.to_string();
-    let user_agent = ctx.user_agent.as_deref().unwrap_or("");
+    let user_agent = truncate(ctx.user_agent.as_deref().unwrap_or(""), MAX_FIELD_LEN);
     let user_id = auth.user.id.as_str();
 
     match entry.level.to_ascii_lowercase().as_str() {
@@ -134,4 +140,33 @@ fn truncate(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}…", &sanitized[..end])
+}
+
+/// Redact common sensitive tokens (query parameters, Bearer tokens, API keys) from log strings.
+pub(crate) fn redact_secrets(input: &str) -> String {
+    use std::sync::OnceLock;
+    use regex::Regex;
+
+    static QUERY_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    static HEADER_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+
+    let query_re = QUERY_SECRET_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)([?&](?:apikey|api_key|passkey|token|access_token|secret|password)=)([^&\s\x22\x27]+)",
+        )
+        .expect("valid query secret regex")
+    });
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        Regex::new(r"(?i)(Authorization\s*:\s*Bearer\s+)([^\s\x22\x27,]+)")
+            .expect("valid bearer regex")
+    });
+    let header_re = HEADER_SECRET_RE.get_or_init(|| {
+        Regex::new(r"(?i)(X-Api-Key\s*:\s*)([^\s\x22\x27,]+)")
+            .expect("valid api-key header regex")
+    });
+
+    let s = query_re.replace_all(input, "${1}[REDACTED]");
+    let s = bearer_re.replace_all(&s, "${1}[REDACTED]");
+    header_re.replace_all(&s, "${1}[REDACTED]").into_owned()
 }

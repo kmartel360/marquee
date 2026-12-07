@@ -180,10 +180,10 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         let last_pub = idx.last_rss_pub_date.map(|d| d.with_timezone(&Utc));
 
         let newest_guid = releases.first().map(|r| r.guid.clone());
-        let newest_pub = releases
-            .first()
-            .and_then(|r| r.publish_date.as_deref())
-            .and_then(parse_pub_date);
+        let max_pub = releases
+            .iter()
+            .filter_map(|r| r.publish_date.as_deref().and_then(parse_pub_date))
+            .max();
 
         let idx_tags: Vec<String> = serde_json::from_str(&idx.tags_json).unwrap_or_default();
         for rel in releases {
@@ -193,9 +193,11 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             if let (Some(lp), Some(rp)) = (
                 last_pub,
                 rel.publish_date.as_deref().and_then(parse_pub_date),
-            ) && rp <= lp
+            ) && rp < lp
             {
-                break;
+                // Skip items older than the high-water timestamp without breaking,
+                // so unsorted / Prowlarr-aggregated feeds and same-second timestamps aren't dropped.
+                continue;
             }
             new_releases.push((
                 rel,
@@ -207,12 +209,17 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         }
 
         // Advance RSS high-water cursor
-        if newest_guid.is_some() || newest_pub.is_some() {
+        let next_pub = match (last_pub, max_pub) {
+            (Some(lp), Some(mp)) => Some(lp.max(mp)),
+            (None, Some(mp)) => Some(mp),
+            _ => None,
+        };
+        if newest_guid.is_some() || next_pub.is_some() {
             let mut active: indexers::ActiveModel = idx.into();
             if let Some(g) = newest_guid {
                 active.last_rss_guid = Set(Some(g));
             }
-            if let Some(p) = newest_pub {
+            if let Some(p) = next_pub {
                 active.last_rss_pub_date = Set(Some(p.fixed_offset()));
             }
             active.updated_at = Set(Utc::now().fixed_offset());
@@ -389,15 +396,19 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                     continue;
                 };
                 let air_ts = ep.air_timestamp.map(|d| d.with_timezone(&Utc));
-                // If no exact air_timestamp, pre-air guard is enabled, and not streaming,
-                // fall back to air_date lexical check.
+                // Unconditionally enforce broadcast pre-air guard (even if no delay profile is active).
                 if cfg.broadcast_pre_air_guard_enabled
-                    && air_ts.is_none()
                     && item.broadcast_type.as_deref() != Some("streaming")
-                    && let Some(air) = ep.air_date.as_deref().filter(|s| !s.is_empty())
-                    && air > today_str.as_str()
                 {
-                    continue;
+                    if let Some(ts) = air_ts {
+                        if ts > now {
+                            continue;
+                        }
+                    } else if let Some(air) = ep.air_date.as_deref().filter(|s| !s.is_empty())
+                        && air > today_str.as_str()
+                    {
+                        continue;
+                    }
                 }
                 (Some(ep.id.clone()), air_ts, ep.runtime_mins)
             };
@@ -411,12 +422,12 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
         // Evaluate against each monitored version_target of this media_item
         for target in targets.iter().filter(|t| t.media_item_id == item.id) {
-            if !idx_tags.is_empty() {
-                let mut combined_tags = item_tags.clone();
-                combined_tags.extend(crate::library::lifecycle::parse_tags_json(&target.tags_json));
-                if !crate::indexers::indexer_matches_tags(&idx_tags, &combined_tags) {
-                    continue;
-                }
+            let mut combined_tags = item_tags.clone();
+            combined_tags.extend(crate::library::lifecycle::parse_tags_json(&target.tags_json));
+            if !idx_tags.is_empty()
+                && !crate::indexers::indexer_matches_tags(&idx_tags, &combined_tags)
+            {
+                continue;
             }
             if item.media_type == "movies"
                 && !super::movie_is_available(
@@ -518,12 +529,12 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 indexer_priority,
                 broadcast_type: item.broadcast_type.clone(),
                 episode_air_timestamp: matched_episode_air_ts,
-                item_tags: item_tags.clone(),
+                item_tags: combined_tags.clone(),
                 published_at,
             };
 
             let effective_proto_pref = if cfg.protocol_preference == "score_only" {
-                match resolve_delay_profile(&item_tags, &all_delay_profiles)
+                match resolve_delay_profile(&combined_tags, &all_delay_profiles)
                     .map(|dp| dp.preferred_protocol.as_str())
                 {
                     Some("usenet") if has_usenet_client => "usenet_first",
@@ -546,11 +557,6 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
     // Evaluate delay profiles and grab (or hold) the best eligible candidate per slot
     for (slot_key, cand) in best_by_slot {
-        if active_count >= cfg.max_active_downloads || recent_grabs >= cfg.max_auto_grabs_per_hour {
-            summary.skipped_backpressure = true;
-            break;
-        }
-
         let episode_ids: Vec<String> = cand.episode_id.clone().into_iter().collect();
         let episode_ids_json =
             serde_json::to_string(&episode_ids).unwrap_or_else(|_| "[]".to_string());
@@ -628,6 +634,11 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             }
         }
 
+        if active_count >= cfg.max_active_downloads || recent_grabs >= cfg.max_auto_grabs_per_hour {
+            summary.skipped_backpressure = true;
+            continue;
+        }
+
         match grab_release(
             &deps.db,
             &deps.secret_key,
@@ -684,8 +695,9 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
 fn is_better_candidate(a: &CandidateGrab, b: &CandidateGrab, protocol_pref: &str) -> bool {
     let proto_rank = |p: &str| -> u8 {
-        let is_usenet = matches!(p.to_ascii_lowercase().as_str(), "usenet" | "newznab");
-        let is_torrent = matches!(p.to_ascii_lowercase().as_str(), "torrent" | "torznab");
+        let norm = crate::indexers::download_protocol_for_indexer(p);
+        let is_usenet = norm == Some("usenet");
+        let is_torrent = norm == Some("torrent");
         match protocol_pref {
             "usenet_first" => u8::from(!is_usenet),
             "torrent_first" => u8::from(!is_torrent),
@@ -714,9 +726,34 @@ fn match_release_to_media_item<'a>(
     parsed: &crate::library::parser::ParsedRelease,
     items: &'a HashMap<String, media_items::Model>,
 ) -> Option<&'a media_items::Model> {
-    // 1. External ID matching first (TMDB / IMDb / TVDB)
+    let has_tv_signal = parsed.season.is_some()
+        || parsed.episode.is_some()
+        || parsed.absolute_episode.is_some()
+        || rel.tvdb_id.is_some()
+        || rel.categories.iter().any(|c| (5000..=5999).contains(c));
+    let has_movie_cat = rel.categories.iter().any(|c| (2000..=2999).contains(c));
+    let expect_tv: Option<bool> = if has_tv_signal {
+        Some(true)
+    } else if has_movie_cat {
+        Some(false)
+    } else {
+        None
+    };
+
+    let type_matches = |m: &media_items::Model| -> bool {
+        match expect_tv {
+            Some(true) => m.media_type != "movies",
+            Some(false) => m.media_type == "movies",
+            None => true,
+        }
+    };
+
+    // 1. External ID matching first (TMDB / IMDb / TVDB), scoped by media_type so
+    // TMDB movie IDs and TV IDs never collide across namespaces.
     if let Some(tmdb) = rel.tmdb_id
-        && let Some(item) = items.values().find(|m| m.tmdb_id == Some(tmdb))
+        && let Some(item) = items
+            .values()
+            .find(|m| m.tmdb_id == Some(tmdb) && type_matches(m))
     {
         return Some(item);
     }
@@ -724,35 +761,47 @@ fn match_release_to_media_item<'a>(
         let norm_imdb = normalize_imdb(imdb);
         if !norm_imdb.is_empty()
             && let Some(item) = items.values().find(|m| {
-                m.imdb_id
-                    .as_deref()
-                    .is_some_and(|id| normalize_imdb(id) == norm_imdb)
+                type_matches(m)
+                    && m.imdb_id
+                        .as_deref()
+                        .is_some_and(|id| normalize_imdb(id) == norm_imdb)
             })
         {
             return Some(item);
         }
     }
     if let Some(tvdb) = rel.tvdb_id
-        && let Some(item) = items.values().find(|m| m.tvdb_id == Some(tvdb))
+        && let Some(item) = items
+            .values()
+            .find(|m| m.tvdb_id == Some(tvdb) && m.media_type != "movies")
     {
         return Some(item);
     }
 
-    // 2. Fallback: parsed title + year
+    // 2. Fallback: parsed title + year (deterministic: prefer exact year match, then lowest id)
     let rel_title_norm = normalize_match_title(&parsed.title);
     if rel_title_norm.is_empty() {
         return None;
     }
 
-    items.values().find(|m| {
-        if normalize_match_title(&m.title) != rel_title_norm {
-            return false;
-        }
-        match (parsed.year, m.year) {
-            (Some(ry), Some(my)) => (ry - my).abs() <= 1,
-            _ => true,
-        }
-    })
+    let mut candidates: Vec<&media_items::Model> = items
+        .values()
+        .filter(|m| {
+            if !type_matches(m) || normalize_match_title(&m.title) != rel_title_norm {
+                return false;
+            }
+            match (parsed.year, m.year) {
+                (Some(ry), Some(my)) => (ry - my).abs() <= 1,
+                _ => true,
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        let a_exact = parsed.year.is_some() && a.year == parsed.year;
+        let b_exact = parsed.year.is_some() && b.year == parsed.year;
+        b_exact.cmp(&a_exact).then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.into_iter().next()
 }
 
 fn parse_pub_date(raw: &str) -> Option<DateTime<Utc>> {
