@@ -1447,11 +1447,11 @@ function sourceBadgeLabel(src: string): string {
 
       <!-- Two-Column Workspace: Left = Simple Lifecycle OR Advanced Step 1+2, Right = Live Release Simulator -->
       <div class="grid gap-5 lg:grid-cols-12 items-start">
-        <div class="lg:col-span-7 space-y-5">
+        <div class="min-w-0 lg:col-span-7 space-y-5">
           <!-- ==================== SIMPLE LIFECYCLE MODE ==================== -->
           <template v-if="isSimpleMode && draft.simple_config">
             <!-- Card 1: Movie / TV Lifecycle Timeline -->
-            <Card>
+            <Card class="overflow-hidden">
               <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex items-center gap-2">
@@ -1572,7 +1572,7 @@ function sourceBadgeLabel(src: string): string {
             </Card>
 
             <!-- Card 2: Video Format, Language & Compatibility -->
-            <Card>
+            <Card class="overflow-hidden">
               <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
                 <div class="flex items-center gap-2">
                   <Badge variant="secondary">Step 2</Badge>
@@ -1584,11 +1584,11 @@ function sourceBadgeLabel(src: string): string {
               </CardHeader>
               <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
                 <div class="grid gap-3 sm:grid-cols-2">
-                  <div class="space-y-1">
+                  <div class="min-w-0 space-y-1">
                     <Label class="text-xs font-medium">Video Encoding</Label>
                     <select
                       v-model="draft.simple_config.codec"
-                      class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                      class="flex h-10 sm:h-9 w-full min-w-0 max-w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                       @change="dirty = true; scheduleSimulation()"
                     >
                       <option value="any">Any (H.264 or H.265 / HEVC)</option>
@@ -1597,11 +1597,11 @@ function sourceBadgeLabel(src: string): string {
                       <option value="h264_only">H.264 Only (Block H.265 / HEVC)</option>
                     </select>
                   </div>
-                  <div class="space-y-1">
+                  <div class="min-w-0 space-y-1">
                     <Label class="text-xs font-medium">Audio Language</Label>
                     <select
                       v-model="draft.simple_config.language"
-                      class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                      class="flex h-10 sm:h-9 w-full min-w-0 max-w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                       @change="dirty = true; scheduleSimulation()"
                     >
                       <option value="english_prefer">Prefer English</option>
@@ -1669,7 +1669,7 @@ function sourceBadgeLabel(src: string): string {
             </Card>
 
             <!-- Card 3: Release Groups & Auto-Updating Community Blocklist -->
-            <Card>
+            <Card class="overflow-hidden">
               <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
                 <div class="flex items-center gap-2">
                   <Badge variant="secondary">Step 3</Badge>
@@ -1706,14 +1706,14 @@ function sourceBadgeLabel(src: string): string {
                   <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
                     <select
                       v-model="badGroupsSource"
-                      class="flex h-10 sm:h-8 w-full min-w-0 sm:flex-1 rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
+                      class="flex h-10 sm:h-8 w-full min-w-0 max-w-full sm:flex-1 rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
                       :disabled="refreshingBadGroups"
                       @change="onBadGroupsSourceChange"
                     >
-                      <option value="trash">TRaSH Guides (Recommended — LQ + Bad Dual Groups)</option>
-                      <option value="dictionarry">Dictionarry / Profilarr (Stricter Banned Groups)</option>
+                      <option value="trash">TRaSH Guides (Recommended)</option>
+                      <option value="dictionarry">Dictionarry / Profilarr (Stricter)</option>
                       <option value="both">Both Combined (Strictest)</option>
-                      <option value="custom">Custom URL (JSON, YAML, or plain text)</option>
+                      <option value="custom">Custom URL (JSON / YAML / txt)</option>
                     </select>
                     <Button
                       type="button"
@@ -1761,13 +1761,13 @@ function sourceBadgeLabel(src: string): string {
 
                 <!-- Custom Avoid & Prefer Group Chips -->
                 <div class="grid gap-4 sm:grid-cols-2">
-                  <div class="space-y-2">
+                  <div class="min-w-0 space-y-2">
                     <Label class="text-xs font-medium">Extra Groups to Always Avoid</Label>
                     <div class="flex gap-1.5">
                       <Input
                         v-model="avoidGroupInput"
                         placeholder="e.g. YTS, MeGusta"
-                        class="h-10 sm:h-8 text-base sm:text-xs"
+                        class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
                         @keyup.enter="addGroupChip('avoid_groups')"
                       />
                       <Button
@@ -1803,13 +1803,13 @@ function sourceBadgeLabel(src: string): string {
                     </div>
                   </div>
 
-                  <div class="space-y-2">
+                  <div class="min-w-0 space-y-2">
                     <Label class="text-xs font-medium">Favorite Groups to Prefer</Label>
                     <div class="flex gap-1.5">
                       <Input
                         v-model="preferGroupInput"
                         placeholder="e.g. FLUX, NTb, FraMeSToR"
-                        class="h-10 sm:h-8 text-base sm:text-xs"
+                        class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
                         @keyup.enter="addGroupChip('prefer_groups')"
                       />
                       <Button
@@ -1852,7 +1852,7 @@ function sourceBadgeLabel(src: string): string {
           <!-- ==================== ADVANCED TRaSH / PROFILARR MODE ==================== -->
           <template v-else>
           <!-- Step 1: Allowed Qualities & Upgrade Target -->
-          <Card>
+          <Card class="overflow-hidden">
             <CardHeader class="pb-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
@@ -1981,7 +1981,7 @@ function sourceBadgeLabel(src: string): string {
           </Card>
 
           <!-- Step 2: Grouped Preferences & Filters (Custom Formats) -->
-          <Card>
+          <Card class="overflow-hidden">
             <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
@@ -2253,9 +2253,9 @@ function sourceBadgeLabel(src: string): string {
         </div>
 
         <!-- Right Column: Live Release Simulator -->
-        <div class="lg:col-span-5 lg:sticky lg:top-4 space-y-4">
-          <Card>
-            <CardHeader class="pb-3">
+        <div class="min-w-0 lg:col-span-5 lg:sticky lg:top-4 space-y-4">
+          <Card class="overflow-hidden">
+            <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <Badge variant="secondary">Live Preview</Badge>
@@ -2267,7 +2267,7 @@ function sourceBadgeLabel(src: string): string {
                 Evaluated live by Marquee's real scorer against sample indexer releases (plus any release you paste below).
               </CardDescription>
             </CardHeader>
-            <CardContent class="space-y-3">
+            <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-3">
               <!-- Optional Custom Release Input -->
               <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-1.5">
                 <Input
