@@ -1184,7 +1184,7 @@ pub(crate) async fn upsert_quality_profile_row(
         active.cutoff_quality = Set(cutoff_quality.to_string());
         active.min_format_score = Set(min_format_score);
         active.cutoff_format_score = Set(cutoff_format_score);
-        active.min_upgrade_increment = Set(min_upgrade_increment);
+        active.min_upgrade_increment = Set(min_upgrade_increment.max(1));
         active.qualities_json = Set(qualities_json);
         active.format_scores_json = Set(scores_json);
         active.source = Set(source.to_string());
@@ -1203,7 +1203,7 @@ pub(crate) async fn upsert_quality_profile_row(
         cutoff_quality: Set(cutoff_quality.to_string()),
         min_format_score: Set(min_format_score),
         cutoff_format_score: Set(cutoff_format_score),
-        min_upgrade_increment: Set(min_upgrade_increment),
+        min_upgrade_increment: Set(min_upgrade_increment.max(1)),
         qualities_json: Set(qualities_json),
         format_scores_json: Set(scores_json),
         source: Set(source.to_string()),
@@ -1249,7 +1249,7 @@ pub(crate) fn map_trash_numeric_field(impl_name: &str, n: &serde_json::Number) -
             1 => Some("CAM".to_string()),
             2 => Some("TELESYNC".to_string()),
             5 => Some("HDTV".to_string()),
-            6 => Some("WEBDL".to_string()),
+            6 => Some("WEB-?DL".to_string()),
             7 => Some("WEBRip".to_string()),
             8 | 9 => Some("BluRay".to_string()),
             _ => None,

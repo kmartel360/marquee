@@ -399,7 +399,7 @@ async fn prowlarr_get_json<T: serde::de::DeserializeOwned>(
     path: &str,
     allow_insecure_tls: bool,
 ) -> Result<T> {
-    let client = http.build(allow_insecure_tls, None)?;
+    let client = http.build_no_redirects(allow_insecure_tls, None)?;
     let url = format!("{base_url}{path}");
     let res = client
         .get(&url)
@@ -603,13 +603,22 @@ pub async fn sync_from_prowlarr(
                 .iter()
                 .find(|e| e.base_url.eq_ignore_ascii_case(&proxy_url))
                 .or_else(|| {
-                    existing_indexers
-                        .iter()
-                        .find(|e| e.name.eq_ignore_ascii_case(remote.name.trim()))
+                    existing_indexers.iter().find(|e| {
+                        is_prowlarr_synced_indexer(e, Some(&base_url))
+                            && e.name.eq_ignore_ascii_case(remote.name.trim())
+                    })
                 });
 
             if let Some(existing) = matched {
                 seen_indexer_ids.insert(existing.id.clone());
+                // Preserve any Marquee-local tags already assigned to this indexer while adding Prowlarr tags.
+                let mut merged_tags: Vec<String> =
+                    serde_json::from_str(&existing.tags_json).unwrap_or_default();
+                for t in &tags {
+                    if !merged_tags.iter().any(|m| m.eq_ignore_ascii_case(t)) {
+                        merged_tags.push(t.clone());
+                    }
+                }
                 let mut active: indexers::ActiveModel = existing.clone().into();
                 active.name = Set(remote.name.trim().to_string());
                 active.protocol = Set(protocol.to_string());
@@ -620,7 +629,7 @@ pub async fn sync_from_prowlarr(
                 active.priority = Set(remote.priority.clamp(1, 50));
                 active.minimum_seeders = Set(min_seeders);
                 active.allow_insecure_tls = Set(allow_insecure_tls);
-                active.tags_json = Set(serde_json::to_string(&tags)?);
+                active.tags_json = Set(serde_json::to_string(&merged_tags)?);
                 active.updated_at = Set(now_fixed);
                 match active.update(db).await {
                     Ok(_) => indexers_updated += 1,

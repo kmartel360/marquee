@@ -138,6 +138,17 @@ impl IndexerView {
             healthy: !in_backoff && m.consecutive_failures == 0,
         }
     }
+
+    /// Redact credentials embedded in `base_url` (e.g. `torrent_rss?passkey=...`) and
+    /// sensitive keys in `additional_params` for non-admin callers.
+    pub fn redacted(mut self) -> Self {
+        self.base_url = client::redact_url_secrets(&self.base_url);
+        self.additional_params = self
+            .additional_params
+            .as_deref()
+            .map(client::redact_additional_params);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -212,6 +223,7 @@ pub struct SearchQueryParams {
     /// `search` | `movie` | `tvsearch`
     pub search_type: String,
     pub query: Option<String>,
+    pub year: Option<i32>,
     pub imdb_id: Option<String>,
     pub tmdb_id: Option<i32>,
     pub tvdb_id: Option<i32>,

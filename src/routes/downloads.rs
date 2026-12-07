@@ -508,15 +508,13 @@ async fn grab(
     if let Some(token) = body.release_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(target) = state.release_tokens.resolve(token).await {
             body.download_url = target.raw_download_url;
-            if body.protocol.trim().is_empty() {
-                body.protocol = target.protocol;
-            }
+            // Always honor the token's authoritative protocol and indexer_id so callers cannot
+            // misroute a release to a mismatched download client or bypass indexer seed limits.
+            body.protocol = target.protocol;
             if body.title.trim().is_empty() {
                 body.title = target.title;
             }
-            if body.indexer_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                body.indexer_id = Some(target.indexer_id);
-            }
+            body.indexer_id = Some(target.indexer_id);
         } else if body.download_url.trim().is_empty() || body.download_url.contains("REDACTED") {
             return Err(AppError::BadRequest(
                 "Release token expired. Please run the search again.".to_string(),

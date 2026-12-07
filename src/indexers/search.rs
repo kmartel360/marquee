@@ -321,7 +321,7 @@ pub async fn run_automatic_search(
             indexer_name: Some(best.release.indexer_name.clone()),
             quality: Some(best.quality.clone()),
             custom_format_score: Some(cf_score),
-            size_bytes: best.release.size_bytes.map(|s| s as i64),
+            size_bytes: best.release.size_bytes.and_then(|s| i64::try_from(s).ok()),
         },
     )
     .await?;
@@ -376,27 +376,55 @@ async fn run_search_internal(
 
     let mut runtime_mins: Option<i32> = None;
     let mut resolved_profile_id = req.quality_profile_id.clone();
+    let mut resolved_edition = req
+        .edition
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut media_tags: Vec<String> = Vec::new();
     let mut has_media_context = false;
+    let mut expected_item_title: Option<String> = None;
+    let mut expected_item_year: Option<i32> = None;
+    let mut expected_item_media_type: Option<String> = None;
+    let mut expected_abs_episode: Option<i32> = None;
 
     // Enrich search params from media_item if provided
     if let Some(item_id) = req.media_item_id.as_deref().filter(|s| !s.is_empty())
         && let Some(item) = media_items::Entity::find_by_id(item_id).one(db).await?
     {
         has_media_context = true;
+        expected_item_title = Some(item.title.clone());
+        expected_item_year = item.year;
+        expected_item_media_type = Some(item.media_type.clone());
         media_tags.extend(crate::library::lifecycle::parse_tags_json(&item.tags_json));
         if params.query.as_deref().unwrap_or("").trim().is_empty() {
             params.query = Some(item.title.clone());
         }
+        params.year = item.year;
         params.imdb_id = item.imdb_id.clone();
         params.tmdb_id = item.tmdb_id;
         params.tvdb_id = item.tvdb_id;
         runtime_mins = item.runtime_mins;
         if req.episode_ids.len() == 1
             && let Some(ep) = episodes::Entity::find_by_id(&req.episode_ids[0]).one(db).await?
-            && ep.runtime_mins.is_some()
         {
-            runtime_mins = ep.runtime_mins;
+            if ep.runtime_mins.is_some() {
+                runtime_mins = ep.runtime_mins;
+            }
+            expected_abs_episode = ep.absolute_number;
+        } else if let (Some(s_num), Some(e_num)) = (req.season, req.episode)
+            && let Some(ep) = episodes::Entity::find()
+                .filter(episodes::Column::MediaItemId.eq(&item.id))
+                .filter(episodes::Column::SeasonNumber.eq(s_num))
+                .filter(episodes::Column::EpisodeNumber.eq(e_num))
+                .one(db)
+                .await?
+        {
+            if ep.runtime_mins.is_some() {
+                runtime_mins = ep.runtime_mins;
+            }
+            expected_abs_episode = ep.absolute_number;
         }
 
         if req.search_type.is_none() {
@@ -421,6 +449,14 @@ async fn run_search_internal(
             media_tags.extend(crate::library::lifecycle::parse_tags_json(&vt.tags_json));
             if resolved_profile_id.is_none() {
                 resolved_profile_id = vt.quality_profile_id;
+            }
+            if resolved_edition.is_none() {
+                resolved_edition = vt
+                    .edition
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
         }
     }
@@ -593,12 +629,19 @@ async fn run_search_internal(
             }
             Err(err) => {
                 let msg = err.to_string();
-                let _ = record_failure(db, &idx.id, &msg).await;
+                let is_local_rate_limit = msg.starts_with("Indexer rate limit reached");
+                if !is_local_rate_limit {
+                    let _ = record_failure(db, &idx.id, &msg).await;
+                }
                 statuses.push(IndexerSearchStatus {
                     indexer_id: idx.id,
                     indexer_name: idx.name,
                     protocol: idx.protocol,
-                    status: "error".to_string(),
+                    status: if is_local_rate_limit {
+                        "skipped_rate_limit".to_string()
+                    } else {
+                        "error".to_string()
+                    },
                     results_count: 0,
                     elapsed_ms,
                     error: Some(msg),
@@ -685,28 +728,91 @@ async fn run_search_internal(
             .map(|e| e.parsed.clone())
             .unwrap_or(pre_parsed);
 
+        // Verify returned release actually matches the requested media item (prevents wrong-movie/
+        // wrong-show grabs on text fallback searches).
+        if has_media_context {
+            let mut id_matched = false;
+            let mut id_conflicted = false;
+            if let (Some(req_tmdb), Some(rel_tmdb)) = (params.tmdb_id, rel.tmdb_id) {
+                if req_tmdb == rel_tmdb {
+                    id_matched = true;
+                } else {
+                    id_conflicted = true;
+                    rejection_reasons.push(format!(
+                        "TMDB ID mismatch (release #{rel_tmdb}, expected #{req_tmdb})"
+                    ));
+                }
+            }
+            if let (Some(req_imdb), Some(rel_imdb)) =
+                (params.imdb_id.as_deref(), rel.imdb_id.as_deref())
+            {
+                if req_imdb.eq_ignore_ascii_case(rel_imdb) {
+                    id_matched = true;
+                } else {
+                    id_conflicted = true;
+                    rejection_reasons.push(format!(
+                        "IMDb ID mismatch (release {rel_imdb}, expected {req_imdb})"
+                    ));
+                }
+            }
+            if let (Some(req_tvdb), Some(rel_tvdb)) = (params.tvdb_id, rel.tvdb_id) {
+                if req_tvdb == rel_tvdb {
+                    id_matched = true;
+                } else {
+                    id_conflicted = true;
+                    rejection_reasons.push(format!(
+                        "TVDB ID mismatch (release #{rel_tvdb}, expected #{req_tvdb})"
+                    ));
+                }
+            }
+
+            if !id_matched && !id_conflicted {
+                if let Some(exp_title) = expected_item_title.as_deref()
+                    && !release_title_matches_expected(&parsed.title, exp_title)
+                {
+                    rejection_reasons.push(format!(
+                        "Title mismatch: '{}' does not match '{}'",
+                        parsed.title, exp_title
+                    ));
+                }
+                if expected_item_media_type.as_deref() == Some("movies")
+                    && let (Some(exp_yr), Some(rel_yr)) = (expected_item_year, parsed.year)
+                    && (exp_yr - rel_yr).abs() > 1
+                {
+                    rejection_reasons.push(format!(
+                        "Year mismatch: release is {rel_yr}, expected {exp_yr}"
+                    ));
+                }
+            }
+        }
+
         if let Some(req_season) = req.season {
             if let Some(req_ep) = req.episode {
-                let has_explicit_se = parsed.season.is_some() || parsed.episode.is_some();
+                let has_explicit_se = parsed.season.is_some() || !parsed.episodes.is_empty();
                 if has_explicit_se {
-                    if parsed.season != Some(req_season) || parsed.episode != Some(req_ep) {
+                    if parsed.season != Some(req_season) || !parsed.episodes.contains(&req_ep) {
                         rejection_reasons.push(format!(
                             "Release does not match S{req_season:02}E{req_ep:02}"
                         ));
                     }
-                } else if parsed.absolute_episode.is_none() {
-                    rejection_reasons.push(format!(
-                        "Release does not match S{req_season:02}E{req_ep:02}"
-                    ));
+                } else {
+                    let expected_abs = expected_abs_episode.or((req_season == 1).then_some(req_ep));
+                    if parsed.absolute_episode.is_none() || parsed.absolute_episode != expected_abs {
+                        rejection_reasons.push(format!(
+                            "Release does not match S{req_season:02}E{req_ep:02}"
+                        ));
+                    }
                 }
-            } else if is_season_pack_search {
-                if parsed.episode.is_some() {
+            } else {
+                // Season-only search: always enforce matching season number, and reject
+                // single-episode releases during season pack searches.
+                if is_season_pack_search && !parsed.episodes.is_empty() {
                     rejection_reasons.push(
                         "Single-episode release skipped during season pack search".to_string(),
                     );
                 } else if parsed.season != Some(req_season) {
                     rejection_reasons.push(format!(
-                        "Release does not match Season {req_season:02} pack"
+                        "Release does not match Season {req_season:02}"
                     ));
                 }
             }
@@ -717,11 +823,7 @@ async fn run_search_internal(
             .unwrap_or_else(|| resolve_quality_name(&parsed));
         let languages = resolve_release_languages(rel.language.as_deref(), &parsed);
 
-        let expected_edition = req
-            .edition
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let expected_edition = resolved_edition.as_deref();
         let edition_match = expected_edition.map(|ed| {
             let matched = crate::library::lifecycle::release_matches_edition(&rel.title, ed);
             if !matched {
@@ -863,4 +965,44 @@ fn resolve_release_languages(indexer_lang: Option<&str>, parsed: &ParsedRelease)
         langs.push("English".to_string());
     }
     langs
+}
+
+/// Compare a release's parsed title against the expected library item's title.
+/// Normalizes punctuation, `&`/`and`, leading articles, and strips trailing edition/release
+/// markers so `Dune: Part Two` matches `Dune.Part.Two.2024.IMAX` while rejecting `Dune` (1984).
+fn release_title_matches_expected(parsed_title: &str, expected_title: &str) -> bool {
+    const TRAILING_NOISE: &[&str] = &[
+        "extended", "unrated", "theatrical", "uncut", "remastered", "redux", "hybrid", "imax",
+        "enhanced", "directors", "director", "final", "ultimate", "special", "collectors",
+        "anniversary", "criterion", "collection", "edition", "cut", "open", "matte", "proper",
+        "repack", "internal", "limited", "complete", "pack",
+    ];
+    let tokenize = |raw: &str| -> Vec<String> {
+        let sort = crate::library::parser::make_sort_title(raw);
+        let replaced = sort.replace('&', " and ").replace(['\'', '’'], "");
+        replaced
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let exp = tokenize(expected_title);
+    if exp.is_empty() {
+        return true;
+    }
+    let mut act = tokenize(parsed_title);
+    if act.is_empty() {
+        return false;
+    }
+    if act == exp {
+        return true;
+    }
+    while act.len() > exp.len()
+        && act
+            .last()
+            .is_some_and(|w| TRAILING_NOISE.contains(&w.as_str()))
+    {
+        act.pop();
+    }
+    act == exp
 }

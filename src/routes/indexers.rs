@@ -162,13 +162,21 @@ async fn list_indexers(
     auth: AuthUser,
 ) -> Result<Json<Vec<IndexerView>>, AppError> {
     auth.require_permission("library.view")?;
+    let can_manage = auth.has_permission("system.settings");
     let rows = indexers::Entity::find()
         .order_by_asc(indexers::Column::Priority)
         .order_by_asc(indexers::Column::Name)
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    Ok(Json(rows.into_iter().map(IndexerView::from_model).collect()))
+    let views = rows
+        .into_iter()
+        .map(|m| {
+            let v = IndexerView::from_model(m);
+            if can_manage { v } else { v.redacted() }
+        })
+        .collect();
+    Ok(Json(views))
 }
 
 async fn create_indexer(

@@ -165,10 +165,22 @@ pub async fn grab_release(
     }
 
     let client_row = if let Some(cid) = preferred_client_id.as_deref() {
-        download_clients::Entity::find_by_id(cid)
+        let row = download_clients::Entity::find_by_id(cid)
             .one(db)
             .await?
-            .with_context(|| format!("Download client '{cid}' not found"))?
+            .with_context(|| format!("Download client '{cid}' not found"))?;
+        if !row.enabled {
+            bail!("Download client '{}' is disabled", row.name);
+        }
+        if row.protocol != protocol {
+            bail!(
+                "Download client '{}' uses protocol '{}' and cannot handle '{}' downloads",
+                row.name,
+                row.protocol,
+                protocol
+            );
+        }
+        row
     } else {
         download_clients::Entity::find()
             .filter(download_clients::Column::Enabled.eq(true))
@@ -238,8 +250,13 @@ pub async fn grab_release(
         }
     }
 
+    let trimmed_download_url = req.download_url.trim();
+    if !trimmed_download_url.to_ascii_lowercase().starts_with("magnet:") {
+        crate::http_client::reject_cloud_metadata_url(trimmed_download_url)?;
+    }
+
     let add_req = AddDownloadRequest {
-        download_url: req.download_url.trim().to_string(),
+        download_url: trimmed_download_url.to_string(),
         title: clean_title.clone(),
         category: category.clone(),
         tags,

@@ -121,13 +121,16 @@ const nativeCount = computed(() => indexers.value.length - prowlarrCount.value)
 // Add / Edit Indexer Modal State (shared IndexerFormModal)
 const modalOpen = ref(false)
 const editingIndexer = ref<IndexerItem | null>(null)
+const busyIndexerId = ref<string | null>(null)
+const deleteTarget = ref<IndexerItem | null>(null)
+const deletingIndexer = ref(false)
 
 // Interactive Search
 const searchQuery = ref('')
 const searchType = ref<'search' | 'movie' | 'tvsearch'>('movie')
 const searchProfileId = ref('')
 const searching = ref(false)
-const grabbingGuid = ref<string | null>(null)
+const grabbingToken = ref<string | null>(null)
 const searchResult = ref<SearchResponse | null>(null)
 
 async function load() {
@@ -172,6 +175,8 @@ async function onIndexerModalSaved(msg: string) {
 }
 
 async function testExisting(id: string) {
+  if (busyIndexerId.value) return
+  busyIndexerId.value = id
   error.value = null
   notice.value = null
   try {
@@ -186,10 +191,14 @@ async function testExisting(id: string) {
     await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Indexer test failed'
+  } finally {
+    busyIndexerId.value = null
   }
 }
 
 async function toggleIndexerEnabled(idx: IndexerItem) {
+  if (busyIndexerId.value) return
+  busyIndexerId.value = idx.id
   error.value = null
   try {
     await apiFetch(`/api/v1/indexers/${idx.id}`, {
@@ -208,6 +217,11 @@ async function toggleIndexerEnabled(idx: IndexerItem) {
         minimum_seeders: idx.minimum_seeders,
         use_proxy: idx.use_proxy ?? false,
         tags: idx.tags ?? [],
+        download_client_id: idx.download_client_id ?? null,
+        api_path: idx.api_path ?? '/api',
+        additional_params: idx.additional_params ?? null,
+        retention_days: idx.retention_days ?? null,
+        allow_insecure_tls: idx.allow_insecure_tls ?? false,
         seed_ratio_limit: idx.seed_ratio_limit,
         seed_time_limit_mins: idx.seed_time_limit_mins,
         season_pack_seed_time_mins: idx.season_pack_seed_time_mins,
@@ -218,26 +232,43 @@ async function toggleIndexerEnabled(idx: IndexerItem) {
     await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update indexer'
+  } finally {
+    busyIndexerId.value = null
   }
 }
 
 async function resetHealth(id: string) {
+  if (busyIndexerId.value) return
+  busyIndexerId.value = id
   error.value = null
   try {
     await apiFetch(`/api/v1/indexers/${id}/reset-health`, { method: 'POST' })
     await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to reset health'
+  } finally {
+    busyIndexerId.value = null
   }
 }
 
-async function removeIndexer(id: string) {
+function requestDeleteIndexer(idx: IndexerItem) {
+  deleteTarget.value = idx
+}
+
+async function confirmDeleteIndexer() {
+  if (!deleteTarget.value || deletingIndexer.value) return
+  deletingIndexer.value = true
   error.value = null
+  const target = deleteTarget.value
   try {
-    await apiFetch(`/api/v1/indexers/${id}`, { method: 'DELETE' })
+    await apiFetch(`/api/v1/indexers/${target.id}`, { method: 'DELETE' })
+    deleteTarget.value = null
+    notice.value = `Deleted indexer "${target.name}".`
     await load()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete indexer'
+  } finally {
+    deletingIndexer.value = false
   }
 }
 
@@ -271,7 +302,8 @@ function formatSize(bytes: number | null): string {
 }
 
 async function grabRelease(row: ScoredRelease) {
-  grabbingGuid.value = row.release.guid
+  if (grabbingToken.value) return
+  grabbingToken.value = row.release_token
   error.value = null
   notice.value = null
   try {
@@ -282,6 +314,10 @@ async function grabRelease(row: ScoredRelease) {
         protocol: row.release.protocol,
         download_url: row.release.download_url,
         title: row.release.title,
+        indexer_name: row.release.indexer_name,
+        quality: row.evaluation?.quality ?? null,
+        custom_format_score: row.evaluation?.custom_format_score ?? null,
+        size_bytes: row.release.size_bytes,
         media_type: searchType.value === 'tvsearch' ? 'tv' : 'movies',
       }),
     })
@@ -289,7 +325,7 @@ async function grabRelease(row: ScoredRelease) {
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab release'
   } finally {
-    grabbingGuid.value = null
+    grabbingToken.value = null
   }
 }
 </script>
@@ -398,17 +434,42 @@ async function grabRelease(row: ScoredRelease) {
             </div>
           </div>
           <div class="flex shrink-0 flex-wrap items-center gap-2">
-            <Button size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="openEditModal(idx)">
+            <Button
+              size="sm"
+              variant="outline"
+              class="min-h-9 sm:min-h-8"
+              :disabled="busyIndexerId !== null"
+              @click="openEditModal(idx)"
+            >
               <Pencil class="mr-1 size-3.5" />
               Edit
             </Button>
-            <Button size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="toggleIndexerEnabled(idx)">
+            <Button
+              size="sm"
+              variant="outline"
+              class="min-h-9 sm:min-h-8"
+              :disabled="busyIndexerId !== null"
+              @click="toggleIndexerEnabled(idx)"
+            >
               {{ idx.enabled ? 'Disable' : 'Enable' }}
             </Button>
-            <Button size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="testExisting(idx.id)">
-              Test
+            <Button
+              size="sm"
+              variant="outline"
+              class="min-h-9 sm:min-h-8"
+              :disabled="busyIndexerId !== null"
+              @click="testExisting(idx.id)"
+            >
+              {{ busyIndexerId === idx.id ? 'Working…' : 'Test' }}
             </Button>
-            <Button v-if="!idx.healthy" size="sm" variant="outline" class="min-h-9 sm:min-h-8" @click="resetHealth(idx.id)">
+            <Button
+              v-if="!idx.healthy"
+              size="sm"
+              variant="outline"
+              class="min-h-9 sm:min-h-8"
+              :disabled="busyIndexerId !== null"
+              @click="resetHealth(idx.id)"
+            >
               <RefreshCw class="mr-1 size-3.5" />
               Reset
             </Button>
@@ -416,8 +477,9 @@ async function grabRelease(row: ScoredRelease) {
               size="icon"
               variant="ghost"
               class="size-9 sm:size-8"
+              :disabled="busyIndexerId !== null"
               :aria-label="`Delete indexer ${idx.name}`"
-              @click="removeIndexer(idx.id)"
+              @click="requestDeleteIndexer(idx)"
             >
               <Trash2 class="size-4 text-muted-foreground" />
             </Button>
@@ -444,6 +506,7 @@ async function grabRelease(row: ScoredRelease) {
           />
           <select
             v-model="searchType"
+            aria-label="Search type"
             class="h-10 sm:h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
             <option value="movie">Movies</option>
@@ -452,6 +515,7 @@ async function grabRelease(row: ScoredRelease) {
           </select>
           <select
             v-model="searchProfileId"
+            aria-label="Quality profile"
             class="h-10 sm:h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
             <option value="">No Quality Profile</option>
@@ -483,39 +547,31 @@ async function grabRelease(row: ScoredRelease) {
             No releases returned.
           </div>
 
-          <div v-else class="overflow-x-auto rounded-md border">
-            <table class="w-full text-left text-xs">
-              <thead class="border-b bg-muted/40 text-muted-foreground">
-                <tr>
-                  <th class="px-3 py-2">Status</th>
-                  <th class="px-3 py-2">Release</th>
-                  <th class="px-3 py-2">Quality</th>
-                  <th class="px-3 py-2">CF Score</th>
-                  <th class="px-3 py-2">Size</th>
-                  <th class="px-3 py-2">Seeders</th>
-                  <th class="px-3 py-2">Indexer</th>
-                  <th class="px-3 py-2">Grab</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y">
-                <tr v-for="(row, i) in searchResult.releases" :key="i" class="hover:bg-muted/20">
-                  <td class="px-3 py-2 whitespace-nowrap">
-                    <Badge :variant="row.accepted ? 'default' : 'destructive'" class="gap-1 text-[10px]">
-                      <Check v-if="row.accepted" class="size-3" />
-                      <X v-else class="size-3" />
-                      {{ row.accepted ? 'OK' : 'Rejected' }}
-                    </Badge>
-                  </td>
-                  <td class="px-3 py-2 max-w-md">
-                    <div class="font-mono truncate" :title="row.release.title">{{ row.release.title }}</div>
-                    <div v-if="row.rejection_reasons.length" class="text-[11px] text-destructive">
-                      {{ row.rejection_reasons.join(' · ') }}
-                    </div>
-                  </td>
-                  <td class="px-3 py-2 whitespace-nowrap">
-                    <Badge variant="outline">{{ row.evaluation?.quality || '—' }}</Badge>
-                  </td>
-                  <td class="px-3 py-2 whitespace-nowrap font-semibold">
+          <template v-else>
+            <!-- Mobile stacked release cards -->
+            <div class="space-y-2 md:hidden">
+              <div
+                v-for="row in searchResult.releases"
+                :key="row.release_token"
+                class="rounded-md border p-3 space-y-2 text-xs"
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0 flex-1 font-mono break-all text-foreground">
+                    {{ row.release.title }}
+                  </div>
+                  <Badge :variant="row.accepted ? 'default' : 'destructive'" class="shrink-0 gap-1 text-[10px]">
+                    <Check v-if="row.accepted" class="size-3" />
+                    <X v-else class="size-3" />
+                    {{ row.accepted ? 'OK' : 'Rejected' }}
+                  </Badge>
+                </div>
+                <div v-if="row.rejection_reasons.length" class="text-[11px] text-destructive">
+                  {{ row.rejection_reasons.join(' · ') }}
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                  <Badge variant="outline">{{ row.evaluation?.quality || '—' }}</Badge>
+                  <span class="font-semibold text-foreground">
+                    CF
                     {{
                       row.evaluation
                         ? row.evaluation.custom_format_score > 0
@@ -523,27 +579,99 @@ async function grabRelease(row: ScoredRelease) {
                           : row.evaluation.custom_format_score
                         : '—'
                     }}
-                  </td>
-                  <td class="px-3 py-2 whitespace-nowrap">{{ formatSize(row.release.size_bytes) }}</td>
-                  <td class="px-3 py-2 whitespace-nowrap">
-                    {{ row.release.seeders ?? '—' }}
-                  </td>
-                  <td class="px-3 py-2 whitespace-nowrap">{{ row.release.indexer_name }}</td>
-                  <td class="px-3 py-2 whitespace-nowrap">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      :disabled="grabbingGuid === row.release.guid || !row.release.download_url"
-                      @click="grabRelease(row)"
-                    >
-                      <Download class="mr-1 size-3" />
-                      Grab
-                    </Button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+                  </span>
+                  <span>· {{ formatSize(row.release.size_bytes) }}</span>
+                  <span v-if="row.release.seeders != null">· {{ row.release.seeders }} seeders</span>
+                  <span>· {{ row.release.indexer_name }}</span>
+                </div>
+                <Button
+                  size="sm"
+                  :variant="row.accepted ? 'outline' : 'secondary'"
+                  class="w-full min-h-10"
+                  :disabled="grabbingToken !== null || !row.release.download_url"
+                  @click="grabRelease(row)"
+                >
+                  <Download class="mr-1.5 size-3.5" />
+                  {{
+                    grabbingToken === row.release_token
+                      ? 'Grabbing…'
+                      : row.accepted
+                        ? 'Grab'
+                        : 'Override'
+                  }}
+                </Button>
+              </div>
+            </div>
+
+            <!-- Desktop table -->
+            <div class="hidden md:block overflow-x-auto rounded-md border">
+              <table class="w-full text-left text-xs">
+                <thead class="border-b bg-muted/40 text-muted-foreground">
+                  <tr>
+                    <th class="px-3 py-2">Status</th>
+                    <th class="px-3 py-2">Release</th>
+                    <th class="px-3 py-2">Quality</th>
+                    <th class="px-3 py-2">CF Score</th>
+                    <th class="px-3 py-2">Size</th>
+                    <th class="px-3 py-2">Seeders</th>
+                    <th class="px-3 py-2">Indexer</th>
+                    <th class="px-3 py-2">Grab</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y">
+                  <tr v-for="row in searchResult.releases" :key="row.release_token" class="hover:bg-muted/20">
+                    <td class="px-3 py-2 whitespace-nowrap">
+                      <Badge :variant="row.accepted ? 'default' : 'destructive'" class="gap-1 text-[10px]">
+                        <Check v-if="row.accepted" class="size-3" />
+                        <X v-else class="size-3" />
+                        {{ row.accepted ? 'OK' : 'Rejected' }}
+                      </Badge>
+                    </td>
+                    <td class="px-3 py-2 max-w-md">
+                      <div class="font-mono truncate" :title="row.release.title">{{ row.release.title }}</div>
+                      <div v-if="row.rejection_reasons.length" class="text-[11px] text-destructive">
+                        {{ row.rejection_reasons.join(' · ') }}
+                      </div>
+                    </td>
+                    <td class="px-3 py-2 whitespace-nowrap">
+                      <Badge variant="outline">{{ row.evaluation?.quality || '—' }}</Badge>
+                    </td>
+                    <td class="px-3 py-2 whitespace-nowrap font-semibold">
+                      {{
+                        row.evaluation
+                          ? row.evaluation.custom_format_score > 0
+                            ? `+${row.evaluation.custom_format_score}`
+                            : row.evaluation.custom_format_score
+                          : '—'
+                      }}
+                    </td>
+                    <td class="px-3 py-2 whitespace-nowrap">{{ formatSize(row.release.size_bytes) }}</td>
+                    <td class="px-3 py-2 whitespace-nowrap">
+                      {{ row.release.seeders ?? '—' }}
+                    </td>
+                    <td class="px-3 py-2 whitespace-nowrap">{{ row.release.indexer_name }}</td>
+                    <td class="px-3 py-2 whitespace-nowrap">
+                      <Button
+                        size="sm"
+                        :variant="row.accepted ? 'outline' : 'secondary'"
+                        :disabled="grabbingToken !== null || !row.release.download_url"
+                        @click="grabRelease(row)"
+                      >
+                        <Download class="mr-1 size-3" />
+                        {{
+                          grabbingToken === row.release_token
+                            ? 'Grabbing…'
+                            : row.accepted
+                              ? 'Grab'
+                              : 'Override'
+                        }}
+                      </Button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
         </div>
       </CardContent>
     </Card>
@@ -556,5 +684,42 @@ async function grabRelease(row: ScoredRelease) {
       @close="closeModal"
       @saved="onIndexerModalSaved"
     />
+
+    <!-- Delete Indexer Confirmation Modal -->
+    <div
+      v-if="deleteTarget"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Delete indexer confirmation"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      @click.self="deleteTarget = null"
+    >
+      <div class="w-full max-w-md rounded-lg border bg-card p-5 shadow-lg space-y-4">
+        <div class="space-y-1">
+          <h3 class="text-base font-semibold">Delete Indexer</h3>
+          <p class="text-sm text-muted-foreground">
+            Remove <span class="font-medium text-foreground">{{ deleteTarget.name }}</span>? Scheduled RSS and release searches will no longer query this indexer.
+          </p>
+        </div>
+        <div class="flex justify-end gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            :disabled="deletingIndexer"
+            @click="deleteTarget = null"
+          >
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant="destructive"
+            :disabled="deletingIndexer"
+            @click="confirmDeleteIndexer"
+          >
+            {{ deletingIndexer ? 'Deleting…' : 'Delete Indexer' }}
+          </Button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

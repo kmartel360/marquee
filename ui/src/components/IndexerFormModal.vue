@@ -180,8 +180,13 @@ function parseCategories(raw: string): number[] {
 
 function selectPreset(preset: IndexerPreset) {
   if (editingId.value) return
+  const prevWasTorrent = protocol.value !== 'newznab'
+  const nextIsTorrent = preset.protocol !== 'newznab'
   selectedPresetId.value = preset.id
   protocol.value = preset.protocol
+  if (prevWasTorrent !== nextIsTorrent) {
+    downloadClientId.value = ''
+  }
   name.value = preset.id === 'newznab' || preset.id === 'torznab' ? '' : preset.label
   baseUrl.value = preset.baseUrl
   categoriesText.value = preset.categories
@@ -426,6 +431,9 @@ async function saveIndexer() {
 <template>
   <div
     v-if="open"
+    role="dialog"
+    aria-modal="true"
+    :aria-label="editingId ? 'Edit Indexer' : 'Add Indexer'"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
     @click.self="closeModal"
   >

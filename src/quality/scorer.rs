@@ -193,8 +193,9 @@ pub fn is_upgrade(
             };
         }
 
+        let min_inc = profile.min_upgrade_increment.max(1);
         let delta = candidate.custom_format_score - current.custom_format_score;
-        if delta >= profile.min_upgrade_increment {
+        if delta >= min_inc {
             return UpgradeDecision {
                 should_upgrade: true,
                 reason: format!(
@@ -206,8 +207,7 @@ pub fn is_upgrade(
         return UpgradeDecision {
             should_upgrade: false,
             reason: format!(
-                "CF score delta ({delta}) is below minimum upgrade increment ({})",
-                profile.min_upgrade_increment
+                "CF score delta ({delta}) is below minimum upgrade increment ({min_inc})"
             ),
         };
     }
@@ -250,29 +250,55 @@ pub fn matches_custom_format(raw_title: &str, parsed: &ParsedRelease, cf: &Custo
 }
 
 fn evaluate_condition(raw_title: &str, parsed: &ParsedRelease, cond: &FormatCondition) -> bool {
-    let target = match cond.condition_type.to_ascii_lowercase().as_str() {
+    let cond_type = cond.condition_type.to_ascii_lowercase();
+    let is_source = matches!(
+        cond_type.as_str(),
+        "source" | "sourcespecification" | "quality_modifier" | "qualitymodifierspecification"
+    );
+    let joined_langs;
+    let target = match cond_type.as_str() {
         "release_title" | "releasetitlespecification" => Some(raw_title),
         "release_group" | "releasegroupspecification" => parsed.release_group.as_deref(),
         "resolution" | "resolutionspecification" => parsed.resolution.as_deref(),
         "source" | "sourcespecification" | "quality_modifier" | "qualitymodifierspecification" => {
-            parsed.quality_source.as_deref()
+            parsed.quality_source.as_deref().or(Some(raw_title))
         }
         "hdr" | "hdr_format" => parsed.hdr_format.as_deref(),
         "audio_codec" => parsed.audio_codec.as_deref(),
         "video_codec" => parsed.video_codec.as_deref(),
         "edition" | "editionspecification" => parsed.edition.as_deref(),
+        "language" | "languagespecification" => {
+            if parsed.languages.is_empty() {
+                None
+            } else {
+                joined_langs = parsed.languages.join(" ");
+                Some(joined_langs.as_str())
+            }
+        }
         _ => Some(raw_title),
     };
 
-    let matched = match target {
-        Some(text) => RegexBuilder::new(&cond.pattern)
+    let matches_text = |text: &str| -> bool {
+        RegexBuilder::new(&cond.pattern)
             .case_insensitive(true)
             .build()
             .map(|re| re.is_match(text))
             .unwrap_or_else(|_| {
                 text.to_ascii_lowercase()
                     .contains(&cond.pattern.to_ascii_lowercase())
-            }),
+            })
+    };
+
+    let matched = match target {
+        Some(text) => {
+            let direct = matches_text(text);
+            if !direct && is_source && text.contains('-') {
+                // Allow patterns like "WEBDL" (from TRaSH guides) to match normalized "WEB-DL".
+                matches_text(&text.replace('-', ""))
+            } else {
+                direct
+            }
+        }
         None => false,
     };
 

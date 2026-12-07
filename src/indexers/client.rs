@@ -48,6 +48,26 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "auth",
 ];
 
+/// Redact sensitive key=value pairs in an `additional_params` string (e.g. `&passkey=secret&freeleech=1`).
+pub fn redact_additional_params(raw: &str) -> String {
+    raw.split('&')
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| {
+            if let Some((k, _)) = part.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if SENSITIVE_QUERY_KEYS.contains(&kl.as_str()) {
+                    format!("{}=REDACTED", k.trim())
+                } else {
+                    part.to_string()
+                }
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Redact credentials and sensitive query parameters (e.g. `apikey`, `passkey`) from a URL
 /// before returning it to clients or logging it.
 pub fn redact_url_secrets(raw: &str) -> String {
@@ -288,7 +308,15 @@ async fn search_indexer_inner(
         params.push(("q", q.to_string()));
     }
     if let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("imdbid", imdb.trim_start_matches("tt").to_string()));
+        let stripped = imdb
+            .strip_prefix("tt")
+            .or_else(|| imdb.strip_prefix("TT"))
+            .or_else(|| imdb.strip_prefix("Tt"))
+            .or_else(|| imdb.strip_prefix("tT"))
+            .unwrap_or(imdb);
+        if !stripped.is_empty() {
+            params.push(("imdbid", stripped.to_string()));
+        }
     }
     if let Some(tmdb) = query.tmdb_id {
         params.push(("tmdbid", tmdb.to_string()));
@@ -306,18 +334,45 @@ async fn search_indexer_inner(
     }
     append_common_query_params(&mut params, &cats, query.limit);
 
-    let releases = execute_indexer_query(&client, &url, indexer, &params, "primary").await?;
-    if !releases.is_empty() {
-        return Ok(releases);
-    }
+    // If the primary structured query fails with Newznab 201/202 (unsupported param/function),
+    // fall through to text fallbacks rather than aborting immediately.
+    let primary_res = execute_indexer_query(&client, &url, indexer, &params, "primary").await;
+    let releases = match primary_res {
+        Ok(list) if !list.is_empty() => return Ok(list),
+        Ok(list) => list,
+        Err(err) => {
+            let msg = err.to_string();
+            let is_unsupported_param =
+                msg.contains("error 201") || msg.contains("error 202") || msg.contains("code=\"201\"") || msg.contains("code=\"202\"");
+            if is_unsupported_param && trimmed_title.is_some() {
+                tracing::debug!(
+                    indexer = %indexer.name,
+                    error = %msg,
+                    "primary structured query unsupported; falling back to title search"
+                );
+                Vec::new()
+            } else {
+                return Err(err);
+            }
+        }
+    };
 
     // Fallback #1: If an ID-only search returned 0 results and we have a title, retry with `q`.
+    // Include movie year when available to prevent matching unrelated remakes/sequels.
     if has_media_id && let Some(title) = trimmed_title {
         let mut fallback_params: Vec<(&str, String)> = vec![("t", search_type.to_string())];
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             fallback_params.push(("apikey", key.to_string()));
         }
-        fallback_params.push(("q", title.to_string()));
+        let fallback_q = if search_type == "movie"
+            && let Some(yr) = query.year
+            && !title.contains(&yr.to_string())
+        {
+            format!("{title} {yr}")
+        } else {
+            title.to_string()
+        };
+        fallback_params.push(("q", fallback_q));
         if let Some(season) = query.season {
             fallback_params.push(("season", season.to_string()));
         }
@@ -429,7 +484,7 @@ async fn execute_indexer_query(
 
     let debug_params: String = all_params
         .iter()
-        .filter(|(k, _)| k != "apikey")
+        .filter(|(k, _)| !SENSITIVE_QUERY_KEYS.contains(&k.to_ascii_lowercase().as_str()))
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
@@ -651,7 +706,9 @@ pub fn parse_rss_xml(
                             "comments" => info_url = Some(text),
                             "pubdate" => publish_date = Some(text),
                             "size" => {
-                                if let Ok(s) = text.parse::<u64>() {
+                                if let Ok(s) = text.parse::<u64>()
+                                    && s > 0
+                                {
                                     size_bytes = Some(s);
                                 }
                             }
@@ -673,7 +730,9 @@ pub fn parse_rss_xml(
                             "comments" => info_url = Some(trimmed.to_string()),
                             "pubdate" => publish_date = Some(trimmed.to_string()),
                             "size" => {
-                                if let Ok(s) = trimmed.parse::<u64>() {
+                                if let Ok(s) = trimmed.parse::<u64>()
+                                    && s > 0
+                                {
                                     size_bytes = Some(s);
                                 }
                             }
@@ -692,6 +751,11 @@ pub fn parse_rss_xml(
                         } else {
                             link.clone()
                         };
+                        if dl_url.trim().is_empty() {
+                            current_tag.clear();
+                            buf.clear();
+                            continue;
+                        }
                         let final_guid = if !guid.is_empty() {
                             guid.clone()
                         } else {
@@ -753,7 +817,9 @@ fn handle_item_attrs(
             *enclosure_url = u;
         }
         if size_bytes.is_none()
-            && let Some(len) = attr_str(e, "length").and_then(|v| v.parse::<u64>().ok())
+            && let Some(len) = attr_str(e, "length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| n > 0)
         {
             *size_bytes = Some(len);
         }
@@ -769,7 +835,9 @@ fn handle_item_attrs(
                 }
             }
             "size" => {
-                if let Ok(s) = val.parse::<u64>() {
+                if let Ok(s) = val.parse::<u64>()
+                    && s > 0
+                {
                     *size_bytes = Some(s);
                 }
             }
@@ -794,20 +862,26 @@ fn handle_item_attrs(
                 }
             }
             "imdb" | "imdbid" => {
-                let normalized = if val.starts_with("tt") {
-                    val
-                } else {
-                    format!("tt{val}")
-                };
-                *imdb_id = Some(normalized);
+                let clean = val.trim();
+                let digits = clean
+                    .strip_prefix("tt")
+                    .or_else(|| clean.strip_prefix("TT"))
+                    .unwrap_or(clean);
+                if !digits.is_empty() && digits.chars().any(|c| c != '0') {
+                    *imdb_id = Some(format!("tt{digits}"));
+                }
             }
             "tmdbid" => {
-                if let Ok(id) = val.parse::<i32>() {
+                if let Ok(id) = val.trim().parse::<i32>()
+                    && id > 0
+                {
                     *tmdb_id = Some(id);
                 }
             }
             "tvdbid" => {
-                if let Ok(id) = val.parse::<i32>() {
+                if let Ok(id) = val.trim().parse::<i32>()
+                    && id > 0
+                {
                     *tvdb_id = Some(id);
                 }
             }
