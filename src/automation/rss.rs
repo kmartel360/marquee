@@ -96,10 +96,37 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .all(&deps.db)
         .await?;
 
+    let enabled_clients = crate::db::entities::download_clients::Entity::find()
+        .filter(crate::db::entities::download_clients::Column::Enabled.eq(true))
+        .all(&deps.db)
+        .await?;
+    let has_usenet_client = enabled_clients.iter().any(|c| {
+        c.protocol.eq_ignore_ascii_case("usenet")
+            || matches!(
+                c.client_type.as_str(),
+                "sabnzbd" | "nzbget" | "usenet_blackhole"
+            )
+    });
+    let has_torrent_client = enabled_clients.iter().any(|c| {
+        c.protocol.eq_ignore_ascii_case("torrent")
+            || matches!(
+                c.client_type.as_str(),
+                "qbittorrent" | "transmission" | "deluge" | "rtorrent" | "torrent_blackhole"
+            )
+    });
+    let has_client_for = |proto: &str| match crate::indexers::download_protocol_for_indexer(proto) {
+        Some("usenet") => has_usenet_client,
+        Some("torrent") => has_torrent_client,
+        _ => false,
+    };
+
     let mut summary = RssSyncSummary::default();
     let mut new_releases: Vec<(RawRelease, i32, i32, String, Vec<String>)> = Vec::new();
 
     for idx in active_indexers {
+        if !has_client_for(&idx.protocol) {
+            continue;
+        }
         if let Some(backoff) = idx.backoff_until
             && backoff.with_timezone(&Utc) > now
         {
@@ -313,22 +340,11 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
     // Group best candidate per (version_target_id, episode_id)
     let mut best_by_slot: HashMap<(String, Option<String>), CandidateGrab> = HashMap::new();
 
-    let enabled_clients = crate::db::entities::download_clients::Entity::find()
-        .filter(crate::db::entities::download_clients::Column::Enabled.eq(true))
-        .all(&deps.db)
-        .await?;
-    let has_usenet_client = enabled_clients
-        .iter()
-        .any(|c| matches!(c.client_type.as_str(), "sabnzbd" | "nzbget" | "usenet_blackhole"));
-    let has_torrent_client = enabled_clients.iter().any(|c| {
-        matches!(
-            c.client_type.as_str(),
-            "qbittorrent" | "transmission" | "deluge" | "rtorrent" | "torrent_blackhole"
-        )
-    });
-
     // Check availability / air date
     for (rel, indexer_priority, min_seeders, freeleech_mode, idx_tags) in new_releases {
+        if !has_client_for(&rel.protocol) {
+            continue;
+        }
         if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
             continue;
         }

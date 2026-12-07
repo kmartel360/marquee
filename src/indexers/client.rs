@@ -198,7 +198,32 @@ pub async fn test_indexer_with_options(
 /// title `query` is available, automatically falls back to a title-based search (and for TV
 /// season/episode searches, a `t=search` `"Title S01E01"` / `"Title S01"` fallback) so indexers
 /// or Prowlarr proxies that don't index a show under those IDs still return results.
+/// Maximum wall-clock duration allowed for a single indexer search across primary + fallback queries
+/// so one slow/stalled tracker cannot push the HTTP request past the 30s timeout or proxy read timeout.
+const INDEXER_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub async fn search_indexer(
+    http: &HttpClientFactory,
+    indexer: &indexers::Model,
+    api_key: Option<&str>,
+    query: &SearchQueryParams,
+) -> Result<Vec<RawRelease>> {
+    match tokio::time::timeout(
+        INDEXER_SEARCH_TIMEOUT,
+        search_indexer_inner(http, indexer, api_key, query),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => bail!(
+            "Indexer '{}' search timed out after {}s",
+            indexer.name,
+            INDEXER_SEARCH_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+async fn search_indexer_inner(
     http: &HttpClientFactory,
     indexer: &indexers::Model,
     api_key: Option<&str>,

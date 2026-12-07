@@ -11,8 +11,8 @@ use crate::{
     automation::config::load_automation_config,
     crypto::SecretKey,
     db::entities::{
-        custom_formats, download_blocklist, episodes, indexers, media_files, media_items,
-        quality_profiles, version_targets,
+        custom_formats, download_blocklist, download_clients, episodes, indexers, media_files,
+        media_items, quality_profiles, version_targets,
     },
     downloads::manager::{GrabReleaseRequest, grab_release},
     events::EventBus,
@@ -178,7 +178,16 @@ pub async fn run_automatic_search(
     let search = run_search_internal(db, secret_key, http, release_tokens, req, SearchMode::Automatic).await?;
     let total_found = search.releases.len();
     let accepted_count = search.releases.iter().filter(|r| r.accepted).count();
-    let queried_count = search.indexer_statuses.len();
+    let queried_count = search
+        .indexer_statuses
+        .iter()
+        .filter(|s| s.status != "skipped_no_client")
+        .count();
+    let skipped_no_client_count = search
+        .indexer_statuses
+        .iter()
+        .filter(|s| s.status == "skipped_no_client")
+        .count();
 
     // If a file already exists on disk for this target slot (movie or single episode),
     // only grab a candidate that is a genuine upgrade according to the quality profile.
@@ -250,7 +259,11 @@ pub async fn run_automatic_search(
     };
 
     let Some(best) = best else {
-        let message = if queried_count == 0 {
+        let message = if queried_count == 0 && skipped_no_client_count > 0 {
+            format!(
+                "Skipped {skipped_no_client_count} indexer(s) because no enabled download client is configured for their protocol. Add one in Settings → Download Clients."
+            )
+        } else if queried_count == 0 {
             "No indexers enabled for automatic search.".to_string()
         } else if total_found == 0 {
             format!("No releases found across {queried_count} indexer(s).")
@@ -467,6 +480,23 @@ async fn run_search_internal(
         .unwrap_or_default();
     let protocol_pref = auto_cfg.protocol_preference.as_str();
 
+    let enabled_clients = download_clients::Entity::find()
+        .filter(download_clients::Column::Enabled.eq(true))
+        .all(db)
+        .await?;
+    let has_usenet_client = enabled_clients
+        .iter()
+        .any(|c| c.protocol.eq_ignore_ascii_case("usenet"));
+    let has_torrent_client = enabled_clients
+        .iter()
+        .any(|c| c.protocol.eq_ignore_ascii_case("torrent"));
+    let has_any_client = has_usenet_client || has_torrent_client;
+    let has_client_for = |proto: &str| match super::download_protocol_for_indexer(proto) {
+        Some("usenet") => has_usenet_client,
+        Some("torrent") => has_torrent_client,
+        _ => false,
+    };
+
     let now = Utc::now();
     let mut statuses = Vec::new();
     let mut runnable = Vec::new();
@@ -483,6 +513,22 @@ async fn run_search_internal(
             if !super::indexer_matches_tags(&idx_tags, &media_tags) {
                 continue;
             }
+        }
+        if matches!(mode, SearchMode::Automatic) && !has_client_for(&idx.protocol) {
+            let dl_proto = super::download_protocol_for_indexer(&idx.protocol)
+                .unwrap_or(idx.protocol.as_str());
+            statuses.push(IndexerSearchStatus {
+                indexer_id: idx.id.clone(),
+                indexer_name: idx.name.clone(),
+                protocol: idx.protocol.clone(),
+                status: "skipped_no_client".to_string(),
+                results_count: 0,
+                elapsed_ms: 0,
+                error: Some(format!(
+                    "No enabled '{dl_proto}' download client configured"
+                )),
+            });
+            continue;
         }
 
         min_seeders_by_indexer.insert(idx.id.clone(), idx.minimum_seeders);
@@ -581,6 +627,15 @@ async fn run_search_internal(
             .unwrap_or(0);
 
         let mut rejection_reasons = Vec::new();
+        if (matches!(mode, SearchMode::Automatic) || has_any_client)
+            && !has_client_for(&rel.protocol)
+        {
+            let dl_proto = super::download_protocol_for_indexer(&rel.protocol)
+                .unwrap_or(rel.protocol.as_str());
+            rejection_reasons.push(format!(
+                "No enabled '{dl_proto}' download client configured"
+            ));
+        }
         if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
             rejection_reasons.push("Release is blocklisted".to_string());
         }

@@ -394,8 +394,9 @@ async fn newznab_torznab_caps_interactive_search_scoring_and_backoff() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let auto_res = body_json(res).await;
-    assert_eq!(auto_res["total_found"], 4);
-    assert_eq!(auto_res["accepted_count"], 2);
+    // Only SABnzbd (usenet) is configured, so the Torznab indexer is skipped cleanly.
+    assert_eq!(auto_res["total_found"], 2);
+    assert_eq!(auto_res["accepted_count"], 1);
     assert_eq!(auto_res["grabbed"]["quality"], "Remux-2160p");
     assert_eq!(auto_res["grabbed"]["custom_format_score"], 2000);
     assert_eq!(auto_res["grabbed"]["client_name"], "SAB Mock");
@@ -1060,5 +1061,218 @@ async fn indexer_parity_custom_api_path_retention_torrent_rss_and_client_overrid
             .as_str()
             .unwrap()
             .contains("1 items")
+    );
+}
+
+#[tokio::test]
+async fn auto_search_skips_unconfigured_protocol_and_grabs_torrent() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+    let mock = MockServer::start().await;
+
+    // Usenet indexer returning a top-scoring Remux release
+    let nzb_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Inception.2010.2160p.UHD.BluRay.REMUX.HEVC.Atmos-GROUP</title>
+      <guid>nzb-inception-1</guid>
+      <enclosure url="https://nzb.example.com/get/inception.nzb" length="55000000000" type="application/x-nzb" />
+      <newznab:attr name="category" value="2000" />
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/nzb/api"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(nzb_rss),
+        )
+        .mount(&mock)
+        .await;
+
+    // Torrent indexer returning a WEBDL release
+    let tor_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.WEB-DL.DDP5.1.H264-GROUP</title>
+      <guid>tor-inception-1</guid>
+      <enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" length="8500000000" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="42" />
+      <torznab:attr name="peers" value="50" />
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/tor/api"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(tor_rss),
+        )
+        .mount(&mock)
+        .await;
+
+    // Mock qBittorrent (torrent-only download client; NO usenet client configured)
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=mock_sid; Path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/qbit/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&mock)
+        .await;
+
+    // Register both Usenet (newznab) and Torrent (torznab) indexers
+    for (name, protocol, subpath) in [
+        ("Mock Usenet", "newznab", "/nzb"),
+        ("Mock Torrent", "torznab", "/tor"),
+    ] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/indexers")
+                    .header("content-type", "application/json")
+                    .header("x-requested-with", "Marquee")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        json!({
+                            "name": name,
+                            "protocol": protocol,
+                            "base_url": format!("{}{}", mock.uri(), subpath),
+                            "api_key": "k",
+                            "enabled": true,
+                            "enable_automatic_search": true,
+                            "enable_interactive_search": true,
+                            "minimum_seeders": 1
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    // Register ONLY a torrent download client (qBittorrent)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "qBittorrent Mock",
+                        "client_type": "qbittorrent",
+                        "base_url": format!("{}/qbit", mock.uri()),
+                        "username": "admin",
+                        "secret": "pass",
+                        "enabled": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // Auto-search must skip the unconfigured Usenet indexer and grab the Torrent release cleanly
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/auto-search")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "query": "Inception 2010",
+                        "search_type": "movie"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let auto_body = body_json(res).await;
+    assert_eq!(auto_body["grabbed"]["protocol"], "torznab");
+    assert_eq!(auto_body["grabbed"]["client_name"], "qBittorrent Mock");
+    let skipped_nzb = auto_body["indexer_statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["indexer_name"] == "Mock Usenet")
+        .expect("Mock Usenet status should be present");
+    assert_eq!(skipped_nzb["status"], "skipped_no_client");
+
+    // Interactive search still shows both releases, flagging Usenet as rejected due to missing client
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/indexers/search")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "query": "Inception 2010",
+                        "search_type": "movie"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let interactive_body = body_json(res).await;
+    let releases = interactive_body["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 2);
+    let tor_rel = releases
+        .iter()
+        .find(|r| r["release"]["protocol"] == "torznab")
+        .unwrap();
+    assert_eq!(tor_rel["accepted"], true);
+    let nzb_rel = releases
+        .iter()
+        .find(|r| r["release"]["protocol"] == "newznab")
+        .unwrap();
+    assert_eq!(nzb_rel["accepted"], false);
+    assert!(
+        nzb_rel["rejection_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().unwrap_or("").contains("No enabled 'usenet' download client"))
     );
 }

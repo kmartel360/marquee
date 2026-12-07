@@ -146,6 +146,16 @@ pub struct IndexerCategory {
     pub name: String,
 }
 
+/// Maps an indexer or release protocol (`newznab`, `torznab`, `torrent_rss`, `usenet`, `torrent`)
+/// to the canonical download client protocol (`"usenet"` or `"torrent"`).
+pub fn download_protocol_for_indexer(protocol: &str) -> Option<&'static str> {
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "torrent" | "torznab" | "torrent_rss" => Some("torrent"),
+        "usenet" | "newznab" => Some("usenet"),
+        _ => None,
+    }
+}
+
 /// Returns `true` if an indexer with `indexer_tags` is eligible for a media item/target
 /// whose combined tags are `media_tags`.
 /// The `"prowlarr"` system provenance tag is ignored for routing so Prowlarr-synced indexers
