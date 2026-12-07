@@ -12,6 +12,7 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ApiError, apiFetch } from '@/lib/api'
@@ -41,6 +42,13 @@ const discoverResults = ref<DiscoverSearchItem[]>([])
 const libraries = ref<SearchLibraryOption[]>([])
 
 const activeTab = ref<FilterTab>('all')
+
+const searchTabs: readonly PageTabItem<FilterTab>[] = [
+  { id: 'all', label: 'All' },
+  { id: 'library', label: 'In Library' },
+  { id: 'movies', label: 'Movies' },
+  { id: 'tv', label: 'TV Shows' },
+]
 
 // Quick-add modal state
 const addTarget = ref<AddMediaCandidate | null>(null)
@@ -219,9 +227,9 @@ watch(
 <template>
   <div class="mx-auto max-w-6xl space-y-6">
       <!-- Header & Filter Tabs -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 class="text-xl font-semibold tracking-tight">
+      <div class="space-y-3">
+        <div class="min-w-0">
+          <h1 class="break-words text-xl font-semibold tracking-tight">
             <template v-if="searchQuery">
               Results for “{{ searchQuery }}”
             </template>
@@ -234,32 +242,17 @@ watch(
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-1.5">
-          <button
-            v-for="tab in ([
-              { key: 'all', label: 'All' },
-              { key: 'library', label: 'In Library' },
-              { key: 'movies', label: 'Movies' },
-              { key: 'tv', label: 'TV Shows' },
-            ] as const)"
-            :key="tab.key"
-            type="button"
-            class="min-h-10 sm:min-h-8 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
-            :class="
-              activeTab === tab.key
-                ? 'border-primary bg-primary text-primary-foreground'
-                : 'bg-card text-muted-foreground hover:text-foreground'
-            "
-            @click="activeTab = tab.key"
-          >
-            {{ tab.label }}
-          </button>
-        </div>
+        <PageTabs
+          v-model="activeTab"
+          :tabs="searchTabs"
+          aria-label="Filter search results"
+        />
       </div>
 
       <!-- Error / TMDB Warning -->
       <div
         v-if="error"
+        role="alert"
         class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
       >
         {{ error }}
@@ -280,7 +273,8 @@ watch(
 
       <div
         v-else-if="tmdbError"
-        class="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300"
+        role="status"
+        class="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
       >
         TMDB search unavailable: {{ tmdbError }}
       </div>
@@ -324,7 +318,7 @@ watch(
           <h2 class="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
             In Your Library ({{ filteredLibrary.length }})
           </h2>
-          <div class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             <RouterLink
               v-for="item in filteredLibrary"
               :key="item.id"
@@ -373,7 +367,7 @@ watch(
           <h2 class="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
             Movies &amp; TV Shows ({{ filteredDiscover.length }})
           </h2>
-          <div class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             <div
               v-for="item in filteredDiscover"
               :key="`${item.media_type}-${item.tmdb_id}`"
@@ -414,7 +408,7 @@ watch(
               </div>
 
               <div class="flex flex-1 flex-col justify-between gap-2.5 p-3">
-                <div>
+                <div class="min-w-0">
                   <p class="truncate text-sm font-medium" :title="item.title">{{ item.title }}</p>
                   <p class="mt-0.5 text-xs text-muted-foreground">{{ item.year || '—' }}</p>
                   <p
@@ -426,21 +420,23 @@ watch(
                 </div>
 
                 <div>
-                  <RouterLink
+                  <Button
                     v-if="item.library_item_id"
-                    :to="`/media/${item.library_item_id}`"
-                    class="block"
+                    as-child
+                    size="sm"
+                    variant="secondary"
+                    class="h-10 sm:h-8 w-full"
                   >
-                    <Button size="sm" variant="secondary" class="w-full">
-                      <Check class="size-3.5 text-emerald-400" />
+                    <RouterLink :to="`/media/${item.library_item_id}`">
+                      <Check class="size-3.5 text-emerald-600 dark:text-emerald-400" />
                       In Library
-                    </Button>
-                  </RouterLink>
+                    </RouterLink>
+                  </Button>
                   <Button
                     v-else-if="canManageLibrary"
                     size="sm"
                     variant="outline"
-                    class="w-full"
+                    class="h-10 sm:h-8 w-full"
                     @click="openAddModal(item)"
                   >
                     <Plus class="size-3.5" />

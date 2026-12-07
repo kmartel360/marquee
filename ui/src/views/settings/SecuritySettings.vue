@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { ApiError, apiFetch } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 import { useAuthStore } from '@/stores/auth'
 
 type SecurityTabId = 'api_keys' | 'sessions' | 'audit'
@@ -177,7 +178,8 @@ function toggleScope(perm: string) {
 }
 
 function applyPreset(presetId: string) {
-  const preset = API_KEY_PRESETS.find((p) => p.id === presetId)
+  const normalized = presetId === 'profilarr' ? 'recyclarr' : presetId
+  const preset = API_KEY_PRESETS.find((p) => p.id === normalized)
   if (!preset) return
   activeTab.value = 'api_keys'
   keyScopeMode.value = 'restricted'
@@ -185,7 +187,7 @@ function applyPreset(presetId: string) {
     (preset.scopes as readonly string[]).includes(p),
   )
   if (!newKeyName.value.trim()) {
-    newKeyName.value = preset.defaultName
+    newKeyName.value = presetId === 'profilarr' ? 'Profilarr' : preset.defaultName
   }
 }
 
@@ -316,13 +318,13 @@ async function deleteKey(id: string) {
 
 async function copyRawKey() {
   if (!createdRawKey.value) return
-  try {
-    await navigator.clipboard.writeText(createdRawKey.value)
+  const ok = await copyToClipboard(createdRawKey.value)
+  if (ok) {
     copiedRawKey.value = true
     setTimeout(() => {
       copiedRawKey.value = false
     }, 2000)
-  } catch {
+  } else {
     error.value = 'Could not copy to clipboard — please select and copy the key manually.'
   }
 }

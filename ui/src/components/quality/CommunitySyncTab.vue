@@ -4,10 +4,12 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Key,
   Plus,
   RefreshCw,
   Trash2,
   Upload,
+  X,
 } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
@@ -16,8 +18,10 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { apiFetch, getBasePath } from '@/lib/api'
+import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 import type { CatalogProfileEntry, SyncSource, SyncSummary } from '@/lib/quality'
+import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
   syncSources: SyncSource[]
@@ -29,7 +33,9 @@ const emit = defineEmits<{
   error: [message: string]
 }>()
 
-// External Profilarr / Recyclarr URLs
+const auth = useAuthStore()
+
+// External Profilarr / Recyclarr URLs & inline scoped API key generator
 const origin = computed(() =>
   typeof window !== 'undefined' ? `${window.location.origin}${getBasePath()}` : 'http://marquee:9898',
 )
@@ -37,15 +43,45 @@ const radarrUrl = computed(() => `${origin.value}/radarr`)
 const sonarrUrl = computed(() => `${origin.value}/sonarr`)
 const copiedKey = ref<string | null>(null)
 
+const quickKeyName = ref('Profilarr')
+const generatingKey = ref(false)
+const generatedRawKey = ref<string | null>(null)
+const generatedKeyName = ref<string>('')
+
 async function copyUrl(key: string, value: string) {
-  try {
-    await navigator.clipboard.writeText(value)
+  const ok = await copyToClipboard(value)
+  if (ok) {
     copiedKey.value = key
     setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null
     }, 1800)
-  } catch {
-    emit('error', 'Could not copy to clipboard')
+  } else {
+    emit('error', 'Could not copy to clipboard — please select and copy manually.')
+  }
+}
+
+async function generateScopedApiKey() {
+  const name = quickKeyName.value.trim() || 'Profilarr'
+  const desiredScopes = ['library.view', 'system.settings']
+  const userPerms = auth.user?.permissions ?? []
+  const scopes = userPerms.length > 0 ? desiredScopes.filter((p) => userPerms.includes(p)) : desiredScopes
+
+  generatingKey.value = true
+  try {
+    const res = await apiFetch<{ key: { id: string; name: string }; raw_key: string }>(
+      '/api/v1/security/api-keys',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name, scopes: scopes.length > 0 ? scopes : null }),
+      },
+    )
+    generatedRawKey.value = res.raw_key
+    generatedKeyName.value = res.key.name
+    emit('notify', `Created scoped API key "${res.key.name}" for Profilarr / Recyclarr.`)
+  } catch (err) {
+    emit('error', err instanceof ApiError ? err.displayMessage() : 'Failed to create API key')
+  } finally {
+    generatingKey.value = false
   }
 }
 
@@ -263,57 +299,155 @@ async function importRaw() {
   <div class="space-y-5">
     <!-- External Profilarr / Recyclarr Connection Card -->
     <Card class="border-primary/30">
-      <CardHeader class="pb-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle class="text-base flex items-center gap-2">
+      <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               Connect External Profilarr / Recyclarr
               <Badge class="text-[10px]">/api/v3 Ready</Badge>
             </CardTitle>
             <CardDescription>
-              Already running a Profilarr or Recyclarr container? Point it directly at Marquee using a Marquee API key from
-              <strong>Settings → Security</strong>.
+              Already running a Profilarr or Recyclarr container? Point it at the URLs below and generate a scoped API key right here (or manage existing keys in
+              <strong>Settings → Security &amp; Audit</strong>).
             </CardDescription>
           </div>
-          <RouterLink
-            to="/settings/security"
-            class="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-          >
-            Manage API Keys
-            <ExternalLink class="h-3 w-3" />
-          </RouterLink>
+          <div class="flex flex-wrap items-center gap-3 text-xs">
+            <RouterLink
+              to="/settings/integrations"
+              class="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline"
+            >
+              External Apps &amp; YAML
+              <ExternalLink class="size-3" />
+            </RouterLink>
+            <RouterLink
+              to="/settings/security?preset=profilarr"
+              class="inline-flex items-center gap-1 text-primary hover:underline"
+            >
+              Manage API Keys
+              <ExternalLink class="size-3" />
+            </RouterLink>
+          </div>
         </div>
       </CardHeader>
-      <CardContent class="grid gap-3 sm:grid-cols-2">
-        <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-semibold">Movies (Connect as Radarr)</span>
-            <Badge variant="outline" class="text-[10px]">Radarr v3</Badge>
+      <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div class="min-w-0 space-y-1.5 rounded-lg border border-border bg-muted/20 p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold">Movies (Connect as Radarr)</span>
+              <Badge variant="outline" class="shrink-0 text-[10px]">Radarr v3</Badge>
+            </div>
+            <div class="flex items-center gap-2">
+              <code class="min-w-0 flex-1 truncate rounded border border-border bg-background px-2 py-1.5 font-mono text-xs">
+                {{ radarrUrl }}
+              </code>
+              <Button
+                size="icon"
+                variant="outline"
+                class="size-10 sm:size-8 shrink-0"
+                title="Copy Radarr v3 URL"
+                aria-label="Copy Radarr v3 URL"
+                @click="copyUrl('radarr', radarrUrl)"
+              >
+                <Check v-if="copiedKey === 'radarr'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                <Copy v-else class="size-3.5" />
+              </Button>
+            </div>
           </div>
-          <div class="flex items-center gap-2">
-            <code class="flex-1 truncate rounded bg-background px-2 py-1 text-xs font-mono border border-border">
-              {{ radarrUrl }}
-            </code>
-            <Button size="sm" variant="outline" class="h-7 px-2" @click="copyUrl('radarr', radarrUrl)">
-              <Check v-if="copiedKey === 'radarr'" class="h-3.5 w-3.5 text-emerald-500" />
-              <Copy v-else class="h-3.5 w-3.5" />
-            </Button>
+
+          <div class="min-w-0 space-y-1.5 rounded-lg border border-border bg-muted/20 p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold">TV Shows (Connect as Sonarr)</span>
+              <Badge variant="outline" class="shrink-0 text-[10px]">Sonarr v3</Badge>
+            </div>
+            <div class="flex items-center gap-2">
+              <code class="min-w-0 flex-1 truncate rounded border border-border bg-background px-2 py-1.5 font-mono text-xs">
+                {{ sonarrUrl }}
+              </code>
+              <Button
+                size="icon"
+                variant="outline"
+                class="size-10 sm:size-8 shrink-0"
+                title="Copy Sonarr v3 URL"
+                aria-label="Copy Sonarr v3 URL"
+                @click="copyUrl('sonarr', sonarrUrl)"
+              >
+                <Check v-if="copiedKey === 'sonarr'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                <Copy v-else class="size-3.5" />
+              </Button>
+            </div>
           </div>
         </div>
 
-        <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-semibold">TV Shows (Connect as Sonarr)</span>
-            <Badge variant="outline" class="text-[10px]">Sonarr v3</Badge>
-          </div>
-          <div class="flex items-center gap-2">
-            <code class="flex-1 truncate rounded bg-background px-2 py-1 text-xs font-mono border border-border">
-              {{ sonarrUrl }}
-            </code>
-            <Button size="sm" variant="outline" class="h-7 px-2" @click="copyUrl('sonarr', sonarrUrl)">
-              <Check v-if="copiedKey === 'sonarr'" class="h-3.5 w-3.5 text-emerald-500" />
-              <Copy v-else class="h-3.5 w-3.5" />
+        <!-- Inline Scoped API Key Generator -->
+        <div class="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
+            <div class="min-w-0 flex-1 space-y-1">
+              <Label for="profilarr-quick-key-name" class="text-xs">
+                Quick-Create Scoped API Key
+                <span class="font-normal text-muted-foreground">
+                  (scopes: <code class="font-mono">library.view</code>, <code class="font-mono">system.settings</code>)
+                </span>
+              </Label>
+              <Input
+                id="profilarr-quick-key-name"
+                v-model="quickKeyName"
+                placeholder="Profilarr"
+                class="h-10 sm:h-8 text-base sm:text-sm"
+                @keydown.enter.prevent="generateScopedApiKey"
+              />
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              class="h-10 sm:h-8 shrink-0"
+              :disabled="generatingKey"
+              @click="generateScopedApiKey"
+            >
+              <Key class="size-3.5" />
+              {{ generatingKey ? 'Generating…' : 'Generate API Key' }}
             </Button>
+          </div>
+
+          <!-- One-time API key reveal -->
+          <div
+            v-if="generatedRawKey"
+            role="status"
+            class="space-y-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <p class="font-semibold text-emerald-700 dark:text-emerald-300">
+                  API key “{{ generatedKeyName }}” created — copy it now
+                </p>
+                <p class="text-muted-foreground">
+                  For security, this key is only shown once. You can revoke it anytime in Settings → Security &amp; Audit.
+                </p>
+              </div>
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-8 shrink-0"
+                aria-label="Dismiss generated API key"
+                @click="generatedRawKey = null"
+              >
+                <X class="size-3.5" />
+              </Button>
+            </div>
+            <div class="flex items-center gap-2">
+              <code class="min-w-0 flex-1 break-all rounded border border-border bg-background px-2.5 py-1.5 font-mono text-xs select-all">
+                {{ generatedRawKey }}
+              </code>
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-10 sm:h-8 shrink-0"
+                @click="copyUrl('api-key', generatedRawKey)"
+              >
+                <Check v-if="copiedKey === 'api-key'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                <Copy v-else class="size-3.5" />
+                {{ copiedKey === 'api-key' ? 'Copied' : 'Copy' }}
+              </Button>
+            </div>
           </div>
         </div>
       </CardContent>

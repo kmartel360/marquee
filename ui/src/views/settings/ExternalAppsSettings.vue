@@ -21,6 +21,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 
 interface ProwlarrConfig {
   base_url: string
@@ -361,16 +362,16 @@ async function deleteProwlarr() {
 
 async function copyText(id: string, value: string) {
   copyError.value = null
-  try {
-    await navigator.clipboard.writeText(value)
+  const ok = await copyToClipboard(value)
+  if (ok) {
     copiedKey.value = id
     if (copyTimer) clearTimeout(copyTimer)
     copyTimer = setTimeout(() => {
       if (copiedKey.value === id) copiedKey.value = null
       copyTimer = null
     }, 2000)
-  } catch {
-    copyError.value = 'Unable to copy to clipboard — please select and copy manually.'
+  } else {
+    copyError.value = 'Could not copy to clipboard — please select and copy manually.'
   }
 }
 

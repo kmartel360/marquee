@@ -25,6 +25,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 import { useAuthStore } from '@/stores/auth'
 
 type SystemTabId = 'tasks' | 'backups' | 'logs' | 'diagnostics'
@@ -469,16 +470,16 @@ function testSse() {
 }
 
 async function copyText(key: string, text: string) {
-  try {
-    await navigator.clipboard.writeText(text)
+  const ok = await copyToClipboard(text)
+  if (ok) {
     copiedKey.value = key
     if (copyTimer) clearTimeout(copyTimer)
     copyTimer = setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null
       copyTimer = null
     }, 2000)
-  } catch {
-    error.value = 'Could not copy to clipboard.'
+  } else {
+    error.value = 'Could not copy to clipboard — please select and copy manually.'
   }
 }
 </script>

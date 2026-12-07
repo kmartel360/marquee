@@ -21,6 +21,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 
 export interface CalendarEvent {
   id: string
@@ -227,9 +228,9 @@ function statusLabel(status: string): string {
 function statusPillClass(status: string): string {
   switch (status) {
     case 'downloaded':
-      return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+      return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
     case 'downloading':
-      return 'border-sky-500/40 bg-sky-500/15 text-sky-400'
+      return 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-400'
     case 'missing':
       return 'border-destructive/40 bg-destructive/15 text-destructive'
     case 'upcoming':
@@ -266,15 +267,15 @@ async function copyIcalUrl() {
     typeof window !== 'undefined'
       ? `${window.location.origin}${icalFeedPath.value}`
       : icalFeedPath.value
-  try {
-    await navigator.clipboard.writeText(fullUrl)
+  const ok = await copyToClipboard(fullUrl)
+  if (ok) {
     copiedIcal.value = true
     if (copyTimer) clearTimeout(copyTimer)
     copyTimer = setTimeout(() => {
       copiedIcal.value = false
     }, 2000)
-  } catch {
-    error.value = 'Unable to copy iCal URL to clipboard — please copy it from the .ics link.'
+  } else {
+    error.value = 'Could not copy iCal URL to clipboard — please copy it from the .ics link.'
   }
 }
 
@@ -365,7 +366,7 @@ onBeforeUnmount(() => {
 
       <div class="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" @click="copyIcalUrl">
-          <Check v-if="copiedIcal" class="size-3.5 text-emerald-400" />
+          <Check v-if="copiedIcal" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
           <Copy v-else class="size-3.5" />
           {{ copiedIcal ? 'Copied iCal URL' : 'Copy iCal URL' }}
         </Button>
@@ -385,7 +386,7 @@ onBeforeUnmount(() => {
     <!-- Navigation + View Mode + Filters -->
     <div class="flex flex-col gap-3 rounded-lg border bg-card p-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5">
+        <div class="flex min-w-0 flex-wrap items-center gap-1.5">
           <Button
             size="icon"
             variant="outline"
@@ -451,14 +452,14 @@ onBeforeUnmount(() => {
             v-model="searchQuery"
             aria-label="Filter calendar releases"
             placeholder="Filter title or episode…"
-            class="h-10 sm:h-8 pl-8 text-base sm:text-xs"
+            class="h-10 sm:h-8 pl-8 text-base sm:text-sm"
           />
         </div>
 
         <select
           v-model="mediaTypeFilter"
           aria-label="Filter by media type"
-          class="h-10 sm:h-8 rounded-md border border-input bg-background px-2.5 text-base sm:text-xs"
+          class="h-10 sm:h-8 max-w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
         >
           <option value="all">All Media Types</option>
           <option value="movies">Movies</option>
@@ -470,7 +471,7 @@ onBeforeUnmount(() => {
           v-if="libraries.length > 0"
           v-model="libraryFilter"
           aria-label="Filter by library"
-          class="h-10 sm:h-8 rounded-md border border-input bg-background px-2.5 text-base sm:text-xs"
+          class="h-10 sm:h-8 max-w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
         >
           <option value="">All Libraries</option>
           <option v-for="lib in libraries" :key="lib.id" :value="lib.id">
@@ -495,6 +496,7 @@ onBeforeUnmount(() => {
 
     <div
       v-if="error"
+      role="alert"
       class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
     >
       {{ error }}
@@ -563,7 +565,15 @@ onBeforeUnmount(() => {
     <!-- Agenda View (always on mobile < md, and on desktop when viewMode === 'agenda') -->
     <div :class="viewMode === 'agenda' ? 'space-y-4' : 'space-y-4 md:hidden'">
       <div
-        v-if="!loading && agendaGroups.length === 0"
+        v-if="loading && agendaGroups.length === 0"
+        class="flex items-center justify-center gap-2 rounded-lg border border-dashed py-14 text-sm text-muted-foreground"
+      >
+        <RefreshCw class="size-4 animate-spin" />
+        Loading calendar…
+      </div>
+
+      <div
+        v-else-if="!loading && agendaGroups.length === 0"
         class="flex flex-col items-center justify-center rounded-lg border border-dashed py-14 text-center"
       >
         <CalendarIcon class="size-8 text-muted-foreground/50" />
@@ -574,7 +584,7 @@ onBeforeUnmount(() => {
       </div>
 
       <Card v-for="group in agendaGroups" :key="group.ymd">
-        <CardHeader class="py-3">
+        <CardHeader class="px-4 py-3 sm:px-6">
           <div class="flex items-center justify-between gap-2">
             <CardTitle class="text-sm flex items-center gap-2">
               <span>{{ group.label }}</span>
@@ -585,7 +595,7 @@ onBeforeUnmount(() => {
             </Badge>
           </div>
         </CardHeader>
-        <CardContent class="divide-y pt-0 text-xs">
+        <CardContent class="divide-y px-4 pb-4 pt-0 sm:px-6 sm:pb-6 sm:pt-0 text-xs">
           <div
             v-for="ev in group.items"
             :key="ev.id"
@@ -656,7 +666,7 @@ onBeforeUnmount(() => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
     >
       <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
-        <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
+        <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
           <div class="min-w-0 space-y-1">
             <CardTitle class="text-base break-words">{{ selectedEvent.media_title }}</CardTitle>
             <CardDescription class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -680,7 +690,7 @@ onBeforeUnmount(() => {
             <X class="size-4" />
           </Button>
         </CardHeader>
-        <CardContent class="flex-1 min-h-0 space-y-3 overflow-y-auto pt-4 text-xs">
+        <CardContent class="flex-1 min-h-0 space-y-3 overflow-y-auto p-4 sm:p-6 text-xs">
           <div class="flex flex-wrap items-center gap-1.5">
             <Badge variant="outline" :class="statusPillClass(selectedEvent.status)">
               {{ statusLabel(selectedEvent.status) }}
@@ -699,7 +709,7 @@ onBeforeUnmount(() => {
             {{ selectedEvent.overview }}
           </p>
         </CardContent>
-        <div class="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
+        <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
           <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" @click="selectedEvent = null">
             Close
           </Button>

@@ -107,8 +107,8 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 | `ui/src/main.ts`, `App.vue` | Vue 3 app bootstrap, Pinia, Vue Router |
 | `ui/src/router/index.ts` | Client-side routes (`/`, `/queue`, `/calendar`, `/library/:libraryId`, `/virtual-library/:virtualLibraryId`, `/media/:id`, `/search`, `/account/*`, `/settings/*`, `/setup`, `/login`) and auth/setup navigation guards |
 | `ui/src/stores/` | Pinia stores: `auth.ts`, `dashboard.ts`, `appearance.ts`, `shell.ts` (+ Vitest specs) |
-| `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
-| `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `LibraryScrubber.vue`, `PageTabs.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
+| `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `clipboard.ts` (HTTPS + plain-HTTP clipboard fallback), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
+| `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `DownloadClientFormModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `IndexerFormModal.vue`, `LibraryFormModal.vue`, `LibraryScrubber.vue`, `MediaServerFormModal.vue`, `PageTabs.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
 | `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `CalendarView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
 | `ui/vite.config.ts` | Custom Vite plugins (`lucideDirectImports`, `rekaDirectImports`) to avoid Rollup traversing unused barrel modules, plus dev proxy to `127.0.0.1:9898` |
 
@@ -139,7 +139,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
 | `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles, custom formats, profile sync sources, global size limits |
 | `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync & removal, release search & grab |
-| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/retry-import`, `/manual-import`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
+| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/candidates`, `/retry-import`, `/manual-import`, `/dismiss`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
 | `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections, Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |
 | `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & test delivery |
 | `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs`, `routes/arr_v3_read.rs`, `routes/arr_v3_write.rs` | Sonarr/Radarr v3 compatibility layer for external apps (Recyclarr, Profilarr, Seerr/Overseerr/Jellyseerr, Bazarr, Homepage/Homarr) + `/api` version discovery |

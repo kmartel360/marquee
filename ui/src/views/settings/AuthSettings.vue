@@ -25,6 +25,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 import { useAuthStore } from '@/stores/auth'
 
 const authStore = useAuthStore()
@@ -224,13 +225,13 @@ function removeGroupRoleMapping(provider: 'oidc' | 'forward_auth', group: string
 }
 
 async function copyOidcCallback() {
-  try {
-    await navigator.clipboard.writeText(oidcCallbackUrl.value)
+  const ok = await copyToClipboard(oidcCallbackUrl.value)
+  if (ok) {
     copiedCallback.value = true
     setTimeout(() => {
       copiedCallback.value = false
     }, 2000)
-  } catch {
+  } else {
     error.value = 'Could not copy to clipboard — please select and copy the URL manually.'
   }
 }

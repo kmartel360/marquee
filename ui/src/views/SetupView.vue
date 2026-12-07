@@ -8,9 +8,12 @@ import {
   Clapperboard,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderPlus,
   KeyRound,
   Layers,
+  LoaderCircle,
   Plus,
   Radio,
   Rocket,
@@ -34,6 +37,7 @@ import LibraryFormModal, {
 import MediaServerFormModal, {
   type MediaServerType,
 } from '@/components/MediaServerFormModal.vue'
+import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -152,14 +156,18 @@ const restoring = ref(false)
 const restoreResult = ref<SetupRestoreResponse | null>(null)
 
 // Admin creation state
+const MAX_PASSWORD_BYTES = 256
 const username = ref('')
 const email = ref('')
 const password = ref('')
 const confirmPassword = ref('')
+const showPassword = ref(false)
+const showConfirmPassword = ref(false)
 const submittingAdmin = ref(false)
 
 // Metadata (TMDB) state
 const tmdbKey = ref('')
+const showTmdbKey = ref(false)
 const tmdbAlreadyConfigured = ref(false)
 const testingTmdb = ref(false)
 const savingTmdb = ref(false)
@@ -178,8 +186,13 @@ const dlInitialKind = ref<DownloadClientKind>('qbittorrent')
 // Indexers state (Full mode — Prowlarr Sync + shared IndexerFormModal)
 const indexers = ref<IndexerItem[]>([])
 const indexerTab = ref<'prowlarr' | 'manual'>('prowlarr')
-const prowlarrUrl = ref('http://localhost:9696')
+const indexerModeTabs: readonly PageTabItem<'prowlarr' | 'manual'>[] = [
+  { id: 'prowlarr', label: 'Prowlarr Sync (Fastest)' },
+  { id: 'manual', label: 'Manual Newznab / Torznab' },
+]
+const prowlarrUrl = ref('')
 const prowlarrApiKey = ref('')
+const showProwlarrKey = ref(false)
 const prowlarrSyncClients = ref(false)
 const testingProwlarr = ref(false)
 const syncingProwlarr = ref(false)
@@ -380,6 +393,10 @@ function formatBytes(bytes: number): string {
 // --- Step 1: Admin ---
 async function submitAdmin() {
   clearMessages()
+  if (new TextEncoder().encode(password.value).length > MAX_PASSWORD_BYTES) {
+    error.value = `Password must be at most ${MAX_PASSWORD_BYTES} bytes.`
+    return
+  }
   if (password.value !== confirmPassword.value) {
     error.value = 'Passwords do not match'
     return
@@ -602,6 +619,10 @@ async function removeMediaServer(id: string) {
 
 // --- Finish & Skip ---
 async function completeWizard(triggerScan: boolean) {
+  if (isReRun.value && !triggerScan) {
+    await router.replace({ name: 'home' })
+    return
+  }
   finishing.value = true
   clearMessages()
   try {
@@ -654,7 +675,7 @@ async function completeWizard(triggerScan: boolean) {
           <Button
             variant="ghost"
             size="sm"
-            class="h-9 text-xs sm:h-8"
+            class="h-10 text-xs sm:h-8"
             @click="toggleMode(mode === 'quick' ? 'full' : 'quick')"
           >
             Switch to {{ mode === 'quick' ? 'Full Setup' : 'Quick Setup' }}
@@ -662,7 +683,7 @@ async function completeWizard(triggerScan: boolean) {
           <Button
             variant="outline"
             size="sm"
-            class="h-9 text-xs sm:h-8"
+            class="h-10 text-xs sm:h-8"
             :disabled="finishing"
             @click="completeWizard(false)"
           >
@@ -674,14 +695,14 @@ async function completeWizard(triggerScan: boolean) {
       <!-- Authenticated Stepper Bar -->
       <div
         v-if="!auth.setupRequired"
-        class="flex items-center gap-1.5 overflow-x-auto pb-1"
+        class="scrollbar-none flex items-center gap-1.5 overflow-x-auto pb-1"
         aria-label="Setup steps"
       >
         <button
           v-for="(s, idx) in activeSteps"
           :key="s.id"
           type="button"
-          class="flex min-h-9 shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors sm:min-h-8"
+          class="flex min-h-10 shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors sm:min-h-8"
           :class="
             s.id === currentStep
               ? 'border-primary bg-primary/10 text-primary'
@@ -695,7 +716,7 @@ async function completeWizard(triggerScan: boolean) {
             class="flex size-4 items-center justify-center rounded-full text-[10px]"
             :class="
               idx < currentStepIndex
-                ? 'bg-emerald-500/20 text-emerald-400'
+                ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                 : s.id === currentStep
                   ? 'bg-primary text-primary-foreground'
                   : 'bg-muted-foreground/20'
@@ -712,13 +733,15 @@ async function completeWizard(triggerScan: boolean) {
       <!-- Feedback Banners -->
       <div
         v-if="error"
-        class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
+        role="alert"
+        class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-sm text-destructive break-words"
       >
         {{ error }}
       </div>
       <div
         v-if="notice"
-        class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-300"
+        role="status"
+        class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300 break-words"
       >
         <CircleCheck class="size-4 shrink-0" />
         <span>{{ notice }}</span>
@@ -728,7 +751,7 @@ async function completeWizard(triggerScan: boolean) {
       <div v-if="auth.setupRequired && preAuthPhase === 'welcome'" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <button
           type="button"
-          class="group flex flex-col items-start rounded-xl border bg-card p-6 text-left shadow-xs transition-colors hover:border-primary/60 hover:bg-accent/30"
+          class="group flex flex-col items-start rounded-xl border bg-card p-4 sm:p-6 text-left shadow-xs transition-colors hover:border-primary/60 hover:bg-accent/30"
           @click="preAuthPhase = 'admin'; clearMessages()"
         >
           <div class="mb-4 flex size-11 items-center justify-center rounded-lg border bg-primary/10 text-primary">
@@ -746,7 +769,7 @@ async function completeWizard(triggerScan: boolean) {
 
         <button
           type="button"
-          class="group flex flex-col items-start rounded-xl border bg-card p-6 text-left shadow-xs transition-colors hover:border-primary/60 hover:bg-accent/30"
+          class="group flex flex-col items-start rounded-xl border bg-card p-4 sm:p-6 text-left shadow-xs transition-colors hover:border-primary/60 hover:bg-accent/30"
           @click="preAuthPhase = 'restore'; clearMessages()"
         >
           <div class="mb-4 flex size-11 items-center justify-center rounded-lg border bg-muted text-foreground">
@@ -766,7 +789,7 @@ async function completeWizard(triggerScan: boolean) {
 
       <!-- ==================== PRE-AUTH: RESTORE FROM BACKUP ==================== -->
       <Card v-else-if="auth.setupRequired && preAuthPhase === 'restore'">
-        <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+        <CardHeader class="flex flex-col gap-3 space-y-0 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6">
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2">
               <ArchiveRestore class="size-4" />
@@ -781,17 +804,17 @@ async function completeWizard(triggerScan: boolean) {
             v-if="!restoreResult"
             variant="ghost"
             size="sm"
-            class="h-9 shrink-0 sm:h-8"
+            class="h-10 shrink-0 self-start sm:h-8 sm:self-auto"
             @click="preAuthPhase = 'welcome'; clearMessages()"
           >
             <ArrowLeft class="size-3.5" />
             Back
           </Button>
         </CardHeader>
-        <CardContent class="space-y-5">
+        <CardContent class="space-y-5 p-4 pt-0 sm:p-6 sm:pt-0">
           <!-- Restore Success Summary -->
           <div v-if="restoreResult" class="space-y-4">
-            <div class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-300">
+            <div class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-700 dark:text-emerald-300">
               <div class="flex items-center gap-2 font-medium">
                 <CircleCheck class="size-4 shrink-0" />
                 Backup restored successfully ({{ restoreResult.summary.total_records }} records)
@@ -825,7 +848,7 @@ async function completeWizard(triggerScan: boolean) {
                   id="backup-upload"
                   type="file"
                   accept=".json,application/json"
-                  class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-base file:mr-3 file:rounded file:border-0 file:bg-muted file:px-2 file:py-0.5 file:text-xs file:font-medium sm:h-9 sm:text-sm"
+                  class="flex h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-base file:mr-3 file:rounded file:border-0 file:bg-muted file:px-2 file:py-0.5 file:text-xs file:font-medium sm:h-9 sm:text-sm"
                   @change="onBackupFileChange"
                 />
                 <Button
@@ -861,7 +884,7 @@ async function completeWizard(triggerScan: boolean) {
                   <Button
                     size="sm"
                     variant="outline"
-                    class="h-9 shrink-0 sm:h-8"
+                    class="h-10 shrink-0 sm:h-8"
                     :disabled="restoring"
                     @click="restoreFromServerFile(b.filename)"
                   >
@@ -876,7 +899,7 @@ async function completeWizard(triggerScan: boolean) {
 
       <!-- ==================== PRE-AUTH: ADMIN ACCOUNT + MODE ==================== -->
       <Card v-else-if="auth.setupRequired && preAuthPhase === 'admin'">
-        <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+        <CardHeader class="flex flex-col gap-3 space-y-0 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6">
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2">
               <ShieldPlus class="size-4" />
@@ -890,14 +913,14 @@ async function completeWizard(triggerScan: boolean) {
           <Button
             variant="ghost"
             size="sm"
-            class="h-9 shrink-0 sm:h-8"
+            class="h-10 shrink-0 self-start sm:h-8 sm:self-auto"
             @click="preAuthPhase = 'welcome'; clearMessages()"
           >
             <ArrowLeft class="size-3.5" />
             Back
           </Button>
         </CardHeader>
-        <CardContent>
+        <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
           <form class="space-y-4" @submit.prevent="submitAdmin">
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div class="space-y-1.5">
@@ -905,6 +928,7 @@ async function completeWizard(triggerScan: boolean) {
                 <Input
                   id="setup-username"
                   v-model="username"
+                  autocomplete="username"
                   class="text-base sm:text-sm"
                   placeholder="admin"
                   required
@@ -918,6 +942,7 @@ async function completeWizard(triggerScan: boolean) {
                   id="setup-email"
                   v-model="email"
                   type="email"
+                  autocomplete="email"
                   class="text-base sm:text-sm"
                   placeholder="admin@example.com"
                 />
@@ -927,26 +952,51 @@ async function completeWizard(triggerScan: boolean) {
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div class="space-y-1.5">
                 <Label for="setup-password">Password</Label>
-                <Input
-                  id="setup-password"
-                  v-model="password"
-                  type="password"
-                  class="text-base sm:text-sm"
-                  placeholder="Min 8 characters"
-                  minlength="8"
-                  required
-                />
+                <div class="relative">
+                  <Input
+                    id="setup-password"
+                    v-model="password"
+                    :type="showPassword ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    class="pr-10 text-base sm:text-sm"
+                    placeholder="Min 8 characters"
+                    minlength="8"
+                    required
+                  />
+                  <button
+                    type="button"
+                    class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
+                    :aria-label="showPassword ? 'Hide password' : 'Show password'"
+                    @click="showPassword = !showPassword"
+                  >
+                    <EyeOff v-if="showPassword" class="size-4" />
+                    <Eye v-else class="size-4" />
+                  </button>
+                </div>
+                <p class="text-[11px] text-muted-foreground">8–256 bytes (UTF-8).</p>
               </div>
               <div class="space-y-1.5">
                 <Label for="setup-confirm">Confirm Password</Label>
-                <Input
-                  id="setup-confirm"
-                  v-model="confirmPassword"
-                  type="password"
-                  class="text-base sm:text-sm"
-                  minlength="8"
-                  required
-                />
+                <div class="relative">
+                  <Input
+                    id="setup-confirm"
+                    v-model="confirmPassword"
+                    :type="showConfirmPassword ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    class="pr-10 text-base sm:text-sm"
+                    minlength="8"
+                    required
+                  />
+                  <button
+                    type="button"
+                    class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
+                    :aria-label="showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'"
+                    @click="showConfirmPassword = !showConfirmPassword"
+                  >
+                    <EyeOff v-if="showConfirmPassword" class="size-4" />
+                    <Eye v-else class="size-4" />
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1006,14 +1056,25 @@ async function completeWizard(triggerScan: boolean) {
       </Card>
 
       <!-- ==================== AUTHENTICATED WIZARD STEPS ==================== -->
-      <template v-else-if="!loadingExisting">
+      <Card v-else-if="loadingExisting">
+        <CardContent class="flex items-center justify-center gap-2 p-8 text-sm text-muted-foreground">
+          <LoaderCircle class="size-4 animate-spin" />
+          Loading setup status…
+        </CardContent>
+      </Card>
+
+      <template v-else>
         <!-- STEP: METADATA (TMDB) -->
         <Card v-if="currentStep === 'metadata'">
-          <CardHeader>
+          <CardHeader class="p-4 sm:p-6">
             <CardTitle class="flex flex-wrap items-center gap-2">
               <KeyRound class="size-4" />
               Metadata Provider (TMDB)
-              <Badge v-if="tmdbAlreadyConfigured" variant="secondary" class="text-xs text-emerald-400">
+              <Badge
+                v-if="tmdbAlreadyConfigured"
+                variant="outline"
+                class="border-emerald-500/40 bg-emerald-500/10 text-xs text-emerald-700 dark:text-emerald-300"
+              >
                 Configured
               </Badge>
             </CardTitle>
@@ -1023,20 +1084,32 @@ async function completeWizard(triggerScan: boolean) {
               of the box with no key.
             </CardDescription>
           </CardHeader>
-          <CardContent class="space-y-4">
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div class="space-y-1.5">
               <Label for="tmdb-key">TMDB API Key / Read Access Token</Label>
-              <Input
-                id="tmdb-key"
-                v-model="tmdbKey"
-                type="password"
-                class="text-base sm:text-sm"
-                :placeholder="
-                  tmdbAlreadyConfigured
-                    ? 'Already configured — leave blank to keep current key'
-                    : 'Paste your TMDB key or skip for now'
-                "
-              />
+              <div class="relative">
+                <Input
+                  id="tmdb-key"
+                  v-model="tmdbKey"
+                  :type="showTmdbKey ? 'text' : 'password'"
+                  autocomplete="off"
+                  class="pr-10 text-base sm:text-sm"
+                  :placeholder="
+                    tmdbAlreadyConfigured
+                      ? 'Already configured — leave blank to keep current key'
+                      : 'Paste your TMDB key or skip for now'
+                  "
+                />
+                <button
+                  type="button"
+                  class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
+                  :aria-label="showTmdbKey ? 'Hide TMDB API key' : 'Show TMDB API key'"
+                  @click="showTmdbKey = !showTmdbKey"
+                >
+                  <EyeOff v-if="showTmdbKey" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </button>
+              </div>
               <p class="text-xs text-muted-foreground">
                 Stored encrypted at rest. Need one? Grab a free key from
                 <a
@@ -1073,7 +1146,7 @@ async function completeWizard(triggerScan: boolean) {
 
         <!-- STEP: LIBRARIES & ROOT FOLDERS -->
         <Card v-else-if="currentStep === 'libraries'">
-          <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+          <CardHeader class="flex flex-col gap-3 space-y-0 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6">
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <FolderPlus class="size-4" />
@@ -1094,7 +1167,7 @@ async function completeWizard(triggerScan: boolean) {
               Add Library
             </Button>
           </CardHeader>
-          <CardContent class="space-y-4">
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div v-if="libraries.length > 0" class="divide-y rounded-md border text-sm">
               <div
                 v-for="lib in libraries"
@@ -1124,8 +1197,8 @@ async function completeWizard(triggerScan: boolean) {
                 <Button
                   size="icon"
                   variant="ghost"
-                  class="size-9 shrink-0"
-                  aria-label="Remove library"
+                  class="size-10 shrink-0 sm:size-9"
+                  :aria-label="`Remove ${lib.name}`"
                   @click="removeLibrary(lib.id)"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -1155,7 +1228,7 @@ async function completeWizard(triggerScan: boolean) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  class="h-9 text-xs sm:h-8"
+                  class="h-10 text-xs sm:h-8"
                   @click="openAddLibraryModal(preset)"
                 >
                   <Plus class="size-3.5" />
@@ -1179,7 +1252,7 @@ async function completeWizard(triggerScan: boolean) {
 
         <!-- STEP: DOWNLOAD CLIENT (FULL MODE) -->
         <Card v-else-if="currentStep === 'downloads'">
-          <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+          <CardHeader class="flex flex-col gap-3 space-y-0 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6">
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <Download class="size-4" />
@@ -1200,7 +1273,7 @@ async function completeWizard(triggerScan: boolean) {
               Add Download Client
             </Button>
           </CardHeader>
-          <CardContent class="space-y-4">
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div v-if="downloadClients.length > 0" class="divide-y rounded-md border text-sm">
               <div
                 v-for="c in downloadClients"
@@ -1217,8 +1290,8 @@ async function completeWizard(triggerScan: boolean) {
                 <Button
                   size="icon"
                   variant="ghost"
-                  class="size-9 shrink-0"
-                  aria-label="Remove download client"
+                  class="size-10 shrink-0 sm:size-9"
+                  :aria-label="`Remove ${c.name}`"
                   @click="removeDownloadClient(c.id)"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -1249,7 +1322,7 @@ async function completeWizard(triggerScan: boolean) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  class="h-9 text-xs sm:h-8"
+                  class="h-10 text-xs sm:h-8"
                   @click="openAddDownloadClientModal(preset.kind)"
                 >
                   <Plus class="size-3.5" />
@@ -1273,7 +1346,7 @@ async function completeWizard(triggerScan: boolean) {
 
         <!-- STEP: INDEXERS (FULL MODE) -->
         <Card v-else-if="currentStep === 'indexers'">
-          <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+          <CardHeader class="flex flex-col gap-3 space-y-0 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6">
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <Radio class="size-4" />
@@ -1295,52 +1368,39 @@ async function completeWizard(triggerScan: boolean) {
               Add Indexer
             </Button>
           </CardHeader>
-          <CardContent class="space-y-4">
-            <div v-if="indexers.length > 0" class="rounded-md border p-3 text-sm">
-              <div class="mb-2 flex items-center justify-between">
-                <span class="font-medium">{{ indexers.length }} Indexer(s) Configured</span>
-              </div>
-              <div class="flex flex-wrap gap-1.5">
-                <Badge
-                  v-for="idx in indexers"
-                  :key="idx.id"
-                  variant="secondary"
-                  class="flex items-center gap-1 pr-1"
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+            <div v-if="indexers.length > 0" class="divide-y rounded-md border text-sm">
+              <div
+                v-for="idx in indexers"
+                :key="idx.id"
+                class="flex items-center justify-between gap-2 px-3 py-2.5"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5 font-medium">
+                    {{ idx.name }}
+                    <Badge variant="secondary" class="text-[10px] uppercase">{{ idx.protocol }}</Badge>
+                  </div>
+                  <div class="break-all font-mono text-xs text-muted-foreground">{{ idx.base_url }}</div>
+                </div>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  class="size-10 shrink-0 sm:size-9"
+                  :aria-label="`Remove ${idx.name}`"
+                  @click="removeIndexer(idx.id)"
                 >
-                  {{ idx.name }}
-                  <button
-                    type="button"
-                    class="rounded p-0.5 hover:bg-background/60"
-                    aria-label="Remove indexer"
-                    @click="removeIndexer(idx.id)"
-                  >
-                    <Trash2 class="size-3 text-destructive" />
-                  </button>
-                </Badge>
+                  <Trash2 class="size-4 text-destructive" />
+                </Button>
               </div>
             </div>
 
             <!-- Mode Tabs -->
-            <div class="flex gap-2 border-b pb-3">
-              <Button
-                type="button"
-                size="sm"
-                class="h-9 sm:h-8"
-                :variant="indexerTab === 'prowlarr' ? 'default' : 'ghost'"
-                @click="indexerTab = 'prowlarr'; clearMessages()"
-              >
-                Prowlarr Sync (Fastest)
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                class="h-9 sm:h-8"
-                :variant="indexerTab === 'manual' ? 'default' : 'ghost'"
-                @click="indexerTab = 'manual'; clearMessages()"
-              >
-                Manual Newznab / Torznab
-              </Button>
-            </div>
+            <PageTabs
+              v-model="indexerTab"
+              :tabs="indexerModeTabs"
+              aria-label="Indexer setup mode"
+              @update:model-value="clearMessages"
+            />
 
             <!-- Prowlarr Tab -->
             <div v-if="indexerTab === 'prowlarr'" class="space-y-3">
@@ -1356,17 +1416,29 @@ async function completeWizard(triggerScan: boolean) {
                 </div>
                 <div class="space-y-1">
                   <Label for="prowlarr-key">Prowlarr API Key</Label>
-                  <Input
-                    id="prowlarr-key"
-                    v-model="prowlarrApiKey"
-                    type="password"
-                    class="text-base sm:text-sm"
-                    placeholder="Paste Prowlarr API key"
-                  />
+                  <div class="relative">
+                    <Input
+                      id="prowlarr-key"
+                      v-model="prowlarrApiKey"
+                      :type="showProwlarrKey ? 'text' : 'password'"
+                      autocomplete="off"
+                      class="pr-10 text-base sm:text-sm"
+                      placeholder="Paste Prowlarr API key"
+                    />
+                    <button
+                      type="button"
+                      class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
+                      :aria-label="showProwlarrKey ? 'Hide Prowlarr API key' : 'Show Prowlarr API key'"
+                      @click="showProwlarrKey = !showProwlarrKey"
+                    >
+                      <EyeOff v-if="showProwlarrKey" class="size-4" />
+                      <Eye v-else class="size-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              <label class="flex cursor-pointer items-center gap-2.5 py-1 text-sm">
+              <label class="flex min-h-10 cursor-pointer items-center gap-2.5 py-2 text-sm">
                 <input
                   v-model="prowlarrSyncClients"
                   type="checkbox"
@@ -1413,7 +1485,7 @@ async function completeWizard(triggerScan: boolean) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  class="h-9 text-xs sm:h-8"
+                  class="h-10 text-xs sm:h-8"
                   @click="openAddIndexerModal(preset.id)"
                 >
                   <Plus class="size-3.5" />
@@ -1437,7 +1509,7 @@ async function completeWizard(triggerScan: boolean) {
 
         <!-- STEP: MEDIA SERVER (FULL MODE) -->
         <Card v-else-if="currentStep === 'media_servers'">
-          <CardHeader class="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+          <CardHeader class="flex flex-col gap-3 space-y-0 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6">
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <Server class="size-4" />
@@ -1458,7 +1530,7 @@ async function completeWizard(triggerScan: boolean) {
               Add Media Server
             </Button>
           </CardHeader>
-          <CardContent class="space-y-4">
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div v-if="mediaServers.length > 0" class="divide-y rounded-md border text-sm">
               <div
                 v-for="srv in mediaServers"
@@ -1475,8 +1547,8 @@ async function completeWizard(triggerScan: boolean) {
                 <Button
                   size="icon"
                   variant="ghost"
-                  class="size-9 shrink-0"
-                  aria-label="Remove media server"
+                  class="size-10 shrink-0 sm:size-9"
+                  :aria-label="`Remove ${srv.name}`"
                   @click="removeMediaServer(srv.id)"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -1505,7 +1577,7 @@ async function completeWizard(triggerScan: boolean) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  class="h-9 text-xs sm:h-8"
+                  class="h-10 text-xs sm:h-8"
                   @click="openAddMediaServerModal(preset.type)"
                 >
                   <Plus class="size-3.5" />
@@ -1529,7 +1601,7 @@ async function completeWizard(triggerScan: boolean) {
 
         <!-- STEP: SUMMARY & LAUNCH -->
         <Card v-else>
-          <CardHeader>
+          <CardHeader class="p-4 sm:p-6">
             <CardTitle class="flex items-center gap-2">
               <Rocket class="size-4" />
               You're Ready to Launch
@@ -1539,33 +1611,33 @@ async function completeWizard(triggerScan: boolean) {
               Dashboard checklist or Settings.
             </CardDescription>
           </CardHeader>
-          <CardContent class="space-y-4">
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div class="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
+              <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
                 <span>TMDB Metadata</span>
                 <Badge :variant="tmdbAlreadyConfigured ? 'default' : 'outline'">
                   {{ tmdbAlreadyConfigured ? 'Configured' : 'Skipped' }}
                 </Badge>
               </div>
-              <div class="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
+              <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
                 <span>Libraries</span>
                 <Badge :variant="libraries.length > 0 ? 'default' : 'outline'">
                   {{ libraries.length }} configured
                 </Badge>
               </div>
-              <div class="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
+              <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
                 <span>Download Clients</span>
                 <Badge :variant="downloadClients.length > 0 ? 'default' : 'outline'">
                   {{ downloadClients.length }} configured
                 </Badge>
               </div>
-              <div class="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
+              <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
                 <span>Indexers</span>
                 <Badge :variant="indexers.length > 0 ? 'default' : 'outline'">
                   {{ indexers.length }} configured
                 </Badge>
               </div>
-              <div class="flex items-center justify-between rounded-md border px-3 py-2 text-sm sm:col-span-2">
+              <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm sm:col-span-2">
                 <span>Media Servers</span>
                 <Badge :variant="mediaServers.length > 0 ? 'default' : 'outline'">
                   {{ mediaServers.length }} configured
@@ -1575,7 +1647,7 @@ async function completeWizard(triggerScan: boolean) {
 
             <label
               v-if="libraries.length > 0"
-              class="flex cursor-pointer items-center gap-2.5 rounded-md border bg-muted/30 px-3 py-2.5 text-sm"
+              class="flex min-h-10 cursor-pointer items-center gap-2.5 rounded-md border bg-muted/30 px-3 py-2.5 text-sm"
             >
               <input
                 v-model="startBackgroundScan"

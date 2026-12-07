@@ -237,8 +237,8 @@ const diskSummary = computed(() =>
 
 function diskUsageTextClass(usedPct: number): string {
   if (usedPct >= 90) return 'text-destructive'
-  if (usedPct >= 80) return 'text-amber-400'
-  return 'text-emerald-400'
+  if (usedPct >= 80) return 'text-amber-700 dark:text-amber-400'
+  return 'text-emerald-700 dark:text-emerald-400'
 }
 
 function diskUsageBarClass(usedPct: number): string {
@@ -671,7 +671,7 @@ onBeforeUnmount(() => {
 
       <!-- Dismissible Setup Checklist -->
       <Card v-if="showSetupChecklist" class="border-primary/30 bg-card/80">
-        <CardHeader class="flex flex-col gap-3 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
+        <CardHeader class="flex flex-col gap-3 space-y-0 p-4 pb-3 sm:flex-row sm:items-center sm:justify-between sm:p-6 sm:pb-3">
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <Sparkles class="size-4 text-primary" />
@@ -700,7 +700,7 @@ onBeforeUnmount(() => {
             </Button>
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             <RouterLink
               v-for="item in setupChecklistItems"
@@ -710,7 +710,7 @@ onBeforeUnmount(() => {
               :class="item.done ? 'border-emerald-500/30 bg-emerald-500/5 text-muted-foreground' : 'border-border bg-background'"
             >
               <span class="flex items-center gap-2 font-medium" :class="{ 'line-through': item.done }">
-                <CircleCheck v-if="item.done" class="size-4 shrink-0 text-emerald-400" />
+                <CircleCheck v-if="item.done" class="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 <Circle v-else class="size-4 shrink-0 text-muted-foreground" />
                 {{ item.label }}
               </span>
@@ -745,7 +745,7 @@ onBeforeUnmount(() => {
             </Button>
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
           <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
             <label
               v-for="w in dashboard.widgets"
@@ -770,14 +770,14 @@ onBeforeUnmount(() => {
 
       <!-- Live Scan Progress Banner -->
       <div v-if="scanning" class="space-y-2 rounded-lg border bg-card p-3 text-xs">
-        <div class="flex items-center justify-between">
-          <span class="font-medium">
+        <div class="flex items-center justify-between gap-2">
+          <span class="min-w-0 truncate font-medium">
             Scanning {{ scanProgress?.library_name ?? 'Libraries' }}…
             <span v-if="scanProgress?.current_title" class="text-muted-foreground">
               — {{ scanProgress.current_title }}
             </span>
           </span>
-          <span v-if="scanProgress && scanProgress.total > 0" class="font-mono text-muted-foreground">
+          <span v-if="scanProgress && scanProgress.total > 0" class="shrink-0 font-mono text-muted-foreground">
             {{ scanProgress.processed }} / {{ scanProgress.total }}
           </span>
         </div>
@@ -796,6 +796,7 @@ onBeforeUnmount(() => {
 
       <div
         v-if="error"
+        role="alert"
         class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
       >
         {{ error }}
@@ -803,19 +804,29 @@ onBeforeUnmount(() => {
 
       <div
         v-if="notice"
-        class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+        role="status"
+        class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
       >
         {{ notice }}
       </div>
 
+      <!-- Initial Loading State -->
+      <div
+        v-if="loading && items.length === 0 && libraries.length === 0"
+        class="flex min-h-[35dvh] items-center justify-center gap-2 rounded-lg border border-dashed text-sm text-muted-foreground"
+      >
+        <RefreshCw class="size-4 animate-spin" />
+        Loading dashboard…
+      </div>
+
       <!-- Empty Dashboard State (if user turned off all widgets) -->
       <div
-        v-if="dashboard.enabledWidgets.length === 0"
+        v-else-if="dashboard.enabledWidgets.length === 0"
         class="flex min-h-[35dvh] flex-col items-center justify-center rounded-lg border border-dashed p-10 text-center"
       >
         <p class="text-sm font-medium">No dashboard widgets enabled</p>
         <p class="mt-1 text-xs text-muted-foreground">Click Customize above to add widgets to your dashboard.</p>
-        <Button size="sm" class="mt-3" @click="customizing = true">Customize Dashboard</Button>
+        <Button size="sm" class="mt-3 h-10 sm:h-8" @click="customizing = true">Customize Dashboard</Button>
       </div>
 
       <!-- Modular 2-Column Draggable Widget Grid -->
@@ -847,7 +858,7 @@ onBeforeUnmount(() => {
             <div class="flex items-center gap-1">
               <button
                 type="button"
-                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                class="flex size-10 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                 :title="w.width === 'full' ? 'Switch to half width' : 'Switch to full width'"
                 :aria-label="w.width === 'full' ? `Switch ${widgetDef(w.id)?.title} to half width` : `Switch ${widgetDef(w.id)?.title} to full width`"
                 @click="dashboard.setWidgetWidth(w.id, w.width === 'full' ? 'half' : 'full')"
@@ -857,7 +868,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                class="flex size-10 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                 title="Move earlier"
                 :aria-label="`Move ${widgetDef(w.id)?.title} earlier`"
                 @click="dashboard.moveWidget(w.id, -1)"
@@ -866,7 +877,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                class="flex size-10 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                 title="Move later"
                 :aria-label="`Move ${widgetDef(w.id)?.title} later`"
                 @click="dashboard.moveWidget(w.id, 1)"
@@ -875,7 +886,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="flex size-9 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-destructive"
+                class="flex size-10 sm:size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-destructive"
                 title="Hide widget"
                 :aria-label="`Hide ${widgetDef(w.id)?.title}`"
                 @click="dashboard.toggleWidget(w.id)"
@@ -890,7 +901,7 @@ onBeforeUnmount(() => {
             <Card class="p-3.5">
               <div class="flex items-center justify-between text-xs text-muted-foreground">
                 <span class="flex items-center gap-1.5"><Film class="size-3.5" /> Movies</span>
-                <span v-if="movieItems.length > 0" class="font-mono text-emerald-400">
+                <span v-if="movieItems.length > 0" class="font-mono text-emerald-700 dark:text-emerald-400">
                   {{ Math.round(((movieItems.length - movieMissingCount) / movieItems.length) * 100) }}%
                 </span>
               </div>
@@ -903,7 +914,7 @@ onBeforeUnmount(() => {
             <Card class="p-3.5">
               <div class="flex items-center justify-between text-xs text-muted-foreground">
                 <span class="flex items-center gap-1.5"><Tv class="size-3.5" /> TV &amp; Anime</span>
-                <span v-if="tvTotalEps > 0" class="font-mono text-emerald-400">
+                <span v-if="tvTotalEps > 0" class="font-mono text-emerald-700 dark:text-emerald-400">
                   {{ Math.round((tvAvailEps / tvTotalEps) * 100) }}%
                 </span>
               </div>
@@ -917,7 +928,7 @@ onBeforeUnmount(() => {
               <Card class="h-full p-3.5 transition-colors hover:border-primary/50">
                 <div class="flex items-center justify-between text-xs text-muted-foreground">
                   <span class="flex items-center gap-1.5"><Download class="size-3.5" /> Active Queue</span>
-                  <span v-if="activeQueueItems.length > 0" class="font-mono text-emerald-400">Live</span>
+                  <span v-if="activeQueueItems.length > 0" class="font-mono text-emerald-700 dark:text-emerald-400">Live</span>
                 </div>
                 <div class="mt-1.5 font-mono text-xl font-bold">
                   {{ activeQueueItems.length }}
@@ -962,7 +973,7 @@ onBeforeUnmount(() => {
                   <span>Health</span>
                   <span
                     class="font-mono"
-                    :class="totalWarnings > 0 ? 'text-amber-400' : 'text-emerald-400'"
+                    :class="totalWarnings > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'"
                   >
                     {{ totalWarnings > 0 ? `${totalWarnings} warn` : 'OK' }}
                   </span>
@@ -972,7 +983,7 @@ onBeforeUnmount(() => {
                 </div>
                 <p
                   class="mt-1 truncate text-xs"
-                  :class="totalWarnings > 0 ? 'text-amber-400' : 'text-muted-foreground'"
+                  :class="totalWarnings > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'"
                 >
                   {{
                     healthWarnings[0]
@@ -998,7 +1009,7 @@ onBeforeUnmount(() => {
                     ] as const)"
                     :key="tab.value"
                     type="button"
-                    class="h-8 cursor-pointer rounded px-2.5 transition-colors sm:h-6 sm:px-2"
+                    class="h-10 cursor-pointer rounded px-2.5 transition-colors sm:h-7 sm:px-2"
                     :class="recentTab === tab.value ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
                     @click="recentTab = tab.value"
                   >
@@ -1083,7 +1094,7 @@ onBeforeUnmount(() => {
                         <Badge v-if="getItemResolution(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] backdrop-blur-xs">
                           {{ getItemResolution(item) }}
                         </Badge>
-                        <Badge v-if="getItemHdr(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] text-amber-400 backdrop-blur-xs">
+                        <Badge v-if="getItemHdr(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-400 backdrop-blur-xs">
                           {{ getItemHdr(item) }}
                         </Badge>
                       </div>
@@ -1102,7 +1113,7 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: ACTIVE DOWNLOADS & QUEUE -->
           <Card v-else-if="w.id === 'queue'">
-            <CardHeader class="flex-row items-center justify-between gap-2 space-y-0 pb-3">
+            <CardHeader class="flex-row flex-wrap items-center justify-between gap-2 space-y-0 p-4 pb-3 sm:p-6 sm:pb-3">
               <div class="flex items-center gap-2">
                 <CardTitle class="text-sm">Active Downloads &amp; Queue</CardTitle>
                 <Badge variant="secondary" class="font-mono text-[11px]">{{ activeQueueItems.length }}</Badge>
@@ -1111,7 +1122,7 @@ onBeforeUnmount(() => {
                 Open Full Queue →
               </RouterLink>
             </CardHeader>
-            <CardContent class="space-y-2.5 text-xs">
+            <CardContent class="space-y-2.5 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
               <div v-if="activeQueueItems.length === 0" class="py-4 text-center text-muted-foreground">
                 No active downloads right now.
               </div>
@@ -1139,36 +1150,38 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: NEEDS ATTENTION (TRIAGE) -->
           <Card v-else-if="w.id === 'triage'">
-            <CardHeader class="flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
+            <CardHeader class="flex-row flex-wrap items-center justify-between gap-2 space-y-0 p-4 pb-3 sm:p-6 sm:pb-3">
               <CardTitle class="text-sm">Needs Attention</CardTitle>
-              <div class="flex items-center rounded-md border bg-background p-0.5 text-xs">
-                <button
-                  type="button"
-                  class="cursor-pointer rounded px-2 py-0.5 transition-colors"
-                  :class="triageTab === 'missing' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-                  @click="triageTab = 'missing'"
-                >
-                  Missing ({{ missingItems.length }})
-                </button>
-                <button
-                  type="button"
-                  class="cursor-pointer rounded px-2 py-0.5 transition-colors"
-                  :class="triageTab === 'upgrades' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-                  @click="triageTab = 'upgrades'"
-                >
-                  Upgrades ({{ upgradeItems.length }})
-                </button>
-                <button
-                  type="button"
-                  class="cursor-pointer rounded px-2 py-0.5 transition-colors"
-                  :class="triageTab === 'unmatched' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
-                  @click="triageTab = 'unmatched'"
-                >
-                  Unmatched ({{ unmatchedItems.length }})
-                </button>
+              <div class="scrollbar-none max-w-full overflow-x-auto">
+                <div class="flex w-max items-center rounded-md border bg-background p-0.5 text-xs whitespace-nowrap">
+                  <button
+                    type="button"
+                    class="min-h-10 sm:min-h-7 cursor-pointer rounded px-2.5 py-1 transition-colors"
+                    :class="triageTab === 'missing' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+                    @click="triageTab = 'missing'"
+                  >
+                    Missing ({{ missingItems.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="min-h-10 sm:min-h-7 cursor-pointer rounded px-2.5 py-1 transition-colors"
+                    :class="triageTab === 'upgrades' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+                    @click="triageTab = 'upgrades'"
+                  >
+                    Upgrades ({{ upgradeItems.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="min-h-10 sm:min-h-7 cursor-pointer rounded px-2.5 py-1 transition-colors"
+                    :class="triageTab === 'unmatched' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+                    @click="triageTab = 'unmatched'"
+                  >
+                    Unmatched ({{ unmatchedItems.length }})
+                  </button>
+                </div>
               </div>
             </CardHeader>
-            <CardContent class="space-y-1 text-xs">
+            <CardContent class="space-y-1 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
               <div
                 v-if="
                   (triageTab === 'missing' && missingItems.length === 0) ||
@@ -1200,14 +1213,14 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: STORAGE & LIBRARIES -->
           <Card v-else-if="w.id === 'storage'">
-            <CardHeader class="flex flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
+            <CardHeader class="flex flex-wrap items-center justify-between gap-2 space-y-0 p-4 pb-3 sm:p-6 sm:pb-3">
               <CardTitle class="text-sm">Storage &amp; Libraries</CardTitle>
               <span class="font-mono text-xs text-muted-foreground">
                 {{ formatBytes(totalStorageBytes) }}
                 <template v-if="diskSummary"> · {{ formatBytes(diskSummary.freeBytes) }} free</template>
               </span>
             </CardHeader>
-            <CardContent class="space-y-3 text-xs">
+            <CardContent class="space-y-3 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
               <div
                 v-if="diskSummary"
                 class="space-y-1.5 rounded-md border bg-background/50 p-2.5"
@@ -1260,24 +1273,24 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: SERVICES & INTEGRATIONS -->
           <Card v-else-if="w.id === 'services'">
-            <CardHeader class="flex-row items-center justify-between gap-2 space-y-0 pb-3">
+            <CardHeader class="flex-row flex-wrap items-center justify-between gap-2 space-y-0 p-4 pb-3 sm:p-6 sm:pb-3">
               <CardTitle class="text-sm">Services &amp; Integrations</CardTitle>
               <RouterLink to="/settings/downloads" class="text-xs text-muted-foreground hover:text-foreground">
                 Configure →
               </RouterLink>
             </CardHeader>
-            <CardContent class="space-y-2 text-xs">
+            <CardContent class="space-y-2 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
               <div
                 v-for="c in queue?.clients ?? []"
                 :key="c.client_id"
                 class="space-y-0.5 py-1"
               >
-                <div class="flex items-center justify-between">
-                  <span class="flex items-center gap-2">
-                    <span class="size-2 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
-                    <span>{{ c.client_name }}</span>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="flex min-w-0 items-center gap-2">
+                    <span class="size-2 shrink-0 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
+                    <span class="truncate">{{ c.client_name }}</span>
                   </span>
-                  <span class="font-mono" :class="c.ok ? 'text-muted-foreground' : 'text-destructive'">
+                  <span class="shrink-0 font-mono" :class="c.ok ? 'text-muted-foreground' : 'text-destructive'">
                     {{ c.ok ? `${c.items_count} queued` : 'Offline' }}
                   </span>
                 </div>
@@ -1286,18 +1299,18 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <div class="space-y-1 py-1">
-                <div class="flex items-center justify-between">
-                  <span class="flex items-center gap-2">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="flex min-w-0 items-center gap-2">
                     <span
-                      class="size-2 rounded-full"
+                      class="size-2 shrink-0 rounded-full"
                       :class="unhealthyIndexersCount > 0 ? 'bg-amber-400' : 'bg-emerald-400'"
                     />
-                    <span>Indexers</span>
+                    <span class="truncate">Indexers</span>
                   </span>
                   <RouterLink
                     to="/settings/indexers"
-                    class="font-mono hover:underline"
-                    :class="unhealthyIndexersCount > 0 ? 'text-amber-400' : 'text-muted-foreground'"
+                    class="shrink-0 font-mono hover:underline"
+                    :class="unhealthyIndexersCount > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'"
                   >
                     {{
                       unhealthyIndexersCount > 0
@@ -1309,7 +1322,7 @@ onBeforeUnmount(() => {
                 <p
                   v-for="idx in indexers.filter((i) => i.enabled && i.last_error)"
                   :key="idx.id"
-                  class="line-clamp-2 break-words pl-4 text-[11px] text-amber-400"
+                  class="line-clamp-2 break-words pl-4 text-[11px] text-amber-700 dark:text-amber-400"
                 >
                   {{ idx.name }}: {{ idx.last_error }}
                 </p>
@@ -1322,10 +1335,10 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: UPCOMING RELEASES -->
           <Card v-else-if="w.id === 'upcoming'">
-            <CardHeader class="pb-3">
+            <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
               <CardTitle class="text-sm">Continuing &amp; Upcoming</CardTitle>
             </CardHeader>
-            <CardContent class="space-y-1 text-xs">
+            <CardContent class="space-y-1 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
               <div v-if="upcomingItems.length === 0" class="py-4 text-center text-muted-foreground">
                 No continuing series or upcoming releases tracked.
               </div>
@@ -1333,7 +1346,7 @@ onBeforeUnmount(() => {
                 v-for="item in upcomingItems"
                 :key="item.id"
                 :to="`/media/${item.id}`"
-                class="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-accent/50"
+                class="flex min-h-10 sm:min-h-8 items-center justify-between gap-2 rounded-md px-2 py-2 sm:py-1.5 transition-colors hover:bg-accent/50"
               >
                 <span class="truncate font-medium">{{ item.title }}</span>
                 <Badge variant="outline" class="shrink-0 text-[10px] capitalize">{{ item.status }}</Badge>
@@ -1343,7 +1356,7 @@ onBeforeUnmount(() => {
 
           <!-- WIDGET: BACKGROUND TASKS -->
           <Card v-else-if="w.id === 'activity'">
-            <CardHeader class="flex-row items-center justify-between gap-2 space-y-0 p-4 pb-3 sm:p-6 sm:pb-3">
+            <CardHeader class="flex-row flex-wrap items-center justify-between gap-2 space-y-0 p-4 pb-3 sm:p-6 sm:pb-3">
               <CardTitle class="text-sm">Background Tasks</CardTitle>
               <RouterLink
                 v-if="canManageSystem"

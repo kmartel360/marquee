@@ -85,7 +85,7 @@ const authMethodLabel = computed(() => {
   <div class="mx-auto max-w-5xl space-y-6">
       <!-- Account Header -->
       <div class="flex flex-wrap items-center justify-between gap-4 border-b pb-5">
-        <div class="flex items-center gap-3.5">
+        <div class="flex min-w-0 items-center gap-3.5">
           <div
             class="flex size-12 shrink-0 items-center justify-center rounded-full border bg-primary/15 text-sm font-semibold text-primary"
           >
@@ -105,7 +105,7 @@ const authMethodLabel = computed(() => {
                 {{ role }}
               </Badge>
             </div>
-            <p class="mt-0.5 text-sm text-muted-foreground">
+            <p class="mt-0.5 break-all text-sm text-muted-foreground">
               {{ auth.user?.email || 'Manage your personal profile and display preferences.' }}
             </p>
           </div>
@@ -113,56 +113,67 @@ const authMethodLabel = computed(() => {
       </div>
 
       <!-- Tabs -->
-      <div class="flex items-center gap-1 border-b">
-        <RouterLink
-          to="/account/profile"
-          class="inline-flex items-center gap-2 border-b-2 px-3.5 py-2 text-sm font-medium transition-colors"
-          :class="
-            activeTab === 'profile'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground'
-          "
-        >
-          <User class="size-4" />
-          Profile
-        </RouterLink>
-        <RouterLink
-          to="/account/appearance"
-          class="inline-flex items-center gap-2 border-b-2 px-3.5 py-2 text-sm font-medium transition-colors"
-          :class="
-            activeTab === 'appearance'
-              ? 'border-primary text-foreground'
-              : 'border-transparent text-muted-foreground hover:text-foreground'
-          "
-        >
-          <Palette class="size-4" />
-          Appearance
-        </RouterLink>
+      <div class="border-b border-border pb-3">
+        <div class="scrollbar-none min-w-0 max-w-full overflow-x-auto">
+          <nav
+            aria-label="Account sections"
+            class="flex w-max items-center gap-1.5 whitespace-nowrap pr-1"
+          >
+            <Button
+              as-child
+              size="sm"
+              :variant="activeTab === 'profile' ? 'default' : 'ghost'"
+              class="h-10 sm:h-8 shrink-0"
+            >
+              <RouterLink
+                to="/account/profile"
+                :aria-current="activeTab === 'profile' ? 'page' : undefined"
+              >
+                <User class="size-4 shrink-0" />
+                Profile
+              </RouterLink>
+            </Button>
+            <Button
+              as-child
+              size="sm"
+              :variant="activeTab === 'appearance' ? 'default' : 'ghost'"
+              class="h-10 sm:h-8 shrink-0"
+            >
+              <RouterLink
+                to="/account/appearance"
+                :aria-current="activeTab === 'appearance' ? 'page' : undefined"
+              >
+                <Palette class="size-4 shrink-0" />
+                Appearance
+              </RouterLink>
+            </Button>
+          </nav>
+        </div>
       </div>
 
       <!-- Profile Tab -->
       <div v-if="activeTab === 'profile'" class="space-y-6">
         <Card>
-          <CardHeader>
+          <CardHeader class="p-4 sm:p-6">
             <CardTitle class="text-base">Account Details</CardTitle>
             <CardDescription>
               Your identity and access summary in Marquee. Personal preferences are saved to your account and follow you across devices.
             </CardDescription>
           </CardHeader>
-          <CardContent class="space-y-4">
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <dl class="grid gap-4 sm:grid-cols-2">
-              <div class="rounded-lg border bg-background/50 p-3.5">
+              <div class="min-w-0 rounded-lg border bg-background/50 p-3.5">
                 <dt class="text-xs font-medium text-muted-foreground">Username</dt>
-                <dd class="mt-1 text-sm font-medium">{{ auth.user?.username ?? '—' }}</dd>
+                <dd class="mt-1 break-all text-sm font-medium">{{ auth.user?.username ?? '—' }}</dd>
               </div>
-              <div class="rounded-lg border bg-background/50 p-3.5">
+              <div class="min-w-0 rounded-lg border bg-background/50 p-3.5">
                 <dt class="text-xs font-medium text-muted-foreground">Email</dt>
-                <dd class="mt-1 text-sm font-medium">{{ auth.user?.email || 'Not set' }}</dd>
+                <dd class="mt-1 break-all text-sm font-medium">{{ auth.user?.email || 'Not set' }}</dd>
               </div>
-              <div class="rounded-lg border bg-background/50 p-3.5">
+              <div class="min-w-0 rounded-lg border bg-background/50 p-3.5">
                 <dt class="text-xs font-medium text-muted-foreground">Sign-in Method</dt>
                 <dd class="mt-1 flex items-center gap-1.5 text-sm font-medium">
-                  <ShieldCheck class="size-4 text-emerald-400" />
+                  <ShieldCheck class="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   {{ authMethodLabel }}
                 </dd>
               </div>
@@ -185,7 +196,7 @@ const authMethodLabel = computed(() => {
         </Card>
 
         <Card v-if="auth.user?.auth_method !== 'api_key'">
-          <CardHeader>
+          <CardHeader class="p-4 sm:p-6">
             <CardTitle class="flex items-center gap-2 text-base">
               <KeyRound class="size-4" />
               Edit Profile &amp; Password
@@ -194,16 +205,18 @@ const authMethodLabel = computed(() => {
               Update your email address or change your local Marquee password.
             </CardDescription>
           </CardHeader>
-          <CardContent class="space-y-4">
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div
               v-if="profileNotice"
-              class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300"
+              role="status"
+              class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-300"
             >
               <CircleCheck class="size-4 shrink-0" />
               <span>{{ profileNotice }}</span>
             </div>
             <div
               v-if="profileError"
+              role="alert"
               class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
             >
               {{ profileError }}
@@ -219,7 +232,7 @@ const authMethodLabel = computed(() => {
                   placeholder="you@example.com"
                 />
               </div>
-              <div class="grid gap-4 sm:grid-cols-3">
+              <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 <div class="space-y-1.5">
                   <Label for="acct-cur-pw">Current Password</Label>
                   <Input
@@ -254,7 +267,7 @@ const authMethodLabel = computed(() => {
                   />
                 </div>
               </div>
-              <Button type="submit" size="sm" :disabled="savingProfile">
+              <Button type="submit" size="sm" class="h-10 sm:h-8" :disabled="savingProfile">
                 <Save class="size-3.5" />
                 {{ savingProfile ? 'Saving…' : 'Save Changes' }}
               </Button>
@@ -263,13 +276,13 @@ const authMethodLabel = computed(() => {
         </Card>
 
         <Card>
-          <CardHeader>
+          <CardHeader class="p-4 sm:p-6">
             <CardTitle class="text-base">Permissions</CardTitle>
             <CardDescription>
               Effective permissions granted by your assigned roles and any per-user overrides.
             </CardDescription>
           </CardHeader>
-          <CardContent>
+          <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
             <div v-if="auth.user?.permissions?.length" class="flex flex-wrap gap-1.5">
               <Badge
                 v-for="perm in auth.user.permissions"

@@ -23,6 +23,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { copyToClipboard } from '@/lib/clipboard'
 
 type GeneralTabId = 'proxy' | 'diagnostics'
 
@@ -258,13 +259,13 @@ function discardChanges() {
 
 async function copySnippet() {
   if (!activePreset.value.snippet) return
-  try {
-    await navigator.clipboard.writeText(activePreset.value.snippet)
+  const ok = await copyToClipboard(activePreset.value.snippet)
+  if (ok) {
     copiedSnippet.value = true
     setTimeout(() => {
       copiedSnippet.value = false
     }, 2000)
-  } catch {
+  } else {
     error.value = 'Could not copy to clipboard — please select and copy the snippet manually.'
   }
 }
