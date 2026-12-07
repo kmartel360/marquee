@@ -4,13 +4,11 @@ import {
   ChevronDown,
   ChevronRight,
   FlaskConical,
-  Layers,
   Plus,
   RefreshCw,
   Save,
   Search,
   ShieldAlert,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -39,9 +37,11 @@ import {
 } from '@/lib/quality'
 
 const props = defineProps<{
+  mode: 'simple' | 'advanced'
   profiles: QualityProfile[]
   formats: CustomFormat[]
   sizeLimits: GlobalSizeLimits
+  initialProfileId?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -75,7 +75,6 @@ const simRuntimeMins = ref(120)
 const showNewProfile = ref(false)
 const newProfileName = ref('')
 const newProfileMediaType = ref<'movies' | 'tv' | 'anime' | 'any'>('movies')
-const newProfileMode = ref<'simple' | 'advanced'>('simple')
 const newProfilePreset = ref('movie_1080p')
 
 // Simple Lifecycle Mode — Community Bad-Groups Feed & Group Chip inputs
@@ -370,15 +369,6 @@ function ensureSimpleConfig(p: QualityProfile): SimpleProfileConfig {
   return p.simple_config
 }
 
-function setScoringMode(simple: boolean) {
-  if (!draft.value) return
-  const cfg = ensureSimpleConfig(draft.value)
-  if (cfg.enabled === simple) return
-  cfg.enabled = simple
-  dirty.value = true
-  scheduleSimulation()
-}
-
 function stageIndexForTier(stages: LifecycleStage[], tierName: string): number {
   const lower = tierName.toLowerCase()
   const idx = stages.findIndex((s) => s.tiers.some((t) => t.toLowerCase() === lower))
@@ -625,10 +615,16 @@ const newFormatIncludeWhenRenaming = ref(false)
 const togglingFormatId = ref<string | null>(null)
 const editingLimitsTier = ref<string | null>(null)
 
+const modeProfiles = computed(() =>
+  props.profiles.filter((p) =>
+    props.mode === 'simple' ? Boolean(p.simple_config?.enabled) : !p.simple_config?.enabled,
+  ),
+)
+
 const filteredProfiles = computed(() => {
   const q = profileSearch.value.trim().toLowerCase()
-  if (!q) return props.profiles
-  return props.profiles.filter(
+  if (!q) return modeProfiles.value
+  return modeProfiles.value.filter(
     (p) => p.name.toLowerCase().includes(q) || p.source.toLowerCase().includes(q),
   )
 })
@@ -642,18 +638,21 @@ function cloneProfile(p: QualityProfile): QualityProfile {
 }
 
 watch(
-  () => props.profiles,
-  (list) => {
+  [modeProfiles, () => props.initialProfileId],
+  ([list, initId]) => {
     if (!list.length) {
       selectedId.value = ''
       draft.value = null
+      simulation.value = null
       return
     }
+    const requested = initId ? list.find((p) => p.id === initId) : undefined
     const existing = list.find((p) => p.id === selectedId.value)
-    const target = existing ?? list[0]
+    const target = requested ?? existing ?? list[0]
     selectedId.value = target.id
-    if (!dirty.value) {
+    if (!dirty.value || requested) {
       draft.value = cloneProfile(target)
+      dirty.value = false
       const activeCount = Object.values(target.format_scores).filter((s) => s !== 0).length
       if (Object.keys(expandedGroups.value).length === 0) {
         formatFilter.value = activeCount > 0 ? 'active' : 'all'
@@ -954,7 +953,7 @@ async function createNewProfile() {
     )
     const simpleCfg: SimpleProfileConfig = {
       ...defaultSimpleProfileConfig('custom'),
-      enabled: newProfileMode.value === 'simple',
+      enabled: props.mode === 'simple',
     }
     const created = await apiFetch<QualityProfile>('/api/v1/quality/profiles', {
       method: 'POST',
@@ -983,6 +982,17 @@ async function createNewProfile() {
   } finally {
     saving.value = false
   }
+}
+
+async function quickCreateStarter(
+  name: string,
+  mediaType: 'movies' | 'tv',
+  presetId: string,
+) {
+  newProfileName.value = name
+  newProfileMediaType.value = mediaType
+  newProfilePreset.value = presetId
+  await createNewProfile()
 }
 
 async function deleteActiveProfile() {
@@ -1070,14 +1080,14 @@ function sourceBadgeLabel(src: string): string {
 
 <template>
   <div class="space-y-5">
-    <!-- Top Profile Selector Bar (Unlimited Profiles) -->
+    <!-- Top Profile Selector Bar -->
     <div class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <span class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            Your Profiles ({{ profiles.length }})
+            {{ mode === 'simple' ? 'Simple Profiles' : 'TRaSH / Profilarr Profiles' }} ({{ modeProfiles.length }})
           </span>
-          <div v-if="profiles.length > 6" class="relative">
+          <div v-if="modeProfiles.length > 6" class="relative">
             <Search class="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
             <Input
               v-model="profileSearch"
@@ -1088,19 +1098,19 @@ function sourceBadgeLabel(src: string): string {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <label
-            v-if="!isSimpleMode"
+            v-if="mode === 'advanced'"
             class="flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-md border border-border bg-card cursor-pointer select-none"
           >
             <input v-model="showRawScores" type="checkbox" class="accent-primary" />
-            <span>Show Raw TRaSH / Profilarr Scores</span>
+            <span>Show Raw Scores</span>
           </label>
-          <Button size="sm" variant="outline" @click="emit('openCatalog')">
+          <Button v-if="mode === 'advanced'" size="sm" variant="outline" @click="emit('openCatalog')">
             <Sparkles class="mr-1.5 h-3.5 w-3.5" />
-            Add from TRaSH / Profilarr
+            Sync from TRaSH / Profilarr
           </Button>
           <Button size="sm" @click="showNewProfile = !showNewProfile">
             <Plus class="mr-1.5 h-3.5 w-3.5" />
-            New Profile
+            {{ mode === 'simple' ? 'New Simple Profile' : 'New Advanced Profile' }}
           </Button>
         </div>
       </div>
@@ -1108,7 +1118,7 @@ function sourceBadgeLabel(src: string): string {
       <!-- Inline New Profile Card -->
       <Card v-if="showNewProfile" class="border-primary/40">
         <CardContent class="p-4 sm:p-5 space-y-3">
-          <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 items-end">
+          <div class="grid gap-3 sm:grid-cols-3 items-end">
             <div class="space-y-1">
               <Label class="text-xs">Profile Name</Label>
               <Input
@@ -1141,16 +1151,6 @@ function sourceBadgeLabel(src: string): string {
                 </option>
               </select>
             </div>
-            <div class="space-y-1">
-              <Label class="text-xs">Scoring Mode</Label>
-              <select
-                v-model="newProfileMode"
-                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
-              >
-                <option value="simple">Simple Lifecycle (Recommended)</option>
-                <option value="advanced">TRaSH / Profilarr Advanced</option>
-              </select>
-            </div>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/60">
             <p class="text-xs text-muted-foreground">
@@ -1168,8 +1168,74 @@ function sourceBadgeLabel(src: string): string {
         </CardContent>
       </Card>
 
+      <!-- Empty State for Simple Tab -->
+      <Card v-if="!modeProfiles.length && mode === 'simple'" class="border-dashed">
+        <CardContent class="p-6 space-y-4">
+          <div class="space-y-1">
+            <h3 class="text-sm font-semibold">Start with a 1-Click Simple Profile</h3>
+            <p class="text-xs text-muted-foreground">
+              No regexes or point math — pick any starter below to create it immediately, or click <strong>New Simple Profile</strong> above.
+            </p>
+          </div>
+          <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            <button
+              type="button"
+              class="text-left rounded-xl border border-border bg-card p-3 hover:border-primary/60 hover:bg-primary/5 transition-colors cursor-pointer"
+              :disabled="saving"
+              @click="quickCreateStarter('1080p Movies', 'movies', 'movie_1080p')"
+            >
+              <div class="text-xs font-semibold">1080p Movies</div>
+              <div class="text-[11px] text-muted-foreground mt-0.5">1080p WEB-DL → 1080p Blu-ray</div>
+            </button>
+            <button
+              type="button"
+              class="text-left rounded-xl border border-border bg-card p-3 hover:border-primary/60 hover:bg-primary/5 transition-colors cursor-pointer"
+              :disabled="saving"
+              @click="quickCreateStarter('4K Movies', 'movies', 'movie_4k_only')"
+            >
+              <div class="text-xs font-semibold">4K Movies</div>
+              <div class="text-[11px] text-muted-foreground mt-0.5">4K WEB-DL → 4K Blu-ray</div>
+            </button>
+            <button
+              type="button"
+              class="text-left rounded-xl border border-border bg-card p-3 hover:border-primary/60 hover:bg-primary/5 transition-colors cursor-pointer"
+              :disabled="saving"
+              @click="quickCreateStarter('Watch ASAP (Movies)', 'movies', 'movie_asap')"
+            >
+              <div class="text-xs font-semibold">Watch ASAP (Movies)</div>
+              <div class="text-[11px] text-muted-foreground mt-0.5">CAM / TS → 1080p WEB-DL</div>
+            </button>
+            <button
+              type="button"
+              class="text-left rounded-xl border border-border bg-card p-3 hover:border-primary/60 hover:bg-primary/5 transition-colors cursor-pointer"
+              :disabled="saving"
+              @click="quickCreateStarter('TV Air-Night', 'tv', 'tv_airnight')"
+            >
+              <div class="text-xs font-semibold">TV Air-Night</div>
+              <div class="text-[11px] text-muted-foreground mt-0.5">720p WEB / HDTV → 1080p WEB-DL</div>
+            </button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <!-- Empty State for TRaSH / Profilarr Tab -->
+      <Card v-else-if="!modeProfiles.length && mode === 'advanced'" class="border-dashed">
+        <CardContent class="p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div class="space-y-1">
+            <h3 class="text-sm font-semibold">No TRaSH / Profilarr Profiles Yet</h3>
+            <p class="text-xs text-muted-foreground">
+              This tab is optional — sync community profiles from TRaSH Guides or Profilarr whenever you want granular Custom Format scoring.
+            </p>
+          </div>
+          <Button size="sm" class="shrink-0" @click="emit('openCatalog')">
+            <Sparkles class="mr-1.5 h-3.5 w-3.5" />
+            Go to Sync
+          </Button>
+        </CardContent>
+      </Card>
+
       <!-- Profile Cards Grid -->
-      <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+      <div v-else class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         <button
           v-for="p in filteredProfiles"
           :key="p.id"
@@ -1240,48 +1306,6 @@ function sourceBadgeLabel(src: string): string {
               >
                 <Trash2 class="h-4 w-4" />
               </Button>
-            </div>
-          </div>
-
-          <!-- Scoring Mode Switcher -->
-          <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-lg border border-border bg-muted/20 p-2.5">
-            <div class="min-w-0">
-              <div class="text-xs font-semibold">Profile Scoring Mode</div>
-              <p class="text-[11px] text-muted-foreground">
-                {{
-                  isSimpleMode
-                    ? 'Plain-English lifecycle timeline, codec, language, and auto-updating bad-group protection (ignores TRaSH/Profilarr point math).'
-                    : 'Full TRaSH Guides / Profilarr Custom Format point scoring and tier controls.'
-                }}
-              </p>
-            </div>
-            <div class="inline-flex shrink-0 rounded-md border border-border bg-background p-0.5">
-              <button
-                type="button"
-                class="flex min-h-9 sm:min-h-7 cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
-                :class="
-                  isSimpleMode
-                    ? 'bg-primary text-primary-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                "
-                @click="setScoringMode(true)"
-              >
-                <SlidersHorizontal class="size-3.5" />
-                Simple Lifecycle
-              </button>
-              <button
-                type="button"
-                class="flex min-h-9 sm:min-h-7 cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors"
-                :class="
-                  !isSimpleMode
-                    ? 'bg-primary text-primary-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                "
-                @click="setScoringMode(false)"
-              >
-                <Layers class="size-3.5" />
-                TRaSH / Profilarr
-              </button>
             </div>
           </div>
         </CardHeader>
@@ -1581,7 +1605,7 @@ function sourceBadgeLabel(src: string): string {
                         </Badge>
                       </div>
                       <p class="text-[11px] text-muted-foreground mt-0.5">
-                        Synced automatically during Profile Auto-Sync. Choose which community list Marquee pulls from:
+                        Applies to retail tiers (SD–4K) so opt-in CAM / Telesync / Screener rips aren't blocked. Manual avoided groups below still apply everywhere.
                       </p>
                     </div>
                   </label>

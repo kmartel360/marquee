@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { HardDrive, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-vue-next'
+import { HardDrive, Layers, ListFilter, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import CommunitySyncTab from '@/components/quality/CommunitySyncTab.vue'
 import FileSizeLimitsTab from '@/components/quality/FileSizeLimitsTab.vue'
 import QualityProfilesTab from '@/components/quality/QualityProfilesTab.vue'
+import SavedProfilesTab from '@/components/quality/SavedProfilesTab.vue'
 import { Button } from '@/components/ui/button'
 import { ApiError, apiFetch } from '@/lib/api'
 import type {
@@ -14,15 +15,50 @@ import type {
   SyncSource,
 } from '@/lib/quality'
 
-const activeTab = ref<'profiles' | 'sizes' | 'sync'>('profiles')
-const qualityTabs = computed<PageTabItem<'profiles' | 'sizes' | 'sync'>[]>(() => [
-  { id: 'profiles', label: 'Quality Profiles', icon: SlidersHorizontal, count: profiles.value.length },
-  { id: 'sizes', label: 'File Size Limits', icon: HardDrive },
-  { id: 'sync', label: 'Sync & Profilarr', icon: Sparkles },
+type QualityTabId = 'simple' | 'advanced' | 'saved' | 'sizes' | 'sync'
+
+const activeTab = ref<QualityTabId>('simple')
+const focusProfileId = ref<string | null>(null)
+
+const profiles = ref<QualityProfile[]>([])
+const formats = ref<CustomFormat[]>([])
+const syncSources = ref<SyncSource[]>([])
+const sizeLimits = ref<GlobalSizeLimits>({ preset: 'trash', tiers: [] })
+const loading = ref(false)
+const error = ref<string | null>(null)
+const notice = ref<string | null>(null)
+
+const simpleCount = computed(() => profiles.value.filter((p) => p.simple_config?.enabled).length)
+const advancedCount = computed(() => profiles.value.filter((p) => !p.simple_config?.enabled).length)
+
+const qualityTabs = computed<PageTabItem<QualityTabId>[]>(() => [
+  { id: 'simple', label: 'Simple', icon: SlidersHorizontal, count: simpleCount.value },
+  { id: 'advanced', label: 'TRaSH / Profilarr', icon: Layers, count: advancedCount.value },
+  { id: 'saved', label: 'Saved Profiles', icon: ListFilter, count: profiles.value.length },
+  { id: 'sizes', label: 'File Size', icon: HardDrive },
+  { id: 'sync', label: 'Sync', icon: Sparkles },
 ])
 
 const activeTabMeta = computed(() => {
   switch (activeTab.value) {
+    case 'simple':
+      return {
+        title: 'Simple Lifecycle Profiles',
+        description:
+          'Plain-English movie and TV upgrade timelines, codec/language rules, and auto-updating bad-group protection.',
+      }
+    case 'advanced':
+      return {
+        title: 'TRaSH / Profilarr Profiles',
+        description:
+          'Granular Custom Format point scoring and tier controls synced from TRaSH Guides or Profilarr.',
+      }
+    case 'saved':
+      return {
+        title: 'Saved Profiles',
+        description:
+          'All Simple, Built-in, TRaSH, and Profilarr profiles currently saved on this server.',
+      }
     case 'sizes':
       return {
         title: 'File Size Limits',
@@ -33,23 +69,10 @@ const activeTabMeta = computed(() => {
       return {
         title: 'Sync & Profilarr',
         description:
-          'Sync TRaSH Guides & Profilarr community quality profiles and custom formats.',
-      }
-    default:
-      return {
-        title: 'Quality Profiles',
-        description:
-          'Manage resolution tiers, upgrade cutoffs, and plain-English custom format scoring rules.',
+          'Connect external Profilarr or sync TRaSH Guides community profiles and custom formats.',
       }
   }
 })
-const profiles = ref<QualityProfile[]>([])
-const formats = ref<CustomFormat[]>([])
-const syncSources = ref<SyncSource[]>([])
-const sizeLimits = ref<GlobalSizeLimits>({ preset: 'trash', tiers: [] })
-const loading = ref(false)
-const error = ref<string | null>(null)
-const notice = ref<string | null>(null)
 
 function showNotice(msg: string) {
   error.value = null
@@ -59,6 +82,11 @@ function showNotice(msg: string) {
 function showError(msg: string) {
   notice.value = null
   error.value = msg
+}
+
+function openProfileInTab(p: QualityProfile) {
+  focusProfileId.value = p.id
+  activeTab.value = p.simple_config?.enabled ? 'simple' : 'advanced'
 }
 
 async function loadAll() {
@@ -87,7 +115,7 @@ onMounted(loadAll)
 
 <template>
   <div class="space-y-6">
-    <!-- Clean 3-Tab Navigation -->
+    <!-- Clean 5-Tab Top Navigation -->
     <PageTabs
       v-model="activeTab"
       :tabs="qualityTabs"
@@ -126,12 +154,36 @@ onMounted(loadAll)
     </div>
 
     <QualityProfilesTab
-      v-if="activeTab === 'profiles'"
+      v-if="activeTab === 'simple'"
+      mode="simple"
       :profiles="profiles"
       :formats="formats"
       :size-limits="sizeLimits"
+      :initial-profile-id="focusProfileId"
       @reload="loadAll"
       @open-catalog="activeTab = 'sync'"
+      @notify="showNotice"
+      @error="showError"
+    />
+
+    <QualityProfilesTab
+      v-else-if="activeTab === 'advanced'"
+      mode="advanced"
+      :profiles="profiles"
+      :formats="formats"
+      :size-limits="sizeLimits"
+      :initial-profile-id="focusProfileId"
+      @reload="loadAll"
+      @open-catalog="activeTab = 'sync'"
+      @notify="showNotice"
+      @error="showError"
+    />
+
+    <SavedProfilesTab
+      v-else-if="activeTab === 'saved'"
+      :profiles="profiles"
+      @edit="openProfileInTab"
+      @reload="loadAll"
       @notify="showNotice"
       @error="showError"
     />

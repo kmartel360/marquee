@@ -450,6 +450,7 @@ mod tests {
         let cfg = crate::quality::simple::SimpleProfileConfig {
             enabled: true,
             codec: "h264_only".to_string(),
+            avoid_groups: vec!["1XBET".to_string()],
             prefer_groups: vec!["YTS".to_string()],
             ..Default::default()
         };
@@ -470,11 +471,12 @@ mod tests {
             simple_config: Some(cfg),
         };
 
-        let bad_groups = vec!["YTS".to_string(), "MeGusta".to_string()];
+        let bad_groups = vec!["YTS".to_string(), "MeGusta".to_string(), "EVO".to_string()];
 
-        // 1. CAM / Workprint tier is allowed when enabled; Telesync is separate
+        // 1. CAM / Workprint tier is allowed even from community LQ groups (EVO),
+        //    while explicit user avoid_groups (1XBET) still blocks it.
         let cam = score_release_with_bad_groups(
-            "Dune.Part.Two.2024.WORKPRINT.x264-COLLECTiVE",
+            "Dune.Part.Two.2024.WORKPRINT.x264-EVO",
             None,
             None,
             &profile,
@@ -483,6 +485,17 @@ mod tests {
         );
         assert_eq!(cam.quality, "CAM");
         assert!(cam.accepted);
+
+        let cam_explicit_avoid = score_release_with_bad_groups(
+            "Dune.Part.Two.2024.HDCAM.x264-1XBET",
+            None,
+            None,
+            &profile,
+            &[],
+            &bad_groups,
+        );
+        assert_eq!(cam_explicit_avoid.quality, "CAM");
+        assert!(!cam_explicit_avoid.accepted);
 
         let ts = score_release_with_bad_groups(
             "Dune.Part.Two.2024.DVDSCR.x264-COLLECTiVE",

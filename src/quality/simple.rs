@@ -505,7 +505,12 @@ pub fn evaluate_simple_rules(
         _ => {}
     }
 
-    // 7. Release Groups (Preferred overrides community bad-group block)
+    // 7. Release Groups (Preferred overrides community bad-group block;
+    // community bad-group blocklist applies to retail tiers SD-4K only so opt-in
+    // CAM / Workprint / Telesync / Screener releases are not silently blocked).
+    let is_pre_retail = parsed.quality_source.as_deref().is_some_and(|s| {
+        s.eq_ignore_ascii_case("CAM") || s.eq_ignore_ascii_case("Telesync")
+    });
     if let Some(group) = parsed.release_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let is_preferred = cfg
             .prefer_groups
@@ -515,7 +520,8 @@ pub fn evaluate_simple_rules(
             .avoid_groups
             .iter()
             .any(|g| g.trim().eq_ignore_ascii_case(group));
-        let is_community_bad = cfg.block_known_bad_groups
+        let is_community_bad = !is_pre_retail
+            && cfg.block_known_bad_groups
             && community_bad_groups
                 .iter()
                 .any(|g| g.trim().eq_ignore_ascii_case(group));
