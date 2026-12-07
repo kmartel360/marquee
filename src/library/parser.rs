@@ -471,7 +471,7 @@ fn find_season_pack(upper: &str) -> Option<(usize, i32)> {
             }
         }
         // Form 2: SEASON 1 / SEASON.01 / SEASON_1
-        if upper[i..].starts_with("SEASON") {
+        if bytes[i..].starts_with(b"SEASON") {
             let mut j = i + 6;
             if j < bytes.len() && matches!(bytes[j], b' ' | b'.' | b'_' | b'-') {
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'.' | b'_' | b'-') {
@@ -629,14 +629,15 @@ fn extract_year(stem: &str) -> Option<i32> {
     // Pass 1: Prefer parenthesized year `(2024)` (taking the last one in case title has a year).
     let mut paren_year = None;
     for i in 0..bytes.len() {
-        if bytes[i] == b'(' && i + 5 < bytes.len() && bytes[i + 5] == b')' {
-            let slice = &stem[i + 1..i + 5];
-            if slice.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(y) = slice.parse::<i32>()
-                && (1920..=2035).contains(&y)
-            {
-                paren_year = Some(y);
-            }
+        if bytes[i] == b'('
+            && i + 5 < bytes.len()
+            && bytes[i + 5] == b')'
+            && bytes[i + 1..i + 5].iter().all(|b| b.is_ascii_digit())
+            && let Ok(slice) = std::str::from_utf8(&bytes[i + 1..i + 5])
+            && let Ok(y) = slice.parse::<i32>()
+            && (1920..=2035).contains(&y)
+        {
+            paren_year = Some(y);
         }
     }
     if paren_year.is_some() {
@@ -932,5 +933,32 @@ mod tests {
         assert_eq!(extract_season_from_folder("Specials"), Some(0));
         assert_eq!(extract_bare_episode_number("01 - Pilot.mkv"), Some(1));
         assert_eq!(extract_bare_episode_number("Ep 04 - Finale.mkv"), Some(4));
+    }
+
+    #[test]
+    fn parses_multibyte_utf8_titles_without_panicking() {
+        // Curly apostrophe ’ (3 UTF-8 bytes) previously panicked in find_season_pack
+        // when scanning byte-by-byte with `upper[i..].starts_with("SEASON")`.
+        let movie = parse_release_name(
+            "Marvel’s.What.If.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265-GROUP.mkv",
+        );
+        assert_eq!(movie.year, Some(2024));
+        assert_eq!(movie.resolution.as_deref(), Some("2160p"));
+
+        let season_pack = parse_release_name(
+            "Schitt’s.Creek.Season.01.1080p.BluRay.x264-GROUP",
+        );
+        assert_eq!(season_pack.season, Some(1));
+        assert!(season_pack.episodes.is_empty());
+
+        let intl = parse_release_name(
+            "Amélie – Le Fabuleux Destin (2001) 1080p BluRay x265-GRP.mkv",
+        );
+        assert_eq!(intl.year, Some(2001));
+        assert_eq!(intl.resolution.as_deref(), Some("1080p"));
+
+        let cjk = parse_release_name("鬼滅の刃.S01E01.1080p.WEB-DL.mkv");
+        assert_eq!(cjk.season, Some(1));
+        assert_eq!(cjk.episode, Some(1));
     }
 }
