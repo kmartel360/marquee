@@ -1237,29 +1237,80 @@ pub(crate) fn map_trash_implementation(impl_name: &str) -> &'static str {
         "ResolutionSpecification" => "resolution",
         "SourceSpecification" | "QualityModifierSpecification" => "source",
         "EditionSpecification" => "edition",
+        "LanguageSpecification" => "language",
+        "IndexerFlagSpecification" => "indexer_flag",
+        "SizeSpecification" => "size",
         _ => "release_title",
     }
 }
 
-pub(crate) fn map_trash_numeric_field(impl_name: &str, n: &serde_json::Number) -> Option<String> {
+/// Maps Radarr or Sonarr v3 numeric specification field values to canonical regex patterns.
+///
+/// Radarr and Sonarr use **different** integer enums for `SourceSpecification`:
+/// - Radarr: `1=CAM, 2=TELESYNC, 3=TELECINE, 4=WORKPRINT, 5=DVD, 6=TV/HDTV, 7=WEBDL, 8=WEBRIP, 9=BLURAY`
+/// - Sonarr: `1=Television(HDTV), 2=TelevisionRaw, 3=Web(WEBDL), 4=WebRip, 5=DVD, 6=Bluray, 7=BlurayRaw(REMUX)`
+pub(crate) fn map_arr_numeric_field(
+    impl_name: &str,
+    n: &serde_json::Number,
+    is_sonarr: bool,
+) -> Option<String> {
     let v = n.as_i64()?;
     match impl_name {
         "ResolutionSpecification" => Some(format!("{v}p")),
-        "SourceSpecification" => match v {
-            1 => Some("CAM".to_string()),
-            2 => Some("TELESYNC".to_string()),
-            5 => Some("HDTV".to_string()),
-            6 => Some("WEB-?DL".to_string()),
-            7 => Some("WEBRip".to_string()),
-            8 | 9 => Some("BluRay".to_string()),
+        "SourceSpecification" => {
+            if is_sonarr {
+                match v {
+                    1 => Some("HDTV".to_string()),
+                    2 => Some("Raw-?HD".to_string()),
+                    3 => Some("WEB-?DL".to_string()),
+                    4 => Some("WEBRip".to_string()),
+                    5 => Some("DVD".to_string()),
+                    6 => Some("BluRay".to_string()),
+                    7 => Some("REMUX".to_string()),
+                    _ => None,
+                }
+            } else {
+                match v {
+                    1 => Some("CAM".to_string()),
+                    2 => Some("TELESYNC".to_string()),
+                    3 => Some("TELECINE".to_string()),
+                    4 => Some("WORKPRINT".to_string()),
+                    5 => Some("DVD".to_string()),
+                    6 => Some("HDTV".to_string()),
+                    7 => Some("WEB-?DL".to_string()),
+                    8 => Some("WEBRip".to_string()),
+                    9 => Some("BluRay".to_string()),
+                    _ => None,
+                }
+            }
+        }
+        "QualityModifierSpecification" => match v {
+            1 => Some("REGIONAL".to_string()),
+            2 => Some("SCREENER".to_string()),
+            3 => Some("RAW-?HD".to_string()),
+            4 => Some("BR-?DISK".to_string()),
+            5 => Some("REMUX".to_string()),
             _ => None,
         },
-        "QualityModifierSpecification" => match v {
-            5 => Some("REMUX".to_string()),
+        "LanguageSpecification" => match v {
+            -2 => Some("Original".to_string()),
+            -1 => Some("Any".to_string()),
+            1 => Some("English".to_string()),
+            2 => Some("French".to_string()),
+            3 => Some("Spanish".to_string()),
+            4 => Some("German".to_string()),
+            5 => Some("Italian".to_string()),
+            8 => Some("Japanese".to_string()),
+            10 => Some("Chinese".to_string()),
+            21 => Some("Korean".to_string()),
             _ => None,
         },
         _ => Some(v.to_string()),
     }
+}
+
+pub(crate) fn map_trash_numeric_field(impl_name: &str, n: &serde_json::Number) -> Option<String> {
+    map_arr_numeric_field(impl_name, n, false)
 }
 
 fn slug_from_url(url: &str, fallback_name: &str) -> String {

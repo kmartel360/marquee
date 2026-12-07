@@ -22,7 +22,7 @@ use crate::{
         CANONICAL_QUALITIES, CustomFormat, FormatCondition, GlobalSizeLimits, QualityProfile,
         QualityTierConfig, load_global_size_limits, normalize_external_quality,
         save_global_size_limits,
-        sync::{build_canonical_tiers, map_trash_implementation, map_trash_numeric_field},
+        sync::{build_canonical_tiers, map_arr_numeric_field, map_trash_implementation},
     },
     routes::AppState,
 };
@@ -142,14 +142,34 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
         )
         .route(
             "/customformat",
-            get(list_custom_formats).post(create_custom_format),
+            get(move |state: State<Arc<AppState>>, auth: ArrAuth| async move {
+                list_custom_formats(state, auth, flavor).await
+            })
+            .post(
+                move |state: State<Arc<AppState>>,
+                      auth: ArrAuth,
+                      body: Json<ArrCustomFormat>| async move {
+                    create_custom_format(state, auth, flavor, body).await
+                },
+            ),
         )
         .route("/customformat/schema", get(custom_format_schema))
         .route(
             "/customformat/{id}",
-            get(get_custom_format)
-                .put(update_custom_format)
-                .delete(delete_custom_format),
+            get(
+                move |state: State<Arc<AppState>>, auth: ArrAuth, path: Path<i32>| async move {
+                    get_custom_format(state, auth, flavor, path).await
+                },
+            )
+            .put(
+                move |state: State<Arc<AppState>>,
+                      auth: ArrAuth,
+                      path: Path<i32>,
+                      body: Json<ArrCustomFormat>| async move {
+                    update_custom_format(state, auth, flavor, path, body).await
+                },
+            )
+            .delete(delete_custom_format),
         )
         .route(
             "/qualityprofile",
@@ -528,7 +548,7 @@ fn condition_to_arr_impl(cond_type: &str, pattern: &str) -> &'static str {
     }
 }
 
-fn condition_to_arr_fields(cond_type: &str, pattern: &str) -> serde_json::Value {
+fn condition_to_arr_fields(cond_type: &str, pattern: &str, flavor: ArrFlavor) -> serde_json::Value {
     match cond_type {
         "size" => {
             let parts: Vec<&str> = pattern.split("..").collect();
@@ -554,15 +574,31 @@ fn condition_to_arr_fields(cond_type: &str, pattern: &str) -> serde_json::Value 
         }
         "source" => {
             let lower = pattern.trim().to_ascii_lowercase();
-            let numeric = match lower.as_str() {
-                "cam" => Some(1),
-                "telesync" | "ts" => Some(2),
-                "hdtv" => Some(5),
-                "web-?dl" | "web-dl" | "webdl" => Some(6),
-                "webrip" => Some(7),
-                "bluray" | "blu-ray" => Some(9),
-                "remux" => Some(5),
-                _ => None,
+            let numeric = if flavor == ArrFlavor::Sonarr {
+                match lower.as_str() {
+                    "hdtv" => Some(1),
+                    "raw-?hd" | "rawhd" => Some(2),
+                    "web-?dl" | "web-dl" | "webdl" => Some(3),
+                    "webrip" => Some(4),
+                    "dvd" => Some(5),
+                    "bluray" | "blu-ray" => Some(6),
+                    "remux" => Some(7),
+                    _ => None,
+                }
+            } else {
+                match lower.as_str() {
+                    "cam" => Some(1),
+                    "telesync" | "ts" => Some(2),
+                    "telecine" => Some(3),
+                    "workprint" => Some(4),
+                    "dvd" => Some(5),
+                    "hdtv" => Some(6),
+                    "web-?dl" | "web-dl" | "webdl" => Some(7),
+                    "webrip" => Some(8),
+                    "bluray" | "blu-ray" => Some(9),
+                    "remux" => Some(5),
+                    _ => None,
+                }
             };
             if let Some(n) = numeric {
                 serde_json::json!([{ "name": "value", "value": n }])
@@ -574,7 +610,7 @@ fn condition_to_arr_fields(cond_type: &str, pattern: &str) -> serde_json::Value 
     }
 }
 
-fn cf_to_arr(cf: &CustomFormat) -> ArrCustomFormat {
+fn cf_to_arr(cf: &CustomFormat, flavor: ArrFlavor) -> ArrCustomFormat {
     ArrCustomFormat {
         id: uuid_to_arr_id(&cf.id),
         name: cf.name.clone(),
@@ -590,7 +626,7 @@ fn cf_to_arr(cf: &CustomFormat) -> ArrCustomFormat {
                     implementation_name: Some(impl_name.to_string()),
                     negate: c.negate,
                     required: c.required,
-                    fields: condition_to_arr_fields(&c.condition_type, &c.pattern),
+                    fields: condition_to_arr_fields(&c.condition_type, &c.pattern, flavor),
                 }
             })
             .collect(),
@@ -611,7 +647,8 @@ fn extract_arr_field<'a>(fields: &'a serde_json::Value, key: &str) -> Option<&'a
     }
 }
 
-fn arr_specs_to_conditions(specs: &[ArrSpecification]) -> Vec<FormatCondition> {
+fn arr_specs_to_conditions(specs: &[ArrSpecification], flavor: ArrFlavor) -> Vec<FormatCondition> {
+    let is_sonarr = flavor == ArrFlavor::Sonarr;
     specs
         .iter()
         .filter_map(|spec| {
@@ -642,7 +679,7 @@ fn arr_specs_to_conditions(specs: &[ArrSpecification]) -> Vec<FormatCondition> {
             let pattern = match val {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => {
-                    map_trash_numeric_field(&spec.implementation, n)?
+                    map_arr_numeric_field(&spec.implementation, n, is_sonarr)?
                 }
                 _ => return None,
             };
@@ -663,6 +700,7 @@ fn arr_specs_to_conditions(specs: &[ArrSpecification]) -> Vec<FormatCondition> {
 async fn list_custom_formats(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
 ) -> Result<Json<Vec<ArrCustomFormat>>, AppError> {
     auth.require_permission("library.view")?;
     let rows = custom_formats::Entity::find()
@@ -672,7 +710,7 @@ async fn list_custom_formats(
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(Json(
         rows.into_iter()
-            .map(|m| cf_to_arr(&CustomFormat::from_model(m)))
+            .map(|m| cf_to_arr(&CustomFormat::from_model(m), flavor))
             .collect(),
     ))
 }
@@ -680,6 +718,7 @@ async fn list_custom_formats(
 async fn get_custom_format(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
     Path(id): Path<i32>,
 ) -> Result<Json<ArrCustomFormat>, AppError> {
     auth.require_permission("library.view")?;
@@ -691,12 +730,13 @@ async fn get_custom_format(
         .into_iter()
         .find(|m| uuid_to_arr_id(&m.id) == id)
         .ok_or(AppError::NotFound)?;
-    Ok(Json(cf_to_arr(&CustomFormat::from_model(found))))
+    Ok(Json(cf_to_arr(&CustomFormat::from_model(found), flavor)))
 }
 
 async fn create_custom_format(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
     Json(body): Json<ArrCustomFormat>,
 ) -> Result<(StatusCode, Json<ArrCustomFormat>), AppError> {
     auth.require_permission("system.settings")?;
@@ -704,7 +744,7 @@ async fn create_custom_format(
     if name.is_empty() {
         return Err(AppError::BadRequest("Custom format name is required".to_string()));
     }
-    let conditions = arr_specs_to_conditions(&body.specifications);
+    let conditions = arr_specs_to_conditions(&body.specifications, flavor);
     let now = Utc::now().fixed_offset();
     let id = Uuid::new_v4().to_string();
 
@@ -730,13 +770,14 @@ async fn create_custom_format(
 
     Ok((
         StatusCode::CREATED,
-        Json(cf_to_arr(&CustomFormat::from_model(inserted))),
+        Json(cf_to_arr(&CustomFormat::from_model(inserted), flavor)),
     ))
 }
 
 async fn update_custom_format(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
     Path(id): Path<i32>,
     Json(body): Json<ArrCustomFormat>,
 ) -> Result<Json<ArrCustomFormat>, AppError> {
@@ -757,7 +798,7 @@ async fn update_custom_format(
         ));
     }
 
-    let conditions = arr_specs_to_conditions(&body.specifications);
+    let conditions = arr_specs_to_conditions(&body.specifications, flavor);
     let mut active: custom_formats::ActiveModel = existing.into();
     active.name = Set(name);
     active.include_when_renaming = Set(body.include_custom_format_when_renaming);
@@ -769,7 +810,7 @@ async fn update_custom_format(
         .update(&state.db)
         .await
         .map_err(|e| AppError::BadRequest(format!("Failed to update custom format: {e}")))?;
-    Ok(Json(cf_to_arr(&CustomFormat::from_model(updated))))
+    Ok(Json(cf_to_arr(&CustomFormat::from_model(updated), flavor)))
 }
 
 async fn delete_custom_format(

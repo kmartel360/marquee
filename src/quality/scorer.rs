@@ -221,16 +221,18 @@ pub fn is_upgrade(
     }
 }
 
-/// Evaluate all conditions of a Custom Format:
+/// Evaluate all conditions of a Custom Format using exact Radarr/Sonarr v3 semantics:
 /// - All `required == true` conditions MUST pass.
-/// - If any `required == false` (optional) conditions exist, at least ONE of them MUST pass.
+/// - `required == false` (optional) conditions are grouped by specification type
+///   (`condition_type`): within each type group, at least ONE condition must pass
+///   (OR within a type, AND across different types).
 pub fn matches_custom_format(raw_title: &str, parsed: &ParsedRelease, cf: &CustomFormat) -> bool {
     if cf.conditions.is_empty() {
         return false;
     }
 
-    let mut has_optional = false;
-    let mut any_optional_passed = false;
+    let mut optional_groups: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
 
     for cond in &cf.conditions {
         let passed = evaluate_condition(raw_title, parsed, cond);
@@ -239,18 +241,36 @@ pub fn matches_custom_format(raw_title: &str, parsed: &ParsedRelease, cf: &Custo
                 return false;
             }
         } else {
-            has_optional = true;
+            let group_key = normalize_condition_group(&cond.condition_type);
+            let entry = optional_groups.entry(group_key).or_insert(false);
             if passed {
-                any_optional_passed = true;
+                *entry = true;
             }
         }
     }
 
-    !has_optional || any_optional_passed
+    optional_groups.values().all(|&passed| passed)
+}
+
+fn normalize_condition_group(cond_type: &str) -> String {
+    match cond_type.to_ascii_lowercase().as_str() {
+        "release_title" | "releasetitlespecification" => "release_title".to_string(),
+        "release_group" | "releasegroupspecification" => "release_group".to_string(),
+        "resolution" | "resolutionspecification" => "resolution".to_string(),
+        "source" | "sourcespecification" => "source".to_string(),
+        "quality_modifier" | "qualitymodifierspecification" => "quality_modifier".to_string(),
+        "edition" | "editionspecification" => "edition".to_string(),
+        "language" | "languagespecification" => "language".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn evaluate_condition(raw_title: &str, parsed: &ParsedRelease, cond: &FormatCondition) -> bool {
     let cond_type = cond.condition_type.to_ascii_lowercase();
+    if matches!(cond_type.as_str(), "size" | "sizespecification" | "indexer_flag" | "indexerflagspecification") {
+        // Size and indexer-flag specs are not release-title regexes; avoid false positives.
+        return cond.negate;
+    }
     let is_source = matches!(
         cond_type.as_str(),
         "source" | "sourcespecification" | "quality_modifier" | "qualitymodifierspecification"
@@ -303,4 +323,99 @@ fn evaluate_condition(raw_title: &str, parsed: &ParsedRelease, cond: &FormatCond
     };
 
     if cond.negate { !matched } else { matched }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quality::sync::map_arr_numeric_field;
+
+    #[test]
+    fn optional_conditions_are_ored_within_type_and_anded_across_types() {
+        // Profilarr Tier 1 style: optional Resolution (1080p) + optional ReleaseGroup (DON | FraMeSToR).
+        // A 1080p release from SPARKS must NOT match just because Resolution=1080p passed.
+        let cf = CustomFormat {
+            id: "cf-tier1".to_string(),
+            name: "1080p Quality Tier 1".to_string(),
+            description: None,
+            category: "release_groups".to_string(),
+            include_when_renaming: false,
+            conditions: vec![
+                FormatCondition {
+                    name: "1080p".to_string(),
+                    condition_type: "resolution".to_string(),
+                    pattern: "1080p".to_string(),
+                    negate: false,
+                    required: false,
+                },
+                FormatCondition {
+                    name: "DON".to_string(),
+                    condition_type: "release_group".to_string(),
+                    pattern: "^DON$".to_string(),
+                    negate: false,
+                    required: false,
+                },
+                FormatCondition {
+                    name: "FraMeSToR".to_string(),
+                    condition_type: "release_group".to_string(),
+                    pattern: "^FraMeSToR$".to_string(),
+                    negate: false,
+                    required: false,
+                },
+            ],
+            source: "profilarr".to_string(),
+            external_id: None,
+        };
+
+        let sparks = parse_release_name("Dune.Part.Two.2024.1080p.BluRay.x264-SPARKS");
+        assert!(!matches_custom_format(
+            "Dune.Part.Two.2024.1080p.BluRay.x264-SPARKS",
+            &sparks,
+            &cf
+        ));
+
+        let don = parse_release_name("Dune.Part.Two.2024.1080p.BluRay.x264-DON");
+        assert!(matches_custom_format(
+            "Dune.Part.Two.2024.1080p.BluRay.x264-DON",
+            &don,
+            &cf
+        ));
+    }
+
+    #[test]
+    fn radarr_and_sonarr_source_enums_map_correctly() {
+        // Radarr: 7=WEB-DL, 8=WEBRip, 9=BluRay
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &serde_json::Number::from(7), false)
+                .as_deref(),
+            Some("WEB-?DL")
+        );
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &serde_json::Number::from(8), false)
+                .as_deref(),
+            Some("WEBRip")
+        );
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &serde_json::Number::from(9), false)
+                .as_deref(),
+            Some("BluRay")
+        );
+
+        // Sonarr: 3=WEB-DL, 4=WEBRip, 6=BluRay, 7=REMUX
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &serde_json::Number::from(3), true)
+                .as_deref(),
+            Some("WEB-?DL")
+        );
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &serde_json::Number::from(4), true)
+                .as_deref(),
+            Some("WEBRip")
+        );
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &serde_json::Number::from(6), true)
+                .as_deref(),
+            Some("BluRay")
+        );
+    }
 }
