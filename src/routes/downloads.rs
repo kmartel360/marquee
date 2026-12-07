@@ -144,6 +144,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/tracked/{id}/candidates", get(list_tracked_manual_import_candidates))
         .route("/tracked/{id}/retry-import", post(retry_tracked_import))
         .route("/tracked/{id}/manual-import", post(manual_import_tracked))
+        .route("/tracked/{id}/dismiss", post(dismiss_tracked_download))
         .route("/delayed", get(list_delayed_grabs))
         .route("/delayed/{id}/grab-now", post(grab_delayed_now))
         .route("/delayed/{id}", delete(cancel_delayed_grab))
@@ -962,6 +963,41 @@ async fn list_tracked_manual_import_candidates(
         candidate_files,
         episodes: episode_options,
     }))
+}
+
+async fn dismiss_tracked_download(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("queue.manage")?;
+
+    let Some(existing) = tracked_downloads::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    if !matches!(existing.state.as_str(), "needs_manual_import" | "failed") {
+        return Err(AppError::BadRequest(format!(
+            "Cannot dismiss download in state '{}'",
+            existing.state
+        )));
+    }
+
+    let mut active: tracked_downloads::ActiveModel = existing.into();
+    active.state = Set("removed".to_string());
+    active.status_message = Set(Some("Dismissed by user".to_string()));
+    active.updated_at = Set(Utc::now().fixed_offset());
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    state.events.publish(AppEvent::QueueUpdated);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn retry_tracked_import(

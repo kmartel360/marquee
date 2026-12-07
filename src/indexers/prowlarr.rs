@@ -590,14 +590,16 @@ pub async fn sync_from_prowlarr(
                 .unwrap_or(if protocol == "torznab" { 1 } else { 0 })
                 .max(0);
 
-            let mut tags: Vec<String> = remote
+            // Prowlarr indexer tags (e.g. `flaresolverr`, proxy tags) are Prowlarr-internal
+            // and must NOT be imported as Marquee media-routing tags — otherwise those indexers
+            // get excluded from every Movie/TV search that doesn't carry the same tag.
+            let prowlarr_remote_labels: Vec<String> = remote
                 .tags
                 .iter()
                 .filter_map(|tid| tags_map.get(tid).cloned())
+                .filter(|t| !t.eq_ignore_ascii_case("prowlarr"))
                 .collect();
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case("prowlarr")) {
-                tags.push("prowlarr".to_string());
-            }
+            let tags: Vec<String> = vec!["prowlarr".to_string()];
 
             let matched = existing_indexers
                 .iter()
@@ -611,13 +613,20 @@ pub async fn sync_from_prowlarr(
 
             if let Some(existing) = matched {
                 seen_indexer_ids.insert(existing.id.clone());
-                // Preserve any Marquee-local tags already assigned to this indexer while adding Prowlarr tags.
+                // Preserve any Marquee-local routing tags while stripping previously imported
+                // Prowlarr-internal tags (e.g. `flaresolverr`) and keeping the `"prowlarr"` provenance tag.
                 let mut merged_tags: Vec<String> =
-                    serde_json::from_str(&existing.tags_json).unwrap_or_default();
-                for t in &tags {
-                    if !merged_tags.iter().any(|m| m.eq_ignore_ascii_case(t)) {
-                        merged_tags.push(t.clone());
-                    }
+                    serde_json::from_str::<Vec<String>>(&existing.tags_json)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| {
+                            !prowlarr_remote_labels
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(t))
+                        })
+                        .collect();
+                if !merged_tags.iter().any(|m| m.eq_ignore_ascii_case("prowlarr")) {
+                    merged_tags.push("prowlarr".to_string());
                 }
                 let mut active: indexers::ActiveModel = existing.clone().into();
                 active.name = Set(remote.name.trim().to_string());

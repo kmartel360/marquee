@@ -452,6 +452,24 @@ async function loadAll(silent = false) {
   }
 }
 
+async function dismissTrackedDownload(item: TrackedDownloadItem) {
+  if (isBusy(item.id)) return
+  setBusy(item.id, true)
+  error.value = null
+  notice.value = null
+  try {
+    await apiFetch(`/api/v1/downloads/tracked/${encodeURIComponent(item.id)}/dismiss`, {
+      method: 'POST',
+    })
+    notice.value = `Dismissed "${item.release_title}".`
+    await loadAll(true)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to dismiss item'
+  } finally {
+    setBusy(item.id, false)
+  }
+}
+
 async function retryTrackedImport(item: TrackedDownloadItem) {
   if (isBusy(item.id)) return
   setBusy(item.id, true)
@@ -870,6 +888,16 @@ onBeforeUnmount(() => {
             <Button size="sm" class="h-10 text-xs sm:h-7 sm:text-[11px]" @click="openManualImport(t)">
               <FolderInput class="size-3" />
               Manual Import
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              class="h-10 text-xs text-muted-foreground hover:text-foreground sm:h-7 sm:text-[11px]"
+              :disabled="isBusy(t.id)"
+              @click="dismissTrackedDownload(t)"
+            >
+              <X class="size-3" />
+              Dismiss
             </Button>
           </div>
         </div>
