@@ -21,12 +21,12 @@ migration = { path = "migration" }
 
 # Web & Embedded UI
 axum = "0.8"
-axum-extra = { version = "0.10", features = ["cookie"] }
+axum-extra = { version = "0.12", features = ["cookie"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "timeout", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["trace", "timeout", "compression-gzip"] }
 rust-embed = { version = "8", features = ["compression"] }
 mime_guess = "2"
 
@@ -41,11 +41,11 @@ sea-orm = { version = "1.1", features = [
 ] }
 
 # Auth & Crypto
-argon2 = "0.5"
-chacha20poly1305 = "0.10"
-sha2 = "0.10"
-rand = "0.8"
-base64 = "0.22"
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+sha2 = "0.11"
+rand = "0.10"
+base64 = "0.23"
 hex = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -53,18 +53,20 @@ time = "0.3"
 
 # Cache, Rate Limiting & Proxy
 moka = { version = "0.12", features = ["future"] }
-governor = "0.8"
+governor = "0.10"
 ipnet = "2.10"
 url = "2.5"
 
 # Outbound HTTP & External Auth Providers (100% rustls)
-reqwest = { version = "0.12", default-features = false, features = [
-    "rustls-tls",
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
     "json",
+    "form",
+    "query",
     "multipart",
     "socks",
 ] }
-jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 
 # CLI, Config, Serialization & Observability
 clap = { version = "4", features = ["derive", "env"] }

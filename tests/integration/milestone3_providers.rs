@@ -39,7 +39,12 @@ fn test_oct_jwk(kid: &str, secret: &[u8]) -> serde_json::Value {
 fn sign_test_jwt(kid: &str, secret: &[u8], claims: &serde_json::Value) -> String {
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some(kid.to_string());
-    encode(&header, claims, &EncodingKey::from_secret(secret)).expect("sign test jwt")
+    encode(
+        &header,
+        claims,
+        &EncodingKey::from_secret(secret).expect("valid test jwt secret"),
+    )
+    .expect("sign test jwt")
 }
 
 #[tokio::test]

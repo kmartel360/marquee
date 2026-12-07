@@ -19,7 +19,7 @@ RUN npm run build
 FROM lukemathwalker/cargo-chef:latest-rust-1-trixie AS chef
 WORKDIR /src
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends lld \
+    && apt-get install -y --no-install-recommends lld cmake \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 

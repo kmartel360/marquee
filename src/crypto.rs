@@ -3,14 +3,14 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use argon2::{
     Argon2,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 use chacha20poly1305::{
     ChaCha20Poly1305, Key, Nonce,
     aead::{Aead, KeyInit},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 
 const CIPHER_PREFIX: &str = "v1:";
@@ -65,7 +65,9 @@ impl SecretKey {
         }
 
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("OS CSPRNG failure: {e}"))?;
         let encoded = STANDARD.encode(bytes);
 
         write_secret_file(&key_path, &encoded)?;
@@ -82,13 +84,16 @@ impl SecretKey {
     }
 
     pub fn encrypt(&self, plaintext: &str) -> Result<String> {
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.bytes));
+        let key = Key::from(self.bytes);
+        let cipher = ChaCha20Poly1305::new(&key);
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        SysRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|e| anyhow::anyhow!("OS CSPRNG failure: {e}"))?;
+        let nonce = Nonce::from(nonce_bytes);
 
         let ciphertext = cipher
-            .encrypt(nonce, plaintext.as_bytes())
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|_| anyhow::anyhow!("AEAD encryption failed"))?;
 
         let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
@@ -110,9 +115,12 @@ impl SecretKey {
         }
 
         let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.bytes));
+        let key = Key::from(self.bytes);
+        let cipher = ChaCha20Poly1305::new(&key);
+        let nonce = Nonce::try_from(nonce_bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
         let plaintext = cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+            .decrypt(&nonce, ciphertext)
             .map_err(|_| anyhow::anyhow!("AEAD decryption failed (wrong key or tampered data)"))?;
 
         String::from_utf8(plaintext).context("Decrypted secret is not valid UTF-8")
@@ -180,10 +188,9 @@ pub fn hash_password(password: &str) -> Result<String> {
     if password.len() > MAX_PASSWORD_BYTES {
         bail!("Password must not exceed {MAX_PASSWORD_BYTES} bytes");
     }
-    let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
     let hash = argon2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|e| anyhow::anyhow!("Password hashing failed: {e}"))?;
     Ok(hash.to_string())
 }
@@ -214,7 +221,9 @@ pub fn verify_dummy_password(password: &str) {
 
 pub fn generate_opaque_token() -> String {
     let mut buf = [0u8; 32];
-    OsRng.fill_bytes(&mut buf);
+    SysRng
+        .try_fill_bytes(&mut buf)
+        .expect("OS CSPRNG unavailable");
     URL_SAFE_NO_PAD.encode(buf)
 }
 
