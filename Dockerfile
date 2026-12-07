@@ -3,7 +3,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Build Vue 3 + Vite + Tailwind + shadcn-vue frontend -> ui/dist
 # -----------------------------------------------------------------------------
-FROM node:22-alpine AS ui-builder
+FROM node:24-alpine AS ui-builder
 WORKDIR /src/ui
 
 COPY ui/package.json ui/package-lock.json* ./
@@ -16,7 +16,7 @@ RUN npm run build
 # -----------------------------------------------------------------------------
 # Stage 2: Plan & cache Rust dependencies with cargo-chef (100% rustls)
 # -----------------------------------------------------------------------------
-FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1-trixie AS chef
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends lld \
@@ -52,7 +52,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # -----------------------------------------------------------------------------
 # Stage 4: Minimal cross-platform runtime (non-root PUID/PGID, /config, TZ)
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 LABEL org.opencontainers.image.title="Marquee" \
       org.opencontainers.image.description="Self-contained media management app with community-grade auth and reverse-proxy reliability" \

@@ -9,7 +9,7 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
-  FileVideo,
+  FileVideoCamera,
   Film,
   FolderSearch,
   FolderSync,
@@ -2056,7 +2056,7 @@ watch(activeVersionId, () => {
                   >
                     <div class="flex flex-wrap items-start justify-between gap-2">
                       <div class="flex min-w-0 flex-1 items-start gap-2 font-mono">
-                        <FileVideo class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                        <FileVideoCamera class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
                         <span class="break-all" :title="f.relative_path">{{ formatRelativeFilePath(f.relative_path, activeVersion.folder_path) }}</span>
                       </div>
                       <div class="flex shrink-0 items-center gap-1.5">
@@ -2330,7 +2330,7 @@ watch(activeVersionId, () => {
                       class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 sm:pl-6 text-[11px]"
                     >
                       <div class="flex w-full sm:w-auto min-w-0 sm:flex-1 items-start sm:items-center gap-1.5 font-mono text-muted-foreground">
-                        <FileVideo class="mt-0.5 sm:mt-0 size-3 shrink-0" />
+                        <FileVideoCamera class="mt-0.5 sm:mt-0 size-3 shrink-0" />
                         <span class="break-all sm:truncate" :title="f.relative_path">{{ activeVersion ? formatRelativeFilePath(f.relative_path, activeVersion.folder_path) : f.relative_path }}</span>
                       </div>
                       <div class="flex flex-wrap items-center gap-1.5">

@@ -14,23 +14,23 @@
   "dependencies": {
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "lucide-vue-next": "^0.511.0",
-    "pinia": "^3.0.2",
+    "lucide-vue-next": "^1.0.0",
+    "pinia": "^4.1.0",
     "reka-ui": "^2.2.1",
     "tailwind-merge": "^3.3.0",
-    "vue": "^3.5.13",
-    "vue-router": "^4.5.1"
+    "vue": "^3.5.34",
+    "vue-router": "^5.6.1"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.1.4",
-    "@types/node": "^22.15.3",
-    "@vitejs/plugin-vue": "^5.2.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^6.1.1",
     "@vue/test-utils": "^2.4.6",
-    "happy-dom": "^17.4.4",
-    "tailwindcss": "^4.1.4",
-    "typescript": "~5.8.3",
-    "vite": "^6.3.2",
-    "vitest": "^3.1.2",
-    "vue-tsc": "^2.2.8"
+    "happy-dom": "^21.0.4",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~6.0.3",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.1"
   }
 }

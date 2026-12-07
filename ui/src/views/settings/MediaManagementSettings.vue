@@ -3,7 +3,7 @@ import {
   ArrowRight,
   Ban,
   CircleCheck,
-  FileCode2,
+  FileCodeCorner,
   FolderSync,
   HardDrive,
   Plus,
@@ -435,7 +435,7 @@ async function applyOrganize() {
 
 const activeTab = ref<'naming' | 'handling' | 'organize' | 'exclusions'>('naming')
 const tabs = computed<PageTabItem<'naming' | 'handling' | 'organize' | 'exclusions'>[]>(() => [
-  { id: 'naming', label: 'Naming Templates', icon: FileCode2 },
+  { id: 'naming', label: 'Naming Templates', icon: FileCodeCorner },
   { id: 'handling', label: 'Import & File Handling', icon: HardDrive },
   { id: 'organize', label: 'Bulk Organize', icon: FolderSync },
   { id: 'exclusions', label: 'Import Exclusions', icon: Ban, count: exclusions.value.length },
@@ -497,7 +497,7 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
               <CardTitle class="flex items-center gap-2">
-                <FileCode2 class="size-4" />
+                <FileCodeCorner class="size-4" />
                 File &amp; Directory Naming
               </CardTitle>
               <CardDescription>

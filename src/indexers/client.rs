@@ -541,7 +541,10 @@ fn check_newznab_error(xml: &str) -> Result<()> {
                     let mut desc = String::new();
                     for attr in e.attributes().flatten() {
                         let key = local_name(attr.key.as_ref());
-                        let val = attr.unescape_value().unwrap_or_default().to_string();
+                        let val = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .unwrap_or_default()
+                            .to_string();
                         if key.eq_ignore_ascii_case("code") {
                             code = val;
                         } else if key.eq_ignore_ascii_case("description") {
@@ -620,6 +623,7 @@ pub fn parse_rss_xml(
 
     let mut in_item = false;
     let mut current_tag = String::new();
+    let mut current_text = String::new();
 
     let mut title = String::new();
     let mut guid = String::new();
@@ -674,6 +678,7 @@ pub fn parse_rss_xml(
                         &mut tvdb_id,
                     );
                     current_tag = tag;
+                    current_text.clear();
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -696,32 +701,28 @@ pub fn parse_rss_xml(
                 }
             }
             Ok(Event::Text(e)) => {
-                if in_item {
-                    let text = e.unescape().unwrap_or_default().trim().to_string();
-                    if !text.is_empty() {
-                        match current_tag.as_str() {
-                            "title" => title = text,
-                            "guid" => guid = text,
-                            "link" => link = text,
-                            "comments" => info_url = Some(text),
-                            "pubdate" => publish_date = Some(text),
-                            "size" => {
-                                if let Ok(s) = text.parse::<u64>()
-                                    && s > 0
-                                {
-                                    size_bytes = Some(s);
-                                }
-                            }
-                            _ => {}
-                        }
+                if in_item && !current_tag.is_empty() {
+                    current_text.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if in_item && !current_tag.is_empty() {
+                    if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        current_text.push(ch);
+                    } else if let Some(s) = quick_xml::escape::resolve_xml_entity(e.as_ref()) {
+                        current_text.push_str(s);
                     }
                 }
             }
             Ok(Event::CData(e)) => {
-                if in_item
-                    && let Ok(text) = std::str::from_utf8(e.as_ref())
-                {
-                    let trimmed = text.trim();
+                if in_item && !current_tag.is_empty() {
+                    current_text.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if in_item && !current_tag.is_empty() && tag == current_tag {
+                    let trimmed = current_text.trim();
                     if !trimmed.is_empty() {
                         match current_tag.as_str() {
                             "title" => title = trimmed.to_string(),
@@ -739,10 +740,8 @@ pub fn parse_rss_xml(
                             _ => {}
                         }
                     }
+                    current_text.clear();
                 }
-            }
-            Ok(Event::End(e)) => {
-                let tag = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if tag == "item" && in_item {
                     in_item = false;
                     if !title.is_empty() {
@@ -899,15 +898,17 @@ fn compute_age_hours(pub_date: &str) -> Option<f64> {
     Some(secs as f64 / 3600.0)
 }
 
-fn local_name(bytes: &[u8]) -> &str {
-    let s = std::str::from_utf8(bytes).unwrap_or("");
-    s.rsplit(':').next().unwrap_or(s)
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
 }
 
 fn attr_str(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if local_name(attr.key.as_ref()).eq_ignore_ascii_case(target) {
-            return attr.unescape_value().ok().map(|v| v.to_string());
+            return attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.to_string());
         }
     }
     None
