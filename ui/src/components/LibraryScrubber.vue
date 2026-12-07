@@ -14,6 +14,7 @@ const emit = defineEmits<{
 const hudLabel = ref<string | null>(null)
 const dragging = ref(false)
 let lastDraggedKey: string | null = null
+let handledPointerDown = false
 let hudTimer: ReturnType<typeof setTimeout> | null = null
 
 function triggerJump(tick: ScrubberTick) {
@@ -39,8 +40,17 @@ function handlePointerAt(clientX: number, clientY: number) {
 
 function onPointerDown(e: PointerEvent) {
   dragging.value = true
+  handledPointerDown = true
   lastDraggedKey = null
   handlePointerAt(e.clientX, e.clientY)
+}
+
+function onTickClick(tick: ScrubberTick) {
+  if (handledPointerDown) {
+    handledPointerDown = false
+    return
+  }
+  triggerJump(tick)
 }
 
 function onWindowPointerMove(e: PointerEvent) {
@@ -56,11 +66,13 @@ function onWindowPointerUp() {
 onMounted(() => {
   window.addEventListener('pointermove', onWindowPointerMove)
   window.addEventListener('pointerup', onWindowPointerUp)
+  window.addEventListener('pointercancel', onWindowPointerUp)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onWindowPointerMove)
   window.removeEventListener('pointerup', onWindowPointerUp)
+  window.removeEventListener('pointercancel', onWindowPointerUp)
   if (hudTimer) clearTimeout(hudTimer)
 })
 </script>
@@ -68,7 +80,7 @@ onBeforeUnmount(() => {
 <template>
   <aside
     aria-label="Quick jump index"
-    class="sticky top-20 hidden max-h-[calc(100vh-6.5rem)] w-12 shrink-0 select-none flex-col items-center rounded-xl border bg-card/70 px-1 py-2 backdrop-blur-xs sm:flex"
+    class="sticky top-20 hidden max-h-[calc(100dvh-6.5rem)] w-14 shrink-0 select-none flex-col items-center rounded-xl border bg-card/70 px-1 py-2 backdrop-blur-xs sm:flex"
     style="touch-action: none"
     @pointerdown="onPointerDown"
   >
@@ -86,7 +98,7 @@ onBeforeUnmount(() => {
         type="button"
         :data-scrubber-key="tick.key"
         :disabled="!tick.active"
-        class="w-full rounded px-0.5 py-0.5 text-center font-mono text-[11px] leading-tight transition-colors"
+        class="w-full truncate rounded px-0.5 py-0.5 text-center font-mono text-[11px] leading-tight transition-colors"
         :class="[
           !tick.active
             ? 'cursor-default text-muted-foreground/30'
@@ -94,7 +106,7 @@ onBeforeUnmount(() => {
               ? 'cursor-pointer bg-primary font-semibold text-primary-foreground'
               : 'cursor-pointer font-medium text-foreground/85 hover:bg-accent hover:text-accent-foreground',
         ]"
-        @click="triggerJump(tick)"
+        @click="onTickClick(tick)"
       >
         {{ tick.key }}
       </button>

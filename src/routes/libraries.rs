@@ -31,7 +31,8 @@ use crate::{
         importer::recycle_or_remove,
         lifecycle::{
             VirtualLibraryRules, apply_monitor_preset_to_target, compute_target_cutoff_met,
-            derive_version_label, extract_audio_languages, language_aliases,
+            derive_version_label, extract_audio_languages, init_new_episodes_for_target,
+            language_aliases,
             normalize_min_availability, normalize_monitor_preset, normalize_series_type,
             normalize_tags, parse_tags_json, prune_orphaned_media_items, render_target_folder_path,
             resolve_quality_profile_id,
@@ -726,6 +727,12 @@ async fn create_library(
         if p.is_empty() || !seen_paths.insert(p.clone()) {
             continue;
         }
+        crate::routes::media_management::ensure_root_not_overlapping_recycle_bin(
+            &state.db,
+            &state.secret_key,
+            &p,
+        )
+        .await?;
         let rf = root_folders::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
             library_id: Set(lib_id.clone()),
@@ -957,6 +964,12 @@ async fn add_root_folder(
             "Root folder path is required".to_string(),
         ));
     }
+    crate::routes::media_management::ensure_root_not_overlapping_recycle_bin(
+        &state.db,
+        &state.secret_key,
+        &path,
+    )
+    .await?;
 
     let txn = state
         .db
@@ -2867,7 +2880,7 @@ async fn delete_target_files_on_disk(
     db: &sea_orm::DatabaseConnection,
     secret_key: &crate::crypto::SecretKey,
     target: &version_targets::Model,
-    deleting_target_ids: &[String],
+    _deleting_target_ids: &[String],
 ) {
     let Ok(Some(rf)) = root_folders::Entity::find_by_id(&target.root_folder_id)
         .one(db)
@@ -2878,76 +2891,65 @@ async fn delete_target_files_on_disk(
     let mm_cfg = crate::library::media_management::load_config(db, secret_key)
         .await
         .unwrap_or_default();
-    let root_canon = std::fs::canonicalize(&rf.path).ok();
     let files = media_files::Entity::find()
         .filter(media_files::Column::VersionTargetId.eq(&target.id))
         .all(db)
         .await
         .unwrap_or_default();
 
-    let mut deleted_file_parents: Vec<std::path::PathBuf> = Vec::new();
-    for f in files {
-        let full = FsPath::new(&rf.path).join(&f.relative_path);
-        if let (Some(root), Ok(target_canon)) = (&root_canon, std::fs::canonicalize(&full))
-            && target_canon.starts_with(root)
+    let rf_path = rf.path.clone();
+    let folder_path = target.folder_path.clone();
+    let rel_paths: Vec<String> = files.into_iter().map(|f| f.relative_path).collect();
+
+    // Perform all filesystem checks, recycling/removal (including matching sidecars),
+    // and empty-parent cleanup in `spawn_blocking`. Never run `remove_dir_all` so we
+    // never destroy unindexed files or bypass the recycle bin.
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(root) = std::fs::canonicalize(&rf_path) else {
+            return;
+        };
+
+        let mut deleted_file_parents: Vec<std::path::PathBuf> = Vec::new();
+        for rel in rel_paths {
+            let full = FsPath::new(&rf_path).join(&rel);
+            if let Ok(target_canon) = std::fs::canonicalize(&full)
+                && target_canon.starts_with(&root)
+            {
+                if let Some(parent) = target_canon.parent() {
+                    deleted_file_parents.push(parent.to_path_buf());
+                }
+                if !mm_cfg.extra_file_extensions.is_empty() {
+                    for (sidecar, _) in crate::library::importer::find_matching_sidecars(
+                        &target_canon,
+                        &mm_cfg.extra_file_extensions,
+                    ) {
+                        if let Ok(sc_canon) = std::fs::canonicalize(&sidecar)
+                            && sc_canon.starts_with(&root)
+                        {
+                            let _ = crate::library::importer::recycle_or_remove(&sc_canon, &mm_cfg);
+                        }
+                    }
+                }
+                let _ = crate::library::importer::recycle_or_remove(&target_canon, &mm_cfg);
+            }
+        }
+
+        if !mm_cfg.delete_empty_folders {
+            return;
+        }
+
+        if let Ok(folder_canon) = std::fs::canonicalize(&folder_path)
+            && folder_canon != root
+            && folder_canon.starts_with(&root)
         {
-            if let Some(parent) = target_canon.parent() {
-                deleted_file_parents.push(parent.to_path_buf());
-            }
-            let cfg_clone = mm_cfg.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::library::importer::recycle_or_remove(&target_canon, &cfg_clone)
-            })
-            .await;
+            deleted_file_parents.push(folder_canon);
         }
-    }
 
-    let Some(root) = root_canon else {
-        return;
-    };
-
-    if !mm_cfg.delete_empty_folders {
-        return;
-    }
-
-    // Determine whether any OTHER (non-deleted) version_target still uses this target's folder.
-    let folder_canon = std::fs::canonicalize(&target.folder_path).ok();
-    if let Some(folder) = folder_canon
-        && folder != root
-        && folder.starts_with(&root)
-    {
-        let other_targets = version_targets::Entity::find()
-            .filter(version_targets::Column::RootFolderId.eq(&target.root_folder_id))
-            .all(db)
-            .await
-            .unwrap_or_default();
-        let deleting_set: HashSet<&str> = deleting_target_ids.iter().map(String::as_str).collect();
-        let folder_shared = other_targets.iter().any(|ot| {
-            if deleting_set.contains(ot.id.as_str()) {
-                return false;
-            }
-            std::fs::canonicalize(&ot.folder_path)
-                .ok()
-                .is_some_and(|other_dir| other_dir == folder || other_dir.starts_with(&folder))
-        });
-
-        if !folder_shared {
-            let folder_to_remove = folder.clone();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&folder_to_remove))
-                .await;
+        for start in deleted_file_parents {
+            crate::library::importer::cleanup_empty_parents(&start, &root);
         }
-    }
-
-    // Clean up any empty parent directories left behind by deleted files (stopping strictly before root).
-    if !deleted_file_parents.is_empty() {
-        let root_stop = root.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for start in deleted_file_parents {
-                crate::library::importer::cleanup_empty_parents(&start, &root_stop);
-            }
-        })
-        .await;
-    }
+    })
+    .await;
 }
 
 async fn refresh_media_item(
@@ -3035,7 +3037,7 @@ async fn refresh_media_item(
                     .await
                     .unwrap_or_default();
                 for t in live_targets {
-                    if let Err(err) = apply_monitor_preset_to_target(
+                    if let Err(err) = init_new_episodes_for_target(
                         &state_bg.db,
                         &item_id_bg,
                         &t.id,
@@ -3047,7 +3049,7 @@ async fn refresh_media_item(
                             media_item_id = %item_id_bg,
                             version_target_id = %t.id,
                             error = %err,
-                            "failed to apply monitor preset after refresh"
+                            "failed to initialize new episodes after refresh"
                         );
                     }
                 }
@@ -3199,6 +3201,20 @@ async fn update_version_target(
                 "Root folder not found in target library".to_string(),
             ));
         };
+        if rf.id != target.root_folder_id {
+            let has_indexed_files = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.eq(&target.id))
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+                .is_some();
+            if has_indexed_files {
+                return Err(AppError::BadRequest(
+                    "Cannot change root folder while files are indexed on disk; move or delete existing files first."
+                        .to_string(),
+                ));
+            }
+        }
         effective_rf_id = rf.id.clone();
         active.root_folder_id = Set(rf.id);
         needs_folder_rerender = true;
@@ -3327,6 +3343,8 @@ async fn delete_version_target(
         let db = state.db.clone();
         let secret_key = state.secret_key.clone();
         let http = state.http_client.clone();
+        let item_title = item.title.clone();
+        let target_label = target.label.clone();
         tokio::spawn(async move {
             crate::media_servers::notify_media_servers_on_event(
                 &db,
@@ -3336,6 +3354,13 @@ async fn delete_version_target(
                 crate::media_servers::MediaServerEvent::Delete,
             )
             .await;
+            let payload = crate::notifications::NotificationPayload::new(
+                crate::notifications::NotificationEvent::Delete,
+                format!("Version Deleted: {item_title}"),
+                format!("Deleted version \"{target_label}\" and its files for \"{item_title}\"."),
+                deleted_path.map(|p| serde_json::json!({ "path": p })),
+            );
+            crate::notifications::dispatch_notification(&db, &secret_key, &http, payload).await;
         });
     }
 
@@ -3346,6 +3371,28 @@ async fn delete_version_target(
         .map_err(|e| AppError::Internal(e.into()))?;
 
     if remaining.is_empty() {
+        if query.add_exclusion
+            && let Some(tmdb_id) = item.tmdb_id
+        {
+            let _ = import_exclusions::Entity::insert(import_exclusions::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                media_type: Set(item.media_type.clone()),
+                tmdb_id: Set(tmdb_id),
+                title: Set(item.title.clone()),
+                year: Set(item.year),
+                created_at: Set(Utc::now().fixed_offset()),
+            })
+            .on_conflict(
+                sea_orm::sea_query::OnConflict::columns([
+                    import_exclusions::Column::MediaType,
+                    import_exclusions::Column::TmdbId,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec(&state.db)
+            .await;
+        }
         let _ = media_items::Entity::delete_by_id(&item.id)
             .exec(&state.db)
             .await;
@@ -3453,6 +3500,10 @@ async fn delete_media_file(
         return Err(AppError::NotFound);
     };
 
+    let mm_config = load_media_management_config(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+
     let mut deleted_file_path: Option<String> = None;
     if let Some(rf) = root_folders::Entity::find_by_id(&target.root_folder_id)
         .one(&state.db)
@@ -3461,32 +3512,73 @@ async fn delete_media_file(
     {
         let full = FsPath::new(&rf.path).join(&file.relative_path);
         deleted_file_path = Some(full.to_string_lossy().into_owned());
-        if full.exists() {
-            let root_canon = std::fs::canonicalize(&rf.path)
-                .map_err(|e| AppError::Internal(e.into()))?;
-            let target_canon = std::fs::canonicalize(&full)
-                .map_err(|e| AppError::Internal(e.into()))?;
+        let rf_path = rf.path.clone();
+        let full_owned = full.clone();
+        let cfg_clone = mm_config.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            if !full_owned.exists() {
+                return Ok(());
+            }
+            let root_canon =
+                std::fs::canonicalize(&rf_path).map_err(|e| AppError::Internal(e.into()))?;
+            let target_canon =
+                std::fs::canonicalize(&full_owned).map_err(|e| AppError::Internal(e.into()))?;
             if !target_canon.starts_with(&root_canon) {
                 return Err(AppError::BadRequest(
                     "File path escapes library root folder".to_string(),
                 ));
             }
-            let mm_config = load_media_management_config(&state.db, &state.secret_key)
-                .await
-                .unwrap_or_default();
-            recycle_or_remove(&target_canon, &mm_config).map_err(AppError::Internal)?;
-            if mm_config.delete_empty_folders
+            recycle_or_remove(&target_canon, &cfg_clone).map_err(AppError::Internal)?;
+            if cfg_clone.delete_empty_folders
                 && let Some(parent) = target_canon.parent()
             {
                 crate::library::importer::cleanup_empty_parents(parent, &root_canon);
             }
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))??;
     }
 
     media_files::Entity::delete_by_id(&file.id)
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    if mm_config.unmonitor_deleted_media {
+        if let Some(ep_id) = file.episode_id.as_deref() {
+            let still_has_file = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.eq(&target.id))
+                .filter(media_files::Column::EpisodeId.eq(ep_id))
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+                .is_some();
+            if !still_has_file {
+                let _ = version_target_episodes::Entity::update_many()
+                    .col_expr(
+                        version_target_episodes::Column::Monitored,
+                        sea_orm::sea_query::Expr::value(false),
+                    )
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(&target.id))
+                    .filter(version_target_episodes::Column::EpisodeId.eq(ep_id))
+                    .exec(&state.db)
+                    .await;
+            }
+        } else {
+            let remaining = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.eq(&target.id))
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            if remaining.is_none() {
+                let mut active: version_targets::ActiveModel = target.into();
+                active.monitored = Set(false);
+                active.updated_at = Set(Utc::now().fixed_offset());
+                let _ = active.update(&state.db).await;
+            }
+        }
+    }
 
     {
         let db = state.db.clone();
@@ -3541,6 +3633,24 @@ async fn update_target_monitoring(
         return Err(AppError::NotFound);
     };
 
+    if let Some(ep_ids) = body.episode_ids.as_deref()
+        && !ep_ids.is_empty()
+    {
+        let valid_count = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(&item.id))
+            .filter(episodes::Column::Id.is_in(ep_ids.to_vec()))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .len();
+        let unique_requested: HashSet<&str> = ep_ids.iter().map(String::as_str).collect();
+        if valid_count != unique_requested.len() {
+            return Err(AppError::BadRequest(
+                "One or more episode_ids do not belong to this media item".to_string(),
+            ));
+        }
+    }
+
     if let Some(preset) = body.preset.as_deref() {
         let normalized = normalize_monitor_preset(Some(preset), "all");
         let mut active: version_targets::ActiveModel = target.clone().into();
@@ -3556,61 +3666,78 @@ async fn update_target_monitoring(
             .map_err(AppError::Internal)?;
     }
 
-    if let Some(season_num) = body.season_number
+    if body.preset.is_none()
+        && body.season_number.is_none()
+        && body.episode_ids.as_ref().is_none_or(Vec::is_empty)
         && let Some(monitored) = body.monitored
     {
-        let eps = episodes::Entity::find()
-            .filter(episodes::Column::MediaItemId.eq(&item.id))
-            .filter(episodes::Column::SeasonNumber.eq(season_num))
-            .all(&state.db)
+        let mut active: version_targets::ActiveModel = target.clone().into();
+        active.monitored = Set(monitored);
+        active.updated_at = Set(Utc::now().fixed_offset());
+        active
+            .update(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+
+    if (body.season_number.is_some() || body.episode_ids.as_ref().is_some_and(|v| !v.is_empty()))
+        && let Some(monitored) = body.monitored
+    {
+        let txn = state
+            .db
+            .begin()
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
-        for ep in eps {
-            upsert_target_episode_monitored(&state.db, &target.id, &ep.id, monitored).await?;
-        }
-    }
+        if let Some(season_num) = body.season_number {
+            let eps = episodes::Entity::find()
+                .filter(episodes::Column::MediaItemId.eq(&item.id))
+                .filter(episodes::Column::SeasonNumber.eq(season_num))
+                .all(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
 
-    if let Some(ep_ids) = body.episode_ids.as_deref()
-        && let Some(monitored) = body.monitored
-    {
-        for ep_id in ep_ids {
-            upsert_target_episode_monitored(&state.db, &target.id, ep_id, monitored).await?;
+            for ep in eps {
+                upsert_target_episode_monitored(&txn, &target.id, &ep.id, monitored).await?;
+            }
         }
+
+        if let Some(ep_ids) = body.episode_ids.as_deref() {
+            for ep_id in ep_ids {
+                upsert_target_episode_monitored(&txn, &target.id, ep_id, monitored).await?;
+            }
+        }
+
+        txn.commit()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
     }
 
     Ok(Json(build_media_item_view(&state, item, true).await?))
 }
 
-async fn upsert_target_episode_monitored(
-    db: &sea_orm::DatabaseConnection,
+async fn upsert_target_episode_monitored<C: sea_orm::ConnectionTrait>(
+    db: &C,
     vt_id: &str,
     ep_id: &str,
     monitored: bool,
 ) -> Result<(), AppError> {
-    if let Some(existing) = version_target_episodes::Entity::find()
-        .filter(version_target_episodes::Column::VersionTargetId.eq(vt_id))
-        .filter(version_target_episodes::Column::EpisodeId.eq(ep_id))
-        .one(db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?
-    {
-        let mut active: version_target_episodes::ActiveModel = existing.into();
-        active.monitored = Set(monitored);
-        active
-            .update(db)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-    } else {
-        version_target_episodes::ActiveModel {
-            version_target_id: Set(vt_id.to_string()),
-            episode_id: Set(ep_id.to_string()),
-            monitored: Set(monitored),
-        }
-        .insert(db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-    }
+    version_target_episodes::Entity::insert(version_target_episodes::ActiveModel {
+        version_target_id: Set(vt_id.to_string()),
+        episode_id: Set(ep_id.to_string()),
+        monitored: Set(monitored),
+    })
+    .on_conflict(
+        sea_orm::sea_query::OnConflict::columns([
+            version_target_episodes::Column::VersionTargetId,
+            version_target_episodes::Column::EpisodeId,
+        ])
+        .update_column(version_target_episodes::Column::Monitored)
+        .to_owned(),
+    )
+    .exec(db)
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
     Ok(())
 }
 
@@ -3678,9 +3805,19 @@ async fn fix_match_media_item(
             .map_err(|e| AppError::ServiceUnavailable(format!("TMDB movie lookup failed: {e}")))?;
         }
         _ => {
-            // If switching to a different TMDB show, prune stale seasons/episodes and TVMaze
-            // metadata from the old match before re-enriching.
+            // Verify the new TMDB show exists BEFORE deleting old seasons/episodes so a
+            // 404/5xx from TMDB never strips an existing show.
             if item.tmdb_id != Some(body.tmdb_id) {
+                tmdb::tv_details_with_prefs(
+                    &state.http_client,
+                    &tmdb_base,
+                    &api_key,
+                    body.tmdb_id,
+                    &tmdb_prefs,
+                )
+                .await
+                .map_err(|e| AppError::ServiceUnavailable(format!("TMDB TV lookup failed: {e}")))?;
+
                 let _ = episodes::Entity::delete_many()
                     .filter(episodes::Column::MediaItemId.eq(&item.id))
                     .exec(&state.db)

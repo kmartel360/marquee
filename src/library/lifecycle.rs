@@ -249,13 +249,35 @@ pub async fn render_target_folder_path(
     format!("{root}{sep}{folder_name}")
 }
 
-/// Initialize or re-apply a TV/Anime `monitor_preset` to `version_target_episodes`.
+/// Initialize or re-apply a TV/Anime `monitor_preset` to `version_target_episodes`,
+/// overwriting existing per-episode monitoring values.
 /// Specials (`season_number == 0`) default to unmonitored unless already explicitly monitored.
 pub async fn apply_monitor_preset_to_target(
     db: &DatabaseConnection,
     media_item_id: &str,
     version_target_id: &str,
     preset: &str,
+) -> Result<()> {
+    apply_monitor_preset_inner(db, media_item_id, version_target_id, preset, false).await
+}
+
+/// Initialize monitoring rows ONLY for newly discovered episodes on a target,
+/// preserving any existing user per-season/per-episode monitoring overrides.
+pub async fn init_new_episodes_for_target(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    version_target_id: &str,
+    preset: &str,
+) -> Result<()> {
+    apply_monitor_preset_inner(db, media_item_id, version_target_id, preset, true).await
+}
+
+async fn apply_monitor_preset_inner(
+    db: &DatabaseConnection,
+    media_item_id: &str,
+    version_target_id: &str,
+    preset: &str,
+    preserve_existing: bool,
 ) -> Result<()> {
     let ep_rows = episodes::Entity::find()
         .filter(episodes::Column::MediaItemId.eq(media_item_id))
@@ -292,6 +314,9 @@ pub async fn apply_monitor_preset_to_target(
         .unwrap_or(1);
 
     for ep in ep_rows {
+        if preserve_existing && existing_map.contains_key(&ep.id) {
+            continue;
+        }
         let monitored = if ep.season_number == 0 {
             // Specials default to unmonitored unless preset is explicitly "none" (false)
             // or already explicitly set by user.

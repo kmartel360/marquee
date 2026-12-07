@@ -138,7 +138,7 @@ const searchTypeOptions = computed(() => {
 })
 
 const searchModalTitle = computed(() => {
-  if (defaultLibrary.value) {
+  if (defaultLibrary.value && defaultLibrary.value.media_type === searchMediaType.value) {
     return `Add to ${defaultLibrary.value.name}`
   }
   if (searchMediaType.value === 'tv') return 'Add TV Show'

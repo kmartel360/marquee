@@ -44,6 +44,7 @@ import {
   type SortDirection,
 } from '@/lib/libraryView'
 import type { SearchLibraryItem, SearchLibraryOption } from '@/lib/search'
+import { useAuthStore } from '@/stores/auth'
 import { useShellStore } from '@/stores/shell'
 
 const PREFS_STORAGE_KEY = 'marquee.library.viewPrefs.v1'
@@ -296,53 +297,84 @@ function handleCardClick(item: LibraryMediaItem, e: MouseEvent) {
   router.push(`/media/${item.id}`)
 }
 
+const auth = useAuthStore()
+const canManageLibrary = computed(() => auth.hasPermission('library.manage'))
+const canManageSettings = computed(() => auth.hasPermission('system.settings'))
+
+let loadItemsSeq = 0
+let sseRefreshTimer: ReturnType<typeof setTimeout> | null = null
+
 async function bulkSetMonitored(monitored: boolean) {
-  const ids = Array.from(selectedIds.value)
-  if (ids.length === 0) return
+  const visibleSelected = sortedItems.value.filter((i) => selectedIds.value.has(i.id))
+  if (visibleSelected.length === 0) return
   bulkBusy.value = true
   error.value = null
+  let updatedTargets = 0
+  let failedTargets = 0
   try {
-    const selectedItems = items.value.filter((i) => selectedIds.value.has(i.id))
-    let updatedTargets = 0
-    for (const item of selectedItems) {
+    for (const item of visibleSelected) {
       for (const v of item.versions) {
         if (v.monitored !== monitored) {
-          await apiFetch(`/api/v1/library/items/${item.id}/versions/${v.id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ monitored }),
-          })
-          updatedTargets++
+          try {
+            await apiFetch(`/api/v1/library/items/${item.id}/versions/${v.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ monitored }),
+            })
+            updatedTargets++
+          } catch {
+            failedTargets++
+          }
         }
       }
     }
-    await loadItems()
-    showNotice(`${monitored ? 'Monitored' : 'Unmonitored'} ${updatedTargets} version target(s).`)
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Bulk monitor update failed'
+    if (updatedTargets > 0) {
+      await loadItems()
+      showNotice(
+        `${monitored ? 'Monitored' : 'Unmonitored'} ${updatedTargets} version target(s)${failedTargets > 0 ? ` (${failedTargets} failed)` : ''}.`,
+      )
+    }
+    if (failedTargets > 0 && updatedTargets === 0) {
+      error.value = `Failed to update ${failedTargets} version target(s).`
+    }
   } finally {
     bulkBusy.value = false
   }
 }
 
 async function bulkRefreshMetadata() {
-  const ids = Array.from(selectedIds.value)
-  if (ids.length === 0) return
+  const visibleIds = sortedItems.value
+    .filter((i) => selectedIds.value.has(i.id))
+    .map((i) => i.id)
+  if (visibleIds.length === 0) return
   bulkBusy.value = true
   error.value = null
+  let refreshed = 0
+  let failed = 0
   try {
-    for (const id of ids) {
-      await apiFetch(`/api/v1/library/items/${id}/refresh`, { method: 'POST' })
+    for (const id of visibleIds) {
+      try {
+        await apiFetch(`/api/v1/library/items/${id}/refresh`, { method: 'POST' })
+        refreshed++
+      } catch {
+        failed++
+      }
     }
-    await loadItems()
-    showNotice(`Refreshed metadata for ${ids.length} title(s).`)
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Bulk metadata refresh failed'
+    if (refreshed > 0) {
+      await loadItems()
+      showNotice(
+        `Refreshed metadata for ${refreshed} title(s)${failed > 0 ? ` (${failed} skipped/failed)` : ''}.`,
+      )
+    }
+    if (failed > 0 && refreshed === 0) {
+      error.value = `Metadata refresh failed for ${failed} title(s) (check TMDB matches).`
+    }
   } finally {
     bulkBusy.value = false
   }
 }
 
 async function loadItems() {
+  const seq = ++loadItemsSeq
   loading.value = true
   error.value = null
   try {
@@ -350,12 +382,24 @@ async function loadItems() {
     if (activeLibraryId.value) params.set('library_id', activeLibraryId.value)
     if (activeVirtualLibraryId.value) params.set('virtual_library_id', activeVirtualLibraryId.value)
     const qs = params.toString()
-    items.value = await apiFetch<LibraryMediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
+    const loaded = await apiFetch<LibraryMediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
+    if (seq !== loadItemsSeq) return
+    items.value = loaded
   } catch (err) {
+    if (seq !== loadItemsSeq) return
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load library'
   } finally {
-    loading.value = false
+    if (seq === loadItemsSeq) {
+      loading.value = false
+    }
   }
+}
+
+function scheduleSseReload() {
+  if (sseRefreshTimer) clearTimeout(sseRefreshTimer)
+  sseRefreshTimer = setTimeout(() => {
+    void loadItems()
+  }, 500)
 }
 
 async function loadLibraries() {
@@ -477,6 +521,12 @@ function connectEvents() {
       error.value = 'Background library scan failed'
     }
   })
+  eventSource.addEventListener('media_updated', () => {
+    scheduleSseReload()
+  })
+  eventSource.addEventListener('download_imported', () => {
+    scheduleSseReload()
+  })
 }
 
 async function scanNow() {
@@ -519,16 +569,45 @@ onBeforeUnmount(() => {
   eventSource?.close()
   document.removeEventListener('click', onDocumentClick)
   if (noticeTimer) clearTimeout(noticeTimer)
+  if (sseRefreshTimer) clearTimeout(sseRefreshTimer)
 })
 
 watch([activeLibraryId, activeVirtualLibraryId], () => {
   selectedIds.value = new Set()
+  activeSectionKey.value = null
   const mt = activeVirtualLibrary.value?.media_type || activeLibrary.value?.media_type
-  if (mt === 'movies' && sortKey.value === 'progress') {
-    sortKey.value = 'title'
-    sortDir.value = 'asc'
+  if (mt === 'movies') {
+    if (sortKey.value === 'progress') {
+      sortKey.value = 'title'
+      sortDir.value = 'asc'
+    }
+    if (filters.seriesStatus) {
+      filters.seriesStatus = ''
+    }
   }
+  void syncScanStatus()
   loadItems()
+})
+
+watch([sortKey, sortDir], () => {
+  activeSectionKey.value = null
+})
+
+watch(sortedItems, (visible) => {
+  if (selectedIds.value.size === 0) return
+  const visibleSet = new Set(visible.map((i) => i.id))
+  let changed = false
+  const next = new Set<string>()
+  for (const id of selectedIds.value) {
+    if (visibleSet.has(id)) {
+      next.add(id)
+    } else {
+      changed = true
+    }
+  }
+  if (changed) {
+    selectedIds.value = next
+  }
 })
 </script>
 
@@ -549,36 +628,47 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div class="relative w-48 sm:w-60">
-            <Search class="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+          <div class="relative w-full sm:w-60">
+            <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2.5 size-3.5 text-muted-foreground" />
             <Input
               v-model="search"
               placeholder="Filter titles, genre, year…"
-              class="h-8 pl-8 text-xs"
+              class="h-10 sm:h-8 pl-8 text-base sm:text-xs"
             />
           </div>
           <Button
+            v-if="canManageLibrary"
             size="sm"
             :variant="selectMode ? 'default' : 'outline'"
-            class="h-8 text-xs"
+            class="h-9 sm:h-8 text-xs"
             @click="toggleSelectMode"
           >
             <SquareCheck class="size-3.5" />
             Select
           </Button>
-          <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="scanning" @click="scanNow">
+          <Button
+            v-if="canManageLibrary"
+            size="sm"
+            variant="outline"
+            class="h-9 sm:h-8 text-xs"
+            :disabled="scanning"
+            @click="scanNow"
+          >
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': scanning }" />
             {{ scanning ? 'Scanning…' : 'Scan' }}
           </Button>
-          <Button size="sm" class="h-8 text-xs" @click="showAddModal = true">
+          <Button v-if="canManageLibrary" size="sm" class="h-9 sm:h-8 text-xs" @click="showAddModal = true">
             <Plus class="size-3.5" />
             Add Title
           </Button>
-          <RouterLink to="/settings/libraries">
-            <Button size="sm" variant="secondary" class="h-8 text-xs">
-              <FolderPlus class="size-3.5" />
-              <span class="hidden sm:inline">Manage</span>
-            </Button>
+          <RouterLink
+            v-if="canManageSettings"
+            to="/settings/libraries"
+            aria-label="Manage libraries"
+            class="inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-md bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary/80"
+          >
+            <FolderPlus class="size-3.5" />
+            <span class="hidden sm:inline">Manage</span>
           </RouterLink>
         </div>
       </div>
@@ -591,7 +681,8 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             <span class="select-none pl-2.5 pr-1 text-xs text-muted-foreground">Sort:</span>
             <select
               :value="sortKey"
-              class="h-8 cursor-pointer bg-transparent pr-2 text-xs font-medium focus:outline-none"
+              aria-label="Sort library items"
+              class="h-10 sm:h-8 cursor-pointer bg-transparent pr-2 text-base sm:text-xs font-medium focus:outline-none"
               @change="onSortKeyChange(($event.target as HTMLSelectElement).value as LibrarySortKey)"
             >
               <option value="title">Title (A–Z)</option>
@@ -605,7 +696,8 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             <button
               type="button"
               :title="sortDir === 'asc' ? 'Ascending (click to reverse)' : 'Descending (click to reverse)'"
-              class="flex h-8 cursor-pointer items-center justify-center border-l px-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              :aria-label="sortDir === 'asc' ? 'Sort ascending' : 'Sort descending'"
+              class="flex h-10 sm:h-8 cursor-pointer items-center justify-center border-l px-2.5 sm:px-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               @click="toggleSortDir"
             >
               <ArrowUpNarrowWide v-if="sortDir === 'asc'" class="size-3.5" />
@@ -712,7 +804,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             </Button>
             <div
               v-if="showDisplayMenu"
-              class="absolute right-0 z-40 mt-1.5 w-56 space-y-2.5 rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-lg"
+              class="absolute left-0 sm:left-auto sm:right-0 z-40 mt-1.5 w-56 space-y-2.5 rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-lg"
             >
               <p class="border-b pb-1.5 font-semibold">Display Options</p>
               <label class="flex cursor-pointer items-center justify-between">
@@ -739,6 +831,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             <button
               type="button"
               title="Poster Grid"
+              aria-label="Poster Grid"
               class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
               :class="viewMode === 'poster' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'poster'"
@@ -749,6 +842,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             <button
               type="button"
               title="Overview Cards"
+              aria-label="Overview Cards"
               class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
               :class="viewMode === 'overview' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'overview'"
@@ -759,6 +853,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             <button
               type="button"
               title="Detail List"
+              aria-label="Detail List"
               class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
               :class="viewMode === 'table' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'table'"
@@ -769,6 +864,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
             <button
               type="button"
               title="Compact List"
+              aria-label="Compact List"
               class="flex cursor-pointer items-center gap-1 rounded px-2 py-1 transition-colors"
               :class="viewMode === 'compact' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'compact'"
@@ -787,7 +883,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
       >
         <label class="flex items-center gap-1.5">
           <span class="text-muted-foreground">Genre:</span>
-          <select v-model="filters.genre" class="h-7 rounded-md border bg-background px-2 text-xs">
+          <select v-model="filters.genre" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">All Genres</option>
             <option v-for="g in availableGenres" :key="g" :value="g">{{ g }}</option>
           </select>
@@ -795,7 +891,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
 
         <label class="flex items-center gap-1.5">
           <span class="text-muted-foreground">Status:</span>
-          <select v-model="filters.status" class="h-7 rounded-md border bg-background px-2 text-xs">
+          <select v-model="filters.status" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">Any Status</option>
             <option value="available">Available / Complete</option>
             <option value="missing">Missing / Incomplete</option>
@@ -806,7 +902,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
 
         <label class="flex items-center gap-1.5">
           <span class="text-muted-foreground">Quality:</span>
-          <select v-model="filters.quality" class="h-7 rounded-md border bg-background px-2 text-xs">
+          <select v-model="filters.quality" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">Any Quality</option>
             <option value="4K">4K / 2160p</option>
             <option value="1080p">1080p</option>
@@ -816,7 +912,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
 
         <label v-if="availableContentRatings.length > 0" class="flex items-center gap-1.5">
           <span class="text-muted-foreground">Rating:</span>
-          <select v-model="filters.contentRating" class="h-7 rounded-md border bg-background px-2 text-xs">
+          <select v-model="filters.contentRating" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">Any Rating</option>
             <option v-for="cr in availableContentRatings" :key="cr" :value="cr">{{ cr }}</option>
           </select>
@@ -824,7 +920,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
 
         <label v-if="hasTvItems" class="flex items-center gap-1.5">
           <span class="text-muted-foreground">Series:</span>
-          <select v-model="filters.seriesStatus" class="h-7 rounded-md border bg-background px-2 text-xs">
+          <select v-model="filters.seriesStatus" class="h-10 sm:h-7 rounded-md border bg-background px-2 text-base sm:text-xs">
             <option value="">All Series</option>
             <option value="continuing">Continuing</option>
             <option value="ended">Ended</option>
@@ -880,7 +976,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
       <!-- Empty Library State -->
       <div
         v-if="!loading && items.length === 0"
-        class="flex min-h-[50vh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
+        class="flex min-h-[50dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
       >
         <Film class="size-10 text-muted-foreground/60" />
         <h2 class="mt-3 text-base font-medium">No media items indexed yet</h2>
@@ -895,7 +991,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
       <!-- Empty Filter State -->
       <div
         v-else-if="!loading && sortedItems.length === 0"
-        class="flex min-h-[36vh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
+        class="flex min-h-[36dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
       >
         <h2 class="text-sm font-medium">No matching titles</h2>
         <p class="mt-1 text-xs text-muted-foreground">
@@ -1268,7 +1364,7 @@ watch([activeLibraryId, activeVirtualLibraryId], () => {
     <div
       v-if="selectMode"
       class="fixed inset-x-0 bottom-0 z-40 border-t bg-card/95 px-4 py-2.5 backdrop-blur-xs transition-[left] duration-200"
-      :class="shell.sidebarCollapsed ? 'md:left-16' : 'md:left-60'"
+      :class="shell.sidebarCollapsed ? 'lg:left-16' : 'lg:left-60'"
     >
       <div class="flex w-full flex-wrap items-center justify-between gap-2 text-xs">
         <div class="flex items-center gap-3">

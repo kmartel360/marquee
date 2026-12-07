@@ -294,13 +294,26 @@ const showDeleteModal = ref(false)
 const deleteFiles = ref(false)
 const addExclusion = ref(false)
 const deleting = ref(false)
+const deleteModalError = ref<string | null>(null)
+
+// Remove Version confirmation modal
+const versionToRemove = ref<VersionTarget | null>(null)
+const removingVersion = ref(false)
+const removeVersionError = ref<string | null>(null)
 
 // File match & delete modals
 const fileToMatch = ref<MediaFile | null>(null)
 const matchEpisodeId = ref('')
 const savingFileMatch = ref(false)
+const fileMatchError = ref<string | null>(null)
 const fileToDelete = ref<MediaFile | null>(null)
 const deletingFile = ref(false)
+const fileDeleteError = ref<string | null>(null)
+
+// Modal-scoped search & organize errors
+const searchModalError = ref<string | null>(null)
+const organizeErrors = ref<string[]>([])
+const organizeHasFailures = ref(false)
 
 // Fix Match state
 const showFixMatch = ref(false)
@@ -454,7 +467,7 @@ function openMatchFile(f: MediaFile) {
 async function saveFileMatch() {
   if (!item.value || !fileToMatch.value) return
   savingFileMatch.value = true
-  error.value = null
+  fileMatchError.value = null
   try {
     const updated = await apiFetch<MediaItemDetail>(
       `/api/v1/library/items/${item.value.id}/files/${fileToMatch.value.id}`,
@@ -471,20 +484,21 @@ async function saveFileMatch() {
       : 'File unlinked from episode.'
     fileToMatch.value = null
   } catch (e) {
-    error.value = e instanceof ApiError ? e.message : 'Failed to update file match'
+    fileMatchError.value = e instanceof ApiError ? e.displayMessage() : 'Failed to update file match'
   } finally {
     savingFileMatch.value = false
   }
 }
 
 function openDeleteFile(f: MediaFile) {
+  fileDeleteError.value = null
   fileToDelete.value = f
 }
 
 async function confirmDeleteFile() {
   if (!item.value || !fileToDelete.value) return
   deletingFile.value = true
-  error.value = null
+  fileDeleteError.value = null
   try {
     const deletedPath = fileToDelete.value.relative_path
     const updated = await apiFetch<MediaItemDetail>(
@@ -495,7 +509,7 @@ async function confirmDeleteFile() {
     notice.value = `Deleted ${deletedPath}.`
     fileToDelete.value = null
   } catch (e) {
-    error.value = e instanceof ApiError ? e.message : 'Failed to delete media file'
+    fileDeleteError.value = e instanceof ApiError ? e.displayMessage() : 'Failed to delete media file'
   } finally {
     deletingFile.value = false
   }
@@ -674,37 +688,65 @@ function initExpandedSeasons(seasons: SeasonItem[]) {
   expandedSeasons.value = next
 }
 
-async function load(opts?: { preserveOrganize?: boolean }) {
-  if (!opts?.preserveOrganize) {
+let loadSeq = 0
+
+function syncEditFieldsFromItem(loaded: MediaItemDetail) {
+  editMinAvail.value = loaded.minimum_availability ?? 'released'
+  editSeriesType.value = loaded.series_type ?? 'standard'
+  editSeasonFolders.value = loaded.use_season_folders ?? true
+  editTags.value = (loaded.tags ?? []).join(', ')
+}
+
+const backToLibraryPath = computed(() => {
+  const libId = activeVersion.value?.library_id || item.value?.versions[0]?.library_id
+  return libId ? `/library/${libId}` : '/'
+})
+
+async function load(opts?: { preserveOrganize?: boolean; background?: boolean }) {
+  const seq = ++loadSeq
+  if (!opts?.background && !opts?.preserveOrganize) {
     error.value = null
     showOrganize.value = false
     organizePreview.value = null
     organizeNotice.value = null
+    organizeErrors.value = []
+    organizeHasFailures.value = false
   }
-  showFixMatch.value = false
+  if (!opts?.background) {
+    showFixMatch.value = false
+  }
   try {
     const [loaded, libs, profs] = await Promise.all([
       apiFetch<MediaItemDetail>(`/api/v1/library/items/${route.params.id}`),
-      apiFetch<SearchLibraryOption[]>('/api/v1/libraries').catch(() => []),
-      apiFetch<QualityProfileOption[]>('/api/v1/quality/profiles').catch(() => []),
+      opts?.background
+        ? Promise.resolve(libraries.value)
+        : apiFetch<SearchLibraryOption[]>('/api/v1/libraries').catch(() => []),
+      opts?.background
+        ? Promise.resolve(profiles.value)
+        : apiFetch<QualityProfileOption[]>('/api/v1/quality/profiles').catch(() => []),
     ])
+    if (seq !== loadSeq) return
     item.value = loaded
-    libraries.value = libs
-    profiles.value = profs
-    matchQuery.value = loaded.title
-    editMinAvail.value = loaded.minimum_availability ?? 'released'
-    editSeriesType.value = loaded.series_type ?? 'standard'
-    editSeasonFolders.value = loaded.use_season_folders ?? true
-    editTags.value = (loaded.tags ?? []).join(', ')
+    if (!opts?.background) {
+      libraries.value = libs
+      profiles.value = profs
+      matchQuery.value = loaded.title
+      syncEditFieldsFromItem(loaded)
+      initExpandedSeasons(loaded.seasons)
+    } else if (!showEdit.value) {
+      syncEditFieldsFromItem(loaded)
+    }
     if (
       loaded.versions.length > 0 &&
       !loaded.versions.some((v) => v.id === activeVersionId.value)
     ) {
       activeVersionId.value = loaded.versions[0].id
     }
-    initExpandedSeasons(loaded.seasons)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load media item'
+    if (seq !== loadSeq) return
+    if (!opts?.background) {
+      error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load media item'
+    }
   }
 }
 
@@ -716,7 +758,7 @@ function connectEvents() {
     try {
       const payload = JSON.parse((ev as MessageEvent).data)
       if (payload.media_item_id === route.params.id) {
-        load()
+        void load({ background: true, preserveOrganize: true })
       }
     } catch {
       // ignore
@@ -793,6 +835,7 @@ async function saveEdit() {
         tags,
       }),
     })
+    syncEditFieldsFromItem(item.value)
     showEdit.value = false
     notice.value = 'Media settings updated.'
   } catch (err) {
@@ -870,21 +913,38 @@ async function patchVersion(vt: VersionTarget, payload: Record<string, unknown>)
   }
 }
 
-async function removeVersion(vt: VersionTarget) {
-  if (!item.value) return
-  error.value = null
+function requestRemoveVersion(vt: VersionTarget) {
+  removeVersionError.value = null
+  versionToRemove.value = vt
+}
+
+async function confirmRemoveVersion() {
+  if (!item.value || !versionToRemove.value) return
+  const vt = versionToRemove.value
+  const dest = backToLibraryPath.value
+  removingVersion.value = true
+  removeVersionError.value = null
   notice.value = null
   try {
-    item.value = await apiFetch<MediaItemDetail>(
+    const updated = await apiFetch<MediaItemDetail | undefined>(
       `/api/v1/library/items/${item.value.id}/versions/${vt.id}`,
       { method: 'DELETE' },
     )
+    versionToRemove.value = null
+    if (!updated) {
+      await router.push(dest)
+      return
+    }
+    item.value = updated
     if (activeVersionId.value === vt.id) {
-      activeVersionId.value = item.value.versions[0]?.id ?? ''
+      activeVersionId.value = updated.versions[0]?.id ?? ''
     }
     notice.value = `Removed version target '${vt.label}'.`
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove version target'
+    removeVersionError.value =
+      err instanceof ApiError ? err.displayMessage() : 'Failed to remove version target'
+  } finally {
+    removingVersion.value = false
   }
 }
 
@@ -904,10 +964,18 @@ async function updateMonitoring(payload: Record<string, unknown>) {
   }
 }
 
+function openDeleteModal() {
+  deleteFiles.value = false
+  addExclusion.value = false
+  deleteModalError.value = null
+  showDeleteModal.value = true
+}
+
 async function confirmDeleteMedia() {
   if (!item.value) return
+  const dest = backToLibraryPath.value
   deleting.value = true
-  error.value = null
+  deleteModalError.value = null
   try {
     const qs = new URLSearchParams({
       delete_files: String(deleteFiles.value),
@@ -916,9 +984,10 @@ async function confirmDeleteMedia() {
     await apiFetch(`/api/v1/library/items/${item.value.id}?${qs.toString()}`, {
       method: 'DELETE',
     })
-    router.push('/')
+    showDeleteModal.value = false
+    await router.push(dest)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete title'
+    deleteModalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete title'
   } finally {
     deleting.value = false
   }
@@ -971,6 +1040,7 @@ async function openInteractiveSearch(
   searchTargetEpisodeIds.value = opts?.episodeId ? [opts.episodeId] : []
   searchingReleases.value = true
   searchResp.value = null
+  searchModalError.value = null
   releaseFilterText.value = ''
   showAllReleases.value = false
   releaseSort.value = 'best'
@@ -999,7 +1069,8 @@ async function openInteractiveSearch(
       }),
     })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Interactive search failed'
+    searchModalError.value =
+      err instanceof ApiError ? err.displayMessage() : 'Interactive search failed'
   } finally {
     searchingReleases.value = false
   }
@@ -1096,6 +1167,9 @@ function toggleEdit() {
   if (showEdit.value) {
     showOrganize.value = false
     showFixMatch.value = false
+    if (item.value) {
+      syncEditFieldsFromItem(item.value)
+    }
   }
 }
 
@@ -1140,6 +1214,8 @@ async function applyOrganize() {
   applyingOrganize.value = true
   error.value = null
   organizeNotice.value = null
+  organizeErrors.value = []
+  organizeHasFailures.value = false
   try {
     const res = await apiFetch<{
       renamed: number
@@ -1151,28 +1227,62 @@ async function applyOrganize() {
       method: 'POST',
       body: JSON.stringify(organizeScopePayload()),
     })
+    organizeHasFailures.value = res.failed > 0
     organizeNotice.value = `Renamed ${res.renamed} file(s)${res.sidecars_moved > 0 ? ` and ${res.sidecars_moved} sidecar(s)` : ''}${res.failed > 0 ? ` (${res.failed} failed)` : ''}.`
     if (res.errors.length > 0) {
-      error.value = res.errors.join(' · ')
+      organizeErrors.value = res.errors
     }
     await load({ preserveOrganize: true })
     showOrganize.value = true
     await loadOrganizePreview({ preserveError: res.errors.length > 0 })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to rename files'
+    organizeHasFailures.value = true
+    organizeErrors.value = [err instanceof ApiError ? err.displayMessage() : 'Failed to rename files']
   } finally {
     applyingOrganize.value = false
+  }
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (fileToMatch.value && !savingFileMatch.value) {
+    fileToMatch.value = null
+  } else if (fileToDelete.value && !deletingFile.value) {
+    fileToDelete.value = null
+  } else if (versionToRemove.value && !removingVersion.value) {
+    versionToRemove.value = null
+  } else if (showDeleteModal.value && !deleting.value) {
+    showDeleteModal.value = false
+  } else if (showSearchModal.value) {
+    showSearchModal.value = false
   }
 }
 
 onMounted(() => {
   load()
   connectEvents()
+  window.addEventListener('keydown', onGlobalKeydown)
 })
 onBeforeUnmount(() => {
   eventSource?.close()
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
-watch(() => route.params.id, () => load())
+watch(
+  () => route.params.id,
+  () => {
+    showEdit.value = false
+    showAddVersion.value = false
+    showDeleteModal.value = false
+    versionToRemove.value = null
+    fileToMatch.value = null
+    fileToDelete.value = null
+    showSearchModal.value = false
+    showSearchMenu.value = false
+    notice.value = null
+    episodeFilter.value = 'all'
+    load()
+  },
+)
 const shell = useShellStore()
 watch(
   () => item.value?.title,
@@ -1224,18 +1334,11 @@ watch(activeVersionId, () => {
           <div class="relative z-10 p-5 sm:p-6">
             <div class="mb-5 flex items-center justify-between gap-3">
               <RouterLink
-                :to="
-                  activeVersion?.library_id
-                    ? `/library/${activeVersion.library_id}`
-                    : item.versions[0]?.library_id
-                      ? `/library/${item.versions[0].library_id}`
-                      : '/'
-                "
+                :to="backToLibraryPath"
+                class="inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-md bg-background/50 px-3 text-xs font-medium text-foreground backdrop-blur-xs transition-colors hover:bg-background/80"
               >
-                <Button size="sm" variant="ghost" class="bg-background/50 backdrop-blur-xs hover:bg-background/80">
-                  <ArrowLeft class="size-4" />
-                  Back to Library
-                </Button>
+                <ArrowLeft class="size-4" />
+                Back to Library
               </RouterLink>
 
               <div class="flex flex-wrap items-center gap-1.5">
@@ -1336,11 +1439,11 @@ watch(activeVersionId, () => {
                     <FolderSearch v-else class="size-3.5" />
                     {{ rescanning ? 'Rescanning…' : 'Rescan Folder' }}
                   </Button>
-                  <Button size="sm" variant="outline" @click="toggleOrganize">
+                  <Button v-if="canManage" size="sm" variant="outline" @click="toggleOrganize">
                     <FolderSync class="size-3.5" />
                     Organize / Rename
                   </Button>
-                  <Button size="sm" variant="outline" @click="toggleFixMatch">
+                  <Button v-if="canManage" size="sm" variant="outline" @click="toggleFixMatch">
                     <Wrench class="size-3.5" />
                     Fix Match
                   </Button>
@@ -1353,7 +1456,7 @@ watch(activeVersionId, () => {
                     size="sm"
                     variant="outline"
                     class="text-destructive hover:text-destructive"
-                    @click="showDeleteModal = true"
+                    @click="openDeleteModal"
                   >
                     <Trash2 class="size-3.5" />
                     Delete
@@ -1423,14 +1526,14 @@ watch(activeVersionId, () => {
 
         <!-- Organize / Rename Drawer -->
         <Card v-if="showOrganize">
-          <CardHeader class="flex-row items-start justify-between gap-2 space-y-0">
-            <div>
+          <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between space-y-0">
+            <div class="min-w-0">
               <CardTitle class="text-base">Organize &amp; Rename Files</CardTitle>
               <CardDescription>
                 Preview and apply your Media Management naming templates to this title's files and sidecars.
               </CardDescription>
             </div>
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
               <div
                 v-if="item.versions.length > 1"
                 class="flex items-center gap-0.5 rounded-md border bg-muted/40 p-0.5 text-[11px]"
@@ -1468,7 +1571,7 @@ watch(activeVersionId, () => {
               >
                 {{ applyingOrganize ? 'Renaming…' : `Rename ${organizePreview.changes_count} File(s)` }}
               </Button>
-              <Button size="icon" variant="ghost" @click="showOrganize = false">
+              <Button size="icon" variant="ghost" aria-label="Close organize drawer" @click="showOrganize = false">
                 <X class="size-4" />
               </Button>
             </div>
@@ -1476,9 +1579,20 @@ watch(activeVersionId, () => {
           <CardContent class="space-y-3 text-xs">
             <div
               v-if="organizeNotice"
-              class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-emerald-300"
+              class="rounded-md border p-2.5"
+              :class="
+                organizeHasFailures
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+              "
             >
               {{ organizeNotice }}
+            </div>
+            <div
+              v-if="organizeErrors.length > 0"
+              class="space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-destructive"
+            >
+              <p v-for="(msg, idx) in organizeErrors" :key="idx">{{ msg }}</p>
             </div>
             <p v-if="loadingOrganize" class="text-muted-foreground">Calculating rename preview…</p>
             <template v-else-if="organizePreview">
@@ -1798,7 +1912,7 @@ watch(activeVersionId, () => {
                         />
                         <div
                           v-if="showSearchMenu"
-                          class="absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-xl"
+                          class="absolute left-0 sm:left-auto sm:right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-xl"
                         >
                           <button
                             type="button"
@@ -1832,9 +1946,10 @@ watch(activeVersionId, () => {
                         v-if="canManage && item.versions.length > 1"
                         size="icon"
                         variant="ghost"
-                        class="size-7"
+                        class="size-9 sm:size-7"
                         title="Remove version target"
-                        @click="removeVersion(activeVersion)"
+                        aria-label="Remove version target"
+                        @click="requestRemoveVersion(activeVersion)"
                       >
                         <Trash2 class="size-3.5 text-destructive" />
                       </Button>
@@ -2237,9 +2352,14 @@ watch(activeVersionId, () => {
     <div
       v-if="fileToMatch && item"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="fileToMatch = null"
+      @click.self="!savingFileMatch && (fileToMatch = null)"
     >
-      <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+      <Card
+        role="dialog"
+        aria-modal="true"
+        aria-label="Match File to Episode"
+        class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
+      >
         <CardHeader class="shrink-0">
           <CardTitle class="text-base">Match File to Episode</CardTitle>
           <CardDescription class="font-mono text-xs break-all">
@@ -2247,6 +2367,12 @@ watch(activeVersionId, () => {
           </CardDescription>
         </CardHeader>
         <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+          <div
+            v-if="fileMatchError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+          >
+            {{ fileMatchError }}
+          </div>
           <div class="space-y-1.5">
             <Label for="match-episode-select">Episode</Label>
             <select
@@ -2267,7 +2393,7 @@ watch(activeVersionId, () => {
             </select>
           </div>
           <div class="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" @click="fileToMatch = null">Cancel</Button>
+            <Button size="sm" variant="ghost" :disabled="savingFileMatch" @click="fileToMatch = null">Cancel</Button>
             <Button size="sm" :disabled="savingFileMatch" @click="saveFileMatch">
               {{ savingFileMatch ? 'Saving…' : 'Save Match' }}
             </Button>
@@ -2280,9 +2406,14 @@ watch(activeVersionId, () => {
     <div
       v-if="fileToDelete && item"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="fileToDelete = null"
+      @click.self="!deletingFile && (fileToDelete = null)"
     >
-      <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+      <Card
+        role="dialog"
+        aria-modal="true"
+        aria-label="Delete Media File"
+        class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
+      >
         <CardHeader class="shrink-0">
           <CardTitle class="text-base text-destructive">Delete Media File?</CardTitle>
           <CardDescription>
@@ -2290,14 +2421,61 @@ watch(activeVersionId, () => {
           </CardDescription>
         </CardHeader>
         <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+          <div
+            v-if="fileDeleteError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+          >
+            {{ fileDeleteError }}
+          </div>
           <div class="rounded-md border bg-muted/40 p-3 text-xs space-y-1">
             <p class="font-mono break-all">{{ fileToDelete.relative_path }}</p>
             <p class="text-muted-foreground">{{ formatSize(fileToDelete.size_bytes) }}</p>
           </div>
           <div class="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" @click="fileToDelete = null">Cancel</Button>
+            <Button size="sm" variant="ghost" :disabled="deletingFile" @click="fileToDelete = null">Cancel</Button>
             <Button size="sm" variant="destructive" :disabled="deletingFile" @click="confirmDeleteFile">
               {{ deletingFile ? 'Deleting…' : 'Delete File' }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+
+    <!-- Remove Version Target Confirmation Modal -->
+    <div
+      v-if="versionToRemove && item"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      @click.self="!removingVersion && (versionToRemove = null)"
+    >
+      <Card
+        role="dialog"
+        aria-modal="true"
+        :aria-label="`Remove Version ${versionToRemove.label}`"
+        class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
+      >
+        <CardHeader class="shrink-0">
+          <CardTitle class="text-base text-destructive">Remove “{{ versionToRemove.label }}”?</CardTitle>
+          <CardDescription>
+            This removes the version target from Marquee without deleting any files on disk.
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+          <div
+            v-if="removeVersionError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+          >
+            {{ removeVersionError }}
+          </div>
+          <div class="rounded-md border bg-muted/40 p-3 text-xs space-y-1">
+            <p class="font-mono break-all">{{ versionToRemove.folder_path }}</p>
+            <p class="text-muted-foreground">
+              {{ versionToRemove.files.length }} {{ versionToRemove.files.length === 1 ? 'file' : 'files' }} preserved on disk
+            </p>
+          </div>
+          <div class="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" :disabled="removingVersion" @click="versionToRemove = null">Cancel</Button>
+            <Button size="sm" variant="destructive" :disabled="removingVersion" @click="confirmRemoveVersion">
+              {{ removingVersion ? 'Removing…' : 'Remove Version' }}
             </Button>
           </div>
         </CardContent>
@@ -2308,28 +2486,48 @@ watch(activeVersionId, () => {
     <div
       v-if="showDeleteModal && item"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-      @click.self="showDeleteModal = false"
+      @click.self="!deleting && (showDeleteModal = false)"
     >
-      <Card class="w-full max-w-md shadow-2xl">
-        <CardHeader>
+      <Card
+        role="dialog"
+        aria-modal="true"
+        :aria-label="`Delete ${item.title}`"
+        class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
+      >
+        <CardHeader class="shrink-0">
           <CardTitle class="text-base text-destructive">Delete {{ item.title }}?</CardTitle>
           <CardDescription>
             This removes the title and all version targets from Marquee.
           </CardDescription>
         </CardHeader>
-        <CardContent class="space-y-4">
+        <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto">
+          <div
+            v-if="deleteModalError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+          >
+            {{ deleteModalError }}
+          </div>
           <label class="flex items-center gap-2 text-sm cursor-pointer">
             <input v-model="deleteFiles" type="checkbox" class="accent-destructive" />
-            Also delete media files and folder from disk
+            Also delete media files from disk
           </label>
+          <div
+            v-if="deleteFiles && item.versions.length > 0"
+            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive space-y-1"
+          >
+            <p class="font-medium">Indexed files in these folder(s) will be deleted (or moved to Recycle Bin):</p>
+            <p v-for="v in item.versions" :key="v.id" class="font-mono break-all text-[11px]">
+              {{ v.folder_path }} ({{ formatSize(v.total_size_bytes) }})
+            </p>
+          </div>
           <label class="flex items-center gap-2 text-sm cursor-pointer">
             <input v-model="addExclusion" type="checkbox" class="accent-primary" />
             Prevent re-adding from import lists (add to exclusions)
           </label>
           <div class="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" @click="showDeleteModal = false">Cancel</Button>
+            <Button size="sm" variant="ghost" :disabled="deleting" @click="showDeleteModal = false">Cancel</Button>
             <Button size="sm" variant="destructive" :disabled="deleting" @click="confirmDeleteMedia">
-              {{ deleting ? 'Deleting…' : 'Delete Title' }}
+              {{ deleting ? 'Deleting…' : deleteFiles ? 'Delete Title & Files' : 'Remove from Library' }}
             </Button>
           </div>
         </CardContent>
@@ -2342,7 +2540,12 @@ watch(activeVersionId, () => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       @click.self="showSearchModal = false"
     >
-      <Card class="flex max-h-[88vh] w-full max-w-6xl flex-col overflow-hidden shadow-2xl">
+      <Card
+        role="dialog"
+        aria-modal="true"
+        :aria-label="`Interactive Search — ${searchContextLabel}`"
+        class="flex max-h-[88dvh] w-full max-w-6xl flex-col overflow-hidden shadow-2xl"
+      >
         <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 border-b pb-3">
           <div class="min-w-0 space-y-1">
             <CardTitle class="text-base">Interactive Search — {{ searchContextLabel }}</CardTitle>
@@ -2364,12 +2567,18 @@ watch(activeVersionId, () => {
               </Badge>
             </div>
           </div>
-          <Button size="icon" variant="ghost" @click="showSearchModal = false">
+          <Button size="icon" variant="ghost" aria-label="Close interactive search" @click="showSearchModal = false">
             <X class="size-4" />
           </Button>
         </CardHeader>
 
-        <CardContent class="flex-1 space-y-3 overflow-y-auto pt-4">
+        <CardContent class="flex-1 min-h-0 space-y-3 overflow-y-auto pt-4">
+          <div
+            v-if="searchModalError"
+            class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+          >
+            {{ searchModalError }}
+          </div>
           <div v-if="searchingReleases" class="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
             <LoaderCircle class="size-4 animate-spin" />
             Searching configured indexers…

@@ -148,8 +148,15 @@ pub async fn import_downloaded_file(
         .one(db)
         .await?
         .ok_or_else(|| anyhow!("Root folder not found"))?;
-    let ep = match req.episode_id.as_deref() {
-        Some(ep_id) => episodes::Entity::find_by_id(ep_id).one(db).await?,
+    let ep = match req.episode_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep_id) => {
+            let found = episodes::Entity::find_by_id(ep_id)
+                .filter(episodes::Column::MediaItemId.eq(&target.media_item_id))
+                .one(db)
+                .await?
+                .ok_or_else(|| anyhow!("Episode '{ep_id}' does not belong to this media item"))?;
+            Some(found)
+        }
         None => None,
     };
 
@@ -714,7 +721,9 @@ pub async fn preview_organize(
                 find_matching_sidecars(&current_full, &config.extra_file_extensions)
             {
                 let dst_sidecar = dest_parent.join(format!("{dest_stem}{suffix}"));
-                if src_sidecar != dst_sidecar {
+                if src_sidecar != dst_sidecar
+                    && (!dst_sidecar.exists() || is_case_only_rename(&src_sidecar, &dst_sidecar))
+                {
                     sidecars.push(OrganizeSidecarPlan {
                         current_path: src_sidecar.to_string_lossy().to_string(),
                         target_path: dst_sidecar.to_string_lossy().to_string(),
@@ -844,6 +853,7 @@ pub async fn execute_organize(
             .map(|sc| (PathBuf::from(&sc.current_path), PathBuf::from(&sc.target_path)))
             .collect();
         let fs_config = config.clone();
+        let fs_root = PathBuf::from(&plan.root_folder_path);
         let fs_src = src.clone();
         let fs_dst = dst.clone();
         let media_title = plan.media_title.clone();
@@ -851,6 +861,16 @@ pub async fn execute_organize(
         let tgt_rel = plan.target_relative_path.clone();
 
         let move_outcome = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+            // Verify both source and destination stay strictly inside the library root folder.
+            let canon_root = crate::routes::media_management::canonicalize_or_normalize(&fs_root);
+            let canon_src = crate::routes::media_management::canonicalize_or_normalize(&fs_src);
+            let canon_dst = crate::routes::media_management::canonicalize_or_normalize(&fs_dst);
+            if !canon_src.starts_with(&canon_root) || !canon_dst.starts_with(&canon_root) {
+                return Err(format!(
+                    "Refusing organize move outside root folder for {media_title}"
+                ));
+            }
+
             if let Some(parent) = fs_dst.parent() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
                     return Err(format!("Failed creating directory for {media_title}: {err}"));
@@ -859,6 +879,12 @@ pub async fn execute_organize(
             }
 
             if needs_video_move {
+                // Re-check destination right before move to prevent TOCTOU overwrites.
+                if fs_dst.exists() && !is_case_only_rename(&fs_src, &fs_dst) {
+                    return Err(format!(
+                        "Destination already exists for {media_title}: {tgt_rel}"
+                    ));
+                }
                 if let Err(err) = safe_move_file(&fs_src, &fs_dst) {
                     return Err(format!("Failed moving {cur_rel} -> {tgt_rel}: {err}"));
                 }
@@ -867,7 +893,10 @@ pub async fn execute_organize(
 
             let mut moved_sidecars = 0usize;
             for (sc_src, sc_dst) in sidecar_pairs {
-                if sc_src.exists() && safe_move_file(&sc_src, &sc_dst).is_ok() {
+                if sc_src.exists()
+                    && (!sc_dst.exists() || is_case_only_rename(&sc_src, &sc_dst))
+                    && safe_move_file(&sc_src, &sc_dst).is_ok()
+                {
                     apply_permissions(&sc_dst, &fs_config, false);
                     moved_sidecars += 1;
                 }
@@ -892,18 +921,27 @@ pub async fn execute_organize(
             }
         }
 
-        // Update DB `media_files.relative_path`
-        if needs_video_move
-            && let Ok(Some(row)) = media_files::Entity::find_by_id(&plan.media_file_id)
+        // Update DB `media_files.relative_path`; attempt disk rollback on DB failure.
+        if needs_video_move {
+            let db_update_err: Option<String> = match media_files::Entity::find_by_id(&plan.media_file_id)
                 .one(db)
                 .await
-        {
-            let mut active: media_files::ActiveModel = row.into();
-            active.relative_path = Set(plan.target_relative_path.clone());
-            if let Err(err) = active.update(db).await {
+            {
+                Ok(Some(row)) => {
+                    let mut active: media_files::ActiveModel = row.into();
+                    active.relative_path = Set(plan.target_relative_path.clone());
+                    active.update(db).await.err().map(|e| e.to_string())
+                }
+                Ok(None) => Some("media_file record disappeared during organize".to_string()),
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(err) = db_update_err {
+                let rb_dst = dst.clone();
+                let rb_src = src.clone();
+                let _ = tokio::task::spawn_blocking(move || safe_move_file(&rb_dst, &rb_src)).await;
                 result.failed += 1;
                 result.errors.push(format!(
-                    "DB update failed for file {}: {err}",
+                    "DB update failed for file {} (rolled back move): {err}",
                     plan.media_file_id
                 ));
                 continue;
@@ -921,7 +959,13 @@ pub async fn execute_organize(
                 let mut active: version_targets::ActiveModel = fresh.into();
                 active.folder_path = Set(plan.target_folder_path.clone());
                 active.updated_at = Set(Utc::now().fixed_offset());
-                let _ = active.update(db).await;
+                if let Err(err) = active.update(db).await {
+                    tracing::warn!(
+                        version_target_id = %plan.version_target_id,
+                        error = %err,
+                        "failed to update version_targets.folder_path after organize"
+                    );
+                }
             }
 
             // Clean up empty old parent directories up to root folder
@@ -929,7 +973,9 @@ pub async fn execute_organize(
                 && let Some(root_path) = roots.get(&target.root_folder_id)
                 && let Some(old_parent) = src.parent()
             {
-                cleanup_empty_parents(old_parent, root_path);
+                let op = old_parent.to_path_buf();
+                let rp = root_path.clone();
+                let _ = tokio::task::spawn_blocking(move || cleanup_empty_parents(&op, &rp)).await;
             }
         }
 
@@ -1226,7 +1272,10 @@ fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
 }
 
 pub fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<()> {
-    if let Some(bin) = config.recycle_bin_path.as_deref() {
+    if !path.exists() {
+        return Ok(());
+    }
+    if let Some(bin) = config.recycle_bin_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let bin_dir = PathBuf::from(bin);
         std::fs::create_dir_all(&bin_dir)?;
         let fname = path
@@ -1234,13 +1283,12 @@ pub fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<
             .and_then(|n| n.to_str())
             .unwrap_or("file");
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
-        let target = bin_dir.join(format!("{stamp}_{fname}"));
+        let uniq = &Uuid::new_v4().simple().to_string()[..8];
+        let target = bin_dir.join(format!("{stamp}_{uniq}_{fname}"));
         safe_move_file(path, &target)?;
         return Ok(());
     }
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
+    std::fs::remove_file(path)?;
     Ok(())
 }
 
@@ -1272,8 +1320,15 @@ pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
             return;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Never traverse symlinks during recycle bin cleanup.
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 sweep_dir(&p, root, now, max_age, removed);
                 if p != root
                     && std::fs::read_dir(&p)
@@ -1282,7 +1337,7 @@ pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
                 {
                     let _ = std::fs::remove_dir(&p);
                 }
-            } else if p.is_file()
+            } else if ft.is_file()
                 && let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
                 && let Ok(age) = now.duration_since(modified)

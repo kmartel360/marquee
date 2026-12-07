@@ -292,6 +292,10 @@ pub async fn rescan_media_item(
     let media_type = MediaType::parse(&item.media_type).unwrap_or(MediaType::Movies);
     let all_profiles = quality_profiles::Entity::find().all(db).await?;
     let probe_enabled = is_probe_enabled(db, secret_key).await;
+    let unmonitor_deleted = crate::library::media_management::load_config(db, secret_key)
+        .await
+        .map(|c| c.unmonitor_deleted_media)
+        .unwrap_or(false);
 
     let mut lib_ids: Vec<String> = targets.iter().map(|t| t.library_id.clone()).collect();
     lib_ids.sort();
@@ -325,12 +329,18 @@ pub async fn rescan_media_item(
             .collect();
 
     // 1. Prune missing files for each version target (only when its root folder is mounted/readable).
+    let mut pruned_info = PrunedRootInfo {
+        pruned_count: 0,
+        pruned_movie_targets: HashSet::new(),
+        pruned_episode_targets: HashSet::new(),
+    };
     for target in &targets {
         let Some(rf) = rfs_map.get(&target.root_folder_id) else {
             continue;
         };
         let root_path = Path::new(&rf.path);
-        if !root_path.is_dir() || std::fs::read_dir(root_path).is_err() {
+        let rf_health = crate::library::fs::inspect_path_async(rf.path.clone()).await;
+        if !rf_health.is_dir || !rf_health.readable {
             tracing::warn!(path = %rf.path, "root folder missing or unreadable during item rescan");
             continue;
         }
@@ -339,9 +349,21 @@ pub async fn rescan_media_item(
             .all(db)
             .await?;
         for f in existing_files {
-            if !root_path.join(&f.relative_path).is_file() {
+            let exists = tokio::fs::metadata(root_path.join(&f.relative_path))
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+            if !exists {
                 media_files::Entity::delete_by_id(&f.id).exec(db).await?;
                 summary.files_pruned += 1;
+                pruned_info.pruned_count += 1;
+                if let Some(ep_id) = f.episode_id {
+                    pruned_info
+                        .pruned_episode_targets
+                        .insert((f.version_target_id, ep_id));
+                } else {
+                    pruned_info.pruned_movie_targets.insert(f.version_target_id);
+                }
             }
         }
     }
@@ -542,6 +564,10 @@ pub async fn rescan_media_item(
             }
             _ => {}
         }
+    }
+
+    if unmonitor_deleted && pruned_info.pruned_count > 0 {
+        apply_deferred_unmonitor(db, &pruned_info).await?;
     }
 
     for rf_id in touched_root_ids {

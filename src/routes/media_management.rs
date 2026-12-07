@@ -295,6 +295,53 @@ async fn import_file(
     Ok(Json(result))
 }
 
+/// Canonicalize `path` when it exists; otherwise canonicalize the deepest existing ancestor
+/// and lexically normalize remaining `.` / `..` components so nonexistent paths with `..`
+/// or symlinked parents cannot bypass boundary checks.
+pub(crate) fn canonicalize_or_normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+
+    // First lexically resolve `.` and `..` so we don't accidentally walk through an
+    // unexisting directory before resolving `..`.
+    let mut lexical = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    if let Ok(c) = std::fs::canonicalize(&lexical) {
+        return c;
+    }
+
+    // Walk up to the deepest existing ancestor, canonicalize it, and re-join tail components.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = lexical.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
 pub(crate) fn validate_import_source_path(
     raw_source: &str,
     config_dir: &std::path::Path,
@@ -304,7 +351,7 @@ pub(crate) fn validate_import_source_path(
         return Err(AppError::BadRequest("Source path is required".to_string()));
     }
     let src = std::path::Path::new(trimmed);
-    let canonical_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let canonical_src = canonicalize_or_normalize(src);
 
     if let Ok(canonical_cfg) = std::fs::canonicalize(config_dir)
         && canonical_src.starts_with(&canonical_cfg)
@@ -326,6 +373,37 @@ pub(crate) fn validate_import_source_path(
     Ok(())
 }
 
+pub(crate) async fn ensure_root_not_overlapping_recycle_bin(
+    db: &sea_orm::DatabaseConnection,
+    secret_key: &crate::crypto::SecretKey,
+    root_path: &str,
+) -> Result<(), AppError> {
+    let mm_cfg = load_config(db, secret_key).await.unwrap_or_default();
+    let Some(bin) = mm_cfg
+        .recycle_bin_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let bin_owned = bin.to_string();
+    let root_owned = root_path.to_string();
+    let overlaps = tokio::task::spawn_blocking(move || {
+        let canon_bin = canonicalize_or_normalize(std::path::Path::new(&bin_owned));
+        let canon_root = canonicalize_or_normalize(std::path::Path::new(&root_owned));
+        canon_bin.starts_with(&canon_root) || canon_root.starts_with(&canon_bin)
+    })
+    .await
+    .unwrap_or(false);
+    if overlaps {
+        return Err(AppError::BadRequest(
+            "Root folder path cannot overlap with the configured Recycle Bin path".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn validate_recycle_bin_path(
     db: &sea_orm::DatabaseConnection,
     raw_path: &str,
@@ -343,45 +421,55 @@ async fn validate_recycle_bin_path(
             "Recycle bin path must be an absolute path".to_string(),
         ));
     }
-    let canonical = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-
-    // Reject filesystem root (e.g. "/" or "C:\")
-    if canonical.parent().is_none() {
-        return Err(AppError::BadRequest(
-            "Recycle bin path cannot be the filesystem root".to_string(),
-        ));
-    }
-
-    if let Ok(canonical_cfg) = std::fs::canonicalize(config_dir)
-        && (canonical.starts_with(&canonical_cfg) || canonical_cfg.starts_with(&canonical))
-    {
-        return Err(AppError::BadRequest(
-            "Recycle bin path cannot overlap with the Marquee config directory".to_string(),
-        ));
-    }
-
-    const BLOCKED_PREFIXES: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/root", "/var/run"];
-    for prefix in BLOCKED_PREFIXES {
-        if canonical.starts_with(std::path::Path::new(prefix)) {
-            return Err(AppError::BadRequest(
-                "Recycle bin path cannot point to a system directory".to_string(),
-            ));
-        }
-    }
 
     let roots = crate::db::entities::root_folders::Entity::find()
         .all(db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    for root in roots {
-        let root_p = std::path::Path::new(&root.path);
-        let canonical_root = std::fs::canonicalize(root_p).unwrap_or_else(|_| root_p.to_path_buf());
-        if canonical.starts_with(&canonical_root) {
+    let root_paths: Vec<String> = roots.into_iter().map(|r| r.path).collect();
+    let cand_owned = candidate.to_path_buf();
+    let cfg_owned = config_dir.to_path_buf();
+
+    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        let canonical = canonicalize_or_normalize(&cand_owned);
+
+        // Reject filesystem root (e.g. "/" or "C:\")
+        if canonical.parent().is_none() {
             return Err(AppError::BadRequest(
-                "Recycle bin path cannot be inside a configured library root folder (scanner would re-index deleted files)".to_string(),
+                "Recycle bin path cannot be the filesystem root".to_string(),
             ));
         }
-    }
+
+        let canonical_cfg = canonicalize_or_normalize(&cfg_owned);
+        if canonical.starts_with(&canonical_cfg) || canonical_cfg.starts_with(&canonical) {
+            return Err(AppError::BadRequest(
+                "Recycle bin path cannot overlap with the Marquee config directory".to_string(),
+            ));
+        }
+
+        const BLOCKED_PREFIXES: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/root", "/var/run"];
+        for prefix in BLOCKED_PREFIXES {
+            if canonical.starts_with(std::path::Path::new(prefix)) {
+                return Err(AppError::BadRequest(
+                    "Recycle bin path cannot point to a system directory".to_string(),
+                ));
+            }
+        }
+
+        for root_str in root_paths {
+            let canonical_root = canonicalize_or_normalize(std::path::Path::new(&root_str));
+            if canonical.starts_with(&canonical_root) || canonical_root.starts_with(&canonical) {
+                return Err(AppError::BadRequest(
+                    "Recycle bin path cannot overlap with a configured library root folder"
+                        .to_string(),
+                ));
+            }
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))??;
 
     Ok(())
 }
