@@ -109,7 +109,7 @@ pub async fn connect_and_migrate(config: &Config) -> Result<DatabaseConnection> 
 
 pub async fn health_check(db: &DatabaseConnection) -> Result<DbEngine> {
     let backend = db.get_database_backend();
-    db.execute(Statement::from_string(backend, "SELECT 1"))
+    db.execute_raw(Statement::from_string(backend, "SELECT 1"))
         .await
         .context("Database health check query failed")?;
     Ok(DbEngine::from_backend(backend))

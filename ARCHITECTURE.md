@@ -8,7 +8,7 @@ This document explains how Marquee is structured today so a new developer or cod
 
 Marquee is a **monolithic single-binary web application**:
 
-- **Backend (`src/`, `migration/`):** Rust (edition 2024) using `axum` 0.8, `tokio`, `tower`/`tower-http`, and `sea-orm` 1.1 (`sqlx-sqlite` + `sqlx-postgres` with `runtime-tokio-rustls`). Zero OpenSSL dependencies.
+- **Backend (`src/`, `migration/`):** Rust (edition 2024) using `axum` 0.8, `tokio`, `tower`/`tower-http`, and `sea-orm` 2.0 (`sqlx-sqlite` + `sqlx-postgres` with `runtime-tokio-rustls`). Zero OpenSSL dependencies.
 - **Frontend (`ui/`):** Vue 3 (`<script setup lang="ts">`), TypeScript, Vue Router, Pinia, Tailwind CSS v4, and shadcn-vue (`reka-ui` + `lucide-vue-next`). Compiled to `ui/dist/` and embedded into the Rust binary via `rust-embed` (`src/routes/mod.rs`).
 - **State & Caching:** All persistent state lives in SQLite or PostgreSQL. No Redis is used — sessions are stored as SHA-256 hashes in the `sessions` table with an in-memory `moka` TTL cache (`SessionStore`); rate limiting uses `governor`; short-lived OIDC/Plex/release flows live in in-memory stores on `AppState`.
 - **Realtime:** Server-Sent Events (`GET /api/v1/events`) backed by a `tokio::sync::broadcast` `EventBus` (`src/events.rs`), mounted outside the 30-second HTTP timeout layer.
