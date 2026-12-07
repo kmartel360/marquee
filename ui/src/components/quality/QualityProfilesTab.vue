@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   FlaskConical,
   Plus,
   Save,
@@ -48,6 +50,12 @@ const dirty = ref(false)
 const saving = ref(false)
 const showRawScores = ref(false)
 const profileSearch = ref('')
+
+// Step 2 Custom Format filtering & collapsible category accordions
+type FormatFilterMode = 'active' | 'preferred' | 'blocked' | 'all'
+const formatSearch = ref('')
+const formatFilter = ref<FormatFilterMode>('active')
+const expandedGroups = ref<Record<string, boolean>>({})
 
 // Live Simulator state
 const simulation = ref<SimulationResponse | null>(null)
@@ -98,6 +106,11 @@ watch(
     selectedId.value = target.id
     if (!dirty.value) {
       draft.value = cloneProfile(target)
+      const activeCount = Object.values(target.format_scores).filter((s) => s !== 0).length
+      if (Object.keys(expandedGroups.value).length === 0) {
+        formatFilter.value = activeCount > 0 ? 'active' : 'all'
+        resetExpandedGroupsForCount(activeCount)
+      }
       void runSimulation()
     }
   },
@@ -108,7 +121,22 @@ function selectProfile(p: QualityProfile) {
   selectedId.value = p.id
   draft.value = cloneProfile(p)
   dirty.value = false
+  formatSearch.value = ''
+  const activeCount = Object.values(p.format_scores).filter((s) => s !== 0).length
+  formatFilter.value = activeCount > 0 ? 'active' : 'all'
+  resetExpandedGroupsForCount(activeCount)
   void runSimulation()
+}
+
+function resetExpandedGroupsForCount(activeCount: number) {
+  // Keep built-in / small profiles expanded; collapse large Profilarr profiles by default
+  // so the page stays compact and scannable instead of a 12,000px wall.
+  const defaultOpen = activeCount <= 15
+  const next: Record<string, boolean> = {}
+  for (const cat of CATEGORY_ORDER) {
+    next[cat] = defaultOpen
+  }
+  expandedGroups.value = next
 }
 
 let simTimer: ReturnType<typeof setTimeout> | null = null
@@ -226,16 +254,106 @@ function resetTierLimits(idx: number) {
   scheduleSimulation()
 }
 
+const activeFormatCount = computed(() => {
+  if (!draft.value) return 0
+  return props.formats.filter((f) => getFormatScore(f.id) !== 0).length
+})
+
+const preferredFormatCount = computed(() => {
+  if (!draft.value) return 0
+  return props.formats.filter((f) => getFormatScore(f.id) > 0).length
+})
+
+const blockedFormatCount = computed(() => {
+  if (!draft.value) return 0
+  return props.formats.filter((f) => getFormatScore(f.id) < 0).length
+})
+
 const groupedFormats = computed(() => {
-  const groups: { key: string; label: string; items: CustomFormat[] }[] = []
+  const q = formatSearch.value.trim().toLowerCase()
+  const groups: {
+    key: string
+    label: string
+    items: CustomFormat[]
+    preferredCount: number
+    blockedCount: number
+  }[] = []
   for (const cat of CATEGORY_ORDER) {
-    const items = props.formats.filter((f) => (f.category || 'other') === cat)
+    const items = props.formats
+      .filter((f) => (f.category || 'other') === cat)
+      .filter((f) => {
+        const score = getFormatScore(f.id)
+        if (formatFilter.value === 'active' && score === 0) return false
+        if (formatFilter.value === 'preferred' && score <= 0) return false
+        if (formatFilter.value === 'blocked' && score >= 0) return false
+        if (q) {
+          return (
+            f.name.toLowerCase().includes(q) ||
+            (f.description?.toLowerCase().includes(q) ?? false)
+          )
+        }
+        return true
+      })
+      .sort((a, b) => {
+        const sa = getFormatScore(a.id)
+        const sb = getFormatScore(b.id)
+        const absDiff = Math.abs(sb) - Math.abs(sa)
+        if (absDiff !== 0) return absDiff
+        if (sb !== sa) return sb - sa
+        return a.name.localeCompare(b.name)
+      })
     if (items.length > 0) {
-      groups.push({ key: cat, label: CATEGORY_LABELS[cat] ?? cat, items })
+      groups.push({
+        key: cat,
+        label: CATEGORY_LABELS[cat] ?? cat,
+        items,
+        preferredCount: items.filter((f) => getFormatScore(f.id) > 0).length,
+        blockedCount: items.filter((f) => getFormatScore(f.id) < 0).length,
+      })
     }
   }
   return groups
 })
+
+function isGroupExpanded(key: string): boolean {
+  if (formatSearch.value.trim().length > 0) return true
+  return Boolean(expandedGroups.value[key])
+}
+
+function toggleGroup(key: string) {
+  expandedGroups.value = {
+    ...expandedGroups.value,
+    [key]: !isGroupExpanded(key),
+  }
+}
+
+const allGroupsExpanded = computed(
+  () => groupedFormats.value.length > 0 && groupedFormats.value.every((g) => isGroupExpanded(g.key)),
+)
+
+function toggleAllGroups() {
+  const nextState = !allGroupsExpanded.value
+  const next: Record<string, boolean> = { ...expandedGroups.value }
+  for (const g of groupedFormats.value) {
+    next[g.key] = nextState
+  }
+  expandedGroups.value = next
+}
+
+function profileCardTargetLabel(p: QualityProfile): string {
+  const allowed = p.qualities.filter((q) => q.allowed)
+  if (!allowed.length) return 'No qualities'
+  const highest = qualityDisplayLabel(allowed[0].name)
+  const lowest = allowed[allowed.length - 1].name
+  if (
+    allowed.length > 1 &&
+    p.cutoff_quality.toLowerCase() === lowest.toLowerCase() &&
+    p.cutoff_format_score > 0
+  ) {
+    return `Up to ${highest}`
+  }
+  return `Target: ${qualityDisplayLabel(p.cutoff_quality)}`
+}
 
 async function saveProfile() {
   if (!draft.value) return
@@ -467,9 +585,9 @@ function sourceBadgeLabel(src: string): string {
               {{ sourceBadgeLabel(p.source) }}
             </Badge>
           </div>
-          <div class="mt-1 flex items-center justify-between text-xs text-muted-foreground">
-            <span>Target: {{ qualityDisplayLabel(p.cutoff_quality) }}</span>
-            <span class="capitalize">{{ p.media_type }}</span>
+          <div class="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span class="truncate">{{ profileCardTargetLabel(p) }}</span>
+            <span class="shrink-0 capitalize">{{ p.media_type }}</span>
           </div>
         </button>
       </div>
@@ -479,11 +597,11 @@ function sourceBadgeLabel(src: string): string {
     <template v-if="draft">
       <!-- Plain-English Outcome Banner -->
       <Card>
-        <CardHeader class="pb-3">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="space-y-1">
+        <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <CardTitle class="text-lg">{{ draft.name }}</CardTitle>
+                <CardTitle class="text-lg break-words">{{ draft.name }}</CardTitle>
                 <Badge variant="outline" class="text-xs capitalize">{{ draft.media_type }}</Badge>
                 <Badge variant="secondary" class="text-xs">{{ sourceBadgeLabel(draft.source) }}</Badge>
               </div>
@@ -491,15 +609,17 @@ function sourceBadgeLabel(src: string): string {
                 {{ simulation?.summary.narrative ?? 'Evaluating profile...' }}
               </CardDescription>
             </div>
-            <div class="flex items-center gap-2">
-              <Button v-if="dirty" size="sm" :disabled="saving" @click="saveProfile">
+            <div class="flex shrink-0 items-center gap-1.5">
+              <Button v-if="dirty" size="sm" class="h-10 sm:h-8" :disabled="saving" @click="saveProfile">
                 <Save class="mr-1.5 h-3.5 w-3.5" />
                 Save Changes
               </Button>
               <Button
-                size="sm"
+                size="icon"
                 variant="ghost"
-                class="text-destructive hover:text-destructive"
+                class="size-10 sm:size-8 text-destructive hover:text-destructive"
+                :aria-label="`Delete ${draft.name}`"
+                title="Delete profile"
                 :disabled="saving"
                 @click="deleteActiveProfile"
               >
@@ -508,16 +628,16 @@ function sourceBadgeLabel(src: string): string {
             </div>
           </div>
         </CardHeader>
-        <CardContent v-if="simulation" class="pt-0">
+        <CardContent v-if="simulation" class="p-4 pt-0 sm:p-6 sm:pt-0">
           <div class="grid gap-3 md:grid-cols-3 pt-3 border-t border-border">
             <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-2">
-              <div class="text-xs font-semibold text-emerald-500">✓ Will Download</div>
+              <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-400">✓ Will Download</div>
               <div class="flex flex-wrap gap-1.5">
                 <Badge
                   v-for="q in simulation.summary.will_download"
                   :key="q"
                   variant="outline"
-                  class="text-[11px] border-emerald-500/40 text-emerald-400"
+                  class="text-[11px] border-emerald-500/40 text-emerald-700 dark:text-emerald-400"
                 >
                   {{ q }}
                 </Badge>
@@ -685,17 +805,17 @@ function sourceBadgeLabel(src: string): string {
 
           <!-- Step 2: Grouped Preferences & Filters (Custom Formats) -->
           <Card>
-            <CardHeader class="pb-3">
+            <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <Badge variant="secondary">Step 2</Badge>
-                  <CardTitle class="text-sm">Preferences &amp; Filters (Custom Formats)</CardTitle>
+                  <CardTitle class="text-sm">Preferences &amp; Rules</CardTitle>
                 </div>
                 <Button
                   v-if="showRawScores"
                   size="sm"
                   variant="outline"
-                  class="h-7 text-xs"
+                  class="h-10 sm:h-7 text-xs"
                   @click="showNewFormat = !showNewFormat"
                 >
                   <Plus class="mr-1 h-3 w-3" />
@@ -703,41 +823,44 @@ function sourceBadgeLabel(src: string): string {
                 </Button>
               </div>
               <CardDescription class="text-xs">
-                Powered 1-to-1 by TRaSH Guides &amp; Profilarr formats, grouped by meaning. Pick a stance—or enable Raw Scores above for exact numbers.
+                Plain-English preferences for audio, HDR, release groups, and blocked formats. Only rules active on this profile are shown by default — toggle <strong>All</strong> to enable more.
               </CardDescription>
             </CardHeader>
-            <CardContent class="space-y-4">
+            <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
               <!-- Advanced Raw Thresholds -->
               <div
                 v-if="showRawScores"
                 class="grid gap-3 sm:grid-cols-3 rounded-lg border border-border bg-muted/20 p-3"
               >
                 <div class="space-y-1">
-                  <Label class="text-[11px] font-mono">minFormatScore</Label>
+                  <Label class="text-xs font-medium">Minimum Score to Grab</Label>
                   <Input
                     v-model.number="draft.min_format_score"
                     type="number"
-                    class="h-9 sm:h-8 text-base sm:text-xs font-mono"
+                    class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
+                  <p class="text-[11px] text-muted-foreground">Rejects releases below this score.</p>
                 </div>
                 <div class="space-y-1">
-                  <Label class="text-[11px] font-mono">cutoffFormatScore</Label>
+                  <Label class="text-xs font-medium">Upgrade Until Score</Label>
                   <Input
                     v-model.number="draft.cutoff_format_score"
                     type="number"
-                    class="h-9 sm:h-8 text-base sm:text-xs font-mono"
+                    class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
+                  <p class="text-[11px] text-muted-foreground">Stops upgrading once reached.</p>
                 </div>
                 <div class="space-y-1">
-                  <Label class="text-[11px] font-mono">minUpgradeIncrement</Label>
+                  <Label class="text-xs font-medium">Min Upgrade Score Gain</Label>
                   <Input
                     v-model.number="draft.min_upgrade_increment"
                     type="number"
-                    class="h-9 sm:h-8 text-base sm:text-xs font-mono"
+                    class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
+                  <p class="text-[11px] text-muted-foreground">Smallest score jump to upgrade.</p>
                 </div>
               </div>
 
@@ -751,11 +874,11 @@ function sourceBadgeLabel(src: string): string {
                   <Input
                     v-model="newFormatName"
                     placeholder="Format name (e.g. IMAX Enhanced)"
-                    class="h-9 sm:h-8 text-base sm:text-xs"
+                    class="h-10 sm:h-8 text-base sm:text-xs"
                   />
                   <select
                     v-model="newFormatType"
-                    class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+                    class="flex h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   >
                     <option value="release_title">Release Title Regex</option>
                     <option value="release_group">Release Group</option>
@@ -768,7 +891,7 @@ function sourceBadgeLabel(src: string): string {
                 <Input
                   v-model="newFormatPattern"
                   placeholder="Regex or token (e.g. \bIMAX\b)"
-                  class="h-9 sm:h-8 text-base sm:text-xs font-mono"
+                  class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                 />
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex flex-wrap items-center gap-3">
@@ -781,86 +904,169 @@ function sourceBadgeLabel(src: string): string {
                       Include when renaming
                     </label>
                   </div>
-                  <Button size="sm" class="h-7 text-xs" :disabled="saving" @click="createCustomFormat">
+                  <Button size="sm" class="h-10 sm:h-7 text-xs" :disabled="saving" @click="createCustomFormat">
                     Add Format
                   </Button>
                 </div>
               </div>
 
-              <!-- Grouped Custom Formats -->
-              <div v-for="group in groupedFormats" :key="group.key" class="space-y-2">
-                <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  {{ group.label }}
-                </div>
-                <div
-                  v-for="cf in group.items"
-                  :key="cf.id"
-                  class="rounded-lg border border-border bg-muted/15 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
-                >
-                  <div class="min-w-0">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="text-xs font-medium">{{ cf.name }}</span>
-                      <Badge
-                        v-if="cf.include_when_renaming"
-                        variant="outline"
-                        class="text-[10px] text-muted-foreground"
-                      >
-                        Rename
-                      </Badge>
-                    </div>
-                    <div
-                      v-if="cf.description && !showRawScores"
-                      class="text-[11px] text-muted-foreground truncate"
-                    >
-                      {{ cf.description }}
-                    </div>
-                    <div v-if="showRawScores" class="flex flex-wrap items-center gap-3 text-[11px] font-mono text-muted-foreground mt-0.5">
-                      <span>{{ cf.source }} · {{ cf.conditions.length }} condition(s)</span>
-                      <label class="inline-flex cursor-pointer items-center gap-1 font-sans">
-                        <input
-                          type="checkbox"
-                          class="accent-primary"
-                          :checked="cf.include_when_renaming"
-                          :disabled="togglingFormatId === cf.id"
-                          @change="toggleFormatIncludeWhenRenaming(cf)"
-                        />
-                        <span>Include when renaming</span>
-                      </label>
-                    </div>
+              <!-- Search, Filter Pills & Expand/Collapse Controls -->
+              <div class="space-y-2.5">
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div class="relative flex-1">
+                    <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2 size-3.5 text-muted-foreground" />
+                    <Input
+                      v-model="formatSearch"
+                      placeholder="Search rules (e.g. HDR, Atmos, AV1, Remux)..."
+                      class="h-10 sm:h-8 pl-8 text-base sm:text-sm"
+                    />
                   </div>
-                  <div class="flex flex-wrap items-center gap-1 shrink-0">
-                    <template v-if="showRawScores">
-                      <Input
-                        type="number"
-                        :model-value="getFormatScore(cf.id)"
-                        class="h-9 sm:h-7 w-24 text-base sm:text-xs font-mono"
-                        @update:model-value="setFormatScore(cf.id, Number($event) || 0)"
-                      />
-                    </template>
-                    <template v-else>
-                      <button
-                        v-for="st in STANCES"
-                        :key="st.key"
-                        type="button"
-                        class="text-[11px] px-2 py-1 rounded-md border transition-colors"
-                        :class="
-                          scoreToStance(getFormatScore(cf.id)) === st.key
-                            ? st.key === 'never'
-                              ? 'border-destructive/50 bg-destructive/15 text-destructive font-semibold'
-                              : st.key === 'avoid'
-                                ? 'border-amber-500/50 bg-amber-500/15 text-amber-400 font-semibold'
-                                : st.key === 'top'
-                                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400 font-semibold'
-                                  : st.key === 'prefer'
-                                    ? 'border-primary/50 bg-primary/15 text-primary font-semibold'
-                                    : 'border-border bg-muted text-foreground font-semibold'
-                            : 'border-border text-muted-foreground hover:text-foreground'
-                        "
-                        @click="setFormatScore(cf.id, st.score)"
+                  <Button
+                    v-if="groupedFormats.length > 0 && !formatSearch.trim()"
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    class="h-10 sm:h-8 shrink-0 text-xs"
+                    @click="toggleAllGroups"
+                  >
+                    {{ allGroupsExpanded ? 'Collapse all' : 'Expand all' }}
+                  </Button>
+                </div>
+
+                <div class="scrollbar-none flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  <button
+                    v-for="pill in ([
+                      { key: 'active', label: `Active (${activeFormatCount})` },
+                      { key: 'preferred', label: `Preferred (${preferredFormatCount})` },
+                      { key: 'blocked', label: `Blocked / Avoid (${blockedFormatCount})` },
+                      { key: 'all', label: `All (${formats.length})` },
+                    ] as const)"
+                    :key="pill.key"
+                    type="button"
+                    class="min-h-10 sm:min-h-7 shrink-0 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
+                    :class="
+                      formatFilter === pill.key
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                    "
+                    @click="formatFilter = pill.key"
+                  >
+                    {{ pill.label }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Empty filter state -->
+              <div
+                v-if="groupedFormats.length === 0"
+                class="rounded-lg border border-dashed bg-muted/20 p-6 text-center text-xs text-muted-foreground"
+              >
+                <p v-if="formatSearch.trim()">No rules match “{{ formatSearch }}”.</p>
+                <p v-else>No rules in this filter. Switch to <strong>All</strong> to enable rules on this profile.</p>
+              </div>
+
+              <!-- Collapsible Grouped Custom Formats -->
+              <div
+                v-for="group in groupedFormats"
+                :key="group.key"
+                class="overflow-hidden rounded-lg border border-border"
+              >
+                <button
+                  type="button"
+                  class="flex min-h-11 sm:min-h-9 w-full cursor-pointer items-center justify-between gap-2 bg-muted/30 px-3 py-2 text-left transition-colors hover:bg-muted/50"
+                  :aria-expanded="isGroupExpanded(group.key)"
+                  @click="toggleGroup(group.key)"
+                >
+                  <div class="flex min-w-0 items-center gap-2">
+                    <ChevronDown v-if="isGroupExpanded(group.key)" class="size-4 shrink-0 text-muted-foreground" />
+                    <ChevronRight v-else class="size-4 shrink-0 text-muted-foreground" />
+                    <span class="truncate text-xs font-semibold uppercase tracking-wider text-foreground">
+                      {{ group.label }}
+                    </span>
+                    <Badge variant="secondary" class="font-mono text-[10px]">{{ group.items.length }}</Badge>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1.5 text-[11px]">
+                    <span v-if="group.preferredCount > 0" class="text-emerald-700 dark:text-emerald-400 font-medium">
+                      {{ group.preferredCount }} preferred
+                    </span>
+                    <span v-if="group.preferredCount > 0 && group.blockedCount > 0" class="text-muted-foreground">·</span>
+                    <span v-if="group.blockedCount > 0" class="text-destructive font-medium">
+                      {{ group.blockedCount }} blocked
+                    </span>
+                  </div>
+                </button>
+
+                <div v-if="isGroupExpanded(group.key)" class="divide-y divide-border/70 p-2 space-y-1.5">
+                  <div
+                    v-for="cf in group.items"
+                    :key="cf.id"
+                    class="rounded-md border border-border/70 bg-muted/10 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                  >
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="text-xs font-medium break-words">{{ cf.name }}</span>
+                        <Badge
+                          v-if="cf.include_when_renaming"
+                          variant="outline"
+                          class="text-[10px] text-muted-foreground"
+                        >
+                          Rename
+                        </Badge>
+                      </div>
+                      <div
+                        v-if="cf.description && !showRawScores"
+                        class="text-[11px] text-muted-foreground truncate"
                       >
-                        {{ st.label }}
-                      </button>
-                    </template>
+                        {{ cf.description }}
+                      </div>
+                      <div v-if="showRawScores" class="flex flex-wrap items-center gap-3 text-[11px] font-mono text-muted-foreground mt-0.5">
+                        <span>{{ cf.source }} · {{ cf.conditions.length }} condition(s)</span>
+                        <label class="inline-flex cursor-pointer items-center gap-1 font-sans">
+                          <input
+                            type="checkbox"
+                            class="accent-primary"
+                            :checked="cf.include_when_renaming"
+                            :disabled="togglingFormatId === cf.id"
+                            @change="toggleFormatIncludeWhenRenaming(cf)"
+                          />
+                          <span>Include when renaming</span>
+                        </label>
+                      </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1 shrink-0">
+                      <template v-if="showRawScores">
+                        <Input
+                          type="number"
+                          :model-value="getFormatScore(cf.id)"
+                          class="h-10 sm:h-7 w-24 text-base sm:text-xs font-mono"
+                          @update:model-value="setFormatScore(cf.id, Number($event) || 0)"
+                        />
+                      </template>
+                      <template v-else>
+                        <button
+                          v-for="st in STANCES"
+                          :key="st.key"
+                          type="button"
+                          class="min-h-9 sm:min-h-7 text-[11px] px-2 py-1 rounded-md border transition-colors cursor-pointer"
+                          :class="
+                            scoreToStance(getFormatScore(cf.id)) === st.key
+                              ? st.key === 'never'
+                                ? 'border-destructive/50 bg-destructive/15 text-destructive font-semibold'
+                                : st.key === 'avoid'
+                                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-400 font-semibold'
+                                  : st.key === 'top'
+                                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-semibold'
+                                    : st.key === 'prefer'
+                                      ? 'border-primary/50 bg-primary/15 text-primary font-semibold'
+                                      : 'border-border bg-muted text-foreground font-semibold'
+                              : 'border-border text-muted-foreground hover:text-foreground'
+                          "
+                          @click="setFormatScore(cf.id, st.score)"
+                        >
+                          {{ st.label }}
+                        </button>
+                      </template>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -909,7 +1115,7 @@ function sourceBadgeLabel(src: string): string {
                 v-if="simulation?.best_pick"
                 class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-1"
               >
-                <div class="text-xs font-semibold text-emerald-400 flex items-center gap-1.5">
+                <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
                   <Check class="h-3.5 w-3.5" />
                   Marquee Would Grab First: {{ simulation.best_pick.quality_label }} ({{ simulation.best_pick.size_gb }} GB)
                 </div>
@@ -967,7 +1173,7 @@ function sourceBadgeLabel(src: string): string {
                       <span
                         v-for="(mf, i) in rel.matched_formats"
                         :key="mf.id"
-                        :class="mf.score > 0 ? 'text-emerald-400' : mf.score < 0 ? 'text-amber-400' : ''"
+                        :class="mf.score > 0 ? 'text-emerald-700 dark:text-emerald-400' : mf.score < 0 ? 'text-amber-700 dark:text-amber-400' : ''"
                       >
                         {{ mf.name }}<template v-if="showRawScores"> ({{ mf.score > 0 ? '+' : '' }}{{ mf.score }})</template><template v-if="i < rel.matched_formats.length - 1"> · </template>
                       </span>

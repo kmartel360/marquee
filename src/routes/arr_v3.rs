@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::extractor::{AuthUser, authenticate_api_key},
-    db::entities::{custom_formats, quality_profiles},
+    db::entities::{custom_formats, delay_profiles, quality_profiles},
     error::AppError,
     middleware::security::API_KEY_HEADER_NAME,
     quality::{
@@ -183,6 +183,16 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
         .route(
             "/qualitydefinition/{id}",
             get(get_quality_definition).put(update_quality_definition),
+        )
+        .route(
+            "/delayprofile",
+            get(list_delay_profiles).post(create_delay_profile),
+        )
+        .route(
+            "/delayprofile/{id}",
+            get(get_delay_profile)
+                .put(update_delay_profile)
+                .delete(delete_delay_profile),
         )
         // Wave 1 read-only Arr v3 endpoints (Bazarr, Homepage / Homarr / Organizr)
         .route(
@@ -838,14 +848,21 @@ fn collect_arr_items(
                 );
             }
         } else if !item.items.is_empty() {
-            let mut first_canon: Option<String> = None;
+            // Radarr/Sonarr orders merged quality groups lowest-to-highest (e.g. SDTV/DVD first),
+            // whereas CANONICAL_QUALITIES is ordered highest-to-lowest. Pick the highest-priority
+            // canonical quality in the group as the representative cutoff quality.
+            let mut best_canon: Option<(usize, String)> = None;
             for sub in &item.items {
                 if let Some(qref) = &sub.quality
                     && let Some(canon) = normalize_external_quality(&qref.name)
                         .or_else(|| canonical_from_quality_id(qref.id).map(str::to_string))
                 {
-                    if first_canon.is_none() {
-                        first_canon = Some(canon.clone());
+                    let rank = CANONICAL_QUALITIES
+                        .iter()
+                        .position(|q| q.eq_ignore_ascii_case(&canon))
+                        .unwrap_or(usize::MAX);
+                    if best_canon.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        best_canon = Some((rank, canon.clone()));
                     }
                     group_id_to_quality.insert(qref.id, canon.clone());
                     out.insert(
@@ -859,8 +876,8 @@ fn collect_arr_items(
                     );
                 }
             }
-            if let (Some(gid), Some(fc)) = (item.id, first_canon) {
-                group_id_to_quality.insert(gid, fc);
+            if let (Some(gid), Some((_, bc))) = (item.id, best_canon) {
+                group_id_to_quality.insert(gid, bc);
             }
         }
     }
@@ -1001,28 +1018,78 @@ async fn create_quality_profile(
     let all_cfs = load_all_cfs(&state.db).await?;
     let (tiers, cutoff, scores) = arr_profile_to_parts(&body, &all_cfs);
     let now = Utc::now().fixed_offset();
+    let media_type = flavor.media_type();
+    let ext_id = format!(
+        "arrv3:{}:{}",
+        media_type,
+        name.to_ascii_lowercase().replace(' ', "-")
+    );
+
+    let tiers_json = serde_json::to_string(&tiers).map_err(|e| AppError::Internal(e.into()))?;
+    let scores_json = serde_json::to_string(&scores).map_err(|e| AppError::Internal(e.into()))?;
+
+    let existing_rows = quality_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    // 1. Idempotent upsert if this flavor already has a profile with the same external_id
+    //    or the same name + compatible media_type.
+    if let Some(existing) = existing_rows.iter().find(|m| {
+        m.external_id.as_deref() == Some(ext_id.as_str())
+            || (m.name.eq_ignore_ascii_case(name)
+                && (m.media_type == media_type || m.media_type == "any"))
+    }) {
+        let mut active: quality_profiles::ActiveModel = existing.clone().into();
+        active.upgrade_allowed = Set(body.upgrade_allowed);
+        active.cutoff_quality = Set(cutoff);
+        active.min_format_score = Set(body.min_format_score);
+        active.cutoff_format_score = Set(body.cutoff_format_score);
+        active.min_upgrade_increment = Set(body.min_upgrade_format_score.max(1));
+        active.qualities_json = Set(tiers_json);
+        active.format_scores_json = Set(scores_json);
+        active.source = Set("profilarr".to_string());
+        active.external_id = Set(Some(ext_id));
+        active.updated_at = Set(now);
+        let updated = active
+            .update(&state.db)
+            .await
+            .map_err(|e| AppError::BadRequest(format!("Failed to update quality profile: {e}")))?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(profile_to_arr(&QualityProfile::from_model(updated), &all_cfs)),
+        ));
+    }
+
+    // 2. If the other flavor (e.g. Radarr vs Sonarr) already claimed this exact name,
+    //    disambiguate cleanly with "(Movies)" / "(TV)" so both flavors can sync without a 400.
+    let final_name = if existing_rows
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case(name))
+    {
+        let suffix = match flavor {
+            ArrFlavor::Radarr => " (Movies)",
+            ArrFlavor::Sonarr => " (TV)",
+            ArrFlavor::Unified => " (Synced)",
+        };
+        format!("{name}{suffix}")
+    } else {
+        name.to_string()
+    };
 
     let inserted = quality_profiles::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
-        name: Set(name.to_string()),
-        media_type: Set(flavor.media_type().to_string()),
+        name: Set(final_name),
+        media_type: Set(media_type.to_string()),
         upgrade_allowed: Set(body.upgrade_allowed),
         cutoff_quality: Set(cutoff),
         min_format_score: Set(body.min_format_score),
         cutoff_format_score: Set(body.cutoff_format_score),
         min_upgrade_increment: Set(body.min_upgrade_format_score.max(1)),
-        qualities_json: Set(
-            serde_json::to_string(&tiers).map_err(|e| AppError::Internal(e.into()))?
-        ),
-        format_scores_json: Set(
-            serde_json::to_string(&scores).map_err(|e| AppError::Internal(e.into()))?
-        ),
+        qualities_json: Set(tiers_json),
+        format_scores_json: Set(scores_json),
         source: Set("profilarr".to_string()),
-        external_id: Set(Some(format!(
-            "arrv3:{}:{}",
-            flavor.media_type(),
-            name.to_ascii_lowercase().replace(' ', "-")
-        ))),
+        external_id: Set(Some(ext_id)),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -1247,4 +1314,209 @@ async fn bulk_update_quality_definitions(
         .await
         .map_err(AppError::Internal)?;
     Ok(Json(limits_to_arr_defs(&limits)))
+}
+
+// ============================================================================
+// Delay Profiles (`/api/v3/delayprofile`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrDelayProfile {
+    #[serde(default)]
+    id: i32,
+    #[serde(default = "default_true")]
+    enable_usenet: bool,
+    #[serde(default = "default_true")]
+    enable_torrent: bool,
+    #[serde(default = "default_preferred_protocol")]
+    preferred_protocol: String,
+    #[serde(default)]
+    usenet_delay: i32,
+    #[serde(default)]
+    torrent_delay: i32,
+    #[serde(default)]
+    bypass_if_highest_quality: bool,
+    #[serde(default)]
+    bypass_if_above_custom_format_score: bool,
+    #[serde(default)]
+    minimum_custom_format_score: i32,
+    #[serde(default)]
+    order: i32,
+    #[serde(default)]
+    tags: Vec<i32>,
+}
+
+fn default_preferred_protocol() -> String {
+    "usenet".to_string()
+}
+
+fn delay_profile_arr_id(m: &delay_profiles::Model) -> i32 {
+    if m.is_default {
+        1
+    } else {
+        let id = uuid_to_arr_id(&m.id);
+        if id == 1 { 2 } else { id }
+    }
+}
+
+fn delay_profile_to_arr(m: &delay_profiles::Model) -> ArrDelayProfile {
+    let pref = match m.preferred_protocol.to_ascii_lowercase().as_str() {
+        "torrent" => "torrent",
+        _ => "usenet",
+    };
+    ArrDelayProfile {
+        id: delay_profile_arr_id(m),
+        enable_usenet: true,
+        enable_torrent: true,
+        preferred_protocol: pref.to_string(),
+        usenet_delay: m.usenet_delay_mins.max(0),
+        torrent_delay: m.torrent_delay_mins.max(0),
+        bypass_if_highest_quality: m.bypass_if_highest_quality,
+        bypass_if_above_custom_format_score: m.bypass_if_above_cf_score.is_some(),
+        minimum_custom_format_score: m.bypass_if_above_cf_score.unwrap_or(0),
+        order: m.priority,
+        tags: Vec::new(),
+    }
+}
+
+async fn list_delay_profiles(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<Vec<ArrDelayProfile>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = delay_profiles::Entity::find()
+        .order_by_asc(delay_profiles::Column::Priority)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(rows.iter().map(delay_profile_to_arr).collect()))
+}
+
+async fn get_delay_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<ArrDelayProfile>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = delay_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let found = rows
+        .iter()
+        .find(|m| delay_profile_arr_id(m) == id)
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(delay_profile_to_arr(found)))
+}
+
+async fn create_delay_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Json(body): Json<ArrDelayProfile>,
+) -> Result<(StatusCode, Json<ArrDelayProfile>), AppError> {
+    auth.require_permission("system.settings")?;
+    let now = Utc::now().fixed_offset();
+    let pref = match body.preferred_protocol.to_ascii_lowercase().as_str() {
+        "torrent" => "torrent",
+        "usenet" => "usenet",
+        _ => "none",
+    };
+    let bypass_cf = if body.bypass_if_above_custom_format_score {
+        Some(body.minimum_custom_format_score)
+    } else {
+        None
+    };
+
+    let inserted = delay_profiles::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(format!("Synced Delay Profile {}", body.order)),
+        priority: Set(body.order),
+        enabled: Set(body.enable_usenet || body.enable_torrent),
+        is_default: Set(false),
+        preferred_protocol: Set(pref.to_string()),
+        usenet_delay_mins: Set(body.usenet_delay.max(0)),
+        torrent_delay_mins: Set(body.torrent_delay.max(0)),
+        fallback_protocol_delay_mins: Set(0),
+        min_usenet_age_mins: Set(0),
+        bypass_if_highest_quality: Set(body.bypass_if_highest_quality),
+        bypass_if_above_cf_score: Set(bypass_cf),
+        tags_json: Set("[]".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Failed to create delay profile: {e}")))?;
+
+    Ok((StatusCode::CREATED, Json(delay_profile_to_arr(&inserted))))
+}
+
+async fn update_delay_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Json(body): Json<ArrDelayProfile>,
+) -> Result<Json<ArrDelayProfile>, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = delay_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| delay_profile_arr_id(m) == id)
+        .ok_or(AppError::NotFound)?;
+
+    let pref = match body.preferred_protocol.to_ascii_lowercase().as_str() {
+        "torrent" => "torrent",
+        "usenet" => "usenet",
+        _ => "none",
+    };
+    let bypass_cf = if body.bypass_if_above_custom_format_score {
+        Some(body.minimum_custom_format_score)
+    } else {
+        None
+    };
+
+    let mut active: delay_profiles::ActiveModel = existing.into();
+    active.preferred_protocol = Set(pref.to_string());
+    active.usenet_delay_mins = Set(body.usenet_delay.max(0));
+    active.torrent_delay_mins = Set(body.torrent_delay.max(0));
+    active.bypass_if_highest_quality = Set(body.bypass_if_highest_quality);
+    active.bypass_if_above_cf_score = Set(bypass_cf);
+    active.enabled = Set(body.enable_usenet || body.enable_torrent);
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Failed to update delay profile: {e}")))?;
+    Ok(Json(delay_profile_to_arr(&updated)))
+}
+
+async fn delete_delay_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = delay_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| delay_profile_arr_id(m) == id)
+        .ok_or(AppError::NotFound)?;
+    if existing.is_default {
+        return Err(AppError::BadRequest(
+            "Cannot delete the default delay profile".to_string(),
+        ));
+    }
+    delay_profiles::Entity::delete_by_id(existing.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(StatusCode::OK)
 }

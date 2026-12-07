@@ -104,13 +104,15 @@ onMounted(loadAll)
     <!-- Status Banners -->
     <div
       v-if="error"
+      role="alert"
       class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
     >
       {{ error }}
     </div>
     <div
       v-if="notice"
-      class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-400"
+      role="status"
+      class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400"
     >
       {{ notice }}
     </div>

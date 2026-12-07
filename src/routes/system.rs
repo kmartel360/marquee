@@ -408,8 +408,28 @@ fn read_tail_lines(path: &std::path::Path, max_lines: usize, max_bytes: u64) -> 
     let start = lines.len().saturating_sub(max_lines);
     lines[start..]
         .iter()
-        .map(|line| crate::routes::logs::redact_secrets(line))
+        .map(|line| crate::routes::logs::redact_secrets(&strip_ansi_codes(line)))
         .collect()
+}
+
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[3m`, `\x1b[0m`) so log files
+/// render cleanly in the web UI and downloaded `.log` files.
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 async fn download_logs(
@@ -449,7 +469,7 @@ async fn download_logs(
         match reader.read_line(&mut line).await {
             Ok(0) => None,
             Ok(_) => {
-                let redacted = crate::routes::logs::redact_secrets(&line);
+                let redacted = crate::routes::logs::redact_secrets(&strip_ansi_codes(&line));
                 Some((Ok::<String, std::io::Error>(redacted), reader))
             }
             Err(e) => Some((Err(e), reader)),

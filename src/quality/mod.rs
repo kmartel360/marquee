@@ -462,19 +462,31 @@ pub fn build_profile_summary(
         }
     }
 
-    let mut preferred_names: Vec<String> = Vec::new();
-    let mut hard_blocked_count = 0usize;
+    let mut preferred: Vec<(i32, String)> = Vec::new();
+    let mut hard_blocked: Vec<(i32, String)> = Vec::new();
     for cf in formats {
         let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
         if score <= -5000 {
-            hard_blocked_count += 1;
-            if will_block.len() < 8 {
-                will_block.push(cf.name.clone());
-            }
-        } else if score > 0 && preferred_names.len() < 3 {
-            preferred_names.push(cf.name.clone());
+            hard_blocked.push((score, cf.name.clone()));
+        } else if score > 0 {
+            preferred.push((score, cf.name.clone()));
         }
     }
+    // Sort preferred by highest score first, and blocked by most-negative score first.
+    preferred.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    hard_blocked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let hard_blocked_count = hard_blocked.len();
+    for (_, name) in hard_blocked {
+        if will_block.len() < 8 {
+            will_block.push(name);
+        }
+    }
+    let preferred_names: Vec<String> = preferred
+        .into_iter()
+        .take(3)
+        .map(|(_, name)| name)
+        .collect();
 
     let narrative = if allowed.is_empty() {
         "No qualities are currently enabled — Marquee will not download anything with this profile."
@@ -490,11 +502,11 @@ pub fn build_profile_summary(
         let pref = if preferred_names.is_empty() {
             String::new()
         } else {
-            format!(" Prefers {}.", preferred_names.join(" & "))
+            format!(" Top picks: {}.", preferred_names.join(" · "))
         };
         let blk = if hard_blocked_count > 0 {
             format!(
-                " Automatically blocks {hard_blocked_count} unwanted format rule{}.",
+                " Blocks {hard_blocked_count} unwanted rule{}.",
                 if hard_blocked_count == 1 { "" } else { "s" }
             )
         } else {
@@ -506,15 +518,20 @@ pub fn build_profile_summary(
     let upgrade_story = if !profile.upgrade_allowed || allowed.is_empty() {
         "Downloads the first acceptable release and never upgrades.".to_string()
     } else {
+        let highest = quality_display_label(&allowed[0].name);
         let entry = quality_display_label(&allowed[allowed.len() - 1].name);
         let target = allowed
             .iter()
             .find(|q| q.name.eq_ignore_ascii_case(&profile.cutoff_quality))
             .map(|q| quality_display_label(&q.name))
-            .unwrap_or_else(|| quality_display_label(&allowed[0].name));
-        if entry == target {
+            .unwrap_or_else(|| highest.clone());
+        if entry == target && allowed.len() > 1 && profile.cutoff_format_score > 0 {
             format!(
-                "Grabs {target} and upgrades if a higher-scored release (e.g. better audio, HDR, or trusted group) appears."
+                "Score-driven upgrades: accepts releases up to {highest} and automatically upgrades whenever a better-matching release appears."
+            )
+        } else if entry == target {
+            format!(
+                "Grabs {target} and upgrades if a better-matching release (e.g. better audio, HDR, or trusted group) appears."
             )
         } else {
             format!(
