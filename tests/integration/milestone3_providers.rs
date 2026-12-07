@@ -1,5 +1,3 @@
-mod common;
-
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -9,7 +7,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use common::{TestApp, body_json, extract_cookie_pair};
+use crate::common::{TestApp, body_json, extract_cookie_pair};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use marquee::auth::{
     forward_auth::{self, ForwardAuthConfig, ForwardAuthPreset},

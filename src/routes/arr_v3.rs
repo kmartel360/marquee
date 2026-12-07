@@ -206,35 +206,91 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             get(super::arr_v3_read::list_tags).post(super::arr_v3_write::create_tag),
         )
         .route(
+            "/tag/{id}",
+            get(super::arr_v3_write::get_tag)
+                .put(super::arr_v3_write::update_tag)
+                .delete(super::arr_v3_write::delete_tag),
+        )
+        .route(
             "/movie",
             get(super::arr_v3_read::list_movies).post(super::arr_v3_write::add_movie),
         )
         .route("/movie/lookup", get(super::arr_v3_write::lookup_movies))
-        .route("/movie/{id}", get(super::arr_v3_read::get_movie))
+        .route(
+            "/movie/lookup/tmdb",
+            get(super::arr_v3_write::lookup_movie_by_tmdb),
+        )
+        .route(
+            "/movie/lookup/imdb",
+            get(super::arr_v3_write::lookup_movie_by_imdb),
+        )
+        .route(
+            "/movie/{id}",
+            get(super::arr_v3_read::get_movie)
+                .put(super::arr_v3_write::update_movie)
+                .delete(super::arr_v3_write::delete_movie),
+        )
+        .route("/moviefile", get(super::arr_v3_read::list_movie_files))
+        .route("/moviefile/{id}", get(super::arr_v3_read::get_movie_file))
         .route(
             "/series",
             get(super::arr_v3_read::list_series).post(super::arr_v3_write::add_series),
         )
         .route("/series/lookup", get(super::arr_v3_write::lookup_series))
-        .route("/series/{id}", get(super::arr_v3_read::get_series))
+        .route(
+            "/series/{id}",
+            get(super::arr_v3_read::get_series)
+                .put(super::arr_v3_write::update_series)
+                .delete(super::arr_v3_write::delete_series),
+        )
         .route("/episode", get(super::arr_v3_read::list_episodes))
+        .route(
+            "/episode/monitor",
+            put(super::arr_v3_write::monitor_episodes),
+        )
         .route("/episodefile", get(super::arr_v3_read::list_episode_files))
         .route("/episodefile/{id}", get(super::arr_v3_read::get_episode_file))
         .route(
             "/config/naming",
-            get(super::arr_v3_write::get_naming_config)
-                .put(super::arr_v3_write::update_naming_config),
+            get(move |state, auth| async move {
+                super::arr_v3_write::get_naming_config(state, auth, flavor).await
+            })
+            .put(move |state, auth, body| async move {
+                super::arr_v3_write::update_naming_config(state, auth, flavor, body).await
+            }),
+        )
+        .route(
+            "/config/naming/{id}",
+            get(move |state, auth, _path: Path<i32>| async move {
+                super::arr_v3_write::get_naming_config(state, auth, flavor).await
+            })
+            .put(move |state, auth, _path: Path<i32>, body| async move {
+                super::arr_v3_write::update_naming_config(state, auth, flavor, body).await
+            }),
         )
         .route(
             "/config/mediamanagement",
-            get(super::arr_v3_write::get_media_management_config),
+            get(super::arr_v3_write::get_media_management_config)
+                .put(super::arr_v3_write::update_media_management_config),
+        )
+        .route(
+            "/config/mediamanagement/{id}",
+            get(
+                move |state, auth, _path: Path<i32>| async move {
+                    super::arr_v3_write::get_media_management_config(state, auth).await
+                },
+            )
+            .put(move |state, auth, _path: Path<i32>, body| async move {
+                super::arr_v3_write::update_media_management_config(state, auth, body).await
+            }),
         )
         .route(
             "/command",
-            axum::routing::post(move |state, auth, body| async move {
+            get(super::arr_v3_write::list_commands).post(move |state, auth, body| async move {
                 super::arr_v3_write::run_command(state, auth, flavor, body).await
             }),
         )
+        .route("/command/{id}", get(super::arr_v3_write::get_command))
         .route(
             "/queue",
             get(move |state, auth, query| async move {
@@ -254,7 +310,32 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             }),
         )
         .route("/health", get(super::arr_v3_read::list_health))
-        .route("/history", get(super::arr_v3_read::list_history))
+        .route(
+            "/history",
+            get(move |state, auth, query| async move {
+                super::arr_v3_read::list_history(state, auth, flavor, query).await
+            }),
+        )
+        .route("/language", get(super::arr_v3_read::list_languages))
+        .route("/language/{id}", get(super::arr_v3_read::get_language))
+        .route(
+            "/languageprofile",
+            get(super::arr_v3_read::list_language_profiles),
+        )
+        .route("/diskspace", get(super::arr_v3_read::get_diskspace))
+        .route(
+            "/wanted/missing",
+            get(move |state, auth, query| async move {
+                super::arr_v3_read::list_wanted_missing(state, auth, flavor, query).await
+            }),
+        )
+        .route(
+            "/wanted/cutoff",
+            get(move |state, auth, query| async move {
+                super::arr_v3_read::list_wanted_cutoff(state, auth, flavor, query).await
+            }),
+        )
+        .route("/parse", get(super::arr_v3_read::parse_release))
         .fallback(arr_v3_not_found)
 }
 

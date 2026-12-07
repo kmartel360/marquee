@@ -1,10 +1,8 @@
-mod common;
-
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use common::{TestApp, body_json};
+use crate::common::{TestApp, body_json};
 use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
@@ -159,7 +157,7 @@ async fn client_log_endpoint_accepts_ui_errors_and_rejects_empty() {
         .await
         .unwrap();
     assert_eq!(setup.status(), StatusCode::CREATED);
-    let cookie = common::extract_cookie_pair(&setup);
+    let cookie = crate::common::extract_cookie_pair(&setup);
 
     let valid = Request::builder()
         .method(Method::POST)

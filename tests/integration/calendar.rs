@@ -1,11 +1,9 @@
-mod common;
-
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
 use chrono::Utc;
-use common::{TestApp, body_json, extract_cookie_pair};
+use crate::common::{TestApp, body_json, extract_cookie_pair};
 use http_body_util::BodyExt;
 use marquee::db::entities::{
     episodes, libraries, media_files, media_items, root_folders, seasons, version_targets,

@@ -87,10 +87,15 @@ fn build_arr_media_info(mf: &media_files::Model) -> Value {
     let resolution = mf.resolution.as_deref().unwrap_or("");
     let video_codec = mf.video_codec.as_deref().unwrap_or("");
     let audio_codec = mf.audio_codec.as_deref().unwrap_or("");
+    let audio_channels_num: f64 = mf
+        .audio_channels
+        .as_deref()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(2.0);
 
     json!({
         "audioBitrate": 0,
-        "audioChannels": mf.audio_channels.as_deref().unwrap_or("2.0"),
+        "audioChannels": audio_channels_num,
         "audioCodec": audio_codec,
         "audioLanguages": audio_languages,
         "audioStreamCount": 1,
@@ -103,6 +108,93 @@ fn build_arr_media_info(mf: &media_files::Model) -> Value {
         "runTime": "0:00:00",
         "scanType": "Progressive",
         "subtitles": subtitles,
+    })
+}
+
+pub fn build_images_json(poster_url: Option<&str>, backdrop_url: Option<&str>) -> Vec<Value> {
+    let mut images = Vec::new();
+    if let Some(p) = poster_url.map(str::trim).filter(|s| !s.is_empty()) {
+        images.push(json!({
+            "coverType": "poster",
+            "url": p,
+            "remoteUrl": p,
+        }));
+    }
+    if let Some(b) = backdrop_url.map(str::trim).filter(|s| !s.is_empty()) {
+        images.push(json!({
+            "coverType": "fanart",
+            "url": b,
+            "remoteUrl": b,
+        }));
+    }
+    images
+}
+
+pub fn title_slug(title: &str, year: Option<i32>) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    match year {
+        Some(y) if y > 0 => format!("{slug}-{y}"),
+        _ => slug.to_string(),
+    }
+}
+
+fn default_english_language() -> Value {
+    json!({ "id": 1, "name": "English" })
+}
+
+fn file_relative_to_folder(relative_path: &str, folder_path: &str) -> String {
+    let norm_rel = relative_path.replace('\\', "/");
+    let norm_folder = folder_path.replace('\\', "/").trim_matches('/').to_string();
+    if !norm_folder.is_empty()
+        && let Some(stripped) = norm_rel
+            .strip_prefix(&format!("{norm_folder}/"))
+    {
+        return stripped.to_string();
+    }
+    norm_rel
+}
+
+fn build_movie_file_json(
+    mf: &media_files::Model,
+    movie_arr_id: i32,
+    root_path: &str,
+    folder_path: &str,
+) -> Value {
+    let full_file_path = join_media_path(root_path, &mf.relative_path);
+    let rel_in_folder = file_relative_to_folder(&mf.relative_path, folder_path);
+    let scene_name = FsPath::new(&mf.relative_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    json!({
+        "id": uuid_to_arr_id(&mf.id),
+        "movieId": movie_arr_id,
+        "relativePath": rel_in_folder,
+        "path": full_file_path,
+        "size": mf.size_bytes,
+        "dateAdded": mf.discovered_at.to_rfc3339(),
+        "sceneName": scene_name,
+        "originalFilePath": mf.relative_path,
+        "releaseGroup": mf.release_group.as_deref().unwrap_or(""),
+        "edition": mf.edition.as_deref().unwrap_or(""),
+        "languages": [default_english_language()],
+        "quality": build_arr_quality_ref(mf),
+        "customFormats": [],
+        "customFormatScore": mf.custom_format_score.unwrap_or(0),
+        "qualityCutoffNotMet": false,
+        "mediaInfo": build_arr_media_info(mf),
     })
 }
 
@@ -352,21 +444,7 @@ fn build_movie_json(
     let size_on_disk: i64 = files.iter().map(|f| f.size_bytes).sum();
     let has_file = primary_file.is_some();
 
-    let movie_file = primary_file.map(|mf| {
-        let full_file_path = join_media_path(root_path, &mf.relative_path);
-        json!({
-            "id": uuid_to_arr_id(&mf.id),
-            "movieId": arr_id,
-            "relativePath": mf.relative_path,
-            "path": full_file_path,
-            "size": mf.size_bytes,
-            "dateAdded": mf.discovered_at.to_rfc3339(),
-            "quality": build_arr_quality_ref(mf),
-            "mediaInfo": build_arr_media_info(mf),
-            "releaseGroup": mf.release_group.as_deref().unwrap_or(""),
-            "edition": mf.edition.as_deref().unwrap_or(""),
-        })
-    });
+    let movie_file = primary_file.map(|mf| build_movie_file_json(mf, arr_id, root_path, folder));
 
     let min_avail = target
         .and_then(|t| t.minimum_availability.as_deref())
@@ -378,12 +456,15 @@ fn build_movie_json(
         "id": arr_id,
         "title": item.title,
         "sortTitle": item.sort_title,
+        "titleSlug": title_slug(&item.title, item.year),
         "year": item.year.unwrap_or(0),
         "tmdbId": item.tmdb_id.unwrap_or(0),
         "imdbId": item.imdb_id.as_deref().unwrap_or(""),
         "overview": item.overview.as_deref().unwrap_or(""),
         "status": item.status,
         "runtime": item.runtime_mins.unwrap_or(0),
+        "images": build_images_json(item.poster_url.as_deref(), item.backdrop_url.as_deref()),
+        "originalLanguage": default_english_language(),
         "monitored": target.map(|t| t.monitored).unwrap_or(false),
         "minimumAvailability": min_avail,
         "isAvailable": is_available,
@@ -512,6 +593,18 @@ async fn load_arr_series(state: &AppState, tvdb_filter: Option<i32>) -> Result<V
             .push(mf);
     }
 
+    let all_vte = version_target_episodes::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let mut vte_by_target: HashMap<String, HashMap<String, bool>> = HashMap::new();
+    for vte in all_vte {
+        vte_by_target
+            .entry(vte.version_target_id)
+            .or_default()
+            .insert(vte.episode_id, vte.monitored);
+    }
+
     let mut out = Vec::new();
     for item in items {
         let targets = targets_by_item.remove(&item.id).unwrap_or_default();
@@ -527,6 +620,7 @@ async fn load_arr_series(state: &AppState, tvdb_filter: Option<i32>) -> Result<V
                 &item_seasons,
                 &item_eps,
                 &[],
+                None,
                 arr_id,
             ));
         } else {
@@ -534,6 +628,7 @@ async fn load_arr_series(state: &AppState, tvdb_filter: Option<i32>) -> Result<V
                 let arr_id = uuid_to_arr_id(&vt.id);
                 let rf = rfs.get(&vt.root_folder_id);
                 let files = files_by_target.remove(&vt.id).unwrap_or_default();
+                let ep_mon = vte_by_target.get(&vt.id);
                 out.push(build_series_json(
                     &item,
                     Some(&vt),
@@ -541,6 +636,7 @@ async fn load_arr_series(state: &AppState, tvdb_filter: Option<i32>) -> Result<V
                     &item_seasons,
                     &item_eps,
                     &files,
+                    ep_mon,
                     arr_id,
                 ));
             }
@@ -550,6 +646,7 @@ async fn load_arr_series(state: &AppState, tvdb_filter: Option<i32>) -> Result<V
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_series_json(
     item: &media_items::Model,
     target: Option<&version_targets::Model>,
@@ -557,6 +654,7 @@ fn build_series_json(
     item_seasons: &[seasons::Model],
     item_eps: &[episodes::Model],
     files: &[media_files::Model],
+    ep_monitored_map: Option<&HashMap<String, bool>>,
     arr_id: i32,
 ) -> Value {
     let root_path = rf.map(|r| r.path.as_str()).unwrap_or("");
@@ -580,6 +678,7 @@ fn build_series_json(
         (total_file_count as f64 / total_ep_count as f64) * 100.0
     };
 
+    let target_monitored = target.map(|t| t.monitored).unwrap_or(false);
     let seasons_json: Vec<Value> = item_seasons
         .iter()
         .map(|s| {
@@ -599,9 +698,23 @@ fn build_series_json(
             } else {
                 (s_file_count as f64 / s_total as f64) * 100.0
             };
+            let season_monitored = if let Some(mon_map) = ep_monitored_map
+                && !s_eps.is_empty()
+            {
+                let any_tracked = s_eps.iter().any(|e| mon_map.contains_key(&e.id));
+                if any_tracked {
+                    s_eps
+                        .iter()
+                        .any(|e| mon_map.get(&e.id).copied().unwrap_or(false))
+                } else {
+                    target_monitored && s.season_number > 0
+                }
+            } else {
+                target_monitored && s.season_number > 0
+            };
             json!({
                 "seasonNumber": s.season_number,
-                "monitored": target.map(|t| t.monitored).unwrap_or(false),
+                "monitored": season_monitored,
                 "statistics": {
                     "episodeFileCount": s_file_count,
                     "episodeCount": s_total,
@@ -613,19 +726,25 @@ fn build_series_json(
         })
         .collect();
 
+    let ended = item.status.eq_ignore_ascii_case("ended");
     json!({
         "id": arr_id,
         "title": item.title,
         "sortTitle": item.sort_title,
+        "titleSlug": title_slug(&item.title, item.year),
         "year": item.year.unwrap_or(0),
         "tvdbId": item.tvdb_id.unwrap_or(0),
         "tmdbId": item.tmdb_id.unwrap_or(0),
         "imdbId": item.imdb_id.as_deref().unwrap_or(""),
         "overview": item.overview.as_deref().unwrap_or(""),
         "status": item.status,
+        "ended": ended,
         "seriesType": item.series_type,
         "seasonFolder": item.use_season_folders,
-        "monitored": target.map(|t| t.monitored).unwrap_or(false),
+        "images": build_images_json(item.poster_url.as_deref(), item.backdrop_url.as_deref()),
+        "originalLanguage": default_english_language(),
+        "languageProfileId": 1,
+        "monitored": target_monitored,
         "runtime": item.runtime_mins.unwrap_or(0),
         "network": item.network_name.as_deref().unwrap_or(""),
         "path": full_dir,
@@ -841,6 +960,11 @@ pub async fn list_episode_files(
                 .and_then(|eid| ep_season.get(eid).copied())
                 .unwrap_or(1);
             let full_path = join_media_path(&root_path, &mf.relative_path);
+            let scene_name = FsPath::new(&mf.relative_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
             json!({
                 "id": uuid_to_arr_id(&mf.id),
                 "seriesId": series_arr_id,
@@ -849,7 +973,13 @@ pub async fn list_episode_files(
                 "path": full_path,
                 "size": mf.size_bytes,
                 "dateAdded": mf.discovered_at.to_rfc3339(),
+                "sceneName": scene_name,
+                "originalFilePath": mf.relative_path,
+                "languages": [default_english_language()],
                 "quality": build_arr_quality_ref(&mf),
+                "customFormats": [],
+                "customFormatScore": mf.custom_format_score.unwrap_or(0),
+                "qualityCutoffNotMet": false,
                 "mediaInfo": build_arr_media_info(&mf),
                 "releaseGroup": mf.release_group.as_deref().unwrap_or(""),
             })
@@ -897,6 +1027,11 @@ pub async fn get_episode_file(
     };
 
     let full_path = join_media_path(&root_path, &mf.relative_path);
+    let scene_name = FsPath::new(&mf.relative_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
     Ok(Json(json!({
         "id": uuid_to_arr_id(&mf.id),
         "seriesId": vt.as_ref().map(|t| uuid_to_arr_id(&t.id)).unwrap_or(0),
@@ -905,10 +1040,121 @@ pub async fn get_episode_file(
         "path": full_path,
         "size": mf.size_bytes,
         "dateAdded": mf.discovered_at.to_rfc3339(),
+        "sceneName": scene_name,
+        "originalFilePath": mf.relative_path,
+        "languages": [default_english_language()],
         "quality": build_arr_quality_ref(&mf),
+        "customFormats": [],
+        "customFormatScore": mf.custom_format_score.unwrap_or(0),
+        "qualityCutoffNotMet": false,
         "mediaInfo": build_arr_media_info(&mf),
         "releaseGroup": mf.release_group.as_deref().unwrap_or(""),
     })))
+}
+
+// ============================================================================
+// GET /moviefile & GET /moviefile/{id} (Radarr / Bazarr / Profilarr)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct MovieFileQuery {
+    #[serde(rename = "movieId", default)]
+    pub movie_id: Option<i32>,
+}
+
+pub async fn list_movie_files(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Query(query): Query<MovieFileQuery>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+
+    let movie_items: HashMap<String, media_items::Model> = media_items::Entity::find()
+        .filter(media_items::Column::MediaType.eq("movies"))
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .into_iter()
+        .map(|i| (i.id.clone(), i))
+        .collect();
+    if movie_items.is_empty() {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+
+    let rfs: HashMap<String, String> = root_folders::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .into_iter()
+        .map(|r| (r.id, r.path))
+        .collect();
+
+    let targets: HashMap<String, version_targets::Model> = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .into_iter()
+        .filter(|vt| movie_items.contains_key(&vt.media_item_id))
+        .map(|vt| (vt.id.clone(), vt))
+        .collect();
+
+    let files = media_files::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let mut out = Vec::new();
+    for mf in files {
+        let Some(vt) = targets.get(&mf.version_target_id) else {
+            continue;
+        };
+        let movie_arr_id = uuid_to_arr_id(&vt.id);
+        if let Some(filter_id) = query.movie_id
+            && movie_arr_id != filter_id
+            && uuid_to_arr_id(&vt.media_item_id) != filter_id
+        {
+            continue;
+        }
+        let root_path = rfs.get(&vt.root_folder_id).map(String::as_str).unwrap_or("");
+        out.push(build_movie_file_json(&mf, movie_arr_id, root_path, &vt.folder_path));
+    }
+
+    Ok(Json(Value::Array(out)))
+}
+
+pub async fn get_movie_file(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let all_files = media_files::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let Some(mf) = all_files.into_iter().find(|f| uuid_to_arr_id(&f.id) == id) else {
+        return Err(AppError::NotFound);
+    };
+    let Some(vt) = version_targets::Entity::find_by_id(&mf.version_target_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    let root_path = root_folders::Entity::find_by_id(&vt.root_folder_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .map(|r| r.path)
+        .unwrap_or_default();
+
+    Ok(Json(build_movie_file_json(
+        &mf,
+        uuid_to_arr_id(&vt.id),
+        &root_path,
+        &vt.folder_path,
+    )))
 }
 
 // ============================================================================
@@ -1004,20 +1250,45 @@ pub async fn list_queue(
                 .filter(|s| !s.trim().is_empty())
                 .map(|msg| vec![json!({ "title": r.release_title, "messages": [msg] })])
                 .unwrap_or_default();
-            json!({
+            let target_arr_id = r.version_target_id.as_deref().map(uuid_to_arr_id);
+            let mut rec = json!({
                 "id": uuid_to_arr_id(&r.id),
                 "title": r.release_title,
                 "status": status,
                 "trackedDownloadStatus": td_status,
                 "trackedDownloadState": td_state,
                 "statusMessages": messages,
+                "downloadId": r.external_id,
                 "size": r.size_bytes.unwrap_or(0),
                 "sizeleft": if matches!(r.state.as_str(), "importing" | "relocating") { 0 } else { r.size_bytes.unwrap_or(0) },
+                "timeleft": "00:00:00",
+                "languages": [default_english_language()],
+                "quality": {
+                    "quality": {
+                        "id": canonical_quality_id_pub(r.quality.as_deref().unwrap_or("Unknown")),
+                        "name": r.quality.as_deref().unwrap_or("Unknown"),
+                    },
+                    "revision": { "version": 1, "real": 0, "isRepack": false }
+                },
                 "protocol": r.protocol,
                 "indexer": r.indexer_name.as_deref().unwrap_or(""),
                 "downloadClient": clients.get(&r.client_id).map(String::as_str).unwrap_or(""),
                 "added": r.grabbed_at.to_rfc3339(),
-            })
+            });
+            if flavor == ArrFlavor::Radarr {
+                if let Some(tid) = target_arr_id {
+                    rec["movieId"] = json!(tid);
+                }
+            } else {
+                if let Some(tid) = target_arr_id {
+                    rec["seriesId"] = json!(tid);
+                }
+                let ep_ids = parse_string_vec(&r.episode_ids_json);
+                if let Some(eid) = ep_ids.first() {
+                    rec["episodeId"] = json!(uuid_to_arr_id(eid));
+                }
+            }
+            rec
         })
         .collect();
 
@@ -1289,56 +1560,150 @@ pub async fn list_health(
 // GET /history (Bazarr / Dashboards)
 // ============================================================================
 
+#[derive(Deserialize, Default)]
+pub struct HistoryQuery {
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(rename = "pageSize", default)]
+    pub page_size: Option<usize>,
+    #[serde(rename = "movieId", default)]
+    pub movie_id: Option<i32>,
+    #[serde(rename = "seriesId", default)]
+    pub series_id: Option<i32>,
+    #[serde(rename = "episodeId", default)]
+    pub episode_id: Option<i32>,
+}
+
 pub async fn list_history(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
-    Query(query): Query<PagedQuery>,
+    flavor: ArrFlavor,
+    Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Value>, AppError> {
-    use sea_orm::PaginatorTrait;
-
     auth.require_permission("library.view")?;
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 250);
 
-    let paginator = activity_history::Entity::find()
+    let all_rows = activity_history::Entity::find()
         .order_by_desc(activity_history::Column::CreatedAt)
-        .paginate(&state.db, page_size as u64);
-    let total = paginator
-        .num_items()
-        .await
-        .map_err(|e| AppError::Internal(e.into()))? as usize;
-    let rows = paginator
-        .fetch_page((page - 1) as u64)
+        .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    let records: Vec<Value> = rows
+    let item_types: HashMap<String, String> = media_items::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
         .into_iter()
+        .map(|i| (i.id, i.media_type))
+        .collect();
+
+    let filtered: Vec<activity_history::Model> = all_rows
+        .into_iter()
+        .filter(|h| {
+            if flavor != ArrFlavor::Unified
+                && let Some(mid) = h.media_item_id.as_deref()
+                && let Some(mt) = item_types.get(mid)
+                && !flavor_matches_media_type(flavor, mt)
+            {
+                return false;
+            }
+            if let Some(m_filter) = query.movie_id {
+                let matches_vt = h
+                    .version_target_id
+                    .as_deref()
+                    .map(|id| uuid_to_arr_id(id) == m_filter)
+                    .unwrap_or(false);
+                let matches_mi = h
+                    .media_item_id
+                    .as_deref()
+                    .map(|id| uuid_to_arr_id(id) == m_filter)
+                    .unwrap_or(false);
+                if !matches_vt && !matches_mi {
+                    return false;
+                }
+            }
+            if let Some(s_filter) = query.series_id {
+                let matches_vt = h
+                    .version_target_id
+                    .as_deref()
+                    .map(|id| uuid_to_arr_id(id) == s_filter)
+                    .unwrap_or(false);
+                let matches_mi = h
+                    .media_item_id
+                    .as_deref()
+                    .map(|id| uuid_to_arr_id(id) == s_filter)
+                    .unwrap_or(false);
+                if !matches_vt && !matches_mi {
+                    return false;
+                }
+            }
+            if let Some(e_filter) = query.episode_id
+                && h.episode_id.as_deref().map(uuid_to_arr_id) != Some(e_filter)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let total = filtered.len();
+    let offset = (page - 1).saturating_mul(page_size);
+    let records: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(page_size)
         .map(|h| {
             let arr_event = match h.event_type.as_str() {
                 "grabbed" => "grabbed",
                 "imported" | "upgraded" => "downloadFolderImported",
                 "failed" | "import_failed" => "downloadFailed",
-                "deleted" => "movieFileDeleted",
+                "deleted" => {
+                    if flavor == ArrFlavor::Sonarr {
+                        "episodeFileDeleted"
+                    } else {
+                        "movieFileDeleted"
+                    }
+                }
                 other => other,
             };
-            json!({
+            let target_id = h
+                .version_target_id
+                .as_deref()
+                .or(h.media_item_id.as_deref())
+                .map(uuid_to_arr_id);
+            let mut rec = json!({
                 "id": uuid_to_arr_id(&h.id),
                 "sourceTitle": h.source_title,
                 "eventType": arr_event,
                 "date": h.created_at.to_rfc3339(),
+                "languages": [default_english_language()],
                 "quality": {
                     "quality": {
                         "id": canonical_quality_id_pub(h.quality.as_deref().unwrap_or("Unknown")),
                         "name": h.quality.as_deref().unwrap_or("Unknown"),
-                    }
+                    },
+                    "revision": { "version": 1, "real": 0, "isRepack": false }
                 },
                 "data": {
                     "indexer": h.indexer_name.as_deref().unwrap_or(""),
                     "downloadClient": h.download_client_name.as_deref().unwrap_or(""),
                     "protocol": h.protocol.as_deref().unwrap_or(""),
                 }
-            })
+            });
+            if flavor == ArrFlavor::Radarr {
+                if let Some(tid) = target_id {
+                    rec["movieId"] = json!(tid);
+                }
+            } else {
+                if let Some(tid) = target_id {
+                    rec["seriesId"] = json!(tid);
+                }
+                if let Some(eid) = h.episode_id.as_deref() {
+                    rec["episodeId"] = json!(uuid_to_arr_id(eid));
+                }
+            }
+            rec
         })
         .collect();
 
@@ -1349,5 +1714,332 @@ pub async fn list_history(
         "sortDirection": "descending",
         "totalRecords": total,
         "records": records,
+    })))
+}
+
+// ============================================================================
+// GET /language, /language/{id}, /languageprofile (Profilarr / Recyclarr / Bazarr / Seerr)
+// ============================================================================
+
+const ARR_LANGUAGES: &[(i32, &str)] = &[
+    (-2, "Original"),
+    (-1, "Any"),
+    (0, "Unknown"),
+    (1, "English"),
+    (2, "French"),
+    (3, "Spanish"),
+    (4, "German"),
+    (5, "Italian"),
+    (6, "Danish"),
+    (7, "Dutch"),
+    (8, "Japanese"),
+    (9, "Icelandic"),
+    (10, "Chinese"),
+    (11, "Russian"),
+    (12, "Polish"),
+    (13, "Vietnamese"),
+    (14, "Swedish"),
+    (15, "Norwegian"),
+    (16, "Finnish"),
+    (17, "Turkish"),
+    (18, "Portuguese"),
+    (19, "Flemish"),
+    (20, "Greek"),
+    (21, "Korean"),
+    (22, "Hungarian"),
+    (23, "Hebrew"),
+    (24, "Lithuanian"),
+    (25, "Czech"),
+    (26, "Arabic"),
+    (27, "Hindi"),
+    (28, "Bulgarian"),
+    (29, "Malayalam"),
+    (30, "Ukrainian"),
+    (31, "Slovak"),
+    (32, "Thai"),
+    (33, "Portuguese (Brazil)"),
+    (34, "Spanish (Latino)"),
+    (35, "Romanian"),
+];
+
+pub async fn list_languages(ArrAuth(auth): ArrAuth) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let items: Vec<Value> = ARR_LANGUAGES
+        .iter()
+        .map(|(id, name)| {
+            json!({
+                "id": id,
+                "name": name,
+                "nameLower": name.to_ascii_lowercase(),
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(items)))
+}
+
+pub async fn get_language(
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let Some((lid, name)) = ARR_LANGUAGES.iter().find(|(lid, _)| *lid == id) else {
+        return Err(AppError::NotFound);
+    };
+    Ok(Json(json!({
+        "id": lid,
+        "name": name,
+        "nameLower": name.to_ascii_lowercase(),
+    })))
+}
+
+pub async fn list_language_profiles(ArrAuth(auth): ArrAuth) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    Ok(Json(json!([
+        {
+            "id": 1,
+            "name": "English",
+            "upgradeAllowed": false,
+            "cutoff": { "id": 1, "name": "English" },
+            "languages": [
+                {
+                    "id": 1,
+                    "language": { "id": 1, "name": "English" },
+                    "allowed": true
+                }
+            ]
+        }
+    ])))
+}
+
+// ============================================================================
+// GET /diskspace (Homepage / Homarr / Organizr)
+// ============================================================================
+
+pub async fn get_diskspace(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let folders = root_folders::Entity::find()
+        .order_by_asc(root_folders::Column::Path)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let mut seen_paths = BTreeSet::new();
+    let mut out = Vec::new();
+    for rf in folders {
+        if !seen_paths.insert(rf.path.clone()) {
+            continue;
+        }
+        let path_clone = rf.path.clone();
+        let status = tokio::task::spawn_blocking(move || inspect_path(&path_clone))
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Disk space check failed: {e}")))?;
+        out.push(json!({
+            "id": uuid_to_arr_id(&rf.id),
+            "path": rf.path,
+            "label": rf.path,
+            "freeSpace": status.free_bytes.unwrap_or(0),
+            "totalSpace": status.total_bytes.unwrap_or(0),
+        }));
+    }
+
+    Ok(Json(Value::Array(out)))
+}
+
+// ============================================================================
+// GET /wanted/missing & GET /wanted/cutoff (Homepage / Homarr / Huntarr)
+// ============================================================================
+
+pub async fn list_wanted_missing(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
+    Query(query): Query<PagedQuery>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(10).clamp(1, 250);
+    let offset = (page - 1).saturating_mul(page_size);
+
+    let records: Vec<Value> = if flavor == ArrFlavor::Radarr {
+        load_arr_movies(&state, None)
+            .await?
+            .into_iter()
+            .filter(|m| {
+                m.get("monitored").and_then(Value::as_bool).unwrap_or(false)
+                    && !m.get("hasFile").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .collect()
+    } else {
+        let all_files = media_files::Entity::find()
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let ep_has_file: BTreeSet<String> = all_files
+            .into_iter()
+            .filter_map(|f| f.episode_id)
+            .collect();
+
+        let tv_items: HashMap<String, media_items::Model> = media_items::Entity::find()
+            .filter(media_items::Column::MediaType.is_in(["tv", "anime"]))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .map(|i| (i.id.clone(), i))
+            .collect();
+
+        let targets_by_item: HashMap<String, version_targets::Model> = version_targets::Entity::find()
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .filter(|vt| vt.monitored && tv_items.contains_key(&vt.media_item_id))
+            .map(|vt| (vt.media_item_id.clone(), vt))
+            .collect();
+
+        let eps = episodes::Entity::find()
+            .order_by_desc(episodes::Column::AirDate)
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        eps.into_iter()
+            .filter(|ep| {
+                if ep.season_number <= 0 || ep_has_file.contains(&ep.id) {
+                    return false;
+                }
+                if !targets_by_item.contains_key(&ep.media_item_id) {
+                    return false;
+                }
+                ep.air_date
+                    .as_deref()
+                    .map(|d| d <= today.as_str())
+                    .unwrap_or(false)
+            })
+            .map(|ep| {
+                let series_arr_id = targets_by_item
+                    .get(&ep.media_item_id)
+                    .map(|vt| uuid_to_arr_id(&vt.id))
+                    .unwrap_or_else(|| uuid_to_arr_id(&ep.media_item_id));
+                json!({
+                    "id": uuid_to_arr_id(&ep.id),
+                    "seriesId": series_arr_id,
+                    "seasonNumber": ep.season_number,
+                    "episodeNumber": ep.episode_number,
+                    "title": ep.title.unwrap_or_default(),
+                    "airDate": ep.air_date,
+                    "airDateUtc": ep.air_timestamp.map(|t| t.to_rfc3339()),
+                    "overview": ep.overview.unwrap_or_default(),
+                    "hasFile": false,
+                    "monitored": true,
+                })
+            })
+            .collect()
+    };
+
+    let total = records.len();
+    let page_records: Vec<Value> = records.into_iter().skip(offset).take(page_size).collect();
+    Ok(Json(json!({
+        "page": page,
+        "pageSize": page_size,
+        "sortKey": if flavor == ArrFlavor::Radarr { "title" } else { "airDateUtc" },
+        "sortDirection": "descending",
+        "totalRecords": total,
+        "records": page_records,
+    })))
+}
+
+pub async fn list_wanted_cutoff(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
+    Query(query): Query<PagedQuery>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(10).clamp(1, 250);
+    let _ = &state;
+    Ok(Json(json!({
+        "page": page,
+        "pageSize": page_size,
+        "sortKey": if flavor == ArrFlavor::Radarr { "title" } else { "airDateUtc" },
+        "sortDirection": "descending",
+        "totalRecords": 0,
+        "records": [],
+    })))
+}
+
+// ============================================================================
+// GET /parse (Profilarr / Recyclarr release parser)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct ParseQuery {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+pub async fn parse_release(
+    ArrAuth(auth): ArrAuth,
+    Query(query): Query<ParseQuery>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let raw = query.title.or(query.path).unwrap_or_default();
+    let parsed = crate::library::parser::parse_release_name(&raw);
+    let tier = crate::library::lifecycle::derive_quality_tier(
+        parsed.resolution.as_deref(),
+        parsed.quality_source.as_deref(),
+    )
+    .unwrap_or_else(|| "Unknown".to_string());
+    let is_repack = raw.to_ascii_uppercase().contains("REPACK")
+        || raw.to_ascii_uppercase().contains("PROPER");
+    let full_season = parsed.season.is_some() && parsed.episodes.is_empty() && parsed.episode.is_none();
+    Ok(Json(json!({
+        "id": 0,
+        "title": raw,
+        "parsedMovieInfo": {
+            "releaseTitle": raw,
+            "movieTitle": parsed.title,
+            "year": parsed.year.unwrap_or(0),
+            "releaseGroup": parsed.release_group.as_deref().unwrap_or(""),
+            "edition": parsed.edition.as_deref().unwrap_or(""),
+            "languages": [default_english_language()],
+            "quality": {
+                "quality": {
+                    "id": canonical_quality_id_pub(&tier),
+                    "name": tier,
+                    "source": parsed.quality_source.as_deref().unwrap_or("unknown"),
+                    "resolution": parsed.resolution.as_deref().and_then(|r| r.trim_end_matches('p').parse::<i32>().ok()).unwrap_or(0),
+                },
+                "revision": { "version": 1, "real": 0, "isRepack": is_repack }
+            }
+        },
+        "parsedEpisodeInfo": {
+            "releaseTitle": raw,
+            "seriesTitle": parsed.title,
+            "seasonNumber": parsed.season.unwrap_or(0),
+            "episodeNumbers": parsed.episodes,
+            "fullSeason": full_season,
+            "releaseGroup": parsed.release_group.as_deref().unwrap_or(""),
+            "languages": [default_english_language()],
+            "quality": {
+                "quality": {
+                    "id": canonical_quality_id_pub(&tier),
+                    "name": tier,
+                    "source": parsed.quality_source.as_deref().unwrap_or("unknown"),
+                    "resolution": parsed.resolution.as_deref().and_then(|r| r.trim_end_matches('p').parse::<i32>().ok()).unwrap_or(0),
+                },
+                "revision": { "version": 1, "real": 0, "isRepack": is_repack }
+            }
+        },
+        "languages": [default_english_language()],
+        "customFormats": [],
+        "customFormatScore": 0,
     })))
 }

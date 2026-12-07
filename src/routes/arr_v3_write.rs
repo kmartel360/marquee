@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::Utc;
@@ -16,7 +16,7 @@ use crate::{
     db::{
         entities::{
             download_clients, episodes, indexers, libraries, media_items, quality_profiles,
-            root_folders, version_targets,
+            root_folders, version_target_episodes, version_targets,
         },
         settings_store::{get_setting, set_setting},
     },
@@ -202,13 +202,48 @@ fn int_to_multi_ep(v: i32) -> MultiEpisodeStyle {
     }
 }
 
-fn naming_config_to_arr(cfg: &crate::library::media_management::MediaManagementConfig) -> Value {
+fn colon_to_radarr_str(c: ColonReplacement) -> &'static str {
+    match c {
+        ColonReplacement::Delete => "delete",
+        ColonReplacement::Dash => "dash",
+        ColonReplacement::SpaceDash => "spaceDash",
+        ColonReplacement::SpaceDashSpace => "spaceDashSpace",
+        ColonReplacement::Smart => "smart",
+    }
+}
+
+fn parse_colon_value(val: &Value) -> Option<ColonReplacement> {
+    if let Some(i) = val.as_i64() {
+        return Some(int_to_colon(i as i32));
+    }
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "delete" => Some(ColonReplacement::Delete),
+            "dash" => Some(ColonReplacement::Dash),
+            "spacedash" | "space-dash" => Some(ColonReplacement::SpaceDash),
+            "spacedashspace" | "space-dash-space" => Some(ColonReplacement::SpaceDashSpace),
+            "smart" => Some(ColonReplacement::Smart),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn naming_config_to_arr(
+    cfg: &crate::library::media_management::MediaManagementConfig,
+    flavor: ArrFlavor,
+) -> Value {
+    let colon_val = if flavor == ArrFlavor::Radarr {
+        json!(colon_to_radarr_str(cfg.colon_replacement))
+    } else {
+        json!(colon_to_int(cfg.colon_replacement))
+    };
     json!({
         "id": 1,
         "renameMovies": cfg.rename_movies,
         "renameEpisodes": cfg.rename_episodes,
         "replaceIllegalCharacters": cfg.replace_illegal_characters,
-        "colonReplacementFormat": colon_to_int(cfg.colon_replacement),
+        "colonReplacementFormat": colon_val,
         "multiEpisodeStyle": multi_ep_to_int(cfg.multi_episode_style),
         "standardMovieFormat": cfg.movie_file_format,
         "movieFolderFormat": cfg.movie_folder_format,
@@ -231,7 +266,7 @@ pub struct UpdateNamingRequest {
     #[serde(default)]
     pub replace_illegal_characters: Option<bool>,
     #[serde(default)]
-    pub colon_replacement_format: Option<i32>,
+    pub colon_replacement_format: Option<Value>,
     #[serde(default)]
     pub multi_episode_style: Option<i32>,
     #[serde(default)]
@@ -255,17 +290,19 @@ pub struct UpdateNamingRequest {
 pub async fn get_naming_config(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
 ) -> Result<Json<Value>, AppError> {
     auth.require_permission("library.view")?;
     let cfg = load_mm_config(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?;
-    Ok(Json(naming_config_to_arr(&cfg)))
+    Ok(Json(naming_config_to_arr(&cfg, flavor)))
 }
 
 pub async fn update_naming_config(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
+    flavor: ArrFlavor,
     Json(body): Json<UpdateNamingRequest>,
 ) -> Result<Json<Value>, AppError> {
     auth.require_permission("system.settings")?;
@@ -282,8 +319,8 @@ pub async fn update_naming_config(
     if let Some(v) = body.replace_illegal_characters {
         cfg.replace_illegal_characters = v;
     }
-    if let Some(v) = body.colon_replacement_format {
-        cfg.colon_replacement = int_to_colon(v);
+    if let Some(v) = body.colon_replacement_format.as_ref().and_then(parse_colon_value) {
+        cfg.colon_replacement = v;
     }
     if let Some(v) = body.multi_episode_style {
         cfg.multi_episode_style = int_to_multi_ep(v);
@@ -317,23 +354,17 @@ pub async fn update_naming_config(
         .await
         .map_err(AppError::Internal)?;
 
-    Ok(Json(naming_config_to_arr(&cfg)))
+    Ok(Json(naming_config_to_arr(&cfg, flavor)))
 }
 
-pub async fn get_media_management_config(
-    State(state): State<Arc<AppState>>,
-    ArrAuth(auth): ArrAuth,
-) -> Result<Json<Value>, AppError> {
-    auth.require_permission("library.view")?;
-    let cfg = load_mm_config(&state.db, &state.secret_key)
-        .await
-        .map_err(AppError::Internal)?;
-    Ok(Json(json!({
+fn media_management_to_arr(cfg: &crate::library::media_management::MediaManagementConfig) -> Value {
+    json!({
         "id": 1,
         "autoUnmonitorPreviouslyDownloadedMovies": cfg.unmonitor_deleted_media,
         "autoUnmonitorPreviouslyDownloadedEpisodes": cfg.unmonitor_deleted_media,
-        "recycleBin": cfg.recycle_bin_path.unwrap_or_default(),
+        "recycleBin": cfg.recycle_bin_path.clone().unwrap_or_default(),
         "recycleBinCleanupDays": cfg.recycle_bin_cleanup_days,
+        "downloadPropersAndRepacks": "doNotPrefer",
         "createEmptyMovieFolders": cfg.create_empty_folders,
         "createEmptySeriesFolders": cfg.create_empty_folders,
         "deleteEmptyFolders": cfg.delete_empty_folders,
@@ -344,7 +375,120 @@ pub async fn get_media_management_config(
         "enableMediaInfo": cfg.use_ffprobe,
         "setPermissionsLinux": cfg.set_permissions,
         "chmodFolder": cfg.chmod_folder,
-    })))
+    })
+}
+
+pub async fn get_media_management_config(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let cfg = load_mm_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(media_management_to_arr(&cfg)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMediaManagementRequest {
+    #[serde(default)]
+    pub auto_unmonitor_previously_downloaded_movies: Option<bool>,
+    #[serde(default)]
+    pub auto_unmonitor_previously_downloaded_episodes: Option<bool>,
+    #[serde(default)]
+    pub recycle_bin: Option<String>,
+    #[serde(default)]
+    pub recycle_bin_cleanup_days: Option<u32>,
+    #[serde(default)]
+    pub create_empty_movie_folders: Option<bool>,
+    #[serde(default)]
+    pub create_empty_series_folders: Option<bool>,
+    #[serde(default)]
+    pub delete_empty_folders: Option<bool>,
+    #[serde(default)]
+    pub minimum_free_space_when_importing: Option<u64>,
+    #[serde(default)]
+    pub copy_using_hardlinks: Option<bool>,
+    #[serde(default)]
+    pub import_extra_files: Option<bool>,
+    #[serde(default)]
+    pub extra_file_extensions: Option<String>,
+    #[serde(default)]
+    pub enable_media_info: Option<bool>,
+    #[serde(default)]
+    pub set_permissions_linux: Option<bool>,
+    #[serde(default)]
+    pub chmod_folder: Option<String>,
+}
+
+pub async fn update_media_management_config(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Json(body): Json<UpdateMediaManagementRequest>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("system.settings")?;
+    let mut cfg = load_mm_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+
+    if let Some(v) = body
+        .auto_unmonitor_previously_downloaded_movies
+        .or(body.auto_unmonitor_previously_downloaded_episodes)
+    {
+        cfg.unmonitor_deleted_media = v;
+    }
+    if let Some(v) = body.recycle_bin {
+        let trimmed = v.trim().to_string();
+        cfg.recycle_bin_path = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+    if let Some(v) = body.recycle_bin_cleanup_days {
+        cfg.recycle_bin_cleanup_days = v;
+    }
+    if let Some(v) = body
+        .create_empty_movie_folders
+        .or(body.create_empty_series_folders)
+    {
+        cfg.create_empty_folders = v;
+    }
+    if let Some(v) = body.delete_empty_folders {
+        cfg.delete_empty_folders = v;
+    }
+    if let Some(v) = body.minimum_free_space_when_importing {
+        cfg.minimum_free_space_mb = v;
+    }
+    if let Some(v) = body.copy_using_hardlinks {
+        cfg.use_hardlinks = v;
+    }
+    if let Some(v) = body.import_extra_files {
+        cfg.import_extra_files = v;
+    }
+    if let Some(v) = body.extra_file_extensions {
+        cfg.extra_file_extensions = v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(v) = body.enable_media_info {
+        cfg.use_ffprobe = v;
+    }
+    if let Some(v) = body.set_permissions_linux {
+        cfg.set_permissions = v;
+    }
+    if let Some(v) = body.chmod_folder.filter(|s| !s.trim().is_empty()) {
+        cfg.chmod_folder = v;
+    }
+
+    save_mm_config(&state.db, &state.secret_key, &cfg)
+        .await
+        .map_err(AppError::Internal)?;
+
+    Ok(Json(media_management_to_arr(&cfg)))
 }
 
 // ============================================================================
@@ -1294,6 +1438,464 @@ pub async fn run_command(
             "status": "queued",
             "queued": now,
             "started": now,
+            "trigger": "manual",
         })),
     ))
+}
+
+pub async fn list_commands(ArrAuth(auth): ArrAuth) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    Ok(Json(Value::Array(Vec::new())))
+}
+
+pub async fn get_command(
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let now = Utc::now().to_rfc3339();
+    Ok(Json(json!({
+        "id": id,
+        "name": "CompletedCommand",
+        "commandName": "CompletedCommand",
+        "status": "completed",
+        "result": "successful",
+        "queued": now,
+        "started": now,
+        "ended": now,
+        "trigger": "manual",
+    })))
+}
+
+// ============================================================================
+// GET/PUT/DELETE /tag/{id}
+// ============================================================================
+
+pub async fn get_tag(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.view")?;
+    let map = resolve_tag_id_map(&state).await?;
+    let Some(label) = map.get(&id) else {
+        return Err(AppError::NotFound);
+    };
+    Ok(Json(json!({ "id": id, "label": label })))
+}
+
+pub async fn update_tag(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Json(body): Json<CreateTagRequest>,
+) -> Result<Json<Value>, AppError> {
+    if !auth.has_permission("library.manage") {
+        auth.require_permission("system.settings")?;
+    }
+    let clean = body.label.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Err(AppError::BadRequest("Tag label is required".to_string()));
+    }
+    let mut existing = load_custom_arr_tags(&state).await;
+    existing.retain(|t| tag_to_arr_id(t) != id);
+    if !existing.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
+        existing.push(clean.clone());
+        existing.sort();
+    }
+    let serialized = serde_json::to_string(&existing).map_err(|e| AppError::Internal(e.into()))?;
+    set_setting(
+        &state.db,
+        &state.secret_key,
+        SETTING_ARR_CUSTOM_TAGS,
+        &serialized,
+        false,
+    )
+    .await
+    .map_err(AppError::Internal)?;
+
+    Ok(Json(json!({ "id": tag_to_arr_id(&clean), "label": clean })))
+}
+
+pub async fn delete_tag(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    if !auth.has_permission("library.manage") {
+        auth.require_permission("system.settings")?;
+    }
+    let mut existing = load_custom_arr_tags(&state).await;
+    existing.retain(|t| tag_to_arr_id(t) != id);
+    let serialized = serde_json::to_string(&existing).map_err(|e| AppError::Internal(e.into()))?;
+    set_setting(
+        &state.db,
+        &state.secret_key,
+        SETTING_ARR_CUSTOM_TAGS,
+        &serialized,
+        false,
+    )
+    .await
+    .map_err(AppError::Internal)?;
+    Ok(StatusCode::OK)
+}
+
+// ============================================================================
+// GET /movie/lookup/tmdb & GET /movie/lookup/imdb (Seerr / Radarr v3)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct TmdbLookupQuery {
+    #[serde(rename = "tmdbId", default)]
+    pub tmdb_id: Option<i32>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ImdbLookupQuery {
+    #[serde(rename = "imdbId", default)]
+    pub imdb_id: Option<String>,
+}
+
+pub async fn lookup_movie_by_tmdb(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Query(query): Query<TmdbLookupQuery>,
+) -> Result<Json<Value>, AppError> {
+    let tid = query
+        .tmdb_id
+        .ok_or_else(|| AppError::BadRequest("tmdbId query parameter is required".to_string()))?;
+    let Json(val) = lookup_movies(
+        State(state),
+        ArrAuth(auth),
+        Query(LookupQuery {
+            term: format!("tmdb:{tid}"),
+        }),
+    )
+    .await?;
+    let first = val
+        .as_array()
+        .and_then(|arr| arr.first().cloned())
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(first))
+}
+
+pub async fn lookup_movie_by_imdb(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Query(query): Query<ImdbLookupQuery>,
+) -> Result<Json<Value>, AppError> {
+    let iid = query
+        .imdb_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("imdbId query parameter is required".to_string()))?;
+    let Json(val) = lookup_movies(
+        State(state),
+        ArrAuth(auth),
+        Query(LookupQuery {
+            term: format!("imdb:{}", iid.trim()),
+        }),
+    )
+    .await?;
+    let first = val
+        .as_array()
+        .and_then(|arr| arr.first().cloned())
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(first))
+}
+
+// ============================================================================
+// PUT/DELETE /movie/{id}, PUT/DELETE /series/{id}, PUT /episode/monitor (Seerr / Profilarr)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrUpdateMovieRequest {
+    #[serde(default)]
+    pub monitored: Option<bool>,
+    #[serde(default)]
+    pub quality_profile_id: Option<i32>,
+    #[serde(default)]
+    pub minimum_availability: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<i32>>,
+}
+
+async fn find_quality_profile_uuid_by_arr_id(
+    state: &AppState,
+    arr_qp_id: i32,
+) -> Result<Option<String>, AppError> {
+    let rows = quality_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(rows
+        .into_iter()
+        .find(|p| uuid_to_arr_id(&p.id) == arr_qp_id)
+        .map(|p| p.id))
+}
+
+pub async fn update_movie(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Json(body): Json<ArrUpdateMovieRequest>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.manage")?;
+    let targets = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let Some(vt) = targets.into_iter().find(|t| uuid_to_arr_id(&t.id) == id) else {
+        return Err(AppError::NotFound);
+    };
+
+    let mut active: version_targets::ActiveModel = vt.clone().into();
+    if let Some(m) = body.monitored {
+        active.monitored = Set(m);
+    }
+    if let Some(qp_arr_id) = body.quality_profile_id
+        && qp_arr_id > 0
+        && let Some(qp_uuid) = find_quality_profile_uuid_by_arr_id(&state, qp_arr_id).await?
+    {
+        active.quality_profile_id = Set(Some(qp_uuid));
+    }
+    if let Some(min_avail) = body.minimum_availability.filter(|s| !s.trim().is_empty()) {
+        active.minimum_availability = Set(Some(min_avail));
+    }
+    if let Some(tag_ids) = body.tags {
+        let tag_map = resolve_tag_id_map(&state).await?;
+        let labels: Vec<String> = tag_ids
+            .iter()
+            .filter_map(|tid| tag_map.get(tid).cloned())
+            .collect();
+        active.tags_json =
+            Set(serde_json::to_string(&labels).map_err(|e| AppError::Internal(e.into()))?);
+    }
+    active.updated_at = Set(Utc::now().fixed_offset());
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    super::arr_v3_read::get_movie(State(state), ArrAuth(auth), Path(id)).await
+}
+
+pub async fn delete_movie(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("library.manage")?;
+    let targets = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let Some(vt) = targets.into_iter().find(|t| uuid_to_arr_id(&t.id) == id) else {
+        return Err(AppError::NotFound);
+    };
+    version_targets::Entity::delete_by_id(vt.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrSeasonUpdate {
+    pub season_number: i32,
+    #[serde(default)]
+    pub monitored: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrUpdateSeriesRequest {
+    #[serde(default)]
+    pub monitored: Option<bool>,
+    #[serde(default)]
+    pub quality_profile_id: Option<i32>,
+    #[serde(default)]
+    pub tags: Option<Vec<i32>>,
+    #[serde(default)]
+    pub seasons: Option<Vec<ArrSeasonUpdate>>,
+}
+
+pub async fn update_series(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Json(body): Json<ArrUpdateSeriesRequest>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.manage")?;
+    let targets = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let Some(vt) = targets.into_iter().find(|t| uuid_to_arr_id(&t.id) == id) else {
+        return Err(AppError::NotFound);
+    };
+
+    let mut active: version_targets::ActiveModel = vt.clone().into();
+    if let Some(m) = body.monitored {
+        active.monitored = Set(m);
+    }
+    if let Some(qp_arr_id) = body.quality_profile_id
+        && qp_arr_id > 0
+        && let Some(qp_uuid) = find_quality_profile_uuid_by_arr_id(&state, qp_arr_id).await?
+    {
+        active.quality_profile_id = Set(Some(qp_uuid));
+    }
+    if let Some(tag_ids) = body.tags {
+        let tag_map = resolve_tag_id_map(&state).await?;
+        let labels: Vec<String> = tag_ids
+            .iter()
+            .filter_map(|tid| tag_map.get(tid).cloned())
+            .collect();
+        active.tags_json =
+            Set(serde_json::to_string(&labels).map_err(|e| AppError::Internal(e.into()))?);
+    }
+    let now = Utc::now().fixed_offset();
+    active.updated_at = Set(now);
+    active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    // Apply per-season monitored flags to version_target_episodes (used by Seerr when requesting new seasons).
+    if let Some(season_updates) = body.seasons {
+        let season_mon: HashMap<i32, bool> = season_updates
+            .into_iter()
+            .map(|s| (s.season_number, s.monitored))
+            .collect();
+        let eps = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(&vt.media_item_id))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let existing_vte: HashMap<String, version_target_episodes::Model> =
+            version_target_episodes::Entity::find()
+                .filter(version_target_episodes::Column::VersionTargetId.eq(&vt.id))
+                .all(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+                .into_iter()
+                .map(|row| (row.episode_id.clone(), row))
+                .collect();
+
+        for ep in eps {
+            let Some(&monitored) = season_mon.get(&ep.season_number) else {
+                continue;
+            };
+            if let Some(row) = existing_vte.get(&ep.id) {
+                if row.monitored != monitored {
+                    let mut vte_active: version_target_episodes::ActiveModel = row.clone().into();
+                    vte_active.monitored = Set(monitored);
+                    vte_active
+                        .update(&state.db)
+                        .await
+                        .map_err(|e| AppError::Internal(e.into()))?;
+                }
+            } else {
+                version_target_episodes::ActiveModel {
+                    version_target_id: Set(vt.id.clone()),
+                    episode_id: Set(ep.id.clone()),
+                    monitored: Set(monitored),
+                }
+                .insert(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            }
+        }
+    }
+
+    super::arr_v3_read::get_series(State(state), ArrAuth(auth), Path(id)).await
+}
+
+pub async fn delete_series(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("library.manage")?;
+    let targets = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let Some(vt) = targets.into_iter().find(|t| uuid_to_arr_id(&t.id) == id) else {
+        return Err(AppError::NotFound);
+    };
+    version_targets::Entity::delete_by_id(vt.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodesMonitoredRequest {
+    pub episode_ids: Vec<i32>,
+    pub monitored: bool,
+}
+
+pub async fn monitor_episodes(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Json(body): Json<EpisodesMonitoredRequest>,
+) -> Result<Json<Value>, AppError> {
+    auth.require_permission("library.manage")?;
+    if body.episode_ids.is_empty() {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+    let all_eps = episodes::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let matched_eps: Vec<episodes::Model> = all_eps
+        .into_iter()
+        .filter(|e| body.episode_ids.contains(&uuid_to_arr_id(&e.id)))
+        .collect();
+    if matched_eps.is_empty() {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+
+    let targets = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing_vte: HashMap<(String, String), version_target_episodes::Model> =
+        version_target_episodes::Entity::find()
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .map(|r| ((r.version_target_id.clone(), r.episode_id.clone()), r))
+            .collect();
+
+    for ep in &matched_eps {
+        for vt in targets.iter().filter(|t| t.media_item_id == ep.media_item_id) {
+            if let Some(row) = existing_vte.get(&(vt.id.clone(), ep.id.clone())) {
+                if row.monitored != body.monitored {
+                    let mut active: version_target_episodes::ActiveModel = row.clone().into();
+                    active.monitored = Set(body.monitored);
+                    active
+                        .update(&state.db)
+                        .await
+                        .map_err(|e| AppError::Internal(e.into()))?;
+                }
+            } else {
+                version_target_episodes::ActiveModel {
+                    version_target_id: Set(vt.id.clone()),
+                    episode_id: Set(ep.id.clone()),
+                    monitored: Set(body.monitored),
+                }
+                .insert(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            }
+        }
+    }
+
+    Ok(Json(Value::Array(Vec::new())))
 }

@@ -1,10 +1,8 @@
-mod common;
-
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use common::{TestApp, body_json, extract_cookie_pair};
+use crate::common::{TestApp, body_json, extract_cookie_pair};
 use marquee::notifications::{
     NotificationEvent, NotificationPayload, dispatch_notification, hmac_sha256_hex,
 };

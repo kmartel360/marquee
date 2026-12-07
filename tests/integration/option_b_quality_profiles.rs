@@ -1,10 +1,8 @@
-mod common;
-
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use common::{TestApp, body_json, extract_cookie_pair};
+use crate::common::{TestApp, body_json, extract_cookie_pair};
 use serde_json::json;
 use tower::ServiceExt;
 use wiremock::{
@@ -1713,7 +1711,7 @@ async fn arr_v3_wave2_seerr_requests_and_recyclarr_naming_sync() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let updated_naming = body_json(res).await;
-    assert_eq!(updated_naming["colonReplacementFormat"], 2);
+    assert_eq!(updated_naming["colonReplacementFormat"], "spaceDash");
     assert_eq!(
         updated_naming["standardMovieFormat"],
         "{Movie Title} ({Release Year})"
@@ -1733,4 +1731,136 @@ async fn arr_v3_wave2_seerr_requests_and_recyclarr_naming_sync() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(body_json(res).await["copyUsingHardlinks"], true);
+
+    // 5. Wave 3 Arr v3 parity: Radarr v5 string enum + Sonarr v4 int naming, PUT mediamanagement,
+    //    delayprofile, moviefile, language, languageprofile, diskspace, wanted/missing, wanted/cutoff,
+    //    parse, command GET, and tag CRUD.
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/radarr/api/v3/config/naming/1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &recyclarr_key)
+                .body(Body::from(
+                    json!({ "colonReplacementFormat": "smart" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["colonReplacementFormat"], "smart");
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sonarr/api/v3/config/naming/1")
+                .header("x-api-key", &recyclarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["colonReplacementFormat"], 4);
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/radarr/api/v3/config/mediamanagement/1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &recyclarr_key)
+                .body(Body::from(
+                    json!({ "copyUsingHardlinks": false }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["copyUsingHardlinks"], false);
+
+    // Delay profile GET & PUT /1
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/radarr/api/v3/delayprofile")
+                .header("x-api-key", &recyclarr_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let dps = body_json(res).await;
+    assert!(dps.as_array().is_some_and(|a| !a.is_empty()));
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/radarr/api/v3/delayprofile/1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", &recyclarr_key)
+                .body(Body::from(
+                    json!({
+                        "id": 1,
+                        "enableUsenet": true,
+                        "enableTorrent": true,
+                        "preferredProtocol": "usenet",
+                        "usenetDelay": 15,
+                        "torrentDelay": 30,
+                        "bypassIfHighestQuality": true,
+                        "bypassIfAboveCustomFormatScore": false,
+                        "minimumCustomFormatScore": 0,
+                        "order": 1,
+                        "tags": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["usenetDelay"], 15);
+
+    // /moviefile, /language, /languageprofile, /diskspace, /wanted/missing, /wanted/cutoff, /parse, /command
+    for uri in [
+        "/radarr/api/v3/moviefile",
+        "/radarr/api/v3/language",
+        "/radarr/api/v3/language/1",
+        "/sonarr/api/v3/languageprofile",
+        "/radarr/api/v3/diskspace",
+        "/radarr/api/v3/wanted/missing?pageSize=5",
+        "/sonarr/api/v3/wanted/cutoff?pageSize=5",
+        "/radarr/api/v3/parse?title=Inception.2010.1080p.BluRay.x264-GROUP",
+        "/radarr/api/v3/command",
+    ] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("x-api-key", &recyclarr_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "expected 200 for {uri}");
+    }
 }

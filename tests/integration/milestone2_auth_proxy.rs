@@ -1,5 +1,3 @@
-mod common;
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use axum::{
@@ -7,7 +5,7 @@ use axum::{
     extract::ConnectInfo,
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
 };
-use common::{TestApp, body_json, extract_cookie_pair};
+use crate::common::{TestApp, body_json, extract_cookie_pair};
 use marquee::{
     auth::{
         permissions::{

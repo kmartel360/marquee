@@ -1,5 +1,3 @@
-mod common;
-
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -11,7 +9,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::Utc;
-use common::{TestApp, extract_cookie_pair};
+use crate::common::{TestApp, extract_cookie_pair};
 use marquee::{
     automation::config::{AutomationConfig, save_automation_config, save_cross_seed_api_key},
     db::entities::{

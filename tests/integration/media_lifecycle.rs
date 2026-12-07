@@ -1,12 +1,10 @@
-mod common;
-
 use axum::{
     Json, Router,
     body::Body,
     http::{Method, Request, StatusCode, header},
     routing::get,
 };
-use common::{TestApp, body_json, extract_cookie_pair};
+use crate::common::{TestApp, body_json, extract_cookie_pair};
 use marquee::{
     db::{
         entities::{

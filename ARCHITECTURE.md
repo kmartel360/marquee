@@ -112,12 +112,12 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 | `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `CalendarView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
 | `ui/vite.config.ts` | Custom Vite plugins (`lucideDirectImports`, `rekaDirectImports`) to avoid Rollup traversing unused barrel modules, plus dev proxy to `127.0.0.1:9898` |
 
-### Integration Tests (`tests/`)
+### Integration Tests (`tests/integration/`)
 
-End-to-end Rust integration tests boot the real Axum router against temporary SQLite databases (with `wiremock` for external HTTP services) via `tests/common/mod.rs`:
+End-to-end Rust integration tests are consolidated into a single test binary (`tests/integration/main.rs`) that boots the real Axum router against temporary SQLite databases (with `wiremock` for external HTTP services) via `tests/integration/common/mod.rs`:
 - `smoke.rs`, `milestone2_auth_proxy.rs`, `milestone3_providers.rs`, `milestone4_settings_ops.rs`, `security_hardening.rs`
 - `phase1a_library.rs`, `option_a_scanner_seasons.rs`, `option_b_quality_profiles.rs`, `option_c_indexers.rs`, `option_d_download_clients.rs`
-- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `notifications.rs`, `autonomous_loop.rs`, `calendar.rs`
+- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `notifications.rs`, `calendar.rs`, `autonomous_loop.rs`, `calendar.rs`
 
 ---
 
@@ -142,7 +142,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 | `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/candidates`, `/retry-import`, `/manual-import`, `/dismiss`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
 | `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections, Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |
 | `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & test delivery |
-| `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs`, `routes/arr_v3_read.rs`, `routes/arr_v3_write.rs` | Sonarr/Radarr v3 compatibility layer for external apps (Recyclarr, Profilarr, Seerr/Overseerr/Jellyseerr, Bazarr, Homepage/Homarr) + `/api` version discovery |
+| `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs`, `routes/arr_v3_read.rs`, `routes/arr_v3_write.rs` | Sonarr/Radarr v3 compatibility layer for external apps (Recyclarr, Profilarr, Seerr/Overseerr/Jellyseerr, Bazarr, Homepage/Homarr): profiles, custom formats, delay profiles, movies/moviefiles, series/episodes/episodefiles, tags, commands, queue, calendar, wanted/missing/cutoff, diskspace, language/languageprofile, naming/media management, parse, health, history + `/api` version discovery |
 
 ---
 

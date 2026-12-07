@@ -11,7 +11,7 @@ For deep architectural context, read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For
 - `src/` — Rust backend (`axum` 0.8, `sea-orm` 1.1, `tokio`, `rustls`-only)
 - `migration/` — SeaORM migrations (must work on **both** SQLite and PostgreSQL)
 - `ui/` — Vue 3 + TypeScript + Pinia + Tailwind CSS v4 + shadcn-vue (`reka-ui` + `lucide-vue-next`), built to `ui/dist/` and embedded into the Rust binary via `rust-embed`
-- `tests/` — Rust integration tests (`tests/common/mod.rs` boots the router against temp SQLite + `wiremock`)
+- `tests/` — Rust integration tests (`tests/integration/main.rs` + `tests/integration/common/mod.rs` boots the router against temp SQLite + `wiremock`)
 - `.github/workflows/` — CI (`ci-docker.yml`) and weekly security/DAST (`security-dast.yml`)
 
 ---

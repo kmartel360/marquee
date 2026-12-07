@@ -45,6 +45,9 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,6 +57,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy & Cargo test
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
