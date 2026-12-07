@@ -44,7 +44,7 @@ const router = createRouter({
           path: 'queue',
           name: 'queue',
           component: QueueView,
-          meta: { title: 'Downloads & Queue' },
+          meta: { title: 'Downloads & Queue', requiredPermission: 'queue.view' },
         },
         {
           path: 'library/:libraryId',

@@ -145,7 +145,9 @@ pub async fn add_download(
         form.push(("tags", clean_tags.join(",")));
     }
     if add.paused {
+        // qBittorrent v4 uses `paused`, v5+ renamed it to `stopped`.
         form.push(("paused", "true".to_string()));
+        form.push(("stopped", "true".to_string()));
     }
     if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
         form.push(("ratioLimit", format!("{ratio:.2}")));
@@ -167,7 +169,9 @@ pub async fn add_download(
     if body.trim().eq_ignore_ascii_case("Fails.") {
         bail!("qBittorrent rejected torrent URL");
     }
-    Ok(None)
+    Ok(crate::downloads::clients::extract_magnet_infohash(
+        &add.download_url,
+    ))
 }
 
 pub async fn fetch_queue(
@@ -188,7 +192,11 @@ pub async fn fetch_queue(
     if !res.status().is_success() {
         bail!("qBittorrent torrents/info returned HTTP {}", res.status());
     }
-    let rows: Vec<QbitTorrentInfo> = res.json().await.context("Invalid qBittorrent JSON")?;
+    let rows: Vec<QbitTorrentInfo> = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid qBittorrent JSON")?;
 
     Ok(rows
         .into_iter()
@@ -244,17 +252,31 @@ pub async fn fetch_queue(
         .collect())
 }
 
+fn validate_qbit_hash(external_id: &str) -> Result<&str> {
+    let trimmed = external_id.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("all")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("Invalid qBittorrent torrent hash; 'all' and multi-hash delimiters are not allowed")
+    }
+    Ok(trimmed)
+}
+
 pub async fn remove_download(
     http: &reqwest::Client,
     conn: &ClientConnection,
     external_id: &str,
     delete_files: bool,
 ) -> Result<()> {
+    let hash = validate_qbit_hash(external_id)?;
     let auth = authenticate(http, conn).await?;
     let url = format!("{}/api/v2/torrents/delete", conn.base_url.trim_end_matches('/'));
     let req = apply_auth(
         http.post(&url).form(&[
-            ("hashes", external_id),
+            ("hashes", hash),
             ("deleteFiles", if delete_files { "true" } else { "false" }),
         ]),
         &auth,
@@ -292,6 +314,7 @@ pub async fn fetch_torrent_files(
     let rows: Vec<QbitTorrentFile> = res
         .json()
         .await
+        .map_err(|e| e.without_url())
         .context("Invalid qBittorrent files JSON")?;
     Ok(rows
         .into_iter()
@@ -308,6 +331,7 @@ pub async fn relocate_download(
     external_id: &str,
     destination_path: &str,
 ) -> Result<()> {
+    let hash = validate_qbit_hash(external_id)?;
     let auth = authenticate(http, conn).await?;
     let url = format!(
         "{}/api/v2/torrents/setLocation",
@@ -315,7 +339,7 @@ pub async fn relocate_download(
     );
     let req = apply_auth(
         http.post(&url)
-            .form(&[("hashes", external_id), ("location", destination_path)]),
+            .form(&[("hashes", hash), ("location", destination_path)]),
         &auth,
     );
     let res = req

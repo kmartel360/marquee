@@ -25,6 +25,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
 import { formatBytes, formatRelativeDate } from '@/lib/libraryView'
+import { useAuthStore } from '@/stores/auth'
 
 interface QueueClientStatus {
   client_id: string
@@ -127,6 +128,10 @@ interface PendingDelayedGrabItem {
   state: string
 }
 
+const auth = useAuthStore()
+const canManageQueue = computed(() => auth.hasPermission('queue.manage'))
+const canManageSettings = computed(() => auth.hasPermission('system.settings'))
+
 const activeTab = ref<'active' | 'completed' | 'history' | 'blocklist'>('active')
 const queue = ref<QueueResponse | null>(null)
 const tracked = ref<TrackedDownloadItem[]>([])
@@ -139,7 +144,32 @@ const search = ref('')
 const clientFilter = ref('')
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
-const busyKey = ref<string | null>(null)
+const busyKeys = ref<Record<string, boolean>>({})
+
+function isBusy(key: string): boolean {
+  return Boolean(busyKeys.value[key])
+}
+
+function setBusy(key: string, val: boolean) {
+  if (val) {
+    busyKeys.value = { ...busyKeys.value, [key]: true }
+  } else {
+    const next = { ...busyKeys.value }
+    delete next[key]
+    busyKeys.value = next
+  }
+}
+
+// Remove / Blocklist confirmation modal
+const removeModalTarget = ref<QueueItem | null>(null)
+const removeModalBlocklist = ref(false)
+const removeModalDeleteFiles = ref(false)
+const removeModalSubmitting = ref(false)
+const removeModalError = ref<string | null>(null)
+
+// Blocklist delete confirmation modal
+const blocklistDeleteTarget = ref<BlocklistItem | null>(null)
+const blocklistDeleteSubmitting = ref(false)
 
 // Manual Import Modal
 const manualTarget = ref<TrackedDownloadItem | null>(null)
@@ -151,6 +181,12 @@ const manualSubmitting = ref(false)
 const manualError = ref<string | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let loadSeq = 0
+let pollInFlight = false
+
+const unhealthyClients = computed(() =>
+  (queue.value?.clients ?? []).filter((c) => !c.ok && c.error),
+)
 
 function isCompletedItem(item: QueueItem): boolean {
   const s = item.status.toLowerCase()
@@ -306,7 +342,8 @@ function formatCountdown(iso: string): string {
 }
 
 async function grabDelayedNow(item: PendingDelayedGrabItem) {
-  busyKey.value = item.id
+  if (isBusy(item.id)) return
+  setBusy(item.id, true)
   error.value = null
   notice.value = null
   try {
@@ -318,12 +355,13 @@ async function grabDelayedNow(item: PendingDelayedGrabItem) {
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab delayed release'
   } finally {
-    busyKey.value = null
+    setBusy(item.id, false)
   }
 }
 
 async function cancelDelayed(item: PendingDelayedGrabItem) {
-  busyKey.value = item.id
+  if (isBusy(item.id)) return
+  setBusy(item.id, true)
   error.value = null
   notice.value = null
   try {
@@ -335,13 +373,18 @@ async function cancelDelayed(item: PendingDelayedGrabItem) {
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to cancel delayed release'
   } finally {
-    busyKey.value = null
+    setBusy(item.id, false)
   }
 }
 
 async function loadAll(silent = false) {
-  if (!silent) loading.value = true
-  error.value = null
+  if (silent && pollInFlight) return
+  const seq = ++loadSeq
+  pollInFlight = true
+  if (!silent) {
+    loading.value = true
+    error.value = null
+  }
   try {
     const [qRes, tRes, dRes, hRes, blRes] = await Promise.all([
       apiFetch<QueueResponse>('/api/v1/downloads/queue'),
@@ -350,20 +393,26 @@ async function loadAll(silent = false) {
       apiFetch<ActivityHistoryItem[]>('/api/v1/downloads/history?limit=150').catch(() => []),
       apiFetch<BlocklistItem[]>('/api/v1/downloads/blocklist').catch(() => []),
     ])
+    if (seq !== loadSeq) return
     queue.value = qRes
     tracked.value = tRes
     delayed.value = dRes
     history.value = hRes
     blocklist.value = blRes
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download queue'
+    if (seq !== loadSeq) return
+    if (!silent) {
+      error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download queue'
+    }
   } finally {
-    if (!silent) loading.value = false
+    pollInFlight = false
+    if (!silent && seq === loadSeq) loading.value = false
   }
 }
 
 async function retryTrackedImport(item: TrackedDownloadItem) {
-  busyKey.value = item.id
+  if (isBusy(item.id)) return
+  setBusy(item.id, true)
   error.value = null
   notice.value = null
   try {
@@ -376,7 +425,7 @@ async function retryTrackedImport(item: TrackedDownloadItem) {
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to retry import'
   } finally {
-    busyKey.value = null
+    setBusy(item.id, false)
   }
 }
 
@@ -390,12 +439,13 @@ function openManualImport(item: TrackedDownloadItem, suggestedPath?: string | nu
 }
 
 function closeManualImport() {
+  if (manualSubmitting.value) return
   manualTarget.value = null
   manualError.value = null
 }
 
 async function submitManualImport() {
-  if (!manualTarget.value) return
+  if (!manualTarget.value || manualSubmitting.value) return
   manualSubmitting.value = true
   manualError.value = null
   try {
@@ -412,7 +462,8 @@ async function submitManualImport() {
       },
     )
     notice.value = `Manually imported via ${res.transfer_method} → ${res.relative_path}`
-    closeManualImport()
+    manualTarget.value = null
+    manualError.value = null
     await loadAll(true)
   } catch (err) {
     manualError.value = err instanceof ApiError ? err.displayMessage() : 'Manual import failed'
@@ -422,8 +473,8 @@ async function submitManualImport() {
 }
 
 async function researchFromHistory(entry: ActivityHistoryItem) {
-  if (!entry.media_item_id) return
-  busyKey.value = entry.id
+  if (!entry.media_item_id || isBusy(entry.id)) return
+  setBusy(entry.id, true)
   error.value = null
   notice.value = null
   try {
@@ -440,19 +491,36 @@ async function researchFromHistory(entry: ActivityHistoryItem) {
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Re-search failed'
   } finally {
-    busyKey.value = null
+    setBusy(entry.id, false)
   }
 }
 
-async function removeItem(item: QueueItem, opts: { deleteFiles?: boolean; blocklist?: boolean } = {}) {
+function openRemoveModal(item: QueueItem, opts: { blocklist?: boolean } = {}) {
+  removeModalTarget.value = item
+  removeModalBlocklist.value = Boolean(opts.blocklist)
+  // Always default deleteFiles to false so users explicitly opt in to deleting files from disk.
+  removeModalDeleteFiles.value = false
+  removeModalError.value = null
+}
+
+function closeRemoveModal() {
+  if (removeModalSubmitting.value) return
+  removeModalTarget.value = null
+  removeModalError.value = null
+}
+
+async function confirmRemoveQueueItem() {
+  const item = removeModalTarget.value
+  if (!item || removeModalSubmitting.value) return
   const key = `${item.client_id}:${item.external_id}`
-  busyKey.value = key
-  error.value = null
+  removeModalSubmitting.value = true
+  setBusy(key, true)
+  removeModalError.value = null
   notice.value = null
   try {
     const params = new URLSearchParams()
-    if (opts.deleteFiles) params.set('delete_files', 'true')
-    if (opts.blocklist) {
+    if (removeModalDeleteFiles.value) params.set('delete_files', 'true')
+    if (removeModalBlocklist.value) {
       params.set('blocklist', 'true')
       params.set('release_title', item.title)
       params.set('reason', 'Removed from queue by user')
@@ -462,34 +530,65 @@ async function removeItem(item: QueueItem, opts: { deleteFiles?: boolean; blockl
       `/api/v1/downloads/queue/${encodeURIComponent(item.client_id)}/${encodeURIComponent(item.external_id)}${qs ? `?${qs}` : ''}`,
       { method: 'DELETE' },
     )
-    notice.value = opts.blocklist
+    notice.value = removeModalBlocklist.value
       ? `Removed & blocklisted "${item.title}".`
       : `Removed "${item.title}" from ${item.client_name}.`
+    removeModalTarget.value = null
     await loadAll(true)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove queue item'
+    removeModalError.value =
+      err instanceof ApiError ? err.displayMessage() : 'Failed to remove queue item'
   } finally {
-    busyKey.value = null
+    removeModalSubmitting.value = false
+    setBusy(key, false)
   }
 }
 
-async function removeBlocklistEntry(entry: BlocklistItem) {
-  busyKey.value = entry.id
+function openBlocklistDeleteModal(entry: BlocklistItem) {
+  blocklistDeleteTarget.value = entry
+}
+
+async function confirmRemoveBlocklistEntry() {
+  const entry = blocklistDeleteTarget.value
+  if (!entry || blocklistDeleteSubmitting.value) return
+  blocklistDeleteSubmitting.value = true
+  setBusy(entry.id, true)
   error.value = null
   try {
     await apiFetch(`/api/v1/downloads/blocklist/${encodeURIComponent(entry.id)}`, { method: 'DELETE' })
     blocklist.value = blocklist.value.filter((b) => b.id !== entry.id)
+    blocklistDeleteTarget.value = null
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove blocklist entry'
   } finally {
-    busyKey.value = null
+    blocklistDeleteSubmitting.value = false
+    setBusy(entry.id, false)
+  }
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (manualTarget.value && !manualSubmitting.value) {
+    closeManualImport()
+  } else if (removeModalTarget.value && !removeModalSubmitting.value) {
+    closeRemoveModal()
+  } else if (blocklistDeleteTarget.value && !blocklistDeleteSubmitting.value) {
+    blocklistDeleteTarget.value = null
   }
 }
 
 onMounted(() => {
   loadAll()
+  window.addEventListener('keydown', onGlobalKeydown)
   pollTimer = setInterval(() => {
-    if (autoRefresh.value) loadAll(true)
+    if (
+      autoRefresh.value &&
+      !manualTarget.value &&
+      !removeModalTarget.value &&
+      !blocklistDeleteTarget.value
+    ) {
+      loadAll(true)
+    }
   }, 5000)
 })
 
@@ -502,6 +601,7 @@ const queueTabs = computed<PageTabItem<'active' | 'completed' | 'history' | 'blo
 
 onBeforeUnmount(() => {
   if (pollTimer) clearInterval(pollTimer)
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
 </script>
 
@@ -525,46 +625,57 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <label class="flex h-8 cursor-pointer items-center gap-1.5 rounded-md border bg-card px-2.5 text-xs">
+          <label class="flex h-10 sm:h-8 cursor-pointer items-center gap-1.5 rounded-md border bg-card px-2.5 text-xs">
             <input v-model="autoRefresh" type="checkbox" class="accent-primary" />
             <span>Auto-refresh (5s)</span>
           </label>
-          <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="loading" @click="loadAll()">
+          <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="loading" @click="loadAll()">
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': loading }" />
             Refresh
           </Button>
-          <RouterLink to="/settings/downloads">
-            <Button size="sm" variant="secondary" class="h-8 text-xs">
+          <Button v-if="canManageSettings" as-child size="sm" variant="secondary" class="h-10 sm:h-8 text-xs">
+            <RouterLink to="/settings/downloads">
               <Settings class="size-3.5" />
               Download Clients
-            </Button>
-          </RouterLink>
+            </RouterLink>
+          </Button>
         </div>
       </div>
 
       <!-- Connected Client Health Strip -->
-      <div v-if="queue && queue.clients.length > 0" class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          class="cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors"
-          :class="clientFilter === '' ? 'border-primary bg-primary text-primary-foreground font-medium' : 'bg-card hover:bg-accent'"
-          @click="clientFilter = ''"
+      <div v-if="queue && queue.clients.length > 0" class="space-y-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="min-h-9 sm:min-h-0 cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors"
+            :class="clientFilter === '' ? 'border-primary bg-primary text-primary-foreground font-medium' : 'bg-card hover:bg-accent'"
+            @click="clientFilter = ''"
+          >
+            All Clients ({{ allItems.length }})
+          </button>
+          <button
+            v-for="c in queue.clients"
+            :key="c.client_id"
+            type="button"
+            class="flex min-h-9 sm:min-h-0 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors"
+            :class="clientFilter === c.client_id ? 'border-primary bg-accent font-medium' : 'bg-card hover:bg-accent/60'"
+            :title="c.error || `${c.client_name}: ${c.items_count} item(s)`"
+            @click="clientFilter = clientFilter === c.client_id ? '' : c.client_id"
+          >
+            <span class="size-2 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
+            <span>{{ c.client_name }}</span>
+            <span class="font-mono text-muted-foreground">({{ c.items_count }})</span>
+          </button>
+        </div>
+        <div
+          v-if="unhealthyClients.length > 0"
+          class="space-y-1 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
         >
-          All Clients ({{ allItems.length }})
-        </button>
-        <button
-          v-for="c in queue.clients"
-          :key="c.client_id"
-          type="button"
-          class="flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors"
-          :class="clientFilter === c.client_id ? 'border-primary bg-accent font-medium' : 'bg-card hover:bg-accent/60'"
-          :title="c.error || `${c.client_name}: ${c.items_count} item(s)`"
-          @click="clientFilter = clientFilter === c.client_id ? '' : c.client_id"
-        >
-          <span class="size-2 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
-          <span>{{ c.client_name }}</span>
-          <span class="font-mono text-muted-foreground">({{ c.items_count }})</span>
-        </button>
+          <div v-for="c in unhealthyClients" :key="c.client_id" class="flex items-start gap-1.5">
+            <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
+            <span class="min-w-0 break-all"><span class="font-medium">{{ c.client_name }}:</span> {{ c.error }}</span>
+          </div>
+        </div>
       </div>
 
       <!-- Tabs + Search -->
@@ -630,11 +741,11 @@ onBeforeUnmount(() => {
               <span v-if="d.indexer_name"> · {{ d.indexer_name }}</span>
             </p>
           </div>
-          <div class="flex shrink-0 items-center gap-1.5">
+          <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
             <Button
               size="sm"
-              class="h-8 text-[11px] sm:h-7"
-              :disabled="busyKey === d.id"
+              class="h-10 text-xs sm:h-7 sm:text-[11px]"
+              :disabled="isBusy(d.id)"
               @click="grabDelayedNow(d)"
             >
               <Play class="size-3" />
@@ -643,8 +754,8 @@ onBeforeUnmount(() => {
             <Button
               size="sm"
               variant="outline"
-              class="h-8 text-[11px] text-destructive sm:h-7"
-              :disabled="busyKey === d.id"
+              class="h-10 text-xs text-destructive sm:h-7 sm:text-[11px]"
+              :disabled="isBusy(d.id)"
               @click="cancelDelayed(d)"
             >
               Cancel
@@ -667,9 +778,9 @@ onBeforeUnmount(() => {
           :key="t.id"
           class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/60 px-3 py-2"
         >
-          <div class="min-w-0 space-y-0.5">
+          <div class="min-w-0 flex-1 space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="font-medium">{{ t.release_title }}</span>
+              <span class="break-all font-medium">{{ t.release_title }}</span>
               <RouterLink
                 v-if="t.media_item_id"
                 :to="`/media/${t.media_item_id}`"
@@ -679,20 +790,20 @@ onBeforeUnmount(() => {
                 <ExternalLink class="size-3" />
               </RouterLink>
             </div>
-            <p v-if="t.status_message" class="text-amber-300/90">{{ t.status_message }}</p>
+            <p v-if="t.status_message" class="break-all text-amber-300/90">{{ t.status_message }}</p>
           </div>
-          <div class="flex items-center gap-1.5">
+          <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
             <Button
               size="sm"
               variant="outline"
-              class="h-7 text-[11px]"
-              :disabled="busyKey === t.id"
+              class="h-10 text-xs sm:h-7 sm:text-[11px]"
+              :disabled="isBusy(t.id)"
               @click="retryTrackedImport(t)"
             >
               <RotateCcw class="size-3" />
               Retry Import
             </Button>
-            <Button size="sm" class="h-7 text-[11px]" @click="openManualImport(t)">
+            <Button size="sm" class="h-10 text-xs sm:h-7 sm:text-[11px]" @click="openManualImport(t)">
               <FolderInput class="size-3" />
               Manual Import
             </Button>
@@ -708,9 +819,9 @@ onBeforeUnmount(() => {
           <p class="mt-1 max-w-sm text-xs text-muted-foreground">
             Connect qBittorrent, Transmission, Deluge, SABnzbd, or NZBGet in Settings to monitor live downloads and completed transfers here.
           </p>
-          <RouterLink to="/settings/downloads" class="mt-4">
-            <Button size="sm">Configure Download Clients</Button>
-          </RouterLink>
+          <Button v-if="canManageSettings" as-child size="sm" class="mt-4">
+            <RouterLink to="/settings/downloads">Configure Download Clients</RouterLink>
+          </Button>
         </CardContent>
       </Card>
 
@@ -788,33 +899,36 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <Button
-                  v-if="trackedForItem(item)?.state === 'needs_manual_import'"
+                  v-if="canManageQueue && trackedForItem(item)?.state === 'needs_manual_import'"
                   size="sm"
                   variant="secondary"
-                  class="h-7 text-[11px]"
+                  class="h-10 text-xs sm:h-7 sm:text-[11px]"
                   @click="openManualImport(trackedForItem(item)!, item.mapped_output_path || item.remote_output_path)"
                 >
                   <FolderInput class="size-3" />
                   Manual Import
                 </Button>
                 <Button
+                  v-if="canManageQueue"
                   size="sm"
                   variant="outline"
-                  class="h-7 text-[11px]"
-                  :disabled="busyKey === `${item.client_id}:${item.external_id}`"
+                  class="h-10 text-xs sm:h-7 sm:text-[11px]"
+                  :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
                   title="Remove from client & blocklist release"
-                  @click="removeItem(item, { deleteFiles: true, blocklist: true })"
+                  @click="openRemoveModal(item, { blocklist: true })"
                 >
                   <Ban class="size-3" />
                   Blocklist
                 </Button>
                 <Button
+                  v-if="canManageQueue"
                   size="icon"
                   variant="ghost"
-                  class="size-7 text-destructive hover:text-destructive"
-                  :disabled="busyKey === `${item.client_id}:${item.external_id}`"
+                  class="size-10 sm:size-7 text-destructive hover:text-destructive"
+                  :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
                   title="Remove from queue"
-                  @click="removeItem(item, { deleteFiles: false })"
+                  :aria-label="`Remove ${item.title} from queue`"
+                  @click="openRemoveModal(item, { blocklist: false })"
                 >
                   <Trash2 class="size-3.5" />
                 </Button>
@@ -862,7 +976,7 @@ onBeforeUnmount(() => {
             :key="entry.id"
             class="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
           >
-            <div class="min-w-0 space-y-1">
+            <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <Badge
                   variant="secondary"
@@ -871,7 +985,7 @@ onBeforeUnmount(() => {
                 >
                   {{ entry.event_type.replace('_', ' ') }}
                 </Badge>
-                <span class="truncate font-medium">{{ entry.source_title }}</span>
+                <span class="break-all font-medium">{{ entry.source_title }}</span>
                 <Badge v-if="entry.quality" variant="outline" class="text-[10px]">{{ entry.quality }}</Badge>
                 <RouterLink
                   v-if="entry.media_item_id"
@@ -888,13 +1002,13 @@ onBeforeUnmount(() => {
                 <span>{{ formatRelativeDate(entry.created_at) }}</span>
               </p>
             </div>
-            <div class="flex items-center gap-1.5">
+            <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
               <Button
                 v-if="entry.media_item_id"
                 size="sm"
                 variant="outline"
-                class="h-7 text-[11px]"
-                :disabled="busyKey === entry.id"
+                class="h-10 text-xs sm:h-7 sm:text-[11px]"
+                :disabled="isBusy(entry.id)"
                 @click="researchFromHistory(entry)"
               >
                 <Search class="size-3" />
@@ -924,9 +1038,9 @@ onBeforeUnmount(() => {
             :key="entry.id"
             class="flex items-center justify-between gap-3 px-4 py-3"
           >
-            <div class="min-w-0 space-y-0.5">
-              <div class="flex items-center gap-2">
-                <span class="truncate font-medium">{{ entry.release_title }}</span>
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="break-all font-medium">{{ entry.release_title }}</span>
                 <Badge variant="outline" class="text-[10px] uppercase">{{ entry.protocol }}</Badge>
               </div>
               <p class="text-muted-foreground">
@@ -934,34 +1048,161 @@ onBeforeUnmount(() => {
               </p>
             </div>
             <Button
+              v-if="canManageQueue"
               size="sm"
               variant="ghost"
-              class="h-7 text-xs text-destructive hover:text-destructive"
-              :disabled="busyKey === entry.id"
-              @click="removeBlocklistEntry(entry)"
+              class="h-10 sm:h-7 shrink-0 text-xs text-destructive hover:text-destructive"
+              :disabled="isBusy(entry.id)"
+              @click="openBlocklistDeleteModal(entry)"
             >
               Remove
             </Button>
           </div>
         </div>
       </template>
-      <!-- Manual Import Modal -->
+      <!-- Remove / Blocklist Queue Item Confirmation Modal -->
       <div
-        v-if="manualTarget"
+        v-if="removeModalTarget"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="removeModalBlocklist ? 'Remove and blocklist release' : 'Remove download from queue'"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-        @click.self="closeManualImport"
+        @click.self="closeRemoveModal"
       >
-        <Card class="w-full max-w-lg shadow-2xl">
-          <CardHeader class="flex-row items-start justify-between gap-3 space-y-0">
-            <div>
-              <CardTitle class="text-base">Manual Import</CardTitle>
-              <CardDescription class="break-all">{{ manualTarget.release_title }}</CardDescription>
+        <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+          <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
+            <div class="min-w-0">
+              <CardTitle class="text-base text-destructive">
+                {{ removeModalBlocklist ? 'Remove & Blocklist Release?' : 'Remove from Queue?' }}
+              </CardTitle>
+              <CardDescription class="break-all">{{ removeModalTarget.title }}</CardDescription>
             </div>
-            <Button size="icon" variant="ghost" class="size-8" @click="closeManualImport">
+            <Button
+              size="icon"
+              variant="ghost"
+              class="size-9 sm:size-8 shrink-0"
+              aria-label="Close confirmation dialog"
+              :disabled="removeModalSubmitting"
+              @click="closeRemoveModal"
+            >
               <X class="size-4" />
             </Button>
           </CardHeader>
-          <CardContent class="space-y-4 text-xs">
+          <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto pt-4 text-xs">
+            <div
+              v-if="removeModalError"
+              class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive"
+            >
+              {{ removeModalError }}
+            </div>
+            <p class="text-muted-foreground">
+              This will remove the transfer from <span class="font-medium text-foreground">{{ removeModalTarget.client_name }}</span>.
+            </p>
+            <label class="flex cursor-pointer items-center gap-2 text-sm">
+              <input v-model="removeModalBlocklist" type="checkbox" class="size-4 accent-primary" />
+              <span>Add release to Blocklist (prevent re-grabbing)</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-2 text-sm text-destructive">
+              <input v-model="removeModalDeleteFiles" type="checkbox" class="size-4 accent-destructive" />
+              <span>Also delete downloaded files from disk</span>
+            </label>
+          </CardContent>
+          <div class="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
+            <Button
+              size="sm"
+              variant="ghost"
+              class="min-h-10 sm:min-h-9"
+              :disabled="removeModalSubmitting"
+              @click="closeRemoveModal"
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              class="min-h-10 sm:min-h-9"
+              :disabled="removeModalSubmitting"
+              @click="confirmRemoveQueueItem"
+            >
+              {{
+                removeModalSubmitting
+                  ? 'Removing…'
+                  : removeModalBlocklist
+                    ? 'Remove & Blocklist'
+                    : 'Remove'
+              }}
+            </Button>
+          </div>
+        </Card>
+      </div>
+
+      <!-- Remove Blocklist Entry Confirmation Modal -->
+      <div
+        v-if="blocklistDeleteTarget"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Remove blocklist entry"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+        @click.self="!blocklistDeleteSubmitting && (blocklistDeleteTarget = null)"
+      >
+        <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+          <CardHeader class="shrink-0">
+            <CardTitle class="text-base">Remove from Blocklist?</CardTitle>
+            <CardDescription class="break-all">{{ blocklistDeleteTarget.release_title }}</CardDescription>
+          </CardHeader>
+          <CardContent class="text-xs text-muted-foreground">
+            Removing this entry allows Marquee to grab this release again during future searches.
+          </CardContent>
+          <div class="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
+            <Button
+              size="sm"
+              variant="ghost"
+              class="min-h-10 sm:min-h-9"
+              :disabled="blocklistDeleteSubmitting"
+              @click="blocklistDeleteTarget = null"
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              class="min-h-10 sm:min-h-9"
+              :disabled="blocklistDeleteSubmitting"
+              @click="confirmRemoveBlocklistEntry"
+            >
+              {{ blocklistDeleteSubmitting ? 'Removing…' : 'Remove Entry' }}
+            </Button>
+          </div>
+        </Card>
+      </div>
+
+      <!-- Manual Import Modal -->
+      <div
+        v-if="manualTarget"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Manual Import"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+        @click.self="closeManualImport"
+      >
+        <Card class="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden shadow-2xl">
+          <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
+            <div class="min-w-0">
+              <CardTitle class="text-base">Manual Import</CardTitle>
+              <CardDescription class="break-all">{{ manualTarget.release_title }}</CardDescription>
+            </div>
+            <Button
+              size="icon"
+              variant="ghost"
+              class="size-9 sm:size-8 shrink-0"
+              aria-label="Close manual import modal"
+              :disabled="manualSubmitting"
+              @click="closeManualImport"
+            >
+              <X class="size-4" />
+            </Button>
+          </CardHeader>
+          <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto pt-4 text-xs">
             <div
               v-if="manualError"
               class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive"
@@ -969,23 +1210,39 @@ onBeforeUnmount(() => {
               {{ manualError }}
             </div>
             <div class="space-y-1.5">
-              <Label>Local Source Video Path</Label>
-              <Input v-model="manualSourcePath" placeholder="/data/downloads/complete/Movie.mkv" />
+              <Label for="manual-source-path">Local Source Video Path</Label>
+              <Input
+                id="manual-source-path"
+                v-model="manualSourcePath"
+                class="h-10 sm:h-9 text-base sm:text-sm"
+                placeholder="/data/downloads/complete/Movie.mkv"
+              />
             </div>
             <div class="space-y-1.5">
-              <Label>Version Target ID</Label>
-              <Input v-model="manualVersionTargetId" placeholder="UUID of target library version" />
+              <Label for="manual-version-target">Version Target ID</Label>
+              <Input
+                id="manual-version-target"
+                v-model="manualVersionTargetId"
+                class="h-10 sm:h-9 text-base sm:text-sm"
+                placeholder="UUID of target library version"
+              />
             </div>
             <div class="grid gap-3 sm:grid-cols-2">
               <div class="space-y-1.5">
-                <Label>Episode ID (TV/Anime only)</Label>
-                <Input v-model="manualEpisodeId" placeholder="Optional episode UUID" />
+                <Label for="manual-episode-id">Episode ID (TV/Anime only)</Label>
+                <Input
+                  id="manual-episode-id"
+                  v-model="manualEpisodeId"
+                  class="h-10 sm:h-9 text-base sm:text-sm"
+                  placeholder="Optional episode UUID"
+                />
               </div>
               <div class="space-y-1.5">
-                <Label>Transfer Mode</Label>
+                <Label for="manual-transfer-mode">Transfer Mode</Label>
                 <select
+                  id="manual-transfer-mode"
                   v-model="manualMode"
-                  class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-xs"
+                  class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                 >
                   <option value="hardlink_or_copy">Hardlink (fallback to Copy)</option>
                   <option value="move">Move</option>
@@ -993,17 +1250,26 @@ onBeforeUnmount(() => {
                 </select>
               </div>
             </div>
-            <div class="flex justify-end gap-2 border-t pt-3">
-              <Button size="sm" variant="ghost" @click="closeManualImport">Cancel</Button>
-              <Button
-                size="sm"
-                :disabled="manualSubmitting || !manualSourcePath.trim() || !manualVersionTargetId.trim()"
-                @click="submitManualImport"
-              >
-                {{ manualSubmitting ? 'Importing…' : 'Import File' }}
-              </Button>
-            </div>
           </CardContent>
+          <div class="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
+            <Button
+              size="sm"
+              variant="ghost"
+              class="min-h-10 sm:min-h-9"
+              :disabled="manualSubmitting"
+              @click="closeManualImport"
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              class="min-h-10 sm:min-h-9"
+              :disabled="manualSubmitting || !manualSourcePath.trim() || !manualVersionTargetId.trim()"
+              @click="submitManualImport"
+            >
+              {{ manualSubmitting ? 'Importing…' : 'Import File' }}
+            </Button>
+          </div>
         </Card>
       </div>
   </div>

@@ -82,7 +82,11 @@ async fn rpc_call(
     if !res.status().is_success() {
         bail!("Deluge RPC '{method}' returned HTTP {}", res.status());
     }
-    let parsed: DelugeRpcResponse = res.json().await.context("Invalid Deluge JSON")?;
+    let parsed: DelugeRpcResponse = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid Deluge JSON")?;
     if let Some(err) = parsed.error {
         bail!("Deluge RPC '{method}' error: {err}");
     }
@@ -93,8 +97,10 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
     let cookie = login(http, conn).await?;
     let version = rpc_call(http, conn, cookie.as_deref(), "daemon.info", json!([]))
         .await
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
+        .context("Deluge Web UI authenticated, but daemon.info failed (is deluged connected?)")?
+        .as_str()
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "connected".to_string());
 
     Ok(ClientTestResult {
@@ -113,7 +119,7 @@ pub async fn add_download(
     let cookie = login(http, conn).await?;
     let options = json!({ "add_paused": add.paused });
 
-    let method = if add.download_url.starts_with("magnet:") {
+    let method = if add.download_url.trim().to_ascii_lowercase().starts_with("magnet:") {
         "core.add_torrent_magnet"
     } else {
         "core.add_torrent_url"
@@ -130,14 +136,23 @@ pub async fn add_download(
 
     let hash = hash_val.as_str().map(str::to_string);
     if let Some(ref h) = hash {
-        if !add.category.trim().is_empty() {
-            // Best-effort label plugin assignment (ignored if Label plugin is not enabled)
+        let cat = add.category.trim();
+        if !cat.is_empty() {
+            // Best-effort label plugin assignment (ensure label exists first; ignored if plugin disabled)
+            let _ = rpc_call(
+                http,
+                conn,
+                cookie.as_deref(),
+                "label.add",
+                json!([cat]),
+            )
+            .await;
             let _ = rpc_call(
                 http,
                 conn,
                 cookie.as_deref(),
                 "label.set_torrent",
-                json!([h, add.category]),
+                json!([h, cat]),
             )
             .await;
         }
@@ -220,7 +235,7 @@ pub async fn fetch_queue(
                 .get("save_path")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|dir| format!("{}/{}", dir.trim_end_matches('/'), name));
+                .map(|dir| format!("{}/{}", dir.trim_end_matches(['/', '\\']), name));
             let error_message = if status == "failed" {
                 t.get("message")
                     .and_then(Value::as_str)

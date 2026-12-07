@@ -2,12 +2,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
+use chrono::{Local, SecondsFormat};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{
-    EnvFilter, fmt, layer::SubscriberExt, reload, util::SubscriberInitExt,
+    EnvFilter,
+    fmt::{self, format::Writer, time::FormatTime},
+    layer::SubscriberExt,
+    reload,
+    util::SubscriberInitExt,
 };
 
 use crate::config::LogFormat;
+
+/// Formats log timestamps in the container/host local timezone (honoring `TZ`),
+/// emitting RFC 3339 with microsecond precision (e.g. `2026-12-06T20:24:15.426097-05:00`).
+#[derive(Clone, Copy, Default)]
+struct LocalTimer;
+
+impl FormatTime for LocalTimer {
+    fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
+        write!(
+            w,
+            "{}",
+            Local::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+        )
+    }
+}
 
 type ReloadFn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
@@ -91,16 +111,23 @@ pub fn init_logging(config_dir: &Path, format: LogFormat) -> Result<(WorkerGuard
     match format {
         LogFormat::Json => {
             registry
-                .with(fmt::layer().json())
-                .with(fmt::layer().json().with_ansi(false).with_writer(non_blocking))
+                .with(fmt::layer().json().with_timer(LocalTimer))
+                .with(
+                    fmt::layer()
+                        .json()
+                        .with_timer(LocalTimer)
+                        .with_ansi(false)
+                        .with_writer(non_blocking),
+                )
                 .init();
         }
         LogFormat::Pretty => {
             registry
-                .with(fmt::layer().compact())
+                .with(fmt::layer().compact().with_timer(LocalTimer))
                 .with(
                     fmt::layer()
                         .compact()
+                        .with_timer(LocalTimer)
                         .with_ansi(false)
                         .with_writer(non_blocking),
                 )

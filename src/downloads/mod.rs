@@ -114,9 +114,18 @@ impl DownloadClientView {
             last_checked_at: m.last_checked_at.map(|dt| dt.with_timezone(&Utc)),
         }
     }
+
+    /// Redact connection details for non-admin (`queue.view`) callers who lack `system.settings`.
+    pub fn redacted(mut self) -> Self {
+        self.base_url = String::new();
+        self.username = None;
+        self.seed_relocate_path = None;
+        self.last_error = None;
+        self
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientConnection {
     pub client_type: ClientType,
     pub base_url: String,
@@ -125,6 +134,19 @@ pub struct ClientConnection {
     pub ignore_tls_errors: bool,
     /// Used by Blackhole clients as the completed downloads folder (stored in `seed_relocate_path`).
     pub completed_path: Option<String>,
+}
+
+impl std::fmt::Debug for ClientConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConnection")
+            .field("client_type", &self.client_type)
+            .field("base_url", &crate::indexers::client::redact_url_secrets(&self.base_url))
+            .field("username", &self.username)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("ignore_tls_errors", &self.ignore_tls_errors)
+            .field("completed_path", &self.completed_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,17 +210,26 @@ pub fn apply_remote_path_mappings(
     remote_path: &str,
     mappings: &[remote_path_mappings::Model],
 ) -> String {
-    let client_host = Url::parse(client_base_url)
-        .ok()
+    let parsed_url = Url::parse(client_base_url).ok();
+    let client_host = parsed_url
+        .as_ref()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .unwrap_or_default();
+    let client_host_port = parsed_url.as_ref().and_then(|u| {
+        let host = u.host_str()?;
+        u.port().map(|p| format!("{host}:{p}").to_ascii_lowercase())
+    });
 
     let norm_remote = normalize_slashes(remote_path);
+    let is_windows_remote = is_windows_drive_path(&norm_remote);
 
     let mut best: Option<(&remote_path_mappings::Model, usize, bool)> = None;
     for m in mappings {
         let host_matches = m.host == "*"
             || m.host.eq_ignore_ascii_case(&client_host)
+            || client_host_port
+                .as_deref()
+                .is_some_and(|hp| m.host.eq_ignore_ascii_case(hp))
             || m.host == client_id
             || m.host.eq_ignore_ascii_case(client_base_url);
         if !host_matches {
@@ -211,10 +242,18 @@ pub fn apply_remote_path_mappings(
             continue;
         }
 
-        let matches_prefix = norm_remote == prefix_trimmed
-            || norm_remote
-                .strip_prefix(prefix_trimmed)
-                .is_some_and(|rest| rest.starts_with('/'));
+        let matches_prefix = if is_windows_remote && is_windows_drive_path(prefix_trimmed) {
+            norm_remote.eq_ignore_ascii_case(prefix_trimmed)
+                || (norm_remote.len() > prefix_trimmed.len()
+                    && norm_remote.is_char_boundary(prefix_trimmed.len())
+                    && norm_remote[..prefix_trimmed.len()].eq_ignore_ascii_case(prefix_trimmed)
+                    && norm_remote[prefix_trimmed.len()..].starts_with('/'))
+        } else {
+            norm_remote == prefix_trimmed
+                || norm_remote
+                    .strip_prefix(prefix_trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
 
         if matches_prefix {
             let len = prefix_trimmed.len();
@@ -231,10 +270,18 @@ pub fn apply_remote_path_mappings(
         let local_prefix = normalize_slashes(&mapping.local_path);
         let local_trimmed = local_prefix.trim_end_matches('/');
         let remainder = &norm_remote[prefix_len..];
+        if local_trimmed.is_empty() && remainder.is_empty() {
+            return "/".to_string();
+        }
         return format!("{local_trimmed}{remainder}");
     }
 
     remote_path.to_string()
+}
+
+fn is_windows_drive_path(p: &str) -> bool {
+    let bytes = p.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn normalize_slashes(p: &str) -> String {

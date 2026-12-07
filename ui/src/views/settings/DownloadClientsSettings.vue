@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import DownloadClientFormModal from '@/components/DownloadClientFormModal.vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
@@ -173,7 +173,44 @@ const crossSeedApiKey = ref('')
 const hasCrossSeedApiKey = ref(false)
 const clearCrossSeedApiKey = ref(false)
 const clientStatusOverrides = ref<Record<string, { ok: boolean; error: string | null }>>({})
-const testingClientId = ref<string | null>(null)
+const testingClients = ref<Record<string, boolean>>({})
+const savingMapping = ref(false)
+let queueReqSeq = 0
+
+interface ConfirmDialogState {
+  title: string
+  description: string
+  confirmLabel: string
+  onConfirm: () => Promise<void>
+}
+const confirmDialog = ref<ConfirmDialogState | null>(null)
+const confirmBusy = ref(false)
+
+function openConfirm(state: ConfirmDialogState) {
+  confirmDialog.value = state
+}
+
+function closeConfirm() {
+  if (confirmBusy.value) return
+  confirmDialog.value = null
+}
+
+async function executeConfirm() {
+  if (!confirmDialog.value || confirmBusy.value) return
+  confirmBusy.value = true
+  try {
+    await confirmDialog.value.onConfirm()
+    confirmDialog.value = null
+  } finally {
+    confirmBusy.value = false
+  }
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && confirmDialog.value && !confirmBusy.value) {
+    closeConfirm()
+  }
+}
 
 function getClientStatus(c: DownloadClientItem): {
   state: 'disabled' | 'ok' | 'error' | 'checking' | 'unknown'
@@ -348,13 +385,24 @@ async function saveDelayProfile() {
       })
     }
     notice.value = isEdit ? `Delay profile "${saved.name}" updated.` : `Delay profile "${saved.name}" created.`
-    await loadAll()
+    delayProfiles.value = await apiFetch<DelayProfileItem[]>('/api/v1/settings/delay-profiles')
     selectDelayProfile(saved)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save delay profile'
   } finally {
     savingDelay.value = false
   }
+}
+
+function requestDeleteCurrentDelayProfile() {
+  const target = delayProfiles.value.find((d) => d.id === editingDelayId.value)
+  if (!target || target.is_default) return
+  openConfirm({
+    title: 'Delete Delay Profile?',
+    description: `Remove delay profile "${target.name}"? Matching tagged titles will fall back to the default delay profile.`,
+    confirmLabel: 'Delete Profile',
+    onConfirm: () => deleteDelayProfile(target),
+  })
 }
 
 async function deleteDelayProfile(p: DelayProfileItem) {
@@ -367,7 +415,9 @@ async function deleteDelayProfile(p: DelayProfileItem) {
       editingDelayId.value = null
     }
     notice.value = `Deleted delay profile "${p.name}".`
-    await loadAll()
+    delayProfiles.value = await apiFetch<DelayProfileItem[]>('/api/v1/settings/delay-profiles')
+    const def = delayProfiles.value.find((d) => d.is_default) ?? delayProfiles.value[0]
+    if (def) selectDelayProfile(def)
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete delay profile'
   }
@@ -451,7 +501,7 @@ async function loadAll() {
     }
     // Kick off live client health check in background so status pills populate automatically
     if (c.some((cl) => cl.enabled)) {
-      refreshQueue().catch(() => null)
+      refreshQueue(true).catch(() => null)
     }
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download clients'
@@ -484,26 +534,38 @@ async function syncClientsFromProwlarr() {
   }
 }
 
-async function refreshQueue() {
+async function refreshQueue(silent = false) {
+  const seq = ++queueReqSeq
   loadingQueue.value = true
-  error.value = null
+  if (!silent) error.value = null
   try {
-    queue.value = await apiFetch<QueueResponse>('/api/v1/downloads/queue')
+    const res = await apiFetch<QueueResponse>('/api/v1/downloads/queue')
+    if (seq !== queueReqSeq) return
+    queue.value = res
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to fetch queue'
+    if (seq !== queueReqSeq) return
+    if (!silent) {
+      error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to fetch queue'
+    }
   } finally {
-    loadingQueue.value = false
+    if (seq === queueReqSeq) loadingQueue.value = false
   }
 }
 
 onMounted(() => {
   loadAll()
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
 
 async function testExisting(id: string) {
+  if (testingClients.value[id]) return
   error.value = null
   notice.value = null
-  testingClientId.value = id
+  testingClients.value = { ...testingClients.value, [id]: true }
   try {
     const res = await apiFetch<{ message: string }>('/api/v1/downloads/clients/test', {
       method: 'POST',
@@ -522,8 +584,19 @@ async function testExisting(id: string) {
     }
     error.value = msg
   } finally {
-    testingClientId.value = null
+    const next = { ...testingClients.value }
+    delete next[id]
+    testingClients.value = next
   }
+}
+
+function requestRemoveClient(c: DownloadClientItem) {
+  openConfirm({
+    title: 'Delete Download Client?',
+    description: `Remove "${c.name}" and its encrypted credentials? Active transfers in the external client are not deleted.`,
+    confirmLabel: 'Delete Client',
+    onConfirm: () => removeClient(c.id),
+  })
 }
 
 async function removeClient(id: string) {
@@ -537,21 +610,38 @@ async function removeClient(id: string) {
 }
 
 async function addMapping() {
+  if (savingMapping.value) return
+  if (!mapHost.value.trim() || !mapRemote.value.trim() || !mapLocal.value.trim()) {
+    error.value = 'Host, Remote Path, and Local Path are all required.'
+    return
+  }
+  savingMapping.value = true
   error.value = null
   try {
     await apiFetch('/api/v1/downloads/mappings', {
       method: 'POST',
       body: JSON.stringify({
-        host: mapHost.value,
-        remote_path: mapRemote.value,
-        local_path: mapLocal.value,
+        host: mapHost.value.trim(),
+        remote_path: mapRemote.value.trim(),
+        local_path: mapLocal.value.trim(),
       }),
     })
     notice.value = 'Remote path mapping added.'
     await loadAll()
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add mapping'
+  } finally {
+    savingMapping.value = false
   }
+}
+
+function requestRemoveMapping(m: RemoteMapping) {
+  openConfirm({
+    title: 'Delete Path Mapping?',
+    description: `Remove mapping ${m.host}: ${m.remote_path} → ${m.local_path}?`,
+    confirmLabel: 'Delete Mapping',
+    onConfirm: () => removeMapping(m.id),
+  })
 }
 
 async function removeMapping(id: string) {
@@ -562,6 +652,18 @@ async function removeMapping(id: string) {
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove mapping'
   }
+}
+
+function requestRemoveQueue(item: QueueItem, blocklistItem: boolean) {
+  const fileNote = deleteQueueFiles.value
+    ? ' Downloaded files on disk WILL also be deleted.'
+    : ' Downloaded files on disk will be kept.'
+  openConfirm({
+    title: blocklistItem ? 'Remove & Blocklist Download?' : 'Remove Download from Client?',
+    description: `${blocklistItem ? 'Remove and blocklist' : 'Remove'} "${item.title}" from ${item.client_name}?${fileNote}`,
+    confirmLabel: blocklistItem ? 'Remove & Blocklist' : 'Remove',
+    onConfirm: () => removeQueue(item, blocklistItem),
+  })
 }
 
 async function removeQueue(item: QueueItem, blocklistItem: boolean) {
@@ -582,6 +684,15 @@ async function removeQueue(item: QueueItem, blocklistItem: boolean) {
   } catch (err) {
     error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove queue item'
   }
+}
+
+function requestRemoveBlocklistEntry(b: BlocklistItem) {
+  openConfirm({
+    title: 'Remove Blocklist Entry?',
+    description: `Remove "${b.release_title}" from the blocklist? Future searches will be allowed to grab this release again.`,
+    confirmLabel: 'Remove Entry',
+    onConfirm: () => removeBlocklistEntry(b.id),
+  })
 }
 
 async function removeBlocklistEntry(id: string) {
@@ -702,12 +813,12 @@ function formatSpeed(bps: number): string {
           <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
           {{ syncingProwlarr ? 'Syncing…' : 'Sync from Prowlarr' }}
         </Button>
-        <RouterLink v-else to="/settings/integrations">
-          <Button size="sm" variant="outline">
+        <Button v-else as-child size="sm" variant="outline">
+          <RouterLink to="/settings/integrations">
             <RefreshCw class="mr-1.5 size-3.5" />
             Configure Prowlarr Sync
-          </Button>
-        </RouterLink>
+          </RouterLink>
+        </Button>
         <Button size="sm" @click="openAddModal">
           <Plus class="mr-1.5 size-4" />
           Add Download Client
@@ -783,10 +894,10 @@ function formatSpeed(bps: number): string {
               <Button
                 size="sm"
                 variant="outline"
-                :disabled="testingClientId === c.id"
+                :disabled="Boolean(testingClients[c.id])"
                 @click="testExisting(c.id)"
               >
-                {{ testingClientId === c.id ? 'Testing…' : 'Test' }}
+                {{ testingClients[c.id] ? 'Testing…' : 'Test' }}
               </Button>
               <Button size="sm" variant="outline" @click="openEditModal(c)">
                 <Pencil class="size-3.5" />
@@ -795,8 +906,9 @@ function formatSpeed(bps: number): string {
               <Button
                 size="icon"
                 variant="ghost"
+                class="size-10 sm:size-8"
                 :aria-label="`Delete client ${c.name}`"
-                @click="removeClient(c.id)"
+                @click="requestRemoveClient(c)"
               >
                 <Trash2 class="size-4 text-muted-foreground" />
               </Button>
@@ -826,21 +938,25 @@ function formatSpeed(bps: number): string {
         <CardContent class="space-y-4">
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label>Default Seed Ratio Limit</Label>
+              <Label for="default-seed-ratio">Default Seed Ratio Limit</Label>
               <Input
+                id="default-seed-ratio"
                 v-model="defaultSeedRatio"
                 type="number"
                 step="0.1"
                 min="0"
+                class="h-10 sm:h-9 text-base sm:text-sm"
                 placeholder="Leave blank to use client default (e.g. 1.0 or 2.0)"
               />
             </div>
             <div class="space-y-1.5">
-              <Label>Default Seed Time Limit (minutes)</Label>
+              <Label for="default-seed-time">Default Seed Time Limit (minutes)</Label>
               <Input
+                id="default-seed-time"
                 v-model="defaultSeedTimeMins"
                 type="number"
                 min="0"
+                class="h-10 sm:h-9 text-base sm:text-sm"
                 placeholder="Leave blank to use client default (e.g. 10080 = 7 days)"
               />
             </div>
@@ -889,7 +1005,8 @@ function formatSpeed(bps: number): string {
                 {{ ext }}
                 <button
                   type="button"
-                  class="cursor-pointer text-muted-foreground hover:text-destructive"
+                  class="-mr-1 inline-flex size-6 sm:size-5 items-center justify-center cursor-pointer text-muted-foreground hover:text-destructive"
+                  :aria-label="`Remove blocked extension ${ext}`"
                   @click="removeBlockedExtension(ext)"
                 >
                   <X class="size-3" />
@@ -899,15 +1016,16 @@ function formatSpeed(bps: number): string {
             <div class="flex max-w-xs gap-2">
               <Input
                 v-model="newBlockedExt"
+                aria-label="New blocked file extension"
                 placeholder=".lnk or .exe"
-                class="h-9 sm:h-8 font-mono text-base sm:text-xs"
+                class="h-10 sm:h-8 font-mono text-base sm:text-xs"
                 @keyup.enter.prevent="addBlockedExtension"
               />
-              <Button size="sm" variant="outline" class="h-8" @click="addBlockedExtension">Add</Button>
+              <Button size="sm" variant="outline" class="h-10 sm:h-8" @click="addBlockedExtension">Add</Button>
             </div>
           </div>
 
-          <div class="grid gap-4 border-t pt-4 sm:grid-cols-3">
+          <div class="grid gap-4 border-t pt-4 sm:grid-cols-2 lg:grid-cols-3">
             <div class="space-y-2">
               <label class="flex cursor-pointer items-center gap-2 font-medium">
                 <input v-model="stalledCleanupEnabled" type="checkbox" class="accent-primary" />
@@ -959,15 +1077,15 @@ function formatSpeed(bps: number): string {
           <div
             v-for="c in clients.filter((cl) => cl.protocol === 'torrent')"
             :key="c.id"
-            class="flex items-center justify-between rounded border px-3 py-2"
+            class="flex items-center justify-between gap-2 rounded border px-3 py-2"
           >
-            <div>
+            <div class="min-w-0 flex-1">
               <span class="font-medium">{{ c.name }}</span>
-              <span class="ml-2 font-mono text-muted-foreground">
+              <span class="ml-2 break-all font-mono text-muted-foreground">
                 {{ c.seed_relocate_path || 'Disabled (import in-place)' }}
               </span>
             </div>
-            <Button size="sm" variant="outline" @click="openEditModal(c)">Edit</Button>
+            <Button size="sm" variant="outline" class="shrink-0" @click="openEditModal(c)">Edit</Button>
           </div>
           <p
             v-if="clients.filter((cl) => cl.protocol === 'torrent').length === 0"
@@ -1071,7 +1189,7 @@ function formatSpeed(bps: number): string {
               size="sm"
               variant="outline"
               class="text-destructive"
-              @click="deleteDelayProfile(delayProfiles.find((d) => d.id === editingDelayId)!)"
+              @click="requestDeleteCurrentDelayProfile"
             >
               <Trash2 class="mr-1.5 size-3.5" />
               Delete
@@ -1088,7 +1206,7 @@ function formatSpeed(bps: number): string {
             {{ liveDelaySummary }}
           </div>
 
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div class="space-y-1.5">
               <Label>Profile Name</Label>
               <Input v-model="dpName" class="text-base sm:text-sm" placeholder="e.g. Primetime Broadcast TV" />
@@ -1248,61 +1366,124 @@ function formatSpeed(bps: number): string {
         Queue is empty across all enabled download clients.
       </div>
 
-      <div v-else class="overflow-x-auto rounded-md border">
-        <table class="w-full text-left text-xs">
-          <thead class="border-b bg-muted/40 text-muted-foreground">
-            <tr>
-              <th class="px-3 py-2">Status</th>
-              <th class="px-3 py-2">Title & Output Path</th>
-              <th class="px-3 py-2">Client</th>
-              <th class="px-3 py-2">Progress</th>
-              <th class="px-3 py-2">Size</th>
-              <th class="px-3 py-2">Speed</th>
-              <th class="px-3 py-2">Actions</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y">
-            <tr v-for="item in queue.items" :key="`${item.client_id}-${item.external_id}`">
-              <td class="px-3 py-2 whitespace-nowrap">
-                <Badge
-                  :variant="item.status === 'failed' ? 'destructive' : 'secondary'"
-                  class="uppercase text-[10px]"
-                >
-                  {{ item.status }}
-                </Badge>
-              </td>
-              <td class="px-3 py-2 max-w-md">
-                <div class="font-medium truncate" :title="item.title">{{ item.title }}</div>
-                <div v-if="item.mapped_output_path" class="font-mono text-[11px] text-muted-foreground truncate">
-                  {{ item.mapped_output_path }}
-                </div>
-                <div v-if="item.error_message" class="text-[11px] text-destructive">
-                  {{ item.error_message }}
-                </div>
-              </td>
-              <td class="px-3 py-2 whitespace-nowrap">{{ item.client_name }}</td>
-              <td class="px-3 py-2 whitespace-nowrap">{{ item.progress_pct.toFixed(1) }}%</td>
-              <td class="px-3 py-2 whitespace-nowrap">{{ formatSize(item.size_bytes) }}</td>
-              <td class="px-3 py-2 whitespace-nowrap">{{ formatSpeed(item.download_speed_bps) }}</td>
-              <td class="px-3 py-2 whitespace-nowrap">
-                <div class="flex gap-1">
-                  <Button size="sm" variant="ghost" title="Remove" @click="removeQueue(item, false)">
-                    <Trash2 class="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    title="Remove & Blocklist"
-                    @click="removeQueue(item, true)"
+      <template v-else>
+        <!-- Mobile stacked queue cards -->
+        <div class="space-y-2 md:hidden">
+          <div
+            v-for="item in queue.items"
+            :key="`${item.client_id}-${item.external_id}`"
+            class="rounded-md border p-3 space-y-2 text-xs"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 flex-1 font-medium break-all">{{ item.title }}</div>
+              <Badge
+                :variant="item.status === 'failed' ? 'destructive' : 'secondary'"
+                class="shrink-0 uppercase text-[10px]"
+              >
+                {{ item.status }}
+              </Badge>
+            </div>
+            <div v-if="item.mapped_output_path" class="font-mono text-[11px] text-muted-foreground break-all">
+              {{ item.mapped_output_path }}
+            </div>
+            <div v-if="item.error_message" class="text-[11px] text-destructive break-all">
+              {{ item.error_message }}
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-muted-foreground">
+              <span>{{ item.client_name }}</span>
+              <span>· {{ item.progress_pct.toFixed(1) }}%</span>
+              <span>· {{ formatSize(item.size_bytes) }}</span>
+              <span>· {{ formatSpeed(item.download_speed_bps) }}</span>
+            </div>
+            <div class="flex items-center gap-2 pt-1">
+              <Button
+                size="sm"
+                variant="outline"
+                class="flex-1 min-h-10"
+                @click="requestRemoveQueue(item, false)"
+              >
+                <Trash2 class="mr-1.5 size-3.5" />
+                Remove
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                class="flex-1 min-h-10 text-destructive"
+                @click="requestRemoveQueue(item, true)"
+              >
+                <Ban class="mr-1.5 size-3.5" />
+                Blocklist
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Desktop table -->
+        <div class="hidden md:block overflow-x-auto rounded-md border">
+          <table class="w-full text-left text-xs">
+            <thead class="border-b bg-muted/40 text-muted-foreground">
+              <tr>
+                <th class="px-3 py-2">Status</th>
+                <th class="px-3 py-2">Title & Output Path</th>
+                <th class="px-3 py-2">Client</th>
+                <th class="px-3 py-2">Progress</th>
+                <th class="px-3 py-2">Size</th>
+                <th class="px-3 py-2">Speed</th>
+                <th class="px-3 py-2">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y">
+              <tr v-for="item in queue.items" :key="`${item.client_id}-${item.external_id}`">
+                <td class="px-3 py-2 whitespace-nowrap">
+                  <Badge
+                    :variant="item.status === 'failed' ? 'destructive' : 'secondary'"
+                    class="uppercase text-[10px]"
                   >
-                    <Ban class="size-3.5 text-destructive" />
-                  </Button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+                    {{ item.status }}
+                  </Badge>
+                </td>
+                <td class="px-3 py-2 max-w-md">
+                  <div class="font-medium truncate" :title="item.title">{{ item.title }}</div>
+                  <div v-if="item.mapped_output_path" class="font-mono text-[11px] text-muted-foreground truncate">
+                    {{ item.mapped_output_path }}
+                  </div>
+                  <div v-if="item.error_message" class="text-[11px] text-destructive">
+                    {{ item.error_message }}
+                  </div>
+                </td>
+                <td class="px-3 py-2 whitespace-nowrap">{{ item.client_name }}</td>
+                <td class="px-3 py-2 whitespace-nowrap">{{ item.progress_pct.toFixed(1) }}%</td>
+                <td class="px-3 py-2 whitespace-nowrap">{{ formatSize(item.size_bytes) }}</td>
+                <td class="px-3 py-2 whitespace-nowrap">{{ formatSpeed(item.download_speed_bps) }}</td>
+                <td class="px-3 py-2 whitespace-nowrap">
+                  <div class="flex gap-1">
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      class="size-8"
+                      title="Remove"
+                      :aria-label="`Remove ${item.title}`"
+                      @click="requestRemoveQueue(item, false)"
+                    >
+                      <Trash2 class="size-3.5" />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      class="size-8"
+                      title="Remove & Blocklist"
+                      :aria-label="`Remove and blocklist ${item.title}`"
+                      @click="requestRemoveQueue(item, true)"
+                    >
+                      <Ban class="size-3.5 text-destructive" />
+                    </Button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
     </div>
 
     <!-- TAB 3: REMOTE PATH MAPPINGS & BLOCKLIST -->
@@ -1315,33 +1496,59 @@ function formatSpeed(bps: number): string {
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
-          <div class="grid gap-3 sm:grid-cols-3">
+          <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div class="space-y-1.5">
-              <Label>Client Host (or * for all)</Label>
-              <Input v-model="mapHost" placeholder="* or download-client-host" />
+              <Label for="map-host">Client Host (or * for all)</Label>
+              <Input
+                id="map-host"
+                v-model="mapHost"
+                class="h-10 sm:h-9 text-base sm:text-sm"
+                placeholder="* or download-client-host"
+              />
             </div>
             <div class="space-y-1.5">
-              <Label>Remote Path (Client sees)</Label>
-              <Input v-model="mapRemote" placeholder="/downloads" />
+              <Label for="map-remote">Remote Path (Client sees)</Label>
+              <Input
+                id="map-remote"
+                v-model="mapRemote"
+                class="h-10 sm:h-9 text-base sm:text-sm"
+                placeholder="/downloads"
+              />
             </div>
             <div class="space-y-1.5">
-              <Label>Local Path (Marquee sees)</Label>
-              <Input v-model="mapLocal" placeholder="/data/downloads" />
+              <Label for="map-local">Local Path (Marquee sees)</Label>
+              <Input
+                id="map-local"
+                v-model="mapLocal"
+                class="h-10 sm:h-9 text-base sm:text-sm"
+                placeholder="/data/downloads"
+              />
             </div>
           </div>
-          <Button size="sm" @click="addMapping">
+          <Button
+            size="sm"
+            class="min-h-10 sm:min-h-9"
+            :disabled="savingMapping || !mapHost.trim() || !mapRemote.trim() || !mapLocal.trim()"
+            @click="addMapping"
+          >
             <Plus class="mr-1.5 size-4" />
-            Add Mapping
+            {{ savingMapping ? 'Adding…' : 'Add Mapping' }}
           </Button>
 
           <div v-if="mappings.length > 0" class="space-y-2 pt-2">
             <div
               v-for="m in mappings"
               :key="m.id"
-              class="flex items-center justify-between rounded border px-3 py-2 text-xs font-mono"
+              class="flex items-center justify-between gap-2 rounded border px-3 py-2 text-xs font-mono"
             >
-              <span>{{ m.host }}: {{ m.remote_path }} → {{ m.local_path }}</span>
-              <Button size="icon" variant="ghost" @click="removeMapping(m.id)">
+              <span class="min-w-0 flex-1 break-all">{{ m.host }}: {{ m.remote_path }} → {{ m.local_path }}</span>
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-10 sm:size-8 shrink-0"
+                :aria-label="`Delete mapping ${m.remote_path}`"
+                @click="requestRemoveMapping(m)"
+              >
                 <Trash2 class="size-3.5 text-muted-foreground" />
               </Button>
             </div>
@@ -1362,18 +1569,61 @@ function formatSpeed(bps: number): string {
             <div
               v-for="b in blocklist"
               :key="b.id"
-              class="flex items-center justify-between rounded border px-3 py-2 text-xs"
+              class="flex items-center justify-between gap-2 rounded border px-3 py-2 text-xs"
             >
-              <div>
-                <div class="font-mono">{{ b.release_title }}</div>
+              <div class="min-w-0 flex-1">
+                <div class="break-all font-mono">{{ b.release_title }}</div>
                 <div class="text-muted-foreground">{{ b.protocol }} · {{ b.reason }}</div>
               </div>
-              <Button size="icon" variant="ghost" @click="removeBlocklistEntry(b.id)">
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-10 sm:size-8 shrink-0"
+                :aria-label="`Remove blocklist entry ${b.release_title}`"
+                @click="requestRemoveBlocklistEntry(b)"
+              >
                 <Trash2 class="size-3.5 text-muted-foreground" />
               </Button>
             </div>
           </div>
         </CardContent>
+      </Card>
+    </div>
+
+    <!-- Confirmation Modal -->
+    <div
+      v-if="confirmDialog"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="confirmDialog.title"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      @click.self="closeConfirm"
+    >
+      <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
+        <CardHeader class="shrink-0">
+          <CardTitle class="text-base text-destructive">{{ confirmDialog.title }}</CardTitle>
+          <CardDescription class="break-all">{{ confirmDialog.description }}</CardDescription>
+        </CardHeader>
+        <div class="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
+          <Button
+            size="sm"
+            variant="ghost"
+            class="min-h-10 sm:min-h-9"
+            :disabled="confirmBusy"
+            @click="closeConfirm"
+          >
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant="destructive"
+            class="min-h-10 sm:min-h-9"
+            :disabled="confirmBusy"
+            @click="executeConfirm"
+          >
+            {{ confirmBusy ? 'Working…' : confirmDialog.confirmLabel }}
+          </Button>
+        </div>
       </Card>
     </div>
   </div>

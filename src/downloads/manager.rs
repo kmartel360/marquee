@@ -106,7 +106,7 @@ pub async fn test_connection(
     http_factory: &HttpClientFactory,
     conn: &ClientConnection,
 ) -> Result<ClientTestResult> {
-    let http = http_factory.build(conn.ignore_tls_errors, None)?;
+    let http = http_factory.build_no_redirects(conn.ignore_tls_errors, None)?;
     match conn.client_type {
         ClientType::Qbittorrent => clients::qbittorrent::test(&http, conn).await,
         ClientType::Transmission => clients::transmission::test(&http, conn).await,
@@ -196,7 +196,7 @@ pub async fn grab_release(
     };
 
     let conn = connection_from_model(&client_row, secret_key)?;
-    let http = http_factory.build(conn.ignore_tls_errors, None)?;
+    let http = http_factory.build_no_redirects(conn.ignore_tls_errors, None)?;
 
     let category = match req.media_type.as_deref().unwrap_or("movies") {
         "tv" | "series" => client_row.category_tv.clone(),
@@ -399,7 +399,7 @@ pub async fn fetch_all_queues(
                 Ok(c) => c,
                 Err(e) => return (row, Err(e)),
             };
-            let http = match http_factory.build(conn.ignore_tls_errors, None) {
+            let http = match http_factory.build_no_redirects(conn.ignore_tls_errors, None) {
                 Ok(h) => h,
                 Err(e) => return (row, Err(e)),
             };
@@ -436,9 +436,10 @@ pub async fn fetch_all_queues(
     let now = Utc::now().fixed_offset();
 
     for (row, res) in results {
-        let mut active: download_clients::ActiveModel = row.clone().into();
-        active.last_checked_at = Set(Some(now));
-        active.updated_at = Set(now);
+        let prev_error = row.last_error.clone();
+        let last_checked_stale = row
+            .last_checked_at
+            .is_none_or(|dt| (now.signed_duration_since(dt)).num_seconds() >= 60);
 
         match res {
             Ok(mut items) => {
@@ -453,8 +454,13 @@ pub async fn fetch_all_queues(
                     }
                 }
                 let count = items.len();
-                active.last_error = Set(None);
-                let _ = active.update(db).await;
+                if prev_error.is_some() || last_checked_stale {
+                    let mut active: download_clients::ActiveModel = row.clone().into();
+                    active.last_checked_at = Set(Some(now));
+                    active.updated_at = Set(now);
+                    active.last_error = Set(None);
+                    let _ = active.update(db).await;
+                }
 
                 client_health.push(ClientQueueHealth {
                     client_id: row.id,
@@ -467,9 +473,15 @@ pub async fn fetch_all_queues(
                 all_items.extend(items);
             }
             Err(err) => {
-                let msg = err.to_string();
-                active.last_error = Set(Some(msg.chars().take(500).collect()));
-                let _ = active.update(db).await;
+                let msg = crate::indexers::client::redact_url_secrets(&err.to_string());
+                let truncated: String = msg.chars().take(500).collect();
+                if prev_error.as_deref() != Some(truncated.as_str()) || last_checked_stale {
+                    let mut active: download_clients::ActiveModel = row.clone().into();
+                    active.last_checked_at = Set(Some(now));
+                    active.updated_at = Set(now);
+                    active.last_error = Set(Some(truncated));
+                    let _ = active.update(db).await;
+                }
 
                 client_health.push(ClientQueueHealth {
                     client_id: row.id,
@@ -507,7 +519,7 @@ pub async fn remove_queue_item(
         .with_context(|| format!("Download client '{client_id}' not found"))?;
 
     let conn = connection_from_model(&client_row, secret_key)?;
-    let http = http_factory.build(conn.ignore_tls_errors, None)?;
+    let http = http_factory.build_no_redirects(conn.ignore_tls_errors, None)?;
 
     match conn.client_type {
         ClientType::Qbittorrent => {
@@ -533,9 +545,9 @@ pub async fn remove_queue_item(
         }
     }
 
-    // Mark any matching active tracked_downloads row as failed/removed so it stops
+    // Mark any matching active tracked_downloads row as removed so it stops
     // consuming max_active_downloads and no longer blocks automated re-grabs.
-    let active_rows = tracked_downloads::Entity::find()
+    let mut active_rows = tracked_downloads::Entity::find()
         .filter(tracked_downloads::Column::ClientId.eq(client_id))
         .filter(tracked_downloads::Column::ExternalId.eq(external_id))
         .filter(tracked_downloads::Column::State.is_in([
@@ -546,12 +558,37 @@ pub async fn remove_queue_item(
         ]))
         .all(db)
         .await?;
+    // Fallback for clients (e.g. qBittorrent / rTorrent HTTP .torrent adds) where external_id
+    // hasn't been backfilled by CDH yet: match unlinked rows for this client by release_title.
+    if active_rows.is_empty()
+        && let Some(title) = release_title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let unlinked = tracked_downloads::Entity::find()
+            .filter(tracked_downloads::Column::ClientId.eq(client_id))
+            .filter(tracked_downloads::Column::ExternalId.is_null())
+            .filter(tracked_downloads::Column::State.is_in([
+                "queued",
+                "downloading",
+                "relocating",
+                "importing",
+            ]))
+            .all(db)
+            .await?;
+        active_rows = unlinked
+            .into_iter()
+            .filter(|r| r.release_title.trim().eq_ignore_ascii_case(title))
+            .collect();
+    }
     let first_media_item_id = active_rows
         .iter()
         .find_map(|r| r.media_item_id.clone());
+    let first_version_target_id = active_rows
+        .iter()
+        .find_map(|r| r.version_target_id.clone());
     let first_indexer_name = active_rows
         .iter()
         .find_map(|r| r.indexer_name.clone());
+    let first_quality = active_rows.iter().find_map(|r| r.quality.clone());
     let now_fixed = Utc::now().fixed_offset();
     for row in active_rows {
         let mut active: tracked_downloads::ActiveModel = row.into();
@@ -565,20 +602,72 @@ pub async fn remove_queue_item(
         let _ = active.update(db).await;
     }
 
+    let resolved_title = release_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(external_id)
+        .to_string();
+    let resolved_reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if blocklist {
+            "manual_blocklist"
+        } else {
+            "Removed from download client"
+        })
+        .to_string();
+
     if blocklist {
-        download_blocklist::ActiveModel {
-            id: Set(Uuid::new_v4().to_string()),
-            media_item_id: Set(first_media_item_id),
-            indexer_name: Set(first_indexer_name),
-            protocol: Set(client_row.protocol),
-            release_title: Set(release_title.unwrap_or_else(|| external_id.to_string())),
-            download_id: Set(Some(external_id.to_string())),
-            reason: Set(reason.unwrap_or_else(|| "manual_blocklist".to_string())),
-            created_at: Set(Utc::now().fixed_offset()),
+        let existing_bl = download_blocklist::Entity::find()
+            .all(db)
+            .await
+            .unwrap_or_default();
+        let already_blocked = existing_bl.iter().any(|b| {
+            b.download_id.as_deref() == Some(external_id)
+                || b.release_title.trim().eq_ignore_ascii_case(&resolved_title)
+        });
+        if !already_blocked {
+            download_blocklist::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                media_item_id: Set(first_media_item_id.clone()),
+                indexer_name: Set(first_indexer_name.clone()),
+                protocol: Set(client_row.protocol.clone()),
+                release_title: Set(resolved_title.clone()),
+                download_id: Set(Some(external_id.to_string())),
+                reason: Set(resolved_reason.clone()),
+                created_at: Set(now_fixed),
+            }
+            .insert(db)
+            .await?;
         }
-        .insert(db)
-        .await?;
     }
+
+    let _ = activity_history::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        event_type: Set(if blocklist { "blocklisted" } else { "removed" }.to_string()),
+        media_item_id: Set(first_media_item_id),
+        version_target_id: Set(first_version_target_id),
+        episode_id: Set(None),
+        tracked_download_id: Set(None),
+        source_title: Set(resolved_title),
+        quality: Set(first_quality),
+        custom_format_score: Set(None),
+        protocol: Set(Some(client_row.protocol)),
+        indexer_name: Set(first_indexer_name),
+        download_client_name: Set(Some(client_row.name)),
+        details_json: Set(serde_json::json!({
+            "external_id": external_id,
+            "delete_files": delete_files,
+            "blocklist": blocklist,
+            "reason": resolved_reason,
+        })
+        .to_string()),
+        created_at: Set(now_fixed),
+    }
+    .insert(db)
+    .await;
 
     Ok(())
 }
@@ -597,7 +686,7 @@ pub async fn relocate_queue_item(
         .with_context(|| format!("Download client '{client_id}' not found"))?;
 
     let conn = connection_from_model(&client_row, secret_key)?;
-    let http = http_factory.build(conn.ignore_tls_errors, None)?;
+    let http = http_factory.build_no_redirects(conn.ignore_tls_errors, None)?;
 
     match conn.client_type {
         ClientType::Qbittorrent => {
@@ -636,7 +725,7 @@ pub async fn fetch_torrent_files(
         .with_context(|| format!("Download client '{client_id}' not found"))?;
 
     let conn = connection_from_model(&client_row, secret_key)?;
-    let http = http_factory.build(conn.ignore_tls_errors, None)?;
+    let http = http_factory.build_no_redirects(conn.ignore_tls_errors, None)?;
 
     match conn.client_type {
         ClientType::Qbittorrent => {

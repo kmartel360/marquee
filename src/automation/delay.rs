@@ -92,9 +92,12 @@ pub fn evaluate_delay(
         }
     };
 
+    // Clamp future-dated RSS pubDates to `now` so a skewed clock can't hold a grab indefinitely.
+    let published_at = candidate.published_at.min(now);
+
     // Rule 2: Usenet propagation & anti-spam age buffer
     if proto == "usenet" && profile.min_usenet_age_mins > 0 {
-        let ready = candidate.published_at + Duration::minutes(i64::from(profile.min_usenet_age_mins));
+        let ready = published_at + Duration::minutes(i64::from(profile.min_usenet_age_mins));
         consider(ready, "Usenet propagation buffer".to_string());
     }
 
@@ -104,7 +107,7 @@ pub fn evaluate_delay(
         && proto != pref
         && profile.fallback_protocol_delay_mins > 0
     {
-        let ready = candidate.published_at
+        let ready = published_at
             + Duration::minutes(i64::from(profile.fallback_protocol_delay_mins));
         let reason = if pref == "usenet" {
             "Waiting for Paid NZB".to_string()
@@ -126,7 +129,7 @@ pub fn evaluate_delay(
             .is_some_and(|threshold| candidate.custom_format_score >= threshold);
 
     if qual_delay > 0 && !bypassed {
-        let ready = candidate.published_at + Duration::minutes(i64::from(qual_delay));
+        let ready = published_at + Duration::minutes(i64::from(qual_delay));
         let reason = match target_ctx.cutoff_quality_name.filter(|s| !s.is_empty()) {
             Some(q) => format!("Waiting for {q}"),
             None => "Waiting for higher quality".to_string(),
@@ -216,7 +219,8 @@ pub async fn upsert_pending_delayed_grab(
 
     let now = Utc::now().fixed_offset();
     let new_proto = canonical_protocol(&input.protocol);
-    let new_is_pref = new_proto == input.preferred_protocol.as_str();
+    let pref_proto = canonical_protocol(&input.preferred_protocol);
+    let new_is_pref = new_proto == pref_proto;
     let new_cf = input.custom_format_score.unwrap_or(0);
     let new_q_rank = input
         .quality
@@ -232,7 +236,7 @@ pub async fn upsert_pending_delayed_grab(
         {
             return Ok(false);
         }
-        let cur_is_pref = canonical_protocol(&row.protocol) == input.preferred_protocol.as_str();
+        let cur_is_pref = canonical_protocol(&row.protocol) == pref_proto;
         let cur_q_rank = row
             .quality
             .as_deref()
@@ -289,21 +293,39 @@ pub async fn upsert_pending_delayed_grab(
     Ok(true)
 }
 
-/// Mark any pending delayed grabs for `(version_target_id, episode_ids_json)` as `superseded`.
+/// Mark any pending delayed grabs for `version_target_id` whose episode set overlaps
+/// `episode_ids_json` (or matches when both are empty, e.g. movies) as `superseded`.
 pub async fn supersede_pending_for_slot(
     db: &DatabaseConnection,
     version_target_id: &str,
     episode_ids_json: &str,
 ) -> Result<()> {
+    let target_eps: HashSet<String> =
+        serde_json::from_str::<Vec<String>>(episode_ids_json)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
     let rows = pending_delayed_grabs::Entity::find()
         .filter(pending_delayed_grabs::Column::VersionTargetId.eq(version_target_id))
-        .filter(pending_delayed_grabs::Column::EpisodeIdsJson.eq(episode_ids_json))
         .filter(pending_delayed_grabs::Column::State.eq("pending"))
         .all(db)
         .await?;
 
     let now = Utc::now().fixed_offset();
     for row in rows {
+        let row_eps: HashSet<String> =
+            serde_json::from_str::<Vec<String>>(&row.episode_ids_json)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+        let overlaps = if target_eps.is_empty() && row_eps.is_empty() {
+            true
+        } else {
+            !target_eps.is_empty() && row_eps.iter().any(|ep| target_eps.contains(ep))
+        };
+        if !overlaps {
+            continue;
+        }
         let mut active: pending_delayed_grabs::ActiveModel = row.into();
         active.state = Set("superseded".to_string());
         active.updated_at = Set(now);
@@ -411,6 +433,24 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
             let _ = active.update(&deps.db).await;
             continue;
         };
+
+        // Atomically claim this pending row so a concurrent `grab_delayed_now` or tick cannot double-grab it.
+        let claimed = pending_delayed_grabs::Entity::update_many()
+            .col_expr(
+                pending_delayed_grabs::Column::State,
+                sea_orm::sea_query::Expr::value("grabbing"),
+            )
+            .col_expr(
+                pending_delayed_grabs::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now().fixed_offset()),
+            )
+            .filter(pending_delayed_grabs::Column::Id.eq(&row.id))
+            .filter(pending_delayed_grabs::Column::State.eq("pending"))
+            .exec(&deps.db)
+            .await?;
+        if claimed.rows_affected != 1 {
+            continue;
+        }
 
         let episode_ids: Vec<String> =
             serde_json::from_str(&row.episode_ids_json).unwrap_or_default();

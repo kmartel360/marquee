@@ -529,7 +529,13 @@ async function saveIndexer() {
                 id="idx-url"
                 v-model="baseUrl"
                 class="font-mono text-base sm:text-sm"
-                :placeholder="isRssOnlyProtocol ? 'https://subsplease.org/rss/?t&r=1080' : 'https://api.nzbgeek.info'"
+                :placeholder="
+                  isRssOnlyProtocol
+                    ? 'https://subsplease.org/rss/?t&r=1080'
+                    : protocol === 'torznab'
+                      ? 'http://prowlarr:9696/1/api'
+                      : 'https://api.example.com'
+                "
               />
             </div>
           </div>
@@ -651,7 +657,7 @@ async function saveIndexer() {
               </div>
             </div>
 
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-3 border-t pt-3">
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 border-t pt-3">
               <label class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2 text-xs">
                 <input v-model="enableRss" type="checkbox" class="size-4 accent-primary" />
                 <span>Enable RSS Sync</span>

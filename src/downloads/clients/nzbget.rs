@@ -179,6 +179,9 @@ pub async fn fetch_queue(
                 .unwrap_or(0)
                 .to_string();
             let raw_status = h.get("Status").and_then(Value::as_str).unwrap_or("");
+            if raw_status.starts_with("DELETED") {
+                continue;
+            }
             let status = if raw_status.starts_with("FAILURE") {
                 "failed"
             } else if raw_status.starts_with("SUCCESS") {
@@ -217,9 +220,14 @@ pub async fn fetch_queue(
                 is_stalled: false,
                 seeder_count: None,
                 remote_output_path: h
-                    .get("DestDir")
+                    .get("FinalDir")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        h.get("DestDir")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
                     .map(str::to_string),
                 mapped_output_path: None,
                 error_message: if status == "failed" {

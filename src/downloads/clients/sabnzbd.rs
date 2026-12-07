@@ -35,7 +35,11 @@ async fn sab_get(
         bail!("SABnzbd returned HTTP {}", res.status());
     }
 
-    let val: Value = res.json().await.context("Invalid SABnzbd JSON")?;
+    let val: Value = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid SABnzbd JSON")?;
     if let Some(err) = val.get("error").and_then(Value::as_str) {
         bail!("SABnzbd error: {err}");
     }
@@ -253,8 +257,20 @@ pub async fn remove_download(
         ],
     )
     .await;
-    if let (Err(e1), Err(_)) = (queue_res, hist_res) {
-        return Err(e1);
+    let queue_ok = queue_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("status").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let hist_ok = hist_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("status").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if !queue_ok && !hist_ok {
+        queue_res?;
+        hist_res?;
+        bail!("SABnzbd did not delete item '{external_id}' from queue or history");
     }
     Ok(())
 }

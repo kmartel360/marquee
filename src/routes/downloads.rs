@@ -155,6 +155,7 @@ async fn list_clients(
     auth: AuthUser,
 ) -> Result<Json<Vec<DownloadClientView>>, AppError> {
     auth.require_permission("queue.view")?;
+    let can_manage = auth.has_permission("system.settings");
     let rows = download_clients::Entity::find()
         .order_by_asc(download_clients::Column::Priority)
         .order_by_asc(download_clients::Column::Name)
@@ -163,7 +164,10 @@ async fn list_clients(
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(Json(
         rows.into_iter()
-            .map(DownloadClientView::from_model)
+            .map(|m| {
+                let v = DownloadClientView::from_model(m);
+                if can_manage { v } else { v.redacted() }
+            })
             .collect(),
     ))
 }
@@ -555,6 +559,7 @@ async fn delete_queue_item(
     )
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    state.events.publish(AppEvent::QueueUpdated);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1144,10 +1149,41 @@ async fn grab_delayed_now(
         )));
     }
 
-    let raw_url = state
-        .secret_key
-        .decrypt(&row.download_url_enc)
-        .map_err(AppError::Internal)?;
+    // Atomically claim the row so concurrent requests or the 60s delay tick cannot double-grab.
+    let claimed = pending_delayed_grabs::Entity::update_many()
+        .col_expr(
+            pending_delayed_grabs::Column::State,
+            sea_orm::sea_query::Expr::value("grabbing"),
+        )
+        .col_expr(
+            pending_delayed_grabs::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(Utc::now().fixed_offset()),
+        )
+        .filter(pending_delayed_grabs::Column::Id.eq(&id))
+        .filter(pending_delayed_grabs::Column::State.eq("pending"))
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if claimed.rows_affected != 1 {
+        return Err(AppError::BadRequest(
+            "Delayed grab is already being processed or is no longer pending".to_string(),
+        ));
+    }
+
+    let raw_url = match state.secret_key.decrypt(&row.download_url_enc) {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = pending_delayed_grabs::Entity::update_many()
+                .col_expr(
+                    pending_delayed_grabs::Column::State,
+                    sea_orm::sea_query::Expr::value("pending"),
+                )
+                .filter(pending_delayed_grabs::Column::Id.eq(&id))
+                .exec(&state.db)
+                .await;
+            return Err(AppError::Internal(e));
+        }
+    };
     let episode_ids: Vec<String> =
         serde_json::from_str(&row.episode_ids_json).unwrap_or_default();
     let media_type = media_items::Entity::find_by_id(&row.media_item_id)
@@ -1158,7 +1194,7 @@ async fn grab_delayed_now(
         .map(|m| m.media_type)
         .unwrap_or_else(|| "movies".to_string());
 
-    let res = grab_release(
+    let res = match grab_release(
         &state.db,
         &state.secret_key,
         &state.http_client,
@@ -1181,7 +1217,25 @@ async fn grab_delayed_now(
         },
     )
     .await
-    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // Revert to pending so the user can fix client config and retry.
+            let _ = pending_delayed_grabs::Entity::update_many()
+                .col_expr(
+                    pending_delayed_grabs::Column::State,
+                    sea_orm::sea_query::Expr::value("pending"),
+                )
+                .col_expr(
+                    pending_delayed_grabs::Column::UpdatedAt,
+                    sea_orm::sea_query::Expr::value(Utc::now().fixed_offset()),
+                )
+                .filter(pending_delayed_grabs::Column::Id.eq(&id))
+                .exec(&state.db)
+                .await;
+            return Err(AppError::BadRequest(e.to_string()));
+        }
+    };
 
     let vt_id = row.version_target_id.clone();
     let ep_json = row.episode_ids_json.clone();

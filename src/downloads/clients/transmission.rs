@@ -93,7 +93,7 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let mut args = json!({
+    let args = json!({
         "filename": add.download_url,
         "paused": add.paused,
     });
@@ -108,9 +108,6 @@ pub async fn add_download(
             labels.push(t.to_string());
         }
     }
-    if !labels.is_empty() {
-        args["labels"] = json!(labels);
-    }
 
     let resp = rpc_call(http, conn, "torrent-add", args).await?;
     let hash = resp
@@ -120,18 +117,22 @@ pub async fn add_download(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    // Transmission only supports ratio limits natively (`seedIdleLimit` is an inactivity
-    // timeout, not total seeding time, and would violate private tracker H&R rules).
-    // Total seed-time limits are enforced by CDH via `secondsSeeding`.
-    if let Some(ref h) = hash
-        && let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0)
-    {
-        let set_args = json!({
-            "ids": [h],
-            "seedRatioLimit": ratio,
-            "seedRatioMode": 1
-        });
-        let _ = rpc_call(http, conn, "torrent-set", set_args).await;
+    // Transmission does not accept `labels` on `torrent-add`; apply labels and ratio limits via
+    // `torrent-set`. (`seedIdleLimit` is an inactivity timeout, not total seeding time, so total
+    // seed-time limits are enforced by CDH via `secondsSeeding`.)
+    if let Some(ref h) = hash {
+        let ratio_opt = add.seed_ratio_limit.filter(|r| *r >= 0.0);
+        if !labels.is_empty() || ratio_opt.is_some() {
+            let mut set_args = json!({ "ids": [h] });
+            if !labels.is_empty() {
+                set_args["labels"] = json!(labels);
+            }
+            if let Some(ratio) = ratio_opt {
+                set_args["seedRatioLimit"] = json!(ratio);
+                set_args["seedRatioMode"] = json!(1);
+            }
+            let _ = rpc_call(http, conn, "torrent-set", set_args).await;
+        }
     }
 
     Ok(hash)
@@ -214,7 +215,7 @@ pub async fn fetch_queue(
                 .get("downloadDir")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|dir| format!("{}/{}", dir.trim_end_matches('/'), name));
+                .map(|dir| format!("{}/{}", dir.trim_end_matches(['/', '\\']), name));
             let eta = t.get("eta").and_then(Value::as_i64).filter(|&e| e >= 0);
 
             let rate_dl = t.get("rateDownload").and_then(Value::as_u64).unwrap_or(0);

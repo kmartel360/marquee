@@ -74,6 +74,16 @@ fn parse_xmlrpc_value(s: &str) -> Option<(XmlVal, &str)> {
 
     if let Some(after) = rest.strip_prefix("<array>") {
         let mut items = Vec::new();
+        let after_trim = after.trim_start();
+        if let Some(after_empty) = after_trim
+            .strip_prefix("<data/>")
+            .or_else(|| after_trim.strip_prefix("<data />"))
+        {
+            let array_end = after_empty.find("</array>")?;
+            let after_array = &after_empty[array_end + 8..];
+            let val_end = after_array.find("</value>")?;
+            return Some((XmlVal::Array(items), &after_array[val_end + 8..]));
+        }
         let data_start = after.find("<data>")?;
         let mut cursor = &after[data_start + 6..];
         loop {
@@ -96,7 +106,7 @@ fn parse_xmlrpc_value(s: &str) -> Option<(XmlVal, &str)> {
         }
     }
 
-    for tag in ["i8", "i4", "int"] {
+    for tag in ["ex:i8", "i8", "i4", "int"] {
         let open_tag = format!("<{tag}>");
         let close_tag = format!("</{tag}>");
         if let Some(after) = rest.strip_prefix(&open_tag) {
@@ -209,8 +219,15 @@ pub async fn add_download(
     } else {
         "load.start"
     };
-    let cat_cmd = if !add.category.trim().is_empty() {
-        Some(format!("d.custom1.set={}", add.category.trim()))
+    // Sanitize category to prevent rTorrent inline command chaining (`;` / quotes / control chars).
+    let safe_cat: String = add
+        .category
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '"' | '\'' | '\\'))
+        .collect();
+    let cat_cmd = if !safe_cat.is_empty() {
+        Some(format!("d.custom1.set={safe_cat}"))
     } else {
         None
     };
@@ -221,7 +238,9 @@ pub async fn add_download(
     }
 
     xmlrpc_call(http, conn, method, &params).await?;
-    Ok(None)
+    Ok(crate::downloads::clients::extract_magnet_infohash(
+        &add.download_url,
+    ))
 }
 
 pub async fn fetch_queue(

@@ -75,7 +75,11 @@ pub async fn add_download(
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
     let watch_dir = Path::new(conn.base_url.trim());
-    if !watch_dir.is_dir() {
+    let watch_is_dir = tokio::fs::metadata(watch_dir)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if !watch_is_dir {
         bail!(
             "Blackhole watch folder does not exist: {}",
             watch_dir.display()
@@ -84,7 +88,11 @@ pub async fn add_download(
 
     let target_dir: PathBuf = if !add.category.trim().is_empty() {
         let cat_dir = watch_dir.join(sanitize_filename_stem(add.category.trim()));
-        if cat_dir.is_dir() {
+        let cat_is_dir = tokio::fs::metadata(&cat_dir)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if cat_is_dir {
             cat_dir
         } else {
             watch_dir.to_path_buf()
@@ -96,32 +104,83 @@ pub async fn add_download(
     let stem = sanitize_filename_stem(&add.title);
     let url = add.download_url.trim();
 
+    let is_magnet = |u: &str| u.len() >= 7 && u[..7].eq_ignore_ascii_case("magnet:");
+
     let (ext, bytes): (&str, Vec<u8>) =
-        if conn.client_type == ClientType::TorrentBlackhole && url.starts_with("magnet:") {
+        if conn.client_type == ClientType::TorrentBlackhole && is_magnet(url) {
             ("magnet", url.as_bytes().to_vec())
         } else {
-            let res = http
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| e.without_url())
-                .context("Failed to fetch release file for Blackhole")?;
-            if !res.status().is_success() {
-                bail!("Release download returned HTTP {}", res.status());
+            // Manually follow up to 10 redirects so we can enforce SSRF checks on every HTTP(S) hop
+            // AND gracefully capture HTTP -> magnet: redirects for TorrentBlackhole.
+            let mut current_url = url.to_string();
+            let mut resolved_magnet: Option<String> = None;
+            let mut final_res: Option<reqwest::Response> = None;
+
+            for _ in 0..=10 {
+                crate::http_client::reject_cloud_metadata_url(&current_url)?;
+                let res = http
+                    .get(&current_url)
+                    .send()
+                    .await
+                    .map_err(|e| e.without_url())
+                    .context("Failed to fetch release file for Blackhole")?;
+
+                if res.status().is_redirection() {
+                    let Some(loc) = res
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        bail!("Release download redirect missing Location header");
+                    };
+                    if conn.client_type == ClientType::TorrentBlackhole && is_magnet(loc) {
+                        resolved_magnet = Some(loc.to_string());
+                        break;
+                    }
+                    let next_url = url::Url::parse(&current_url)
+                        .and_then(|base| base.join(loc))
+                        .context("Invalid redirect URL during Blackhole fetch")?;
+                    current_url = next_url.to_string();
+                    continue;
+                }
+
+                if !res.status().is_success() {
+                    bail!("Release download returned HTTP {}", res.status());
+                }
+                final_res = Some(res);
+                break;
             }
-            let data = res
-                .bytes()
-                .await
-                .map_err(|e| e.without_url())
-                .context("Failed to read release file bytes")?;
-            if data.len() > MAX_BLACKHOLE_FILE_BYTES {
-                bail!("Release file exceeds 16 MB Blackhole limit");
+
+            if let Some(magnet) = resolved_magnet {
+                ("magnet", magnet.into_bytes())
+            } else {
+                let mut res =
+                    final_res.context("Too many redirects while fetching release file for Blackhole")?;
+                if let Some(len) = res.content_length()
+                    && len > MAX_BLACKHOLE_FILE_BYTES as u64
+                {
+                    bail!("Release file exceeds 16 MB Blackhole limit");
+                }
+                let mut buf: Vec<u8> = Vec::new();
+                while let Some(chunk) = res
+                    .chunk()
+                    .await
+                    .map_err(|e| e.without_url())
+                    .context("Failed to read release file bytes")?
+                {
+                    if buf.len().saturating_add(chunk.len()) > MAX_BLACKHOLE_FILE_BYTES {
+                        bail!("Release file exceeds 16 MB Blackhole limit");
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let ext = match conn.client_type {
+                    ClientType::UsenetBlackhole => "nzb",
+                    _ => "torrent",
+                };
+                (ext, buf)
             }
-            let ext = match conn.client_type {
-                ClientType::UsenetBlackhole => "nzb",
-                _ => "torrent",
-            };
-            (ext, data.to_vec())
         };
 
     let dest_path = target_dir.join(format!("{stem}.{ext}"));
@@ -151,7 +210,11 @@ pub async fn fetch_queue(
     };
 
     let completed_dir = Path::new(completed_raw);
-    if !completed_dir.is_dir() {
+    let completed_is_dir = tokio::fs::metadata(completed_dir)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if !completed_is_dir {
         bail!("Blackhole completed folder does not exist: {completed_raw}");
     }
 
@@ -230,8 +293,24 @@ pub async fn remove_download(
     };
 
     let base = tokio::fs::canonicalize(completed_raw).await?;
+    // Reject path traversal components in external_id before touching the filesystem.
+    if external_id.is_empty()
+        || external_id == "."
+        || external_id == ".."
+        || external_id.contains('/')
+        || external_id.contains('\\')
+    {
+        bail!("Refusing to delete path outside Blackhole completed folder");
+    }
     let candidate = base.join(external_id);
-    if !candidate.exists() {
+    let meta = match tokio::fs::symlink_metadata(&candidate).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        // Remove the symlink itself rather than following it to a target outside completed_path.
+        tokio::fs::remove_file(&candidate).await?;
         return Ok(());
     }
     let resolved = tokio::fs::canonicalize(&candidate).await?;
@@ -239,7 +318,7 @@ pub async fn remove_download(
         bail!("Refusing to delete path outside Blackhole completed folder");
     }
 
-    if resolved.is_dir() {
+    if meta.is_dir() {
         tokio::fs::remove_dir_all(&resolved).await?;
     } else {
         tokio::fs::remove_file(&resolved).await?;

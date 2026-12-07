@@ -280,7 +280,7 @@ function initForm() {
     baseUrl.value = c.base_url
     username.value = c.username ?? ''
     if (validKind === 'qbittorrent') {
-      qbitAuthMode.value = !c.username && c.has_secret ? 'api_key' : 'login'
+      qbitAuthMode.value = !c.username ? 'api_key' : 'login'
     }
     secret.value = ''
     catMovies.value = c.category_movies
@@ -334,6 +334,7 @@ onMounted(() => window.addEventListener('keydown', onKeydown))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 async function testFormClient() {
+  if (testing.value || saving.value) return
   testing.value = true
   modalError.value = null
   modalNotice.value = null
@@ -361,6 +362,7 @@ async function testFormClient() {
 }
 
 async function saveClient() {
+  if (saving.value || testing.value) return
   saving.value = true
   modalError.value = null
   modalNotice.value = null
@@ -412,12 +414,15 @@ async function saveClient() {
 <template>
   <div
     v-if="open"
+    role="dialog"
+    aria-modal="true"
+    :aria-label="editingClientId ? 'Edit Download Client' : 'Add Download Client'"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
     @click.self="closeModal"
   >
-    <Card class="max-h-[90dvh] w-full max-w-2xl overflow-y-auto shadow-2xl">
-      <CardHeader class="flex-row items-start justify-between gap-3 space-y-0">
-        <div>
+    <Card class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden shadow-2xl">
+      <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
+        <div class="min-w-0">
           <CardTitle class="text-base">
             {{ editingClientId ? 'Edit Download Client' : 'Add Download Client' }}
           </CardTitle>
@@ -429,11 +434,11 @@ async function saveClient() {
             }}
           </CardDescription>
         </div>
-        <Button size="icon" variant="ghost" class="size-8" aria-label="Close modal" @click="closeModal">
+        <Button size="icon" variant="ghost" class="size-9 sm:size-8 shrink-0" aria-label="Close modal" @click="closeModal">
           <X class="size-4" />
         </Button>
       </CardHeader>
-      <CardContent class="space-y-4">
+      <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto pt-4">
         <div
           v-if="modalError"
           class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
@@ -649,7 +654,7 @@ async function saveClient() {
           </button>
 
           <div v-if="categoriesExpanded" class="space-y-4 border-t p-3.5">
-            <div class="grid gap-3 sm:grid-cols-3">
+            <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div class="space-y-1.5">
                 <Label class="text-xs">Movies Category</Label>
                 <Input v-model="catMovies" class="font-mono text-base sm:text-xs" />
@@ -748,18 +753,31 @@ async function saveClient() {
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-4">
-          <Button size="sm" variant="outline" :disabled="testing" @click="testFormClient">
-            {{ testing ? 'Testing…' : 'Test Connection' }}
-          </Button>
-          <div class="flex items-center gap-2">
-            <Button size="sm" variant="ghost" @click="closeModal">Cancel</Button>
-            <Button size="sm" :disabled="saving" @click="saveClient">
-              {{ saving ? 'Saving…' : editingClientId ? 'Save Changes' : 'Save Client' }}
-            </Button>
-          </div>
-        </div>
       </CardContent>
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-6 py-3">
+        <Button
+          size="sm"
+          variant="outline"
+          class="min-h-10 sm:min-h-9"
+          :disabled="testing || saving || !baseUrl.trim()"
+          @click="testFormClient"
+        >
+          {{ testing ? 'Testing…' : 'Test Connection' }}
+        </Button>
+        <div class="flex items-center gap-2">
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="saving" @click="closeModal">
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            class="min-h-10 sm:min-h-9"
+            :disabled="saving || testing || !name.trim() || !baseUrl.trim()"
+            @click="saveClient"
+          >
+            {{ saving ? 'Saving…' : editingClientId ? 'Save Changes' : 'Save Client' }}
+          </Button>
+        </div>
+      </div>
     </Card>
   </div>
 </template>

@@ -106,7 +106,15 @@ const filteredSettingsGroups = computed(() => {
   }).filter((group) => group.items.length > 0)
 })
 
+const canViewQueue = computed(() => !auth.user || auth.hasPermission('queue.view'))
+
 async function refreshQueueBadge() {
+  if (!auth.hasPermission('queue.view')) {
+    activeQueueCount.value = 0
+    isActivelyDownloading.value = false
+    hasFailedQueueItem.value = false
+    return
+  }
   try {
     const res = await apiFetch<SidebarQueueResponse>('/api/v1/downloads/queue')
     const active = (res?.items ?? []).filter((i) => !isCompletedQueueItem(i))
@@ -454,7 +462,11 @@ async function handleLogout() {
               </div>
             </div>
 
-            <div class="pt-3" :class="shell.sidebarCollapsed ? 'md:pt-2' : ''">
+            <div
+              v-if="canViewQueue"
+              class="pt-3"
+              :class="shell.sidebarCollapsed ? 'md:pt-2' : ''"
+            >
               <div
                 v-if="shell.sidebarCollapsed"
                 class="mx-2 mb-2 hidden h-px bg-border md:block"
@@ -517,7 +529,10 @@ async function handleLogout() {
               </RouterLink>
             </div>
 
-            <div class="pt-3" :class="shell.sidebarCollapsed ? 'md:pt-2' : ''">
+            <div
+              class="pt-3"
+              :class="shell.sidebarCollapsed ? 'md:pt-2' : ''"
+            >
               <div
                 v-if="shell.sidebarCollapsed"
                 class="mx-2 mb-2 hidden h-px bg-border md:block"
