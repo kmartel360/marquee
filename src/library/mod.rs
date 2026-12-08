@@ -1,4 +1,5 @@
 pub mod anime;
+pub mod collections;
 pub mod fs;
 pub mod importer;
 pub mod lifecycle;

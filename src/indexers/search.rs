@@ -555,6 +555,9 @@ async fn run_search_internal(
     let bad_groups = crate::quality::simple::load_bad_groups_feed(db, secret_key)
         .await
         .unwrap_or_default();
+    let release_profiles = crate::quality::release_profiles::load_enabled_release_profiles(db)
+        .await
+        .unwrap_or_default();
     let seadex_entry: Option<SeaDexEntry> = if let Some(al_id) = expected_anilist_id {
         seadex::fetch_seadex_entry(db, secret_key, http, al_id)
             .await
@@ -900,6 +903,16 @@ async fn run_search_internal(
 
             eval
         });
+
+        if !release_profiles.is_empty() {
+            let rp_rejections = crate::quality::release_profiles::evaluate_release_profiles(
+                &rel.title,
+                Some(&rel.indexer_id),
+                &media_tags,
+                &release_profiles,
+            );
+            rejection_reasons.extend(rp_rejections);
+        }
 
         let parsed = evaluation
             .as_ref()

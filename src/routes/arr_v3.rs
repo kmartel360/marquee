@@ -214,6 +214,16 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
                 .put(update_delay_profile)
                 .delete(delete_delay_profile),
         )
+        .route(
+            "/releaseprofile",
+            get(list_release_profiles).post(create_release_profile),
+        )
+        .route(
+            "/releaseprofile/{id}",
+            get(get_release_profile)
+                .put(update_release_profile)
+                .delete(delete_release_profile),
+        )
         // Wave 1 read-only Arr v3 endpoints (Bazarr, Homepage / Homarr / Organizr)
         .route(
             "/rootfolder",
@@ -1720,6 +1730,283 @@ async fn delete_delay_profile(
         ));
     }
     delay_profiles::Entity::delete_by_id(existing.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArrReleaseProfile {
+    #[serde(default)]
+    id: i32,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_true_bool")]
+    enabled: bool,
+    #[serde(default)]
+    required: Vec<String>,
+    #[serde(default)]
+    ignored: Vec<String>,
+    #[serde(default)]
+    indexer_id: i32,
+    #[serde(default)]
+    tags: Vec<i32>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn release_profile_to_arr(
+    m: &crate::db::entities::release_profiles::Model,
+    tag_name_to_id: &std::collections::HashMap<String, i32>,
+) -> ArrReleaseProfile {
+    let required: Vec<String> = serde_json::from_str(&m.required_json).unwrap_or_default();
+    let ignored: Vec<String> = serde_json::from_str(&m.ignored_json).unwrap_or_default();
+    let tag_names: Vec<String> = serde_json::from_str(&m.tags_json).unwrap_or_default();
+    let tags = tag_names
+        .iter()
+        .filter_map(|t| tag_name_to_id.get(&t.to_ascii_lowercase()).copied())
+        .collect();
+    let indexer_id = m
+        .indexer_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(uuid_to_arr_id)
+        .unwrap_or(0);
+    ArrReleaseProfile {
+        id: uuid_to_arr_id(&m.id),
+        name: m.name.clone(),
+        enabled: m.enabled,
+        required,
+        ignored,
+        indexer_id,
+        tags,
+    }
+}
+
+async fn arr_tag_maps(
+    state: &Arc<AppState>,
+) -> (
+    std::collections::HashMap<String, i32>,
+    std::collections::HashMap<i32, String>,
+) {
+    let mut labels = std::collections::BTreeSet::new();
+    let collect = |raw: &str, set: &mut std::collections::BTreeSet<String>| {
+        if let Ok(list) = serde_json::from_str::<Vec<String>>(raw) {
+            for t in list {
+                let clean = t.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    set.insert(clean);
+                }
+            }
+        }
+    };
+    for t in super::arr_v3_write::load_custom_arr_tags(state).await {
+        let clean = t.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            labels.insert(clean);
+        }
+    }
+    if let Ok(rows) = crate::db::entities::media_items::Entity::find().all(&state.db).await {
+        for r in rows {
+            collect(&r.tags_json, &mut labels);
+        }
+    }
+    if let Ok(rows) = crate::db::entities::version_targets::Entity::find().all(&state.db).await {
+        for r in rows {
+            collect(&r.tags_json, &mut labels);
+        }
+    }
+    if let Ok(rows) = crate::db::entities::libraries::Entity::find().all(&state.db).await {
+        for r in rows {
+            collect(&r.default_tags_json, &mut labels);
+        }
+    }
+    if let Ok(rows) = crate::db::entities::indexers::Entity::find().all(&state.db).await {
+        for r in rows {
+            collect(&r.tags_json, &mut labels);
+        }
+    }
+    if let Ok(rows) = crate::db::entities::release_profiles::Entity::find().all(&state.db).await {
+        for r in rows {
+            collect(&r.tags_json, &mut labels);
+        }
+    }
+    let mut name_to_id = std::collections::HashMap::new();
+    let mut id_to_name = std::collections::HashMap::new();
+    for name in labels {
+        let id = super::arr_v3_read::tag_to_arr_id(&name);
+        name_to_id.insert(name.clone(), id);
+        id_to_name.insert(id, name);
+    }
+    (name_to_id, id_to_name)
+}
+
+async fn resolve_arr_indexer_id(
+    db: &sea_orm::DatabaseConnection,
+    arr_indexer_id: i32,
+) -> Option<String> {
+    if arr_indexer_id <= 0 {
+        return None;
+    }
+    crate::db::entities::indexers::Entity::find()
+        .all(db)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|i| uuid_to_arr_id(&i.id) == arr_indexer_id)
+        .map(|i| i.id)
+}
+
+async fn list_release_profiles(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+) -> Result<Json<Vec<ArrReleaseProfile>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = crate::db::entities::release_profiles::Entity::find()
+        .order_by_asc(crate::db::entities::release_profiles::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let (name_to_id, _) = arr_tag_maps(&state).await;
+    Ok(Json(
+        rows.iter()
+            .map(|r| release_profile_to_arr(r, &name_to_id))
+            .collect(),
+    ))
+}
+
+async fn get_release_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<Json<ArrReleaseProfile>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = crate::db::entities::release_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+    let (name_to_id, _) = arr_tag_maps(&state).await;
+    Ok(Json(release_profile_to_arr(&existing, &name_to_id)))
+}
+
+async fn create_release_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Json(body): Json<ArrReleaseProfile>,
+) -> Result<(StatusCode, Json<ArrReleaseProfile>), AppError> {
+    auth.require_permission("system.settings")?;
+    let name = if body.name.trim().is_empty() {
+        "Release Profile".to_string()
+    } else {
+        body.name.trim().to_string()
+    };
+    let required = crate::quality::release_profiles::normalize_terms(&body.required);
+    let ignored = crate::quality::release_profiles::normalize_terms(&body.ignored);
+    for t in required.iter().chain(ignored.iter()) {
+        crate::quality::release_profiles::validate_term(t).map_err(AppError::BadRequest)?;
+    }
+    let (name_to_id, id_to_name) = arr_tag_maps(&state).await;
+    let tag_names: Vec<String> = body
+        .tags
+        .iter()
+        .filter_map(|tid| id_to_name.get(tid).cloned())
+        .collect();
+    let indexer_id = resolve_arr_indexer_id(&state.db, body.indexer_id).await;
+    let now = Utc::now().fixed_offset();
+    let inserted = crate::db::entities::release_profiles::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(name),
+        enabled: Set(body.enabled),
+        required_json: Set(serde_json::to_string(&required).unwrap_or_else(|_| "[]".to_string())),
+        ignored_json: Set(serde_json::to_string(&ignored).unwrap_or_else(|_| "[]".to_string())),
+        indexer_id: Set(indexer_id),
+        tags_json: Set(serde_json::to_string(&tag_names).unwrap_or_else(|_| "[]".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::BadRequest(format!("Failed to create release profile: {e}")))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(release_profile_to_arr(&inserted, &name_to_id)),
+    ))
+}
+
+async fn update_release_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Json(body): Json<ArrReleaseProfile>,
+) -> Result<Json<ArrReleaseProfile>, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = crate::db::entities::release_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+
+    let required = crate::quality::release_profiles::normalize_terms(&body.required);
+    let ignored = crate::quality::release_profiles::normalize_terms(&body.ignored);
+    for t in required.iter().chain(ignored.iter()) {
+        crate::quality::release_profiles::validate_term(t).map_err(AppError::BadRequest)?;
+    }
+    let (name_to_id, id_to_name) = arr_tag_maps(&state).await;
+    let tag_names: Vec<String> = body
+        .tags
+        .iter()
+        .filter_map(|tid| id_to_name.get(tid).cloned())
+        .collect();
+    let indexer_id = resolve_arr_indexer_id(&state.db, body.indexer_id).await;
+
+    let mut active: crate::db::entities::release_profiles::ActiveModel = existing.into();
+    if !body.name.trim().is_empty() {
+        active.name = Set(body.name.trim().to_string());
+    }
+    active.enabled = Set(body.enabled);
+    active.required_json =
+        Set(serde_json::to_string(&required).unwrap_or_else(|_| "[]".to_string()));
+    active.ignored_json =
+        Set(serde_json::to_string(&ignored).unwrap_or_else(|_| "[]".to_string()));
+    active.indexer_id = Set(indexer_id);
+    active.tags_json =
+        Set(serde_json::to_string(&tag_names).unwrap_or_else(|_| "[]".to_string()));
+    active.updated_at = Set(Utc::now().fixed_offset());
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Failed to update release profile: {e}")))?;
+    Ok(Json(release_profile_to_arr(&updated, &name_to_id)))
+}
+
+async fn delete_release_profile(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let rows = crate::db::entities::release_profiles::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let existing = rows
+        .into_iter()
+        .find(|m| uuid_to_arr_id(&m.id) == id)
+        .ok_or(AppError::NotFound)?;
+    crate::db::entities::release_profiles::Entity::delete_by_id(existing.id)
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;

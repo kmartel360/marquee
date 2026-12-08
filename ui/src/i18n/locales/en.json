@@ -75,6 +75,7 @@
     "activity": "Activity",
     "calendar": "Calendar",
     "wanted": "Wanted",
+    "collections": "Collections",
     "queue": "Downloads & Queue",
     "activeDownloadsAria": "{count} active download | {count} active downloads",
     "settings": "Settings",

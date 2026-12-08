@@ -1,3 +1,4 @@
+pub mod release_profiles;
 pub mod scorer;
 pub mod seadex;
 pub mod simple;

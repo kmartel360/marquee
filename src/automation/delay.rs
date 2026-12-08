@@ -255,6 +255,26 @@ pub async fn upsert_pending_delayed_grab(
     let new_cf = input.custom_format_score.unwrap_or(0);
     let new_q_rank = rank_quality(input.quality.as_deref());
 
+    // Resolve indexer priority (lower = higher priority, default 25) so higher-priority
+    // indexers win ties on equal protocol + quality + CF score.
+    let indexer_priorities: std::collections::HashMap<String, i32> = if !existing.is_empty() {
+        crate::db::entities::indexers::Entity::find()
+            .all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| (i.id, i.priority))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let resolve_priority = |idx_id: Option<&str>| -> i32 {
+        idx_id
+            .and_then(|id| indexer_priorities.get(id).copied())
+            .unwrap_or(25)
+    };
+    let new_priority = resolve_priority(input.indexer_id.as_deref());
+
     for row in &existing {
         if row
             .release_title
@@ -266,16 +286,25 @@ pub async fn upsert_pending_delayed_grab(
         let cur_is_pref = canonical_protocol(&row.protocol) == pref_proto;
         let cur_q_rank = rank_quality(row.quality.as_deref());
         let cur_cf = row.custom_format_score.unwrap_or(0);
+        let cur_priority = resolve_priority(row.indexer_id.as_deref());
         // Keep existing pending grab if it is strictly better on preferred protocol,
         // or same protocol with strictly higher quality tier (lower rank index),
-        // or same protocol + quality with >= CF score and earlier-or-equal grab_after_at.
-        if (cur_is_pref && !new_is_pref)
+        // or same protocol + quality with strictly higher CF score,
+        // or same protocol + quality + CF with strictly higher indexer priority (lower number),
+        // or fully tied with earlier-or-equal grab_after_at.
+        let cur_wins = (cur_is_pref && !new_is_pref)
             || (cur_is_pref == new_is_pref && cur_q_rank < new_q_rank)
+            || (cur_is_pref == new_is_pref && cur_q_rank == new_q_rank && cur_cf > new_cf)
             || (cur_is_pref == new_is_pref
                 && cur_q_rank == new_q_rank
-                && cur_cf >= new_cf
-                && row.grab_after_at.with_timezone(&Utc) <= input.grab_after_at)
-        {
+                && cur_cf == new_cf
+                && cur_priority < new_priority)
+            || (cur_is_pref == new_is_pref
+                && cur_q_rank == new_q_rank
+                && cur_cf == new_cf
+                && cur_priority == new_priority
+                && row.grab_after_at.with_timezone(&Utc) <= input.grab_after_at);
+        if cur_wins {
             return Ok(false);
         }
     }

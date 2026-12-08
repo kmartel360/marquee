@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::extractor::AuthUser,
-    db::entities::indexers,
+    db::entities::{indexers, release_profiles},
     error::{AppError, ErrorEnvelope},
     indexers::{
         IndexerCapabilities, IndexerView, client,
@@ -27,6 +27,7 @@ use crate::{
             run_automatic_search, run_interactive_search,
         },
     },
+    quality::release_profiles::{ReleaseProfileRule, normalize_terms, validate_term},
     routes::AppState,
 };
 
@@ -161,6 +162,16 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/prowlarr/test", post(test_prowlarr_connection))
         .route("/prowlarr/sync", post(sync_prowlarr))
+        .route(
+            "/release-profiles",
+            get(list_release_profiles).post(create_release_profile),
+        )
+        .route(
+            "/release-profiles/{id}",
+            get(get_release_profile)
+                .put(update_release_profile)
+                .delete(delete_release_profile),
+        )
 }
 
 #[derive(Serialize)]
@@ -725,4 +736,201 @@ fn validate_indexer_input(body: &UpsertIndexerRequest) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct UpsertReleaseProfileRequest {
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    required: Vec<String>,
+    #[serde(default)]
+    ignored: Vec<String>,
+    #[serde(default)]
+    indexer_id: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+fn validate_release_profile_input(body: &UpsertReleaseProfileRequest) -> Result<(), AppError> {
+    if body.name.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "Release profile name is required".to_string(),
+        ));
+    }
+    let req = normalize_terms(&body.required);
+    let ign = normalize_terms(&body.ignored);
+    if req.is_empty() && ign.is_empty() {
+        return Err(AppError::BadRequest(
+            "At least one Must Contain or Must Not Contain term is required".to_string(),
+        ));
+    }
+    for term in req.iter().chain(ign.iter()) {
+        validate_term(term).map_err(AppError::BadRequest)?;
+    }
+    Ok(())
+}
+
+/// List all Release Profiles (Must Contain / Must Not Contain rules).
+#[utoipa::path(
+    get,
+    path = "/api/v1/indexers/release-profiles",
+    tag = "Indexers",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "List of release profiles", body = [ReleaseProfileRule]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_release_profiles(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<ReleaseProfileRule>>, AppError> {
+    auth.require_permission("library.view")?;
+    let rows = release_profiles::Entity::find()
+        .order_by_asc(release_profiles::Column::Name)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(ReleaseProfileRule::from_model)
+            .collect(),
+    ))
+}
+
+async fn get_release_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<ReleaseProfileRule>, AppError> {
+    auth.require_permission("library.view")?;
+    let row = release_profiles::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(ReleaseProfileRule::from_model(row)))
+}
+
+async fn create_release_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<UpsertReleaseProfileRequest>,
+) -> Result<(StatusCode, Json<ReleaseProfileRule>), AppError> {
+    auth.require_permission("system.settings")?;
+    validate_release_profile_input(&body)?;
+
+    let indexer_id = body
+        .indexer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref idx_id) = indexer_id
+        && indexers::Entity::find_by_id(idx_id)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .is_none()
+    {
+        return Err(AppError::BadRequest(format!(
+            "Scoped indexer `{idx_id}` not found"
+        )));
+    }
+
+    let now = Utc::now().fixed_offset();
+    let required = normalize_terms(&body.required);
+    let ignored = normalize_terms(&body.ignored);
+    let tags = normalize_terms(&body.tags);
+
+    let model = release_profiles::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        name: Set(body.name.trim().to_string()),
+        enabled: Set(body.enabled),
+        required_json: Set(serde_json::to_string(&required).unwrap_or_else(|_| "[]".to_string())),
+        ignored_json: Set(serde_json::to_string(&ignored).unwrap_or_else(|_| "[]".to_string())),
+        indexer_id: Set(indexer_id),
+        tags_json: Set(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok((StatusCode::CREATED, Json(ReleaseProfileRule::from_model(model))))
+}
+
+async fn update_release_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertReleaseProfileRequest>,
+) -> Result<Json<ReleaseProfileRule>, AppError> {
+    auth.require_permission("system.settings")?;
+    validate_release_profile_input(&body)?;
+
+    let existing = release_profiles::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+
+    let indexer_id = body
+        .indexer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref idx_id) = indexer_id
+        && indexers::Entity::find_by_id(idx_id)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .is_none()
+    {
+        return Err(AppError::BadRequest(format!(
+            "Scoped indexer `{idx_id}` not found"
+        )));
+    }
+
+    let now = Utc::now().fixed_offset();
+    let required = normalize_terms(&body.required);
+    let ignored = normalize_terms(&body.ignored);
+    let tags = normalize_terms(&body.tags);
+
+    let mut active: release_profiles::ActiveModel = existing.into();
+    active.name = Set(body.name.trim().to_string());
+    active.enabled = Set(body.enabled);
+    active.required_json =
+        Set(serde_json::to_string(&required).unwrap_or_else(|_| "[]".to_string()));
+    active.ignored_json =
+        Set(serde_json::to_string(&ignored).unwrap_or_else(|_| "[]".to_string()));
+    active.indexer_id = Set(indexer_id);
+    active.tags_json = Set(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string()));
+    active.updated_at = Set(now);
+
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(Json(ReleaseProfileRule::from_model(updated)))
+}
+
+async fn delete_release_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = release_profiles::Entity::delete_by_id(&id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if res.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

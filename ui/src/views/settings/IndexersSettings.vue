@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-vue-next'
@@ -15,6 +16,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import IndexerFormModal from '@/components/IndexerFormModal.vue'
+import ReleaseProfileModal, { type ReleaseProfileItem } from '@/components/ReleaseProfileModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -108,6 +110,13 @@ interface SearchResponse {
 }
 
 const indexers = ref<IndexerItem[]>([])
+const sortedIndexers = computed(() =>
+  [...indexers.value].sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name)),
+)
+const releaseProfiles = ref<ReleaseProfileItem[]>([])
+const rpModalOpen = ref(false)
+const editingReleaseProfile = ref<ReleaseProfileItem | null>(null)
+const busyRpId = ref<string | null>(null)
 const profiles = ref<QualityProfileLite[]>([])
 const downloadClients = ref<DownloadClientLite[]>([])
 const error = ref<string | null>(null)
@@ -140,14 +149,16 @@ const searchResult = ref<SearchResponse | null>(null)
 async function load() {
   error.value = null
   try {
-    const [idx, prof, clients] = await Promise.all([
+    const [idx, prof, clients, rps] = await Promise.all([
       apiFetch<IndexerItem[]>('/api/v1/indexers'),
       apiFetch<QualityProfileLite[]>('/api/v1/quality/profiles'),
       apiFetch<DownloadClientLite[]>('/api/v1/downloads/clients').catch(() => []),
+      apiFetch<ReleaseProfileItem[]>('/api/v1/indexers/release-profiles').catch(() => []),
     ])
     indexers.value = idx
     profiles.value = prof
     downloadClients.value = Array.isArray(clients) ? clients : []
+    releaseProfiles.value = Array.isArray(rps) ? rps : []
     if (!searchProfileId.value && prof.length > 0) {
       searchProfileId.value = prof[0].id
     }
@@ -171,6 +182,69 @@ function openEditModal(idx: IndexerItem) {
 function closeModal() {
   modalOpen.value = false
   editingIndexer.value = null
+}
+
+function openAddReleaseProfile() {
+  editingReleaseProfile.value = null
+  rpModalOpen.value = true
+}
+
+function openEditReleaseProfile(rp: ReleaseProfileItem) {
+  editingReleaseProfile.value = rp
+  rpModalOpen.value = true
+}
+
+function closeReleaseProfileModal() {
+  rpModalOpen.value = false
+  editingReleaseProfile.value = null
+}
+
+async function onReleaseProfileSaved() {
+  closeReleaseProfileModal()
+  await load()
+  notice.value = 'Release profile saved.'
+}
+
+async function toggleReleaseProfile(rp: ReleaseProfileItem) {
+  busyRpId.value = rp.id
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/indexers/release-profiles/${rp.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: rp.name,
+        enabled: !rp.enabled,
+        required: rp.required,
+        ignored: rp.ignored,
+        indexer_id: rp.indexer_id,
+        tags: rp.tags,
+      }),
+    })
+    await load()
+  } catch (err) {
+    error.value = formatApiError(err, 'Failed to update release profile')
+  } finally {
+    busyRpId.value = null
+  }
+}
+
+async function deleteReleaseProfile(rp: ReleaseProfileItem) {
+  busyRpId.value = rp.id
+  error.value = null
+  try {
+    await apiFetch(`/api/v1/indexers/release-profiles/${rp.id}`, { method: 'DELETE' })
+    await load()
+    notice.value = `Deleted release profile "${rp.name}".`
+  } catch (err) {
+    error.value = formatApiError(err, 'Failed to delete release profile')
+  } finally {
+    busyRpId.value = null
+  }
+}
+
+function indexerNameById(id: string | null): string {
+  if (!id) return 'Any Indexer'
+  return indexers.value.find((i) => i.id === id)?.name ?? 'Unknown Indexer'
 }
 
 async function onIndexerModalSaved(msg: string) {
@@ -397,7 +471,7 @@ async function grabRelease(row: ScoredRelease) {
     </div>
 
     <div v-else class="space-y-3">
-      <Card v-for="idx in indexers" :key="idx.id">
+      <Card v-for="idx in sortedIndexers" :key="idx.id">
         <CardContent class="flex flex-col gap-3 py-4 lg:flex-row lg:items-center lg:justify-between">
           <div class="min-w-0 flex-1 space-y-1.5">
             <div class="font-medium leading-snug text-foreground wrap-anywhere">
@@ -496,6 +570,100 @@ async function grabRelease(row: ScoredRelease) {
         </CardContent>
       </Card>
     </div>
+
+    <!-- Release Profiles (Must Contain / Must Not Contain) -->
+    <Card>
+      <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="flex items-center gap-2 text-base">
+            <SlidersHorizontal class="size-4 shrink-0 text-primary" />
+            Release Profiles
+          </CardTitle>
+          <CardDescription>
+            Hard Must Contain / Must Not Contain keyword &amp; regex rules scoped globally, by tag, or per indexer.
+          </CardDescription>
+        </div>
+        <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0 self-start sm:self-auto" @click="openAddReleaseProfile">
+          <Plus class="mr-1.5 size-3.5" />
+          Add Release Profile
+        </Button>
+      </CardHeader>
+      <CardContent>
+        <div
+          v-if="releaseProfiles.length === 0"
+          class="rounded-md border border-dashed p-5 text-center text-xs text-muted-foreground"
+        >
+          No release profiles configured. Add one to require or ignore specific release terms or regex patterns.
+        </div>
+        <div v-else class="space-y-2.5">
+          <div
+            v-for="rp in releaseProfiles"
+            :key="rp.id"
+            class="flex flex-col gap-3 rounded-lg border p-3.5 lg:flex-row lg:items-center lg:justify-between"
+          >
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium text-sm text-foreground wrap-anywhere">{{ rp.name }}</span>
+                <Badge v-if="!rp.enabled" variant="secondary" class="text-[10px]">Disabled</Badge>
+                <Badge v-if="rp.indexer_id" variant="outline" class="text-[10px]">
+                  Indexer: {{ indexerNameById(rp.indexer_id) }}
+                </Badge>
+                <Badge v-for="tag in rp.tags" :key="tag" variant="outline" class="text-[10px]">
+                  #{{ tag }}
+                </Badge>
+              </div>
+              <div class="flex flex-wrap gap-1.5 text-xs">
+                <span
+                  v-for="term in rp.required"
+                  :key="`req-${term}`"
+                  class="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400"
+                >
+                  + {{ term }}
+                </span>
+                <span
+                  v-for="term in rp.ignored"
+                  :key="`ign-${term}`"
+                  class="rounded bg-destructive/10 px-1.5 py-0.5 font-mono text-[11px] text-destructive"
+                >
+                  − {{ term }}
+                </span>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2.5 lg:shrink-0 lg:border-t-0 lg:pt-0">
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-10 sm:h-8"
+                :disabled="busyRpId !== null"
+                @click="openEditReleaseProfile(rp)"
+              >
+                <Pencil class="mr-1 size-3.5" />
+                Edit
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-10 sm:h-8"
+                :disabled="busyRpId !== null"
+                @click="toggleReleaseProfile(rp)"
+              >
+                {{ rp.enabled ? 'Disable' : 'Enable' }}
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-10 sm:size-8"
+                :disabled="busyRpId !== null"
+                :aria-label="`Delete release profile ${rp.name}`"
+                @click="deleteReleaseProfile(rp)"
+              >
+                <Trash2 class="size-4 text-muted-foreground" />
+              </Button>
+            </div>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
 
     <!-- Interactive Search Workbench -->
     <Card>
@@ -695,6 +863,14 @@ async function grabRelease(row: ScoredRelease) {
       :download-clients="downloadClients"
       @close="closeModal"
       @saved="onIndexerModalSaved"
+    />
+
+    <ReleaseProfileModal
+      :open="rpModalOpen"
+      :profile="editingReleaseProfile"
+      :indexers="sortedIndexers"
+      @close="closeReleaseProfileModal"
+      @saved="onReleaseProfileSaved"
     />
 
     <!-- Delete Indexer Confirmation Modal -->

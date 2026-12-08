@@ -277,6 +277,9 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .collect();
 
     let all_episodes = episodes::Entity::find().all(&deps.db).await?;
+    let release_profiles = crate::quality::release_profiles::load_enabled_release_profiles(&deps.db)
+        .await
+        .unwrap_or_default();
     let mut episodes_by_item: HashMap<String, Vec<episodes::Model>> = HashMap::new();
     for ep in all_episodes {
         episodes_by_item
@@ -543,6 +546,17 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             combined_tags.extend(crate::library::lifecycle::parse_tags_json(&target.tags_json));
             if !idx_tags.is_empty()
                 && !crate::indexers::indexer_matches_tags(&idx_tags, &combined_tags)
+            {
+                continue;
+            }
+            if !release_profiles.is_empty()
+                && !crate::quality::release_profiles::evaluate_release_profiles(
+                    &rel.title,
+                    Some(&rel.indexer_id),
+                    &combined_tags,
+                    &release_profiles,
+                )
+                .is_empty()
             {
                 continue;
             }

@@ -3,6 +3,7 @@ pub mod arr_v3_read;
 pub mod arr_v3_write;
 pub mod auth;
 pub mod calendar;
+pub mod collections;
 pub mod downloads;
 pub mod iam;
 pub mod indexers;
@@ -131,6 +132,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/wanted", native_api::wanted_router())
         .nest("/tags", native_api::tags_router())
         .nest("/calendar", calendar::router())
+        .nest("/collections", collections::router())
         .nest("/media-management", media_management::router())
         .nest("/media-servers", media_servers::router())
         .nest("/notifications", notifications::router())

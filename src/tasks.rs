@@ -312,6 +312,20 @@ impl TaskRegistry {
                 last_message: None,
             },
         );
+        map.insert(
+            "collection_sync".to_string(),
+            TaskInfo {
+                id: "collection_sync".to_string(),
+                name: "Collection Sync".to_string(),
+                description: "Discovers movie franchises from your library, refreshes monitored TMDB collections, and adds newly released sequels."
+                    .to_string(),
+                interval_secs: 86_400,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(86_400),
+                last_message: None,
+            },
+        );
 
         Self {
             tasks: Arc::new(RwLock::new(map)),
@@ -460,6 +474,19 @@ impl TaskRegistry {
                     }
                     "metadata_refresh" => run_scheduled_metadata_refresh(&deps).await,
                     "library_rescan" => run_scheduled_library_rescan(&deps).await,
+                    "collection_sync" => {
+                        let res = crate::library::collections::sync_all_collections(
+                            &deps.db,
+                            &deps.secret_key,
+                            &deps.http_client,
+                            false,
+                        )
+                        .await?;
+                        Ok(format!(
+                            "Discovered {} collection(s), synced {} monitored collection(s), added {} movie(s).",
+                            res.discovered, res.synced, res.added_movies
+                        ))
+                    }
                     _ => bail!("Unknown task id: {id_inner}"),
                 }
             });

@@ -126,6 +126,37 @@ pub struct TmdbTvDetails {
     pub seasons: Vec<TmdbSeasonSummary>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbCollectionPart {
+    pub tmdb_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub release_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbCollectionDetails {
+    pub tmdb_id: i32,
+    pub title: String,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub parts: Vec<TmdbCollectionPart>,
+}
+
+#[derive(Deserialize)]
+struct TmdbCollectionDetailRaw {
+    id: i32,
+    name: String,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    #[serde(default)]
+    parts: Vec<TmdbMovieRaw>,
+}
+
 #[derive(Deserialize)]
 struct TmdbPagedMovies {
     results: Vec<TmdbMovieRaw>,
@@ -950,6 +981,71 @@ pub async fn tv_season_episodes_with_prefs(
             runtime_mins: e.runtime.filter(|&r| r > 0),
         })
         .collect())
+}
+
+/// Fetch a TMDB movie collection (`/collection/{id}`) with all franchise parts.
+pub async fn get_collection_details(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    collection_tmdb_id: i32,
+    prefs: &TmdbPreferences,
+) -> Result<TmdbCollectionDetails> {
+    let client = http.default_client()?;
+    let url = format!(
+        "{}/collection/{collection_tmdb_id}",
+        base_url.trim_end_matches('/')
+    );
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[("language", prefs.language.as_str())])
+    })
+    .await
+    .context("TMDB collection details failed")?;
+
+    if !res.status().is_success() {
+        bail!(
+            "TMDB collection/{collection_tmdb_id} returned HTTP {}",
+            res.status()
+        );
+    }
+
+    let raw: TmdbCollectionDetailRaw = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB collection JSON")?;
+
+    let mut parts: Vec<TmdbCollectionPart> = raw
+        .parts
+        .into_iter()
+        .map(|p| TmdbCollectionPart {
+            tmdb_id: p.id,
+            title: p.title,
+            year: parse_year(p.release_date.as_deref()),
+            overview: p.overview.filter(|s| !s.is_empty()),
+            poster_url: p.poster_path.map(|path| format!("{TMDB_IMAGE_BASE}{path}")),
+            release_date: p.release_date.filter(|s| !s.is_empty()),
+        })
+        .collect();
+    parts.sort_by(|a, b| {
+        a.year
+            .unwrap_or(9999)
+            .cmp(&b.year.unwrap_or(9999))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    Ok(TmdbCollectionDetails {
+        tmdb_id: raw.id,
+        title: raw.name,
+        overview: raw.overview.filter(|s| !s.is_empty()),
+        poster_url: raw
+            .poster_path
+            .map(|path| format!("{TMDB_IMAGE_BASE}{path}")),
+        backdrop_url: raw
+            .backdrop_path
+            .map(|path| format!("{TMDB_BACKDROP_BASE}{path}")),
+        parts,
+    })
 }
 
 #[derive(Deserialize)]
