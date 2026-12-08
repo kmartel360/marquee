@@ -110,6 +110,7 @@ pub async fn scan_library(
 ) -> Result<ScanSummary> {
     let lock = library_scan_lock(&library.id);
     let _scan_guard = lock.lock().await;
+    tracing::info!(library = %library.name, media_type = %library.media_type, "starting library scan");
 
     let mut summary = ScanSummary {
         libraries_scanned: 1,

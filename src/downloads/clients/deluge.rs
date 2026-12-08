@@ -124,9 +124,18 @@ async fn rpc_call(
 
 pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
     let cookie = login(http, conn).await?;
-    let version = rpc_call(http, conn, cookie.as_deref(), "daemon.info", json!([]))
-        .await
-        .context("Deluge Web UI authenticated, but daemon.info failed (is deluged connected?)")?
+    // Deluge 2.x replaced `daemon.info` with `daemon.get_version`; try 2.x first and fall back to 1.x.
+    let version_val = match rpc_call(http, conn, cookie.as_deref(), "daemon.get_version", json!([])).await {
+        Ok(v) => v,
+        Err(v2_err) => rpc_call(http, conn, cookie.as_deref(), "daemon.info", json!([]))
+            .await
+            .map_err(|v1_err| {
+                anyhow::anyhow!(
+                    "Deluge Web UI authenticated, but daemon version check failed (is deluged connected?): {v2_err}; fallback daemon.info: {v1_err}"
+                )
+            })?,
+    };
+    let version = version_val
         .as_str()
         .map(str::to_string)
         .filter(|s| !s.trim().is_empty())

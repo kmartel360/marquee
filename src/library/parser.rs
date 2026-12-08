@@ -1137,7 +1137,8 @@ fn extract_release_group(stem: &str) -> Option<String> {
             " REPACK", " PROPER", " REAL",
         ] {
             if tail.len() > suffix.len()
-                && tail[tail.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                && tail.as_bytes()[tail.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix.as_bytes())
             {
                 tail = tail[..tail.len() - suffix.len()].trim();
             }
@@ -1473,6 +1474,24 @@ mod tests {
 
         let cjk = parse_release_name("鬼滅の刃.S01E01.1080p.WEB-DL.mkv");
         assert_eq!(cjk.season, Some(1));
+
+        // Accented/Unicode trailing titles after `-` previously panicked in extract_release_group
+        // when slicing `&tail[tail.len() - suffix.len()..]` mid-character (e.g. 'é' in "Entrée (2)").
+        let entree = parse_release_name(
+            "And Just Like That. (2021) - S02E11 - The Last Supper - Entrée (2).mkv",
+        );
+        assert_eq!(entree.season, Some(2));
+        assert_eq!(entree.episodes, vec![11]);
+
+        let ellipsis = parse_release_name(
+            "And Just Like That. (2021) - S03E12 - And Just Like That….mkv",
+        );
+        assert_eq!(ellipsis.season, Some(3));
+        assert_eq!(ellipsis.episodes, vec![12]);
+
+        let sera = parse_release_name("House (2004) - S03E06 - Que Será Será.mkv");
+        assert_eq!(sera.season, Some(3));
+        assert_eq!(sera.episodes, vec![6]);
         assert_eq!(cjk.episode, Some(1));
     }
 

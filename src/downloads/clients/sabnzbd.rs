@@ -53,6 +53,20 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
+
+    // `mode=version` is unauthenticated in SABnzbd and succeeds even with an invalid API key.
+    // Probe `mode=queue` (limit=1) so Test Connection actually validates the Full API Key.
+    let q_val = sab_get(
+        http,
+        conn,
+        &[("mode", "queue".to_string()), ("limit", "1".to_string())],
+    )
+    .await
+    .context("SABnzbd reachable, but authenticated queue check failed (check Full API Key)")?;
+    if q_val.get("queue").is_none() {
+        bail!("SABnzbd queue response missing 'queue' object (check Full API Key)");
+    }
+
     Ok(ClientTestResult {
         ok: true,
         client_type: "sabnzbd".to_string(),

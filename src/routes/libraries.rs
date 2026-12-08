@@ -1340,6 +1340,7 @@ async fn scan_single_library(
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    tracing::error!(library = %lib.name, error = %msg, "background library scan failed");
                     state_bg.scan_jobs.fail(&job_bg, msg.clone()).await;
                     state_bg.events.publish(AppEvent::ScanFailed {
                         job_id: job_bg,
@@ -1355,6 +1356,7 @@ async fn scan_single_library(
         tokio::spawn(async move {
             if let Err(join_err) = handle.await {
                 let msg = format!("Background scan task terminated unexpectedly: {join_err}");
+                tracing::error!(library = %lib_name_guard, error = %msg, "background library scan panicked");
                 state_mon.scan_jobs.fail(&job_mon, msg.clone()).await;
                 state_mon.events.publish(AppEvent::ScanFailed {
                     job_id: job_mon,
@@ -1492,6 +1494,7 @@ async fn scan_all_libraries(
                 });
             } else {
                 let msg = errors.join("; ");
+                tracing::error!(error = %msg, "background scan-all failed");
                 state_bg.scan_jobs.fail(&job_bg, msg.clone()).await;
                 state_bg.events.publish(AppEvent::ScanFailed {
                     job_id: job_bg,
@@ -1506,6 +1509,7 @@ async fn scan_all_libraries(
         tokio::spawn(async move {
             if let Err(join_err) = handle.await {
                 let msg = format!("Background scan-all task terminated unexpectedly: {join_err}");
+                tracing::error!(error = %msg, "background scan-all panicked");
                 state_mon.scan_jobs.fail(&job_mon, msg.clone()).await;
                 state_mon.events.publish(AppEvent::ScanFailed {
                     job_id: job_mon,
