@@ -40,7 +40,7 @@ const sampleCollections = [
         tmdb_id: 575265,
         title: 'Mission: Impossible - The Final Reckoning',
         year: 2025,
-        overview: null,
+        overview: 'Final chapter.',
         poster_url: null,
         release_date: '2025-05-23',
         in_library: false,
@@ -87,6 +87,19 @@ const sampleCollections = [
   },
 ]
 
+const AddMediaModalStub = {
+  name: 'AddMediaModal',
+  props: [
+    'target',
+    'defaultMediaType',
+    'defaultLibraryId',
+    'defaultQualityProfileId',
+    'defaultMinimumAvailability',
+  ],
+  emits: ['close', 'added'],
+  template: '<div data-testid="add-media-modal">{{ target ? target.title : "" }}</div>',
+}
+
 describe('CollectionsView', () => {
   const fetchMock = vi.fn()
 
@@ -100,7 +113,7 @@ describe('CollectionsView', () => {
     fetchMock.mockReset()
   })
 
-  it('renders collections, filters by Missing/Monitored, and syncs collections', async () => {
+  async function mountView() {
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
       if (url === '/api/v1/collections' && (!init?.method || init.method === 'GET')) {
         return Promise.resolve(
@@ -120,18 +133,18 @@ describe('CollectionsView', () => {
       }
       if (url === '/api/v1/libraries') {
         return Promise.resolve(
-          new Response(JSON.stringify([{ id: 'lib-movies', name: 'Movies', media_type: 'movies' }]), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          }),
+          new Response(
+            JSON.stringify([{ id: 'lib-movies', name: 'Movies', media_type: 'movies' }]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
         )
       }
       if (url === '/api/v1/quality/profiles') {
         return Promise.resolve(
-          new Response(JSON.stringify([{ id: 'qp-1080', name: 'HD-1080p', media_type: 'movies' }]), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          }),
+          new Response(
+            JSON.stringify([{ id: 'qp-1080', name: 'HD-1080p', media_type: 'movies' }]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
         )
       }
       return Promise.resolve(new Response('[]', { status: 200 }))
@@ -148,12 +161,25 @@ describe('CollectionsView', () => {
     await router.isReady()
 
     const wrapper = mount(CollectionsView, {
-      global: { plugins: [router] },
+      global: {
+        plugins: [router],
+        stubs: { AddMediaModal: AddMediaModalStub },
+      },
     })
     await flushPromises()
+    return wrapper
+  }
+
+  it('renders always-visible poster strips, filters collections, and syncs', async () => {
+    const wrapper = await mountView()
 
     expect(wrapper.text()).toContain('Mission: Impossible Collection')
     expect(wrapper.text()).toContain('Star Wars Collection')
+    // Both owned and missing movies are immediately visible in the poster strip without expanding
+    expect(wrapper.text()).toContain('Mission: Impossible - Dead Reckoning')
+    expect(wrapper.text()).toContain('Mission: Impossible - The Final Reckoning')
+    expect(wrapper.text()).toContain('On Disk')
+    expect(wrapper.text()).toContain('Missing')
 
     // Filter to Missing Movies only
     const missingBtn = wrapper.findAll('button').find((b) => b.text().includes('Missing Movies'))
@@ -172,5 +198,37 @@ describe('CollectionsView', () => {
       '/api/v1/collections/sync',
       expect.objectContaining({ method: 'POST' }),
     )
+  })
+
+  it('opens AddMediaModal with collection defaults when clicking a missing movie poster and toggles settings drawer', async () => {
+    const wrapper = await mountView()
+
+    // Click the missing poster button
+    const missingPosterBtn = wrapper.find(
+      'button[aria-label="Add Mission: Impossible - The Final Reckoning to library"]',
+    )
+    expect(missingPosterBtn.exists()).toBe(true)
+    await missingPosterBtn.trigger('click')
+
+    const modal = wrapper.findComponent(AddMediaModalStub)
+    expect(modal.props('target')).toEqual(
+      expect.objectContaining({
+        tmdb_id: 575265,
+        media_type: 'movies',
+        title: 'Mission: Impossible - The Final Reckoning',
+        year: 2025,
+      }),
+    )
+    expect(modal.props('defaultLibraryId')).toBe('lib-movies')
+    expect(modal.props('defaultQualityProfileId')).toBe('qp-1080')
+    expect(modal.props('defaultMinimumAvailability')).toBe('released')
+
+    // Settings drawer is collapsed by default and opens on gear click
+    expect(wrapper.find('select[aria-label="Quality profile"]').exists()).toBe(false)
+    const settingsBtn = wrapper.find('button[aria-label="Settings for Mission: Impossible Collection"]')
+    expect(settingsBtn.exists()).toBe(true)
+    await settingsBtn.trigger('click')
+    expect(wrapper.find('select[aria-label="Quality profile"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Sync TMDB')
   })
 })

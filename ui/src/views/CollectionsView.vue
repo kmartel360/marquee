@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import {
   Check,
-  ChevronDown,
-  ChevronUp,
+  Clock,
   Eye,
   EyeOff,
   Film,
@@ -10,14 +9,17 @@ import {
   LoaderCircle,
   Plus,
   RefreshCw,
+  SlidersHorizontal,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
+import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { apiFetch } from '@/lib/api'
+import type { SearchLibraryItem } from '@/lib/search'
 
 interface CollectionPart {
   tmdb_id: number
@@ -73,11 +75,14 @@ const loading = ref(true)
 const syncingAll = ref(false)
 const busyCollectionId = ref<string | null>(null)
 const addingMovieKey = ref<string | null>(null)
-const expandedIds = ref<Set<string>>(new Set())
+const openSettingsIds = ref<Set<string>>(new Set())
 const filterMode = ref<'all' | 'monitored' | 'missing'>('all')
 const searchText = ref('')
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
+
+const addModalTarget = ref<AddMediaCandidate | null>(null)
+const addModalCollection = ref<CollectionItem | null>(null)
 
 const filteredCollections = computed(() => {
   const q = searchText.value.trim().toLowerCase()
@@ -122,16 +127,39 @@ async function load() {
 
 onMounted(load)
 
-function toggleExpanded(id: string) {
-  const next = new Set(expandedIds.value)
+function toggleSettings(id: string) {
+  const next = new Set(openSettingsIds.value)
   if (next.has(id)) next.delete(id)
   else next.add(id)
-  expandedIds.value = next
+  openSettingsIds.value = next
 }
 
 function progressPct(col: CollectionItem): number {
   if (col.total_parts === 0) return 0
   return Math.round((col.owned_count / col.total_parts) * 100)
+}
+
+function openAddModal(col: CollectionItem, part: CollectionPart) {
+  addModalCollection.value = col
+  addModalTarget.value = {
+    tmdb_id: part.tmdb_id,
+    media_type: 'movies',
+    title: part.title,
+    year: part.year,
+    poster_url: part.poster_url,
+    overview: part.overview,
+  }
+}
+
+function closeAddModal() {
+  addModalTarget.value = null
+  addModalCollection.value = null
+}
+
+async function onModalAdded(item: SearchLibraryItem) {
+  closeAddModal()
+  await load()
+  notice.value = `Added "${item.title}" to your movie library.`
 }
 
 async function syncAll() {
@@ -203,9 +231,8 @@ async function updateCollectionField(
   }
 }
 
-async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
-  const key = tmdbIds ? `${col.id}:${tmdbIds[0]}` : `${col.id}:all`
-  addingMovieKey.value = key
+async function addMissing(col: CollectionItem) {
+  addingMovieKey.value = `${col.id}:all`
   error.value = null
   notice.value = null
   try {
@@ -213,7 +240,7 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
       `/api/v1/collections/${col.id}/add-missing`,
       {
         method: 'POST',
-        body: JSON.stringify(tmdbIds ? { tmdb_ids: tmdbIds } : {}),
+        body: JSON.stringify({}),
       },
     )
     await load()
@@ -232,19 +259,19 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
 <template>
   <div class="mx-auto max-w-6xl space-y-5 p-4 sm:p-6">
     <!-- Header -->
-    <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <div class="flex flex-col gap-3 border-b pb-4 sm:flex-row sm:items-end sm:justify-between">
       <div class="min-w-0 space-y-1">
-        <h1 class="flex items-center gap-2 text-2xl font-bold tracking-tight">
-          <Layers class="size-6 shrink-0 text-primary" />
+        <h1 class="flex items-center gap-2 text-xl font-semibold tracking-tight">
+          <Layers class="size-5 shrink-0 text-primary" />
           Collections
         </h1>
         <p class="text-sm text-muted-foreground">
-          Track TMDB movie franchises discovered from your library and add missing sequels in one click.
+          Track TMDB movie franchises at a glance. Click any missing poster to pick its quality profile and add it.
         </p>
       </div>
       <Button
         size="sm"
-        class="h-10 sm:h-9 shrink-0 self-start sm:self-auto"
+        class="h-10 sm:h-8 shrink-0 self-start sm:self-auto"
         :disabled="syncingAll || loading"
         @click="syncAll"
       >
@@ -258,25 +285,25 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
     <div
       v-if="error"
       role="alert"
-      class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive wrap-anywhere"
+      class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive wrap-anywhere"
     >
       {{ error }}
     </div>
     <div
       v-if="notice"
       role="status"
-      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-400 wrap-anywhere"
+      class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400 wrap-anywhere"
     >
       {{ notice }}
     </div>
 
-    <!-- Filters -->
+    <!-- Filters & Legend -->
     <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
       <div class="flex flex-wrap items-center gap-1.5">
         <Button
           size="sm"
           :variant="filterMode === 'all' ? 'default' : 'outline'"
-          class="h-9 sm:h-8 text-xs"
+          class="h-10 sm:h-8 text-xs"
           @click="filterMode = 'all'"
         >
           All ({{ collections.length }})
@@ -284,7 +311,7 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
         <Button
           size="sm"
           :variant="filterMode === 'monitored' ? 'default' : 'outline'"
-          class="h-9 sm:h-8 text-xs"
+          class="h-10 sm:h-8 text-xs"
           @click="filterMode = 'monitored'"
         >
           Monitored ({{ collections.filter((c) => c.monitored).length }})
@@ -292,7 +319,7 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
         <Button
           size="sm"
           :variant="filterMode === 'missing' ? 'default' : 'outline'"
-          class="h-9 sm:h-8 text-xs"
+          class="h-10 sm:h-8 text-xs"
           @click="filterMode = 'missing'"
         >
           Missing Movies ({{ totalMissingMovies }})
@@ -320,76 +347,108 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
       </CardContent>
     </Card>
 
-    <!-- Collection Cards -->
-    <div v-else class="space-y-3">
+    <!-- Option A: Always-Visible Poster Strip Cards -->
+    <div v-else class="space-y-4">
       <Card v-for="col in filteredCollections" :key="col.id" class="overflow-hidden">
-        <CardContent class="space-y-3 p-4">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-start">
-            <img
-              v-if="col.poster_url"
-              :src="col.poster_url"
-              :alt="col.title"
-              class="h-24 w-16 shrink-0 rounded-md border object-cover"
-              loading="lazy"
-            />
-            <div
-              v-else
-              class="flex h-24 w-16 shrink-0 items-center justify-center rounded-md border bg-muted text-muted-foreground"
-            >
-              <Film class="size-6" />
-            </div>
-
-            <div class="min-w-0 flex-1 space-y-2">
+        <CardContent class="space-y-3.5 p-4">
+          <!-- Compact Collection Header -->
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0 flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
-                <h2 class="text-base font-semibold text-foreground wrap-anywhere">
+                <h2 class="text-base font-semibold tracking-tight text-foreground wrap-anywhere">
                   {{ col.title }}
                 </h2>
                 <Badge
-                  :variant="col.monitored ? 'default' : 'secondary'"
-                  class="text-[10px]"
-                >
-                  {{ col.monitored ? 'Monitored' : 'Unmonitored' }}
-                </Badge>
-                <Badge
                   v-if="col.missing_count > 0"
                   variant="outline"
-                  class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-400"
+                  class="border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-400 tabular-nums"
                 >
                   {{ col.missing_count }} missing
                 </Badge>
                 <Badge
                   v-else-if="col.total_parts > 0"
                   variant="outline"
-                  class="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-400"
+                  class="border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-400"
                 >
                   Complete
                 </Badge>
+                <span class="text-xs text-muted-foreground tabular-nums">
+                  {{ col.owned_count }}/{{ col.total_parts }} on disk
+                  <template v-if="col.in_library_count > col.owned_count">
+                    · {{ col.in_library_count - col.owned_count }} wanted
+                  </template>
+                </span>
               </div>
 
-              <p v-if="col.overview" class="line-clamp-2 text-xs text-muted-foreground">
-                {{ col.overview }}
-              </p>
-
-              <!-- Progress Bar -->
-              <div class="space-y-1">
-                <div class="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
-                  <span>{{ col.owned_count }} / {{ col.total_parts }} on disk · {{ col.in_library_count }} in library</span>
-                  <span>{{ progressPct(col) }}%</span>
-                </div>
-                <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <!-- Slim Progress Bar -->
+              <div class="flex items-center gap-2.5">
+                <div class="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-muted">
                   <div
                     class="h-full rounded-full bg-primary transition-all"
                     :style="{ width: `${progressPct(col)}%` }"
                   />
                 </div>
+                <span class="text-[11px] text-muted-foreground tabular-nums">
+                  {{ progressPct(col) }}%
+                </span>
               </div>
+            </div>
 
-              <!-- Quick Config Row -->
-              <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
+            <!-- Action Controls -->
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <Button
+                v-if="col.missing_count > 0"
+                size="sm"
+                class="h-10 sm:h-8 text-xs"
+                :disabled="addingMovieKey !== null"
+                @click="addMissing(col)"
+              >
+                <LoaderCircle
+                  v-if="addingMovieKey === `${col.id}:all`"
+                  class="mr-1 size-3.5 animate-spin"
+                />
+                <Plus v-else class="mr-1 size-3.5" />
+                Add Missing ({{ col.missing_count }})
+              </Button>
+              <Button
+                size="sm"
+                :variant="col.monitored ? 'secondary' : 'outline'"
+                class="h-10 sm:h-8 text-xs"
+                :disabled="busyCollectionId === col.id"
+                @click="updateCollectionField(col, { monitored: !col.monitored })"
+              >
+                <Eye v-if="col.monitored" class="mr-1 size-3.5" />
+                <EyeOff v-else class="mr-1 size-3.5" />
+                {{ col.monitored ? 'Monitored' : 'Unmonitored' }}
+              </Button>
+              <Button
+                size="sm"
+                :variant="openSettingsIds.has(col.id) ? 'secondary' : 'outline'"
+                class="h-10 w-10 p-0 sm:h-8 sm:w-8"
+                :aria-label="`Settings for ${col.title}`"
+                :aria-expanded="openSettingsIds.has(col.id)"
+                @click="toggleSettings(col.id)"
+              >
+                <SlidersHorizontal class="size-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          <!-- Collapsible Collection Defaults & Sync -->
+          <div
+            v-if="openSettingsIds.has(col.id)"
+            class="rounded-lg border bg-muted/30 p-3 space-y-3"
+          >
+            <p v-if="col.overview" class="text-xs text-muted-foreground">
+              {{ col.overview }}
+            </p>
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 items-end">
+              <label class="space-y-1">
+                <span class="block text-xs font-medium text-muted-foreground">Target Library</span>
                 <select
                   :value="col.library_id ?? ''"
                   aria-label="Target movie library"
-                  class="h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+                  class="h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   :disabled="busyCollectionId === col.id"
                   @change="updateCollectionField(col, { library_id: ($event.target as HTMLSelectElement).value })"
                 >
@@ -398,10 +457,14 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
                     {{ lib.name }}
                   </option>
                 </select>
+              </label>
+
+              <label class="space-y-1">
+                <span class="block text-xs font-medium text-muted-foreground">Default Quality Profile</span>
                 <select
                   :value="col.quality_profile_id ?? ''"
                   aria-label="Quality profile"
-                  class="h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+                  class="h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   :disabled="busyCollectionId === col.id"
                   @change="updateCollectionField(col, { quality_profile_id: ($event.target as HTMLSelectElement).value })"
                 >
@@ -410,10 +473,14 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
                     {{ prof.name }}
                   </option>
                 </select>
+              </label>
+
+              <label class="space-y-1">
+                <span class="block text-xs font-medium text-muted-foreground">Min. Availability</span>
                 <select
                   :value="col.minimum_availability"
                   aria-label="Minimum availability"
-                  class="h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
+                  class="h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   :disabled="busyCollectionId === col.id"
                   @change="updateCollectionField(col, { minimum_availability: ($event.target as HTMLSelectElement).value })"
                 >
@@ -421,118 +488,184 @@ async function addMissing(col: CollectionItem, tmdbIds?: number[]) {
                   <option value="in_cinemas">In Cinemas</option>
                   <option value="released">Released</option>
                 </select>
-              </div>
-            </div>
+              </label>
 
-            <!-- Action Buttons -->
-            <div class="flex flex-wrap items-center gap-2 sm:flex-col sm:items-end">
               <Button
                 size="sm"
                 variant="outline"
-                class="h-10 sm:h-8 text-xs"
-                :disabled="busyCollectionId === col.id"
-                @click="updateCollectionField(col, { monitored: !col.monitored })"
-              >
-                <EyeOff v-if="col.monitored" class="mr-1 size-3.5" />
-                <Eye v-else class="mr-1 size-3.5" />
-                {{ col.monitored ? 'Unmonitor' : 'Monitor' }}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                class="h-10 sm:h-8 text-xs"
+                class="h-10 sm:h-8 w-full text-xs"
                 :disabled="busyCollectionId === col.id"
                 @click="syncOne(col)"
               >
-                <LoaderCircle v-if="busyCollectionId === col.id" class="mr-1 size-3.5 animate-spin" />
-                <RefreshCw v-else class="mr-1 size-3.5" />
+                <LoaderCircle v-if="busyCollectionId === col.id" class="mr-1.5 size-3.5 animate-spin" />
+                <RefreshCw v-else class="mr-1.5 size-3.5" />
                 Sync TMDB
-              </Button>
-              <Button
-                v-if="col.missing_count > 0"
-                size="sm"
-                class="h-10 sm:h-8 text-xs"
-                :disabled="addingMovieKey !== null"
-                @click="addMissing(col)"
-              >
-                <LoaderCircle v-if="addingMovieKey === `${col.id}:all`" class="mr-1 size-3.5 animate-spin" />
-                <Plus v-else class="mr-1 size-3.5" />
-                Add Missing ({{ col.missing_count }})
               </Button>
             </div>
           </div>
 
-          <!-- Expandable Parts List -->
-          <div class="border-t pt-2">
-            <button
-              type="button"
-              class="flex w-full items-center justify-between py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-              @click="toggleExpanded(col.id)"
+          <!-- Always-Visible Horizontal Poster Strip -->
+          <div class="flex max-w-full gap-3 overflow-x-auto pb-1">
+            <div
+              v-for="part in col.parts"
+              :key="part.tmdb_id"
+              class="flex w-[108px] sm:w-[116px] shrink-0 flex-col gap-1.5"
             >
-              <span>Movies in Collection ({{ col.parts.length }})</span>
-              <ChevronUp v-if="expandedIds.has(col.id)" class="size-4" />
-              <ChevronDown v-else class="size-4" />
-            </button>
-
-            <div v-if="expandedIds.has(col.id)" class="mt-2 divide-y rounded-md border">
-              <div
-                v-for="part in col.parts"
-                :key="part.tmdb_id"
-                class="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <RouterLink
-                      v-if="part.media_item_id"
-                      :to="`/media/${part.media_item_id}`"
-                      class="font-medium text-sm text-primary hover:underline wrap-anywhere"
+              <!-- Owned or Wanted (In Library) -->
+              <template v-if="part.in_library && part.media_item_id">
+                <RouterLink
+                  :to="`/media/${part.media_item_id}`"
+                  class="group block space-y-1.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <div
+                    class="relative aspect-[2/3] w-full overflow-hidden rounded-lg border bg-muted shadow-sm transition-transform group-hover:scale-[1.02]"
+                    :class="part.has_file ? 'border-emerald-500/40' : 'border-sky-500/40'"
+                  >
+                    <img
+                      v-if="part.poster_url"
+                      :src="part.poster_url"
+                      :alt="part.title"
+                      class="h-full w-full object-cover"
+                      loading="lazy"
+                    />
+                    <div
+                      v-else
+                      class="flex h-full w-full flex-col items-center justify-center gap-1.5 p-2 text-center text-muted-foreground"
                     >
-                      {{ part.title }}
-                    </RouterLink>
-                    <span v-else class="font-medium text-sm text-foreground wrap-anywhere">
-                      {{ part.title }}
+                      <Film class="size-5 opacity-60" />
+                      <span class="line-clamp-3 text-[11px] font-medium leading-tight">
+                        {{ part.title }}
+                      </span>
+                    </div>
+                    <span
+                      v-if="part.has_file"
+                      class="absolute top-1.5 right-1.5 inline-flex size-5 items-center justify-center rounded-full bg-emerald-600 text-white shadow-sm"
+                      aria-label="On Disk"
+                    >
+                      <Check class="size-3" />
                     </span>
-                    <span v-if="part.year" class="text-xs text-muted-foreground tabular-nums">
-                      ({{ part.year }})
+                    <span
+                      v-else
+                      class="absolute top-1.5 right-1.5 inline-flex size-5 items-center justify-center rounded-full bg-sky-600 text-white shadow-sm"
+                      aria-label="Wanted"
+                    >
+                      <Clock class="size-3" />
                     </span>
                   </div>
+                  <div class="min-w-0 space-y-0.5">
+                    <p
+                      class="truncate text-xs font-medium text-foreground group-hover:text-primary"
+                      :title="part.title"
+                    >
+                      {{ part.title }}
+                    </p>
+                    <p
+                      class="text-[11px] font-medium tabular-nums"
+                      :class="
+                        part.has_file
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-sky-700 dark:text-sky-400'
+                      "
+                    >
+                      {{ part.has_file ? 'On Disk' : 'Wanted' }}<template v-if="part.year"> · {{ part.year }}</template>
+                    </p>
+                  </div>
+                </RouterLink>
+              </template>
+
+              <!-- Excluded -->
+              <template v-else-if="part.excluded">
+                <div class="space-y-1.5">
+                  <div class="relative aspect-[2/3] w-full overflow-hidden rounded-lg border bg-muted opacity-55 grayscale">
+                    <img
+                      v-if="part.poster_url"
+                      :src="part.poster_url"
+                      :alt="part.title"
+                      class="h-full w-full object-cover"
+                      loading="lazy"
+                    />
+                    <div
+                      v-else
+                      class="flex h-full w-full flex-col items-center justify-center gap-1.5 p-2 text-center text-muted-foreground"
+                    >
+                      <Film class="size-5 opacity-60" />
+                      <span class="line-clamp-3 text-[11px] font-medium leading-tight">
+                        {{ part.title }}
+                      </span>
+                    </div>
+                    <span class="absolute top-1.5 right-1.5 rounded-full bg-background/90 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground shadow-sm">
+                      Excluded
+                    </span>
+                  </div>
+                  <div class="min-w-0 space-y-0.5">
+                    <p class="truncate text-xs font-medium text-muted-foreground" :title="part.title">
+                      {{ part.title }}
+                    </p>
+                    <p class="text-[11px] text-muted-foreground tabular-nums">
+                      Excluded<template v-if="part.year"> · {{ part.year }}</template>
+                    </p>
+                  </div>
                 </div>
-                <div class="flex items-center gap-2 shrink-0">
-                  <Badge
-                    v-if="part.has_file"
-                    variant="outline"
-                    class="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-400"
-                  >
-                    <Check class="mr-1 size-3" />
-                    On Disk
-                  </Badge>
-                  <Badge v-else-if="part.in_library" variant="secondary" class="text-[10px]">
-                    In Library
-                  </Badge>
-                  <Badge v-else-if="part.excluded" variant="outline" class="text-[10px] text-muted-foreground">
-                    Excluded
-                  </Badge>
-                  <Button
+              </template>
+
+              <!-- Missing (click poster or + Add to open AddMediaModal) -->
+              <template v-else>
+                <button
+                  type="button"
+                  :aria-label="`Add ${part.title} to library`"
+                  class="group relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-dashed border-amber-500/70 bg-muted text-left shadow-sm cursor-pointer transition-all hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  @click="openAddModal(col, part)"
+                >
+                  <img
+                    v-if="part.poster_url"
+                    :src="part.poster_url"
+                    :alt="part.title"
+                    class="h-full w-full object-cover opacity-75 grayscale-[55%] transition-all group-hover:opacity-100 group-hover:grayscale-0"
+                    loading="lazy"
+                  />
+                  <div
                     v-else
+                    class="flex h-full w-full flex-col items-center justify-center gap-1.5 p-2 text-center text-muted-foreground opacity-80 transition-opacity group-hover:opacity-100"
+                  >
+                    <Film class="size-5 opacity-60" />
+                    <span class="line-clamp-3 text-[11px] font-medium leading-tight">
+                      {{ part.title }}
+                    </span>
+                  </div>
+                  <span class="absolute top-1.5 right-1.5 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-semibold text-black shadow-sm">
+                    Missing
+                  </span>
+                </button>
+                <div class="min-w-0 space-y-1">
+                  <p class="truncate text-xs font-medium text-foreground" :title="part.title">
+                    {{ part.title }}
+                  </p>
+                  <Button
                     size="sm"
                     variant="outline"
-                    class="h-9 sm:h-7 text-xs"
-                    :disabled="addingMovieKey !== null"
-                    @click="addMissing(col, [part.tmdb_id])"
+                    class="h-9 sm:h-7 w-full text-xs"
+                    @click="openAddModal(col, part)"
                   >
-                    <LoaderCircle
-                      v-if="addingMovieKey === `${col.id}:${part.tmdb_id}`"
-                      class="mr-1 size-3 animate-spin"
-                    />
-                    <Plus v-else class="mr-1 size-3" />
+                    <Plus class="mr-1 size-3" />
                     Add
                   </Button>
                 </div>
-              </div>
+              </template>
             </div>
           </div>
         </CardContent>
       </Card>
     </div>
+
+    <!-- Per-Movie Add Modal (lets user pick Quality Profile, Library, Root Folder, Tags, etc.) -->
+    <AddMediaModal
+      :target="addModalTarget"
+      default-media-type="movies"
+      :default-library-id="addModalCollection?.library_id ?? undefined"
+      :default-quality-profile-id="addModalCollection?.quality_profile_id ?? undefined"
+      :default-minimum-availability="addModalCollection?.minimum_availability ?? undefined"
+      @close="closeAddModal"
+      @added="onModalAdded"
+    />
   </div>
 </template>

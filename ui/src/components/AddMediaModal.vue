@@ -64,6 +64,8 @@ const props = defineProps<{
   libraries?: SearchLibraryOption[]
   defaultMediaType?: 'movies' | 'tv' | 'anime'
   defaultLibraryId?: string
+  defaultQualityProfileId?: string
+  defaultMinimumAvailability?: string
 }>()
 
 const emit = defineEmits<{
@@ -229,8 +231,11 @@ function translateSeriesType(value: string, fallback: string): string {
 }
 
 function defaultProfileFor(lib: SearchLibraryOption | undefined): string {
-  if (lib?.default_quality_profile_id) return lib.default_quality_profile_id
   const pool = compatibleProfiles.value
+  if (props.defaultQualityProfileId && pool.some((p) => p.id === props.defaultQualityProfileId)) {
+    return props.defaultQualityProfileId
+  }
+  if (lib?.default_quality_profile_id) return lib.default_quality_profile_id
   const last = getSavedLastProfileId()
   if (last && pool.some((p) => p.id === last)) return last
   const hd = pool.find((p) => p.name.toLowerCase().includes('hd-1080p'))
@@ -275,7 +280,8 @@ function resetTargetsForCurrentType() {
     const preferred =
       (props.defaultLibraryId && matching.find((l) => l.id === props.defaultLibraryId)) ||
       matching[0]
-    minimumAvailability.value = preferred.default_minimum_availability || 'released'
+    minimumAvailability.value =
+      props.defaultMinimumAvailability || preferred.default_minimum_availability || 'released'
     useSeasonFolders.value = preferred.default_use_season_folders ?? true
     lastDefaultTagsStr = (preferred.default_tags ?? []).join(', ')
     tagsInput.value = lastDefaultTagsStr
