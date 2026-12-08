@@ -66,6 +66,15 @@ struct CreateUserRequest {
     role_names: Vec<String>,
 }
 
+/// Distinguishes an omitted JSON field (`None`) from an explicit `null` (`Some(None)`).
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct UpdateUserRequest {
     disabled: Option<bool>,
@@ -74,6 +83,7 @@ struct UpdateUserRequest {
     /// When `Some(pw)` (non-empty): resets the user's local password and revokes their sessions.
     new_password: Option<String>,
     role_names: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     policy_overrides: Option<Option<UserPolicyOverrides>>,
 }
 
