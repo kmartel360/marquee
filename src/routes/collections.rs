@@ -67,7 +67,7 @@ async fn update_collection(
     Path(id): Path<String>,
     Json(body): Json<UpdateCollectionRequest>,
 ) -> Result<Json<CollectionView>, AppError> {
-    auth.require_permission("library.edit")?;
+    auth.require_permission("library.manage")?;
     let existing = collections::Entity::find_by_id(&id)
         .one(&state.db)
         .await
@@ -130,7 +130,7 @@ async fn sync_all(
     auth: AuthUser,
     body: Option<Json<SyncAllCollectionsRequest>>,
 ) -> Result<Json<CollectionBatchSyncResult>, AppError> {
-    auth.require_permission("library.edit")?;
+    auth.require_permission("library.manage")?;
     let include_unmonitored = body.map(|Json(b)| b.include_unmonitored).unwrap_or(true);
     let res = sync_all_collections(
         &state.db,
@@ -148,7 +148,7 @@ async fn sync_one(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<CollectionSyncResult>, AppError> {
-    auth.require_permission("library.edit")?;
+    auth.require_permission("library.manage")?;
     let res = sync_collection(&state.db, &state.secret_key, &state.http_client, &id)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
@@ -167,7 +167,7 @@ async fn add_missing(
     Path(id): Path<String>,
     body: Option<Json<AddMissingRequest>>,
 ) -> Result<Json<Vec<AddedCollectionMovie>>, AppError> {
-    auth.require_permission("library.edit")?;
+    auth.require_permission("library.manage")?;
     let tmdb_ids = body.and_then(|Json(b)| b.tmdb_ids);
     let added = add_missing_movies(
         &state.db,

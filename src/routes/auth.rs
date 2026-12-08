@@ -179,26 +179,26 @@ pub fn parse_user_preferences(raw: Option<&str>) -> UserPreferences {
 }
 
 fn validate_appearance(app: &AppearancePreferences) -> Result<(), AppError> {
-    if let Some(ref mode) = app.color_mode {
-        if !matches!(mode.as_str(), "dark" | "light" | "system") {
-            return Err(AppError::BadRequest(format!(
-                "Invalid color_mode '{}': expected dark, light, or system",
-                mode
-            )));
-        }
+    if let Some(ref mode) = app.color_mode
+        && !matches!(mode.as_str(), "dark" | "light" | "system")
+    {
+        return Err(AppError::BadRequest(format!(
+            "Invalid color_mode '{}': expected dark, light, or system",
+            mode
+        )));
     }
-    if let Some(ref theme) = app.theme {
-        if !matches!(
+    if let Some(ref theme) = app.theme
+        && !matches!(
             theme.as_str(),
             "neutral" | "amber" | "cobalt" | "emerald" | "violet" | "crimson" | "oled"
-        ) {
-            return Err(AppError::BadRequest(format!("Invalid theme '{}'", theme)));
-        }
+        )
+    {
+        return Err(AppError::BadRequest(format!("Invalid theme '{}'", theme)));
     }
-    if let Some(ref radius) = app.radius {
-        if !matches!(radius.as_str(), "sharp" | "compact" | "standard" | "rounded") {
-            return Err(AppError::BadRequest(format!("Invalid radius '{}'", radius)));
-        }
+    if let Some(ref radius) = app.radius
+        && !matches!(radius.as_str(), "sharp" | "compact" | "standard" | "rounded")
+    {
+        return Err(AppError::BadRequest(format!("Invalid radius '{}'", radius)));
     }
     Ok(())
 }
@@ -270,10 +270,10 @@ async fn load_onboarding_state(
         .await
         .map_err(AppError::Internal)?;
 
-    if let Some(json_str) = raw {
-        if let Ok(parsed) = serde_json::from_str::<OnboardingState>(&json_str) {
-            return Ok(parsed);
-        }
+    if let Some(json_str) = raw
+        && let Ok(parsed) = serde_json::from_str::<OnboardingState>(&json_str)
+    {
+        return Ok(parsed);
     }
 
     // Existing instances (with users created prior to onboarding state tracking) are treated as completed.

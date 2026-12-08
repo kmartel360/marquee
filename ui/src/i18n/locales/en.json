@@ -296,7 +296,7 @@
     },
     "editProfileTitle": "Edit Profile & Password",
     "editProfileDescription": "Update your email address or change your local Marquee password.",
-    "emailPlaceholder": "you@example.com",
+    "emailPlaceholder": "you{'@'}example.com",
     "currentPassword": "Current Password",
     "currentPasswordPlaceholder": "Required to change password",
     "newPassword": "New Password",

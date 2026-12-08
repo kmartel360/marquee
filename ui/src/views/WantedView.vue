@@ -59,8 +59,10 @@ interface WantedCutoffItem {
 }
 
 interface PaginatedResponse<T> {
-  items: T[]
-  pagination: PaginationMeta
+  data?: T[]
+  meta?: PaginationMeta
+  items?: T[]
+  pagination?: PaginationMeta
 }
 
 const shell = useShellStore()
@@ -141,14 +143,24 @@ async function fetchWanted() {
       const res = await apiFetch<PaginatedResponse<WantedMissingItem>>(
         `/api/v1/wanted/missing?${params.toString()}`,
       )
-      missingItems.value = res.items ?? []
-      pagination.value = res.pagination
+      missingItems.value = res.data ?? res.items ?? []
+      pagination.value = res.meta ?? res.pagination ?? {
+        page: page.value,
+        page_size: pageSize,
+        total: missingItems.value.length,
+        total_pages: 1,
+      }
     } else {
       const res = await apiFetch<PaginatedResponse<WantedCutoffItem>>(
         `/api/v1/wanted/cutoff?${params.toString()}`,
       )
-      cutoffItems.value = res.items ?? []
-      pagination.value = res.pagination
+      cutoffItems.value = res.data ?? res.items ?? []
+      pagination.value = res.meta ?? res.pagination ?? {
+        page: page.value,
+        page_size: pageSize,
+        total: cutoffItems.value.length,
+        total_pages: 1,
+      }
     }
   } catch (e) {
     error.value = formatApiError(e, t('wanted.loadFailed'))

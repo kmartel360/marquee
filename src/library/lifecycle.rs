@@ -178,21 +178,21 @@ pub fn pick_profile_for_tier(
     };
 
     // Exact or strong tier match
-    if tier_l.contains("remux") && (tier_l.contains("4k") || tier_l.contains("2160")) {
-        if let Some(p) = pool
+    if tier_l.contains("remux")
+        && (tier_l.contains("4k") || tier_l.contains("2160"))
+        && let Some(p) = pool
             .iter()
             .find(|p| p.name.to_ascii_lowercase().contains("remux") && p.name.contains("2160"))
-        {
-            return Some(p.id.clone());
-        }
+    {
+        return Some(p.id.clone());
     }
-    if tier_l.contains("4k") || tier_l.contains("2160") || tier_l.contains("uhd") {
-        if let Some(p) = pool.iter().find(|p| {
+    if (tier_l.contains("4k") || tier_l.contains("2160") || tier_l.contains("uhd"))
+        && let Some(p) = pool.iter().find(|p| {
             let n = p.name.to_ascii_lowercase();
             n.contains("4k") || n.contains("2160") || n.contains("ultra-hd") || n.contains("uhd")
-        }) {
-            return Some(p.id.clone());
-        }
+        })
+    {
+        return Some(p.id.clone());
     }
     if tier_l.contains("1080") {
         if let Some(p) = pool

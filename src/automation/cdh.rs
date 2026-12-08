@@ -313,8 +313,8 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
         // Case A: Post-seed cleanup for already-imported torrents
         if tracked.state == "imported_seeding" {
             if is_seeding_finished(q_item, &tracked, &cfg, indexer_opt) {
-                if client_row.remove_completed {
-                    if let Err(err) = remove_queue_item(
+                if client_row.remove_completed
+                    && let Err(err) = remove_queue_item(
                         &deps.db,
                         &deps.secret_key,
                         &deps.http_client,
@@ -326,14 +326,13 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
                         None,
                     )
                     .await
-                    {
-                        tracing::warn!(
-                            tracked_id = %tracked.id,
-                            error = %err,
-                            "failed to remove finished seeding torrent"
-                        );
-                        continue;
-                    }
+                {
+                    tracing::warn!(
+                        tracked_id = %tracked.id,
+                        error = %err,
+                        "failed to remove finished seeding torrent"
+                    );
+                    continue;
                 }
                 let _ = update_tracked_state(
                     &deps.db,
@@ -1110,8 +1109,8 @@ async fn handle_completed_download(
     };
 
     let final_state = if importing_row.protocol == "usenet" {
-        if client_row.remove_completed {
-            if let Err(err) = remove_queue_item(
+        if client_row.remove_completed
+            && let Err(err) = remove_queue_item(
                 &deps.db,
                 &deps.secret_key,
                 &deps.http_client,
@@ -1123,13 +1122,12 @@ async fn handle_completed_download(
                 None,
             )
             .await
-            {
-                tracing::warn!(
-                    tracked_id = %importing_row.id,
-                    error = %err,
-                    "failed to remove completed usenet job from client"
-                );
-            }
+        {
+            tracing::warn!(
+                tracked_id = %importing_row.id,
+                error = %err,
+                "failed to remove completed usenet job from client"
+            );
         }
         "imported"
     } else if client_row.remove_completed

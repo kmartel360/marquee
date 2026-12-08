@@ -65,9 +65,68 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
+  test-postgres:
+    name: Dual-DB Verification (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: marquee
+          POSTGRES_PASSWORD: marquee
+          POSTGRES_DB: marquee
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "ui/package-lock.json"
+
+      - name: Build UI bundle (embedded by rust-embed)
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install lld linker & psql client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld postgresql-client
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run PostgreSQL 16 migration & integration tests
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+          PGPASSWORD: marquee
+          TEST_DATABASE_URL: postgres://marquee:marquee@127.0.0.1:5432/marquee
+        run: |
+          for t in \
+            smoke::healthz_returns_ok_with_request_id \
+            freeze_stabilization::collections_sync_monitor_and_add_missing_end_to_end \
+            freeze_stabilization::release_profiles_crud_arr_v3_and_backup_restore \
+            freeze_stabilization::mass_edit_and_season_pass_bulk_operations; do
+            psql -h 127.0.0.1 -U marquee -d marquee -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >/dev/null
+            echo "=== PostgreSQL 16: $t ==="
+            cargo test --test integration "$t" -- --exact
+          done
+
   docker:
     name: Build & Push Docker Image (GHCR)
-    needs: test
+    needs: [test, test-postgres]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:

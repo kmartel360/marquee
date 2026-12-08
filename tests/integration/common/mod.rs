@@ -38,10 +38,24 @@ impl TestApp {
         Self::with_options(None, None, 100).await
     }
 
+    pub async fn with_read_only() -> Self {
+        Self::with_options_and_read_only(None, None, 100, true).await
+    }
+
     pub async fn with_options(
         public_url: Option<&str>,
         trusted_proxies: Option<&str>,
         auth_rate_limit_burst: u32,
+    ) -> Self {
+        Self::with_options_and_read_only(public_url, trusted_proxies, auth_rate_limit_burst, false)
+            .await
+    }
+
+    pub async fn with_options_and_read_only(
+        public_url: Option<&str>,
+        trusted_proxies: Option<&str>,
+        auth_rate_limit_burst: u32,
+        read_only_mode: bool,
     ) -> Self {
         let tmp = TempDir::new().expect("create tempdir");
         let (parsed_url, public_origin, base_path) = match public_url {
@@ -68,7 +82,7 @@ impl TestApp {
             secret_key_env: None,
             frame_ancestors: "'none'".to_string(),
             log_format: LogFormat::Pretty,
-            read_only_mode: false,
+            read_only_mode,
         };
 
         let db = db::connect_and_migrate(&config)

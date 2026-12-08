@@ -896,17 +896,16 @@ pub async fn enrich_anime_media_item(
             ep_am.absolute_number = Set(new_abs);
             changed = true;
         }
-        if let Some(x) = xem {
-            if new_scene_s != ep.scene_season_number
+        if let Some(x) = xem
+            && (new_scene_s != ep.scene_season_number
                 || new_scene_e != ep.scene_episode_number
-                || new_scene_abs != ep.scene_absolute_number
-            {
-                ep_am.scene_season_number = Set(x.scene_season);
-                ep_am.scene_episode_number = Set(x.scene_episode);
-                ep_am.scene_absolute_number = Set(x.scene_absolute);
-                changed = true;
-                xem_episodes_mapped += 1;
-            }
+                || new_scene_abs != ep.scene_absolute_number)
+        {
+            ep_am.scene_season_number = Set(x.scene_season);
+            ep_am.scene_episode_number = Set(x.scene_episode);
+            ep_am.scene_absolute_number = Set(x.scene_absolute);
+            changed = true;
+            xem_episodes_mapped += 1;
         }
         if ep.air_timestamp.is_none()
             && let Some((na_ep, na_dt)) = next_airing_ep

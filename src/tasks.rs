@@ -15,8 +15,8 @@ use crate::{
     db::entities::{
         api_keys, custom_formats, delay_profiles, download_clients, indexers, libraries,
         media_servers, notification_channels, profile_sync_sources, quality_profiles,
-        remote_path_mappings, roles, root_folders, settings, user_identities, user_roles, users,
-        version_targets, virtual_libraries,
+        release_profiles, remote_path_mappings, roles, root_folders, settings, user_identities,
+        user_roles, users, version_targets, virtual_libraries,
     },
     events::EventBus,
     http_client::HttpClientFactory,
@@ -88,6 +88,8 @@ pub struct ConfigBackupBundle {
     #[serde(default)]
     pub delay_profiles: Vec<delay_profiles::Model>,
     #[serde(default)]
+    pub release_profiles: Vec<release_profiles::Model>,
+    #[serde(default)]
     pub download_clients: Vec<download_clients::Model>,
     #[serde(default)]
     pub remote_path_mappings: Vec<remote_path_mappings::Model>,
@@ -111,6 +113,7 @@ pub struct BackupRestoreSummary {
     pub restored_quality_profiles: usize,
     pub restored_custom_formats: usize,
     pub restored_delay_profiles: usize,
+    pub restored_release_profiles: usize,
     pub restored_download_clients: usize,
     pub restored_indexers: usize,
     pub restored_media_servers: usize,
@@ -572,6 +575,7 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
     let custom_format_rows = custom_formats::Entity::find().all(db).await?;
     let sync_source_rows = profile_sync_sources::Entity::find().all(db).await?;
     let delay_profile_rows = delay_profiles::Entity::find().all(db).await?;
+    let release_profile_rows = release_profiles::Entity::find().all(db).await?;
     let download_client_rows = download_clients::Entity::find().all(db).await?;
     let remote_path_rows = remote_path_mappings::Entity::find().all(db).await?;
     let indexer_rows = indexers::Entity::find().all(db).await?;
@@ -607,6 +611,7 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
         custom_formats: custom_format_rows,
         profile_sync_sources: sync_source_rows,
         delay_profiles: delay_profile_rows,
+        release_profiles: release_profile_rows,
         download_clients: download_client_rows,
         remote_path_mappings: remote_path_rows,
         indexers: indexer_rows,
@@ -1001,6 +1006,7 @@ pub async fn restore_backup_bytes(
         restored_quality_profiles: bundle.quality_profiles.len(),
         restored_custom_formats: bundle.custom_formats.len(),
         restored_delay_profiles: bundle.delay_profiles.len(),
+        restored_release_profiles: bundle.release_profiles.len(),
         restored_download_clients: bundle.download_clients.len(),
         restored_indexers: bundle.indexers.len(),
         restored_media_servers: bundle.media_servers.len(),
@@ -1018,6 +1024,7 @@ pub async fn restore_backup_bytes(
             + bundle.custom_formats.len()
             + bundle.profile_sync_sources.len()
             + bundle.delay_profiles.len()
+            + bundle.release_profiles.len()
             + bundle.download_clients.len()
             + bundle.remote_path_mappings.len()
             + bundle.indexers.len()
@@ -1079,15 +1086,14 @@ pub async fn restore_backup_bytes(
                 {
                     users::Entity::delete_by_id(conflict.id).exec(txn).await?;
                 }
-                if let Some(ref email) = row.email {
-                    if let Some(conflict) = users::Entity::find()
+                if let Some(ref email) = row.email
+                    && let Some(conflict) = users::Entity::find()
                         .filter(users::Column::Email.eq(email))
                         .filter(users::Column::Id.ne(&row.id))
                         .one(txn)
                         .await?
-                    {
-                        users::Entity::delete_by_id(conflict.id).exec(txn).await?;
-                    }
+                {
+                    users::Entity::delete_by_id(conflict.id).exec(txn).await?;
                 }
                 let exists = users::Entity::find_by_id(&row.id).one(txn).await?.is_some();
                 let active = row.into_active_model().reset_all();
@@ -1371,6 +1377,20 @@ pub async fn restore_backup_bytes(
             // 10. Indexers
             for row in bundle.indexers {
                 let exists = indexers::Entity::find_by_id(&row.id)
+                    .one(txn)
+                    .await?
+                    .is_some();
+                let active = row.into_active_model().reset_all();
+                if exists {
+                    active.update(txn).await?;
+                } else {
+                    active.insert(txn).await?;
+                }
+            }
+
+            // 10b. Release Profiles (after Indexers due to optional indexer_id reference)
+            for row in bundle.release_profiles {
+                let exists = release_profiles::Entity::find_by_id(&row.id)
                     .one(txn)
                     .await?
                     .is_some();

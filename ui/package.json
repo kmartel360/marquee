@@ -10,7 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "vue-tsc --noEmit",
-    "i18n:check": "node scripts/check-i18n.mjs"
+    "i18n:check": "node scripts/check-i18n.mjs",
+    "qa:responsive": "node scripts/qa-responsive-audit.mjs"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",

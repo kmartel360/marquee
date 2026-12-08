@@ -1,0 +1,131 @@
+# Test stack for all Marquee-supported download clients EXCEPT qBittorrent and SABnzbd.
+# All services attach to the existing external Docker network `wg1` and include Unraid UI labels.
+#
+# Included clients:
+#   - Transmission  (torrent)  -> http://marquee-test-transmission:9091  (or http://<host>:9091)
+#   - Deluge        (torrent)  -> http://marquee-test-deluge:8112        (or http://<host>:8112)
+#   - rTorrent      (torrent)  -> http://marquee-test-rtorrent:8000      (or http://<host>:18000)
+#   - NZBGet        (usenet)   -> http://marquee-test-nzbget:6789        (or http://<host>:6789)
+#
+# Note: Marquee also supports `torrent_blackhole` and `usenet_blackhole`, which are local
+# watch-folder clients and do not require containers.
+#
+# Usage:
+#   docker compose -f docker-compose.downloaders-test.yml up -d
+#   docker compose -f docker-compose.downloaders-test.yml down
+
+services:
+  transmission:
+    image: lscr.io/linuxserver/transmission:latest
+    container_name: marquee-test-transmission
+    restart: unless-stopped
+    environment:
+      - PUID=${PUID:-99}
+      - PGID=${PGID:-100}
+      - TZ=${TZ:-America/New_York}
+      - USER=${TRANSMISSION_USER:-admin}
+      - PASS=${TRANSMISSION_PASS:-marquee-test}
+    ports:
+      - "9091:9091"
+      - "51413:51413/tcp"
+      - "51413:51413/udp"
+    volumes:
+      - ${APPDATA_DIR:-/mnt/user/appdata/marquee-test}/transmission:/config
+      - ${DATA_DIR:-/mnt/user/data}:/data
+    labels:
+      - net.unraid.docker.managed=composeman
+      - net.unraid.docker.webui=http://[IP]:[PORT:9091]/
+      - net.unraid.docker.icon=https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/transmission.png
+      - net.unraid.docker.shell=bash
+    networks:
+      - wg1
+
+  deluge:
+    image: lscr.io/linuxserver/deluge:latest
+    container_name: marquee-test-deluge
+    restart: unless-stopped
+    environment:
+      - PUID=${PUID:-99}
+      - PGID=${PGID:-100}
+      - TZ=${TZ:-America/New_York}
+      - DELUGE_LOGLEVEL=error
+    ports:
+      # Web UI / JSON-RPC (default password: "deluge")
+      - "8112:8112"
+      - "58846:58846"
+      # Remapped from 6881 to avoid colliding with qBittorrent
+      - "58881:6881/tcp"
+      - "58881:6881/udp"
+    volumes:
+      - ${APPDATA_DIR:-/mnt/user/appdata/marquee-test}/deluge:/config
+      - ${DATA_DIR:-/mnt/user/data}:/data
+    labels:
+      - net.unraid.docker.managed=composeman
+      - net.unraid.docker.webui=http://[IP]:[PORT:8112]/
+      - net.unraid.docker.icon=https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/deluge.png
+      - net.unraid.docker.shell=bash
+    networks:
+      - wg1
+
+  rtorrent:
+    image: crazymax/rtorrent-rutorrent:latest
+    container_name: marquee-test-rtorrent
+    restart: unless-stopped
+    environment:
+      - PUID=${PUID:-99}
+      - PGID=${PGID:-100}
+      - TZ=${TZ:-America/New_York}
+      - XMLRPC_PORT=8000
+      - RUTORRENT_PORT=8080
+      - RT_INC_PORT=50000
+      - RT_DHT_PORT=50001
+    ulimits:
+      nproc: 65535
+      nofile:
+        soft: 32000
+        hard: 40000
+    ports:
+      # XML-RPC endpoint for Marquee (remapped from 8000 to 18000 on host)
+      - "${RTORRENT_XMLRPC_PORT:-18000}:8000"
+      # ruTorrent Web UI (remapped from 8080 to 18080 on host)
+      - "${RUTORRENT_WEBUI_PORT:-18080}:8080"
+      - "${RTORRENT_INC_PORT:-51000}:50000/tcp"
+      - "${RTORRENT_DHT_PORT:-51001}:50001/udp"
+    volumes:
+      # crazymax/rtorrent-rutorrent stores config/session state in /data and downloads in /downloads
+      - ${APPDATA_DIR:-/mnt/user/appdata/marquee-test}/rtorrent:/data
+      - ${DATA_DIR:-/mnt/user/data}:/downloads
+    labels:
+      - net.unraid.docker.managed=composeman
+      - net.unraid.docker.webui=http://[IP]:[PORT:8080]/
+      - net.unraid.docker.icon=https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/rutorrent.png
+      - net.unraid.docker.shell=sh
+    networks:
+      - wg1
+
+  nzbget:
+    image: lscr.io/linuxserver/nzbget:latest
+    container_name: marquee-test-nzbget
+    restart: unless-stopped
+    environment:
+      - PUID=${PUID:-99}
+      - PGID=${PGID:-100}
+      - TZ=${TZ:-America/New_York}
+      - NZBGET_USER=${NZBGET_USER:-nzbget}
+      - NZBGET_PASS=${NZBGET_PASS:-marquee-test}
+    ports:
+      - "6789:6789"
+    volumes:
+      - ${APPDATA_DIR:-/mnt/user/appdata/marquee-test}/nzbget:/config
+      - ${DATA_DIR:-/mnt/user/data}:/data
+    labels:
+      - net.unraid.docker.managed=composeman
+      - net.unraid.docker.webui=http://[IP]:[PORT:6789]/
+      - net.unraid.docker.icon=https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/nzbget.png
+      - net.unraid.docker.shell=bash
+    networks:
+      - wg1
+
+networks:
+  wg1:
+    external: true

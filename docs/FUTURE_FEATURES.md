@@ -2,6 +2,8 @@
 
 This document tracks scoped feature ideas and architectural notes that are intentionally parked on the back burner for future implementation.
 
+> **Feature Freeze Notice:** Marquee is currently in a **feature freeze** for QA and stabilization (see [`FEATURE_FREEZE_QA.md`](./FEATURE_FREEZE_QA.md)). No items from this backlog should be started until the freeze exit criteria are met.
+
 ---
 
 ## 1. Media-Folder Metadata Export (`.nfo` Files & Local Artwork)
@@ -62,10 +64,25 @@ Cache TMDB posters, backdrops, and episode stills locally under `/config/cache/i
 
 ---
 
-## 3. First-Class Anime Support (TVDB v4, TheXEM/Fribb Mappings, Anitomy & Batch CDH)
+## 3. First-Class Anime Support — Remaining Post-Freeze Enhancements
 
-**Status:** Back burner (fully researched; ready for phased implementation)  
-**Area:** Metadata (`src/library/`), Parser (`src/library/parser.rs`), Search & RSS (`src/indexers/`, `src/automation/rss.rs`), Quality Scoring (`src/quality/`), CDH/Importer (`src/automation/cdh.rs`, `src/library/importer.rs`), Settings & Series UI (`ui/src/`)
+**Status:** Core foundation **implemented**; remaining polish parked post-freeze  
+**Area:** Parser (`src/library/parser.rs`), Metadata (`src/library/`), CDH/Importer (`src/automation/cdh.rs`, `src/library/importer.rs`), Series UI (`ui/src/`)
+
+### Already Implemented (in `main`)
+- **Cross-ID & Mapping Foundation (`m20260120_000001_anime_foundation`, `src/library/anime.rs`, `anime_mapping_sync`):** AniList GraphQL client, ETag-cached `Fribb/anime-lists` sync into `anime_id_mappings`, TheXEM scene-number mapping, TMDB Episode Groups, and optional TVDB v4 User-Supported PIN (`src/library/tvdb.rs`).
+- **Fansub Parser & Extras Filtering (`src/library/parser.rs`):** Leading `[Group]`, batch ranges (`absolute_episode_end`, `is_batch`), release versions (`v2`/`v3`), 8-char hex `crc32`, Dual Audio / 10-bit detection, and `NCOP`/`NCED`/anime extra filtering.
+- **Anime Quality, SeaDex & Search (`src/quality/seadex.rs`, `src/quality/simple.rs`, `src/indexers/`):** Curated anime Simple Lifecycle presets (auto-seeded on anime library creation), native SeaDex release badges & scoring, AnimeTosho & Nyaa.si presets, dual-format anime search, and `tests/integration/anime_foundation.rs`.
+
+### Remaining Enhancements (Post-Freeze Backlog)
+The original deep-dive notes below remain as reference for optional follow-on enhancements after the current feature freeze:
+- Swapping/augmenting the regex fansub parser with pure-Rust `anitomy-ng` for exotic hyphenated/fractional (`13.5`) fansub titles.
+- User-editable custom scene-mapping overrides & per-season offset (`+N`) drawer in `MediaDetailView.vue`.
+- Interactive **"Preview Remap"** flow before switching `metadata_provider` or `episode_order` on an existing series with files on disk.
+- Recursive multi-season batch pack CDH import with partial-match isolation for ambiguous OVAs.
+
+<details>
+<summary>Original Pre-Implementation Research Notes</summary>
 
 ### Goal
 Deliver end-to-end, reliable anime automation across Marquee without brittle hacks or AniDB IP-ban risks. Unlike Western TV (one canonical title, `SxxExx` numbering, ID-based indexer search), anime requires Marquee to translate cleanly between:
@@ -184,3 +201,5 @@ Add a single SeaORM migration (strictly compatible with both SQLite and PostgreS
 - `[Judas] Shingeki no Kyojin (Attack on Titan) - S04E29 (Final Chapters Special 1) [1080p][HEVC x265 10bit][Dual-Audio].mkv` (Romaji + English + split-cour/special + Dual Audio)
 - `[SubsPlease] One Piece - 1071 (1080p) [12345678].mkv` (4-digit absolute episode + all-digit CRC32)
 - `[EMBER] Demon Slayer (Kimetsu no Yaiba) - 01-26 (Batch) [1080p BD 10bit Dual Audio]` + nested `Extras/NCOP1.mkv`, `Extras/NCED1.mkv`, `OVA 13.5.mkv` (multi-file batch + extras skipping + fractional episode)
+
+</details>

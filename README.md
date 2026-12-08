@@ -16,13 +16,13 @@
   - Role-Based Access Control (built-in `Admin`, `Moderator`, `User`, `Viewer` + custom roles, per-user policy overrides, scoped API keys, session management, and security audit logs).
 - **Reverse Proxy Hardening:** Trusted proxy CIDR matching (`TRUSTED_PROXIES`), `PUBLIC_URL` + subpath routing, CSRF protection, security headers, per-IP rate limiting, outbound HTTP/SOCKS5 proxy + custom CA certificates (`$CONFIG_DIR/certs/`), and live Proxy & Auth Diagnostics.
 - **Media Management Core:**
-  - Libraries (per-library default tags, item/size stats, switchable default root folders with disk capacity & read-only health checks, Scan All), virtual libraries, filesystem scanner, filename parser (including fansub/anime batch, `v2`/`v3`, CRC32, Dual Audio, 10-bit, and `NCOP`/`NCED` extra filtering), `ffprobe`/mediainfo inspection, TMDB metadata & Episode Groups, optional TVDB v4 User-Supported PIN, AniList/Fribb/TheXEM anime enrichment, franchise watch-order links & alias mapping, naming templates, importer, and media lifecycle tracking.
-  - Quality profiles, custom formats, TRaSH-compatible profile/format sync, curated anime Simple Lifecycle presets (Subbed Fast, Subbed → Dual Audio upgrade, Archival / SeaDex Best), native SeaDex release badges & scoring, global size limits, and multi-version targets.
+  - Libraries (per-library default tags, item/size stats, switchable default root folders with disk capacity & read-only health checks, Scan All, Mass Edit & Season Pass bulk editing), virtual libraries, TMDB movie Collections (`/collections` franchise tracking, monitoring, and auto-adding missing sequels), filesystem scanner, filename parser (including fansub/anime batch, `v2`/`v3`, CRC32, Dual Audio, 10-bit, and `NCOP`/`NCED` extra filtering), `ffprobe`/mediainfo inspection, TMDB metadata & Episode Groups, optional TVDB v4 User-Supported PIN, AniList/Fribb/TheXEM anime enrichment, franchise watch-order links & alias mapping, naming templates, importer, and media lifecycle tracking.
+  - Quality profiles, custom formats, TRaSH/Profilarr-compatible profile/format sync, Simple Lifecycle Mode with Dictionarry/Custom file size controls, curated anime Simple Lifecycle presets (Subbed Fast, Subbed → Dual Audio upgrade, Archival / SeaDex Best), community bad-groups feed, native SeaDex release badges & scoring, global/per-profile size limits, Release Profiles (Must Contain / Must Not Contain keyword & regex rules scoped by tag or indexer), and multi-version targets.
   - Indexers (native Newznab/Torznab/Torrent RSS + built-in presets, `?t=caps` category discovery, custom API path & additional params, Usenet retention filtering, per-indexer Download Client override, sliding-window rate limiting, self-signed TLS, and Prowlarr integration), per-indexer torrent seed ratio/time & season-pack limits, freeleech filtering/preference, private-tracker stalled-strike exemption, hybrid Usenet/Torrent protocol preference, blocklist-aware release search, and tracked grabbing.
   - Download clients: qBittorrent (WebUI login + v5.2+ API key), Transmission, Deluge, rTorrent / ruTorrent (XML-RPC), Torrent & Usenet Blackhole (watch/completed folders), SABnzbd, and NZBGet, plus remote path mappings, blocklists, tag-based Delay Profiles (Paid NZB priority, quality patience with cutoff bypass, Usenet propagation buffer, TVMaze broadcast vs. streaming pre-air guard, and Queue "Delayed · Waiting" overrides), built-in mid-download & pre-import malware/extension blocking (`.rar`-safe), optional stalled/metadata-stuck cleanup, optional Cache → Array torrent seed relocation (`seed_relocate_path`), optional Cross-Seed webhook, and autonomous Completed/Failed Download Handling (hardlink-first import, private-tracker post-seed cleanup, manual import fallback, and 1× automatic failure fallback search).
   - Media server integrations (Plex/Jellyfin/Emby refresh), notification channels, and a unified Release Calendar (`/calendar` with Month/Week/Agenda views and `.ics` iCal feed).
   - Native `/api/v1` REST API with scoped `Authorization: Bearer` / `X-Api-Key` auth, auto-generated OpenAPI 3.1 spec (`/api/v1/openapi.json` across Health, System, Library, Wanted, Tags, Calendar, Quality, Indexers, Downloads, Media Servers & Notifications), self-contained interactive explorer (`/api/docs`), single-call dashboard summary (`/api/v1/system/summary`), external-ID lookup & pagination (`/api/v1/library/lookup`, `/api/v1/library/files`, `/api/v1/wanted/{missing,cutoff}`, `/api/v1/tags`), HMAC-signed webhooks, and copy-paste setup snippets in **Settings → External Apps**, alongside an optional Legacy Sonarr/Radarr v3 compatibility bridge (`/api/v3`, `/radarr/api/v3`, `/sonarr/api/v3`).
-- **Operations & Realtime:** Server-Sent Events (`/api/v1/events`), background task scheduler (`session_cleanup`, `config_backup`, `recycle_bin_cleanup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep` with queue backpressure & hourly caps, `profile_sync`, `prowlarr_sync`, `anime_mapping_sync`), activity history timeline, encrypted settings backups, and live log viewer.
+- **Operations & Realtime:** Server-Sent Events (`/api/v1/events`), background task scheduler (`session_cleanup`, `audit_log_pruning`, `config_backup`, `recycle_bin_cleanup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep` with queue backpressure & hourly caps, `profile_sync`, `prowlarr_sync`, `anime_mapping_sync`, `metadata_refresh`, `library_rescan`, `collection_sync`), activity history timeline, encrypted settings backups, and live log viewer.
 
 ---
 
@@ -49,7 +49,7 @@ Open `http://localhost:9898` to complete the First-Run Setup wizard.
 ## Local Development
 
 ### Prerequisites
-- **Rust** 1.85+ (edition 2024)
+- **Rust** 1.94+ (edition 2024)
 - **Node.js** 22+ and **npm**
 - Optional: `ffmpeg`/`ffprobe` on `PATH` for media file inspection
 
@@ -80,7 +80,8 @@ npm run dev
 ### 3. Run Tests & Linters
 
 ```bash
-# Frontend: typecheck, build, and Vitest unit tests
+# Frontend: i18n check, typecheck, Vitest unit tests, and production build
+npm --prefix ui run i18n:check
 npm --prefix ui run typecheck
 npm --prefix ui test
 npm --prefix ui run build
@@ -90,7 +91,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-> **Note:** CI ([`.github/workflows/ci-docker.yml`](./.github/workflows/ci-docker.yml)) runs `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm test`, `npm run build`, Trivy FS scan, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Weekly security DAST scans run via [`.github/workflows/security-dast.yml`](./.github/workflows/security-dast.yml).
+> **Note:** CI ([`.github/workflows/ci-docker.yml`](./.github/workflows/ci-docker.yml)) runs `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm run i18n:check`, `npm test`, `npm run build`, Trivy FS scan, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Weekly security DAST scans run via [`.github/workflows/security-dast.yml`](./.github/workflows/security-dast.yml).
 
 ---
 
@@ -135,5 +136,8 @@ In Docker: `docker exec -it marquee marquee reset-auth`.
 ## Documentation Map
 
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Codebase layout, backend/frontend architecture, database migrations, API routes, and core data flows.
+- [`docs/FEATURE_FREEZE_QA.md`](./docs/FEATURE_FREEZE_QA.md) — Active feature freeze policy, readiness evaluation, identified gaps, and end-to-end QA test plan.
+- [`docs/FUTURE_FEATURES.md`](./docs/FUTURE_FEATURES.md) — Scoped post-freeze feature backlog and architectural notes.
+- [`ui/UI_GUIDELINES.md`](./ui/UI_GUIDELINES.md) — Responsive, mobile-first, and accessibility guidelines for the Vue 3 UI.
 - [`AGENTS.md`](./AGENTS.md) — Engineering invariants, verification commands, and documentation maintenance rules for AI coding agents.
 - [`SPEC.md`](./SPEC.md) — Original Phase 0 foundation specification and long-term product vision (historical reference; defer to `ARCHITECTURE.md` and code for current behavior).

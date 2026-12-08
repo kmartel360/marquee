@@ -3,6 +3,7 @@ mod common;
 mod anime_foundation;
 mod autonomous_loop;
 mod calendar;
+mod freeze_stabilization;
 mod media_lifecycle;
 mod media_management;
 mod media_servers;
