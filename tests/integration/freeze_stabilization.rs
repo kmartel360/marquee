@@ -971,3 +971,58 @@ async fn simple_lifecycle_anime_autoseed_and_bad_groups_feed() {
     assert_eq!(status, StatusCode::OK, "update bad-groups failed: {updated_feed}");
     assert_eq!(updated_feed["source"], "both");
 }
+
+#[tokio::test]
+async fn csrf_https_proxy_scheme_mismatch_returns_actionable_hint() {
+    let app = TestApp::new().await;
+
+    // Same host over HTTPS behind an untrusted HTTP proxy -> 403 with PUBLIC_URL / TRUSTED_PROXIES hint
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header(header::HOST, "marquee.example.com")
+                .header(header::ORIGIN, "https://marquee.example.com")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "supersecurepassword" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body = body_json(res).await;
+    let err_msg = body["error"].as_str().unwrap_or("");
+    assert!(err_msg.contains("PUBLIC_URL=https://marquee.example.com"), "got: {err_msg}");
+    assert!(err_msg.contains("TRUSTED_PROXIES"), "got: {err_msg}");
+
+    // Truly different origin -> 403 without the proxy hint
+    let evil_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header(header::HOST, "marquee.example.com")
+                .header(header::ORIGIN, "https://evil.example.com")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "supersecurepassword" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil_res.status(), StatusCode::FORBIDDEN);
+    let evil_body = body_json(evil_res).await;
+    let evil_msg = evil_body["error"].as_str().unwrap_or("");
+    assert!(evil_msg.contains("Cross-origin request rejected"), "got: {evil_msg}");
+    assert!(!evil_msg.contains("PUBLIC_URL"), "unexpected proxy hint: {evil_msg}");
+}

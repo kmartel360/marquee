@@ -154,10 +154,19 @@ pub async fn csrf_guard_middleware(
             .is_some_and(|eff| eff.eq_ignore_ascii_case(&origin));
 
         if !matches_public && !matches_effective {
-            return AppError::Forbidden(format!(
-                "Cross-origin request rejected (origin: {origin})"
-            ))
-            .into_response();
+            let is_https_proxy_scheme_mismatch = origin
+                .strip_prefix("https://")
+                .zip(effective_origin.as_deref().and_then(|e| e.strip_prefix("http://")))
+                .is_some_and(|(orig_host, eff_host)| orig_host.eq_ignore_ascii_case(eff_host));
+
+            let msg = if is_https_proxy_scheme_mismatch {
+                format!(
+                    "Cross-origin request rejected (origin: {origin}). Behind an HTTPS reverse proxy, set PUBLIC_URL={origin} or add your proxy IP/CIDR to TRUSTED_PROXIES."
+                )
+            } else {
+                format!("Cross-origin request rejected (origin: {origin})")
+            };
+            return AppError::Forbidden(msg).into_response();
         }
     }
 
