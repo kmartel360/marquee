@@ -60,6 +60,30 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
         bail!("Deluge rejected password");
     }
 
+    // Fresh or restarted Deluge Web UI instances often start disconnected from `deluged`.
+    // If `web.connected` explicitly reports `false`, automatically connect to the first
+    // configured daemon host (preferring localhost/127.0.0.1), matching Radarr/Sonarr behavior.
+    if let Ok(Value::Bool(false)) =
+        rpc_call(http, conn, cookie.as_deref(), "web.connected", json!([])).await
+        && let Ok(Value::Array(hosts)) =
+            rpc_call(http, conn, cookie.as_deref(), "web.get_hosts", json!([])).await
+    {
+        let host_id = hosts
+            .iter()
+            .find(|h| {
+                h.get(1)
+                    .and_then(Value::as_str)
+                    .is_some_and(|addr| addr == "127.0.0.1" || addr == "localhost")
+            })
+            .or_else(|| hosts.first())
+            .and_then(|h| h.get(0))
+            .and_then(Value::as_str);
+
+        if let Some(id) = host_id {
+            let _ = rpc_call(http, conn, cookie.as_deref(), "web.connect", json!([id])).await;
+        }
+    }
+
     Ok(cookie)
 }
 
