@@ -2,6 +2,7 @@
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  Check,
   SquareCheck,
   Film,
   FolderPlus,
@@ -17,7 +18,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import AddMediaModal from '@/components/AddMediaModal.vue'
 import LibraryScrubber from '@/components/LibraryScrubber.vue'
 import MassEditModal from '@/components/MassEditModal.vue'
@@ -292,13 +293,6 @@ function selectAllVisible() {
 
 function clearSelection() {
   selectedIds.value = new Set()
-}
-
-function onCardLinkClick(item: LibraryMediaItem, e: MouseEvent) {
-  if (selectMode.value) {
-    e.preventDefault()
-    toggleSelected(item.id)
-  }
 }
 
 function handleCardClick(item: LibraryMediaItem, e: MouseEvent) {
@@ -1095,18 +1089,27 @@ watch(sortedItems, (visible) => {
 
             <!-- VIEW 1: POSTER GRID -->
             <div v-if="viewMode === 'poster'" :class="posterGridClass">
-              <RouterLink
+              <component
+                :is="selectMode ? 'div' : RouterLink"
                 v-for="item in group.items"
                 :key="item.id"
-                :to="`/media/${item.id}`"
-                class="group relative block cursor-pointer overflow-hidden border bg-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:110px_200px]"
+                :to="selectMode ? undefined : `/media/${item.id}`"
+                :role="selectMode ? 'checkbox' : undefined"
+                :aria-checked="selectMode ? selectedIds.has(item.id) : undefined"
+                :aria-label="selectMode ? t('library.selectItemAria', { title: item.title }) : undefined"
+                :tabindex="selectMode ? 0 : undefined"
+                class="group relative block cursor-pointer overflow-hidden border bg-card transition-all select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:110px_200px]"
                 :class="[
                   displayOpts.density === 1 ? 'rounded-lg sm:rounded-xl' : 'rounded-xl',
                   selectedIds.has(item.id)
-                    ? 'border-primary ring-2 ring-primary/50'
-                    : 'hover:border-primary/50',
+                    ? 'border-primary ring-2 ring-primary ring-offset-2 ring-offset-background shadow-md'
+                    : selectMode
+                      ? 'border-border hover:border-primary/70'
+                      : 'hover:border-primary/50',
                 ]"
-                @click="onCardLinkClick(item, $event)"
+                @click="selectMode ? toggleSelected(item.id) : undefined"
+                @keydown.space.prevent="selectMode ? toggleSelected(item.id) : undefined"
+                @keydown.enter.prevent="selectMode ? toggleSelected(item.id) : undefined"
               >
                 <div class="relative aspect-[2/3] w-full bg-muted">
                   <img
@@ -1121,19 +1124,28 @@ watch(sortedItems, (visible) => {
                     {{ item.title }}
                   </div>
 
-                  <!-- Top-left: Checkbox & Monitored dot -->
+                  <!-- Selected poster tint overlay -->
                   <div
-                    class="absolute flex items-center gap-1.5"
-                    :class="displayOpts.density === 1 ? 'left-1 top-1 sm:left-2 sm:top-2' : 'left-1.5 top-1.5 sm:left-2 sm:top-2'"
+                    v-if="selectMode && selectedIds.has(item.id)"
+                    class="pointer-events-none absolute inset-0 bg-primary/20 transition-colors"
+                  />
+
+                  <!-- Top-left: Checkbox badge & Monitored dot -->
+                  <div
+                    class="absolute z-10 flex items-center gap-1.5"
+                    :class="displayOpts.density === 1 ? 'left-1.5 top-1.5 sm:left-2 sm:top-2' : 'left-2 top-2'"
                   >
-                    <input
+                    <span
                       v-if="selectMode"
-                      type="checkbox"
-                      :checked="selectedIds.has(item.id)"
-                      :aria-label="t('library.selectItemAria', { title: item.title })"
-                      class="size-4 cursor-pointer accent-primary"
-                      @click.stop="toggleSelected(item.id)"
-                    />
+                      class="inline-flex size-6 items-center justify-center rounded-md border-2 transition-colors shadow-sm"
+                      :class="
+                        selectedIds.has(item.id)
+                          ? 'border-primary bg-primary text-primary-foreground shadow-md'
+                          : 'border-white/85 bg-black/60 text-transparent backdrop-blur-xs group-hover:border-primary'
+                      "
+                    >
+                      <Check class="size-4" :stroke-width="3" />
+                    </span>
                     <span
                       v-if="displayOpts.showMonitored"
                       :title="isItemMonitored(item) ? t('library.monitored') : t('library.unmonitored')"
@@ -1229,22 +1241,29 @@ watch(sortedItems, (visible) => {
                     <span v-else class="hidden sm:inline truncate capitalize">{{ item.status || item.media_type }}</span>
                   </div>
                 </div>
-              </RouterLink>
+              </component>
             </div>
 
             <!-- VIEW 2: OVERVIEW CARDS -->
             <div v-else-if="viewMode === 'overview'" class="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
-              <RouterLink
+              <component
+                :is="selectMode ? 'div' : RouterLink"
                 v-for="item in group.items"
                 :key="item.id"
-                :to="`/media/${item.id}`"
-                class="flex cursor-pointer gap-4 rounded-xl border bg-card p-3.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                :to="selectMode ? undefined : `/media/${item.id}`"
+                :role="selectMode ? 'checkbox' : undefined"
+                :aria-checked="selectMode ? selectedIds.has(item.id) : undefined"
+                :aria-label="selectMode ? t('library.selectItemAria', { title: item.title }) : undefined"
+                :tabindex="selectMode ? 0 : undefined"
+                class="flex cursor-pointer gap-4 rounded-xl border bg-card p-3.5 transition-all select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 :class="
                   selectedIds.has(item.id)
-                    ? 'border-primary ring-1 ring-primary/50'
+                    ? 'border-primary bg-primary/5 ring-2 ring-primary ring-offset-2 ring-offset-background shadow-md'
                     : 'hover:border-primary/50'
                 "
-                @click="onCardLinkClick(item, $event)"
+                @click="selectMode ? toggleSelected(item.id) : undefined"
+                @keydown.space.prevent="selectMode ? toggleSelected(item.id) : undefined"
+                @keydown.enter.prevent="selectMode ? toggleSelected(item.id) : undefined"
               >
                 <div class="relative aspect-[2/3] w-20 shrink-0 overflow-hidden rounded-lg bg-muted sm:w-24">
                   <img
@@ -1257,20 +1276,27 @@ watch(sortedItems, (visible) => {
                   <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
                     {{ item.title }}
                   </div>
+                  <div
+                    v-if="selectMode && selectedIds.has(item.id)"
+                    class="pointer-events-none absolute inset-0 bg-primary/20"
+                  />
+                  <span
+                    v-if="selectMode"
+                    class="absolute left-1.5 top-1.5 inline-flex size-6 items-center justify-center rounded-md border-2 shadow-sm transition-colors"
+                    :class="
+                      selectedIds.has(item.id)
+                        ? 'border-primary bg-primary text-primary-foreground shadow-md'
+                        : 'border-white/85 bg-black/60 text-transparent backdrop-blur-xs'
+                    "
+                  >
+                    <Check class="size-4" :stroke-width="3" />
+                  </span>
                 </div>
 
                 <div class="flex min-w-0 flex-1 flex-col justify-between gap-2">
                   <div>
                     <div class="flex flex-wrap items-center justify-between gap-2">
                       <div class="flex min-w-0 items-center gap-2">
-                        <input
-                          v-if="selectMode"
-                          type="checkbox"
-                          :checked="selectedIds.has(item.id)"
-                          :aria-label="t('library.selectItemAria', { title: item.title })"
-                          class="size-4 cursor-pointer accent-primary"
-                          @click.stop="toggleSelected(item.id)"
-                        />
                         <h3 class="truncate text-sm font-semibold">{{ item.title }}</h3>
                         <span v-if="item.year" class="text-xs text-muted-foreground">({{ item.year }})</span>
                         <Badge v-if="item.content_rating" variant="outline" class="text-[10px]">
@@ -1317,7 +1343,7 @@ watch(sortedItems, (visible) => {
                     </div>
                   </div>
                 </div>
-              </RouterLink>
+              </component>
             </div>
 
             <!-- VIEW 3: DETAIL LIST (TABLE) -->
@@ -1363,13 +1389,15 @@ watch(sortedItems, (visible) => {
                         />
                         <div v-else class="h-9 w-6 shrink-0 rounded bg-muted" />
                         <div class="min-w-0">
-                          <RouterLink
-                            :to="`/media/${item.id}`"
-                            class="block max-w-[240px] truncate font-medium text-foreground hover:underline"
-                            @click.stop="onCardLinkClick(item, $event)"
+                          <component
+                            :is="selectMode ? 'span' : RouterLink"
+                            :to="selectMode ? undefined : `/media/${item.id}`"
+                            class="block max-w-[240px] truncate font-medium text-foreground"
+                            :class="selectMode ? '' : 'hover:underline'"
+                            @click="selectMode ? undefined : $event.stopPropagation()"
                           >
                             {{ item.title }}
-                          </RouterLink>
+                          </component>
                           <p class="max-w-[240px] truncate text-[11px] text-muted-foreground">
                             {{ item.genres.slice(0, 3).join(', ') || item.media_type }}
                           </p>
@@ -1425,23 +1453,37 @@ watch(sortedItems, (visible) => {
 
             <!-- VIEW 4: COMPACT LIST -->
             <div v-else class="space-y-0.5">
-              <RouterLink
+              <component
+                :is="selectMode ? 'div' : RouterLink"
                 v-for="item in group.items"
                 :key="item.id"
-                :to="`/media/${item.id}`"
-                class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2.5 sm:py-1.5 text-xs transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                :class="selectedIds.has(item.id) ? 'bg-accent/70' : ''"
-                @click="onCardLinkClick(item, $event)"
+                :to="selectMode ? undefined : `/media/${item.id}`"
+                :role="selectMode ? 'checkbox' : undefined"
+                :aria-checked="selectMode ? selectedIds.has(item.id) : undefined"
+                :aria-label="selectMode ? t('library.selectItemAria', { title: item.title }) : undefined"
+                :tabindex="selectMode ? 0 : undefined"
+                class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2.5 sm:py-1.5 text-xs transition-colors select-none hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                :class="
+                  selectedIds.has(item.id)
+                    ? 'border-primary bg-primary/10'
+                    : 'border-transparent'
+                "
+                @click="selectMode ? toggleSelected(item.id) : undefined"
+                @keydown.space.prevent="selectMode ? toggleSelected(item.id) : undefined"
+                @keydown.enter.prevent="selectMode ? toggleSelected(item.id) : undefined"
               >
                 <div class="flex min-w-0 items-center gap-2.5">
-                  <input
+                  <span
                     v-if="selectMode"
-                    type="checkbox"
-                    :checked="selectedIds.has(item.id)"
-                    :aria-label="t('library.selectItemAria', { title: item.title })"
-                    class="cursor-pointer accent-primary"
-                    @click.stop="toggleSelected(item.id)"
-                  />
+                    class="inline-flex size-5 shrink-0 items-center justify-center rounded border-2 transition-colors"
+                    :class="
+                      selectedIds.has(item.id)
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-muted-foreground/60 bg-background text-transparent'
+                    "
+                  >
+                    <Check class="size-3.5" :stroke-width="3" />
+                  </span>
                   <span
                     class="size-2 shrink-0 rounded-full"
                     :class="isItemMonitored(item) ? 'bg-emerald-500' : 'bg-muted-foreground/40'"
@@ -1457,7 +1499,7 @@ watch(sortedItems, (visible) => {
                   <span v-else>{{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : '—' }}</span>
                   <span class="w-10 text-right">{{ item.content_rating || 'NR' }}</span>
                 </div>
-              </RouterLink>
+              </component>
             </div>
           </section>
         </div>

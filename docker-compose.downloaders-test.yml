@@ -1,11 +1,13 @@
 # Test stack for all Marquee-supported download clients EXCEPT qBittorrent and SABnzbd.
-# All services attach to the existing external Docker network `wg1` and include Unraid UI labels.
+# Torrent clients attach to the existing external Docker network `wg1` (WireGuard VPN);
+# NZBGet uses the standard `bridge` network (Usenet over TLS doesn't need VPN).
+# All services include Unraid UI labels.
 #
 # Included clients:
-#   - Transmission  (torrent)  -> http://marquee-test-transmission:9091  (or http://<host>:9091)
-#   - Deluge        (torrent)  -> http://marquee-test-deluge:8112        (or http://<host>:8112)
-#   - rTorrent      (torrent)  -> http://marquee-test-rtorrent:8000      (or http://<host>:18000)
-#   - NZBGet        (usenet)   -> http://marquee-test-nzbget:6789        (or http://<host>:6789)
+#   - Transmission  (torrent, wg1)    -> http://marquee-test-transmission:9091  (or http://<host>:9091)
+#   - Deluge        (torrent, wg1)    -> http://marquee-test-deluge:8112        (or http://<host>:8112)
+#   - rTorrent      (torrent, wg1)    -> http://marquee-test-rtorrent:8000      (or http://<host>:18000)
+#   - NZBGet        (usenet, bridge)  -> http://<host>:6789
 #
 # Note: Marquee also supports `torrent_blackhole` and `usenet_blackhole`, which are local
 # watch-folder clients and do not require containers.
@@ -107,6 +109,7 @@ services:
     image: lscr.io/linuxserver/nzbget:latest
     container_name: marquee-test-nzbget
     restart: unless-stopped
+    network_mode: bridge
     environment:
       - PUID=${PUID:-99}
       - PGID=${PGID:-100}
@@ -123,8 +126,6 @@ services:
       - net.unraid.docker.webui=http://[IP]:[PORT:6789]/
       - net.unraid.docker.icon=https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/nzbget.png
       - net.unraid.docker.shell=bash
-    networks:
-      - wg1
 
 networks:
   wg1:
