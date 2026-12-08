@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Bookmark,
   BookmarkCheck,
+  Calendar,
   Check,
   ChevronDown,
   ChevronRight,
@@ -690,14 +691,60 @@ function episodeHasFile(ep: EpisodeItem): boolean {
   return ep.has_file
 }
 
-function episodeQualityLabel(ep: EpisodeItem): string | null {
-  const f = activeVersionEpisodeFiles.value.get(ep.id)
-  if (f) {
-    const parts = [f.resolution, f.quality_source, f.hdr_format].filter(Boolean)
-    if (parts.length > 0) return parts.join(' ')
+function fileQualityLabel(f: MediaFile): string | null {
+  if (f.quality_source && f.resolution) return `${f.quality_source}-${f.resolution}`
+  return f.resolution || f.quality_source || null
+}
+
+function parseLocalAirDate(airDate: string | null): Date | null {
+  if (!airDate) return null
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(airDate.trim())
+  if (!m) {
+    const parsed = new Date(airDate)
+    return Number.isNaN(parsed.getTime()) ? null : parsed
   }
-  const st = epStatusForActive(ep)
-  return st?.quality_tier ?? null
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0)
+}
+
+function isEpisodeUpcoming(ep: EpisodeItem): boolean {
+  if (ep.air_timestamp) {
+    const ts = Date.parse(ep.air_timestamp)
+    if (!Number.isNaN(ts)) return ts > Date.now()
+  }
+  const d = parseLocalAirDate(ep.air_date)
+  if (!d) return false
+  const now = new Date()
+  const todayNoon = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0)
+  return d.getTime() > todayNoon.getTime()
+}
+
+function formatEpisodeAirDate(airDate: string | null): string {
+  const d = parseLocalAirDate(airDate)
+  if (!d) return airDate || ''
+  try {
+    return new Intl.DateTimeFormat(locale.value, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    }).format(d)
+  } catch {
+    return airDate || ''
+  }
+}
+
+function formatEpisodeAirRelative(ep: EpisodeItem): string | null {
+  const d = parseLocalAirDate(ep.air_date)
+  if (!d) return null
+  const now = new Date()
+  const todayNoon = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0)
+  const diffDays = Math.round((d.getTime() - todayNoon.getTime()) / 86_400_000)
+  if (diffDays === 0) return 'Today'
+  if (diffDays === 1) return 'Tomorrow'
+  if (diffDays === -1) return 'Yesterday'
+  if (diffDays > 1 && diffDays <= 90) return `In ${diffDays}d`
+  if (diffDays < -1 && diffDays >= -30) return `${Math.abs(diffDays)}d ago`
+  if (diffDays < -30 && diffDays >= -330) return `${Math.round(Math.abs(diffDays) / 30)}mo ago`
+  return null
 }
 
 function seasonAllMonitored(season: SeasonItem): boolean {
@@ -2170,78 +2217,109 @@ watch(activeVersionId, () => {
                   <p v-if="isSeries" class="pb-2 text-[11px] font-medium text-muted-foreground">
                     {{ t('media.versions.unmatchedFiles', { count: unmatchedSeriesFiles.length }) }}
                   </p>
-                  <div
-                    v-for="f in isSeries ? unmatchedSeriesFiles : activeVersion.files"
-                    :key="f.id"
-                    class="space-y-2 py-3 first:pt-0 last:pb-0"
-                  >
-                    <div class="flex flex-wrap items-start justify-between gap-2">
-                      <div class="flex min-w-0 flex-1 items-start gap-2 font-mono">
-                        <FileVideoCamera class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                        <span class="break-all" :title="f.relative_path">{{ formatRelativeFilePath(f.relative_path, activeVersion.folder_path) }}</span>
-                      </div>
-                      <div class="flex shrink-0 items-center gap-1.5">
-                        <span class="font-medium text-muted-foreground">
-                          {{ formatSize(f.size_bytes) }}
-                        </span>
-                        <Button
-                          v-if="isSeries && canManage && hasAnyEpisodes"
-                          size="sm"
-                          variant="outline"
-                          class="h-9 sm:h-7 px-2 text-xs"
-                          @click="openMatchFile(f)"
-                        >
-                          <Link2 class="size-3.5" />
-                          {{ t('media.versions.matchButton') }}
-                        </Button>
-                        <Button
-                          v-if="canDelete"
-                          size="icon"
-                          variant="ghost"
-                          class="size-9 sm:size-7 text-destructive hover:text-destructive"
-                          :aria-label="t('media.versions.deleteFileAria')"
-                          :title="t('media.versions.deleteFileAria')"
-                          @click="openDeleteFile(f)"
-                        >
-                          <Trash2 class="size-3.5" />
-                        </Button>
-                      </div>
-                    </div>
+                  <div class="space-y-2.5">
                     <div
-                      v-if="f.original_filename && originalFilenameDiffers(f)"
-                      class="min-w-0 pl-5 text-[11px] text-muted-foreground"
+                      v-for="f in isSeries ? unmatchedSeriesFiles : activeVersion.files"
+                      :key="f.id"
+                      class="rounded-lg border border-l-4 border-l-emerald-500 bg-card/70 p-3.5 space-y-2.5"
                     >
-                      {{ t('media.versions.originalLabel') }} <span class="font-mono break-all">{{ f.original_filename }}</span>
-                    </div>
-                    <div class="flex flex-wrap gap-1.5 pl-5">
-                      <Badge
-                        v-if="f.edition"
-                        variant="outline"
-                        class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
-                      >
-                        {{ f.edition }}
-                      </Badge>
-                      <Badge v-if="f.resolution" variant="secondary">{{ f.resolution }}</Badge>
-                      <Badge v-if="f.quality_source" variant="outline">{{ f.quality_source }}</Badge>
-                      <Badge v-if="f.hdr_format" variant="success">{{ f.hdr_format }}</Badge>
-                      <Badge v-if="f.video_codec" variant="outline">{{ f.video_codec }}</Badge>
-                      <Badge v-if="f.audio_codec" variant="outline">
-                        {{ f.audio_codec }} {{ f.audio_channels ?? '' }}
-                      </Badge>
-                      <Badge v-if="f.release_group" variant="secondary">-{{ f.release_group }}</Badge>
-                      <Badge
-                        v-if="f.custom_format_score != null"
-                        variant="outline"
-                        :class="
-                          f.custom_format_score > 0
-                            ? 'border-emerald-500/40 text-emerald-700 dark:text-emerald-400'
-                            : f.custom_format_score < 0
-                              ? 'border-destructive/40 text-destructive'
-                              : ''
-                        "
-                      >
-                        CF {{ f.custom_format_score > 0 ? `+${f.custom_format_score}` : f.custom_format_score }}
-                      </Badge>
+                      <!-- Row 1: Filename on top + Right-aligned CF / Size / Actions -->
+                      <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                          <div class="flex items-start sm:items-center gap-2 font-mono text-xs text-foreground">
+                            <FileVideoCamera class="mt-0.5 sm:mt-0 size-4 shrink-0 text-muted-foreground" />
+                            <span
+                              class="break-all sm:truncate font-medium"
+                              :title="f.relative_path"
+                            >
+                              {{ formatRelativeFilePath(f.relative_path, activeVersion.folder_path) }}
+                            </span>
+                          </div>
+                          <div
+                            v-if="f.original_filename && originalFilenameDiffers(f)"
+                            class="min-w-0 pl-6 text-[11px] text-muted-foreground"
+                          >
+                            {{ t('media.versions.originalLabel') }} <span class="font-mono break-all">{{ f.original_filename }}</span>
+                          </div>
+                        </div>
+
+                        <div class="flex shrink-0 items-center justify-between gap-2 sm:justify-end tabular-nums">
+                          <div class="flex items-center gap-2">
+                            <Badge
+                              v-if="f.custom_format_score != null"
+                              variant="outline"
+                              class="text-[11px] font-semibold"
+                              :class="
+                                f.custom_format_score > 0
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                  : f.custom_format_score < 0
+                                    ? 'border-destructive/40 bg-destructive/10 text-destructive'
+                                    : ''
+                              "
+                            >
+                              CF {{ f.custom_format_score > 0 ? `+${f.custom_format_score}` : f.custom_format_score }}
+                            </Badge>
+                            <span class="font-mono text-xs font-semibold text-foreground">
+                              {{ formatSize(f.size_bytes) }}
+                            </span>
+                          </div>
+                          <div class="flex items-center gap-1">
+                            <Button
+                              v-if="isSeries && canManage && hasAnyEpisodes"
+                              size="sm"
+                              variant="outline"
+                              class="h-9 sm:h-7 px-2 text-xs"
+                              @click="openMatchFile(f)"
+                            >
+                              <Link2 class="size-3.5" />
+                              {{ t('media.versions.matchButton') }}
+                            </Button>
+                            <Button
+                              v-if="canDelete"
+                              size="icon"
+                              variant="ghost"
+                              class="size-10 sm:size-7 text-destructive hover:text-destructive"
+                              :aria-label="t('media.versions.deleteFileAria')"
+                              :title="t('media.versions.deleteFileAria')"
+                              @click="openDeleteFile(f)"
+                            >
+                              <Trash2 class="size-4 sm:size-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <!-- Row 2: Spec badges cleanly below filename -->
+                      <div class="flex flex-wrap items-center gap-1.5 sm:pl-6">
+                        <Badge
+                          v-if="fileQualityLabel(f)"
+                          variant="secondary"
+                          class="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-semibold"
+                        >
+                          {{ fileQualityLabel(f) }}
+                        </Badge>
+                        <Badge
+                          v-if="f.hdr_format"
+                          variant="secondary"
+                          class="bg-sky-500/15 text-sky-700 dark:text-sky-400"
+                        >
+                          {{ f.hdr_format }}
+                        </Badge>
+                        <Badge
+                          v-if="f.edition"
+                          variant="outline"
+                          class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                        >
+                          {{ f.edition }}
+                        </Badge>
+                        <Badge v-if="f.video_codec" variant="outline">{{ f.video_codec }}</Badge>
+                        <Badge v-if="f.audio_codec" variant="outline">
+                          {{ f.audio_codec }}{{ f.audio_channels ? ` ${f.audio_channels}` : '' }}
+                        </Badge>
+                        <Badge v-if="f.release_group" variant="secondary" class="font-mono">
+                          -{{ f.release_group }}
+                        </Badge>
+                      </div>
                     </div>
                   </div>
 
@@ -2359,18 +2437,26 @@ watch(activeVersionId, () => {
                     </div>
                   </div>
                 </CardHeader>
-                <CardContent v-if="expandedSeasons[s.id]" class="divide-y p-4 pt-0 sm:p-6 sm:pt-0 text-xs">
+                <CardContent v-if="expandedSeasons[s.id]" class="divide-y p-0 text-xs">
                   <div
                     v-for="ep in filteredEpisodesForSeason(s)"
                     :key="ep.id"
-                    class="space-y-1.5 py-2.5"
+                    class="border-l-4 px-3.5 py-3 sm:px-5 sm:py-2.5 transition-colors hover:bg-muted/30"
+                    :class="
+                      episodeHasFile(ep)
+                        ? 'border-l-emerald-500'
+                        : isEpisodeUpcoming(ep)
+                          ? 'border-l-sky-500'
+                          : 'border-l-amber-500'
+                    "
                   >
-                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                      <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                    <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                      <!-- Left: Bookmark + Code + Title + Spec Strip / Status -->
+                      <div class="flex min-w-0 flex-1 items-start gap-2">
                         <button
                           v-if="canManage && activeVersion"
                           type="button"
-                          class="inline-flex size-10 sm:size-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+                          class="-ml-1.5 inline-flex size-9 sm:size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
                           :aria-label="
                             (epStatusForActive(ep)?.monitored ?? true)
                               ? t('media.seasons.unmonitorEpisodeAria', { code: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })
@@ -2380,113 +2466,196 @@ watch(activeVersionId, () => {
                         >
                           <BookmarkCheck
                             v-if="epStatusForActive(ep)?.monitored ?? true"
-                            class="size-3.5 text-emerald-600 dark:text-emerald-400"
+                            class="size-4 text-emerald-600 dark:text-emerald-400"
                           />
-                          <Bookmark v-else class="size-3.5 opacity-40" />
+                          <Bookmark v-else class="size-4 opacity-40" />
                         </button>
-                        <div class="min-w-0 flex-1">
-                          <span class="font-mono text-muted-foreground">
-                            S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
-                          </span>
-                          <span class="ml-2 font-medium break-words">{{ ep.title || t('calendar.episodeFallback', { number: ep.episode_number }) }}</span>
-                          <span
-                            v-if="ep.air_date"
-                            class="ml-2 text-muted-foreground"
-                            :title="ep.air_timestamp ? t('media.seasons.airTimeTooltip', { time: formatDateTime(ep.air_timestamp, undefined, locale) }) : undefined"
-                          >{{ ep.air_date }}</span>
+
+                        <div class="min-w-0 flex-1 space-y-1">
+                          <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span class="font-mono text-xs font-semibold text-muted-foreground tabular-nums shrink-0">
+                              S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
+                            </span>
+                            <span class="font-semibold text-sm sm:text-xs text-foreground break-words">
+                              {{ ep.title || t('calendar.episodeFallback', { number: ep.episode_number }) }}
+                            </span>
+                            <Badge
+                              v-if="filesForEpisode(ep.id).length > 1"
+                              variant="outline"
+                              class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px]"
+                            >
+                              {{ t('media.seasons.duplicateFiles', { count: filesForEpisode(ep.id).length }) }}
+                            </Badge>
+                          </div>
+
+                          <!-- Owned episode spec line(s) -->
+                          <template v-if="filesForEpisode(ep.id).length > 0">
+                            <div
+                              v-for="f in filesForEpisode(ep.id)"
+                              :key="f.id"
+                              :title="f.relative_path"
+                              class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-muted-foreground"
+                            >
+                              <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                <span
+                                  v-if="fileQualityLabel(f)"
+                                  class="font-semibold text-emerald-700 dark:text-emerald-400"
+                                >
+                                  {{ fileQualityLabel(f) }}
+                                </span>
+                                <template v-if="f.hdr_format">
+                                  <span v-if="fileQualityLabel(f)" aria-hidden="true">·</span>
+                                  <span class="font-medium text-sky-700 dark:text-sky-400">{{ f.hdr_format }}</span>
+                                </template>
+                                <template v-if="f.video_codec">
+                                  <span aria-hidden="true">·</span>
+                                  <span>{{ f.video_codec }}</span>
+                                </template>
+                                <template v-if="f.audio_codec">
+                                  <span aria-hidden="true">·</span>
+                                  <span>{{ f.audio_codec }}{{ f.audio_channels ? ` ${f.audio_channels}` : '' }}</span>
+                                </template>
+                                <span aria-hidden="true">·</span>
+                                <span class="font-mono tabular-nums">{{ formatSize(f.size_bytes) }}</span>
+                                <template v-if="f.release_group">
+                                  <span aria-hidden="true">·</span>
+                                  <span class="font-mono">-{{ f.release_group }}</span>
+                                </template>
+                                <template v-if="f.custom_format_score != null && f.custom_format_score !== 0">
+                                  <span aria-hidden="true">·</span>
+                                  <span
+                                    class="font-medium tabular-nums"
+                                    :class="
+                                      f.custom_format_score > 0
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : 'text-destructive'
+                                    "
+                                  >
+                                    CF {{ f.custom_format_score > 0 ? `+${f.custom_format_score}` : f.custom_format_score }}
+                                  </span>
+                                </template>
+                              </div>
+                              <div
+                                v-if="filesForEpisode(ep.id).length > 1"
+                                class="flex shrink-0 items-center gap-1"
+                              >
+                                <Button
+                                  v-if="canManage && hasAnyEpisodes"
+                                  size="icon"
+                                  variant="ghost"
+                                  class="size-8 sm:size-6"
+                                  :aria-label="t('media.seasons.reassignFileAria')"
+                                  :title="t('media.seasons.reassignFileAria')"
+                                  @click="openMatchFile(f)"
+                                >
+                                  <Link2 class="size-3" />
+                                </Button>
+                                <Button
+                                  v-if="canDelete"
+                                  size="icon"
+                                  variant="ghost"
+                                  class="size-8 sm:size-6 text-destructive hover:text-destructive"
+                                  :aria-label="t('media.versions.deleteFileAria')"
+                                  :title="t('media.versions.deleteFileAria')"
+                                  @click="openDeleteFile(f)"
+                                >
+                                  <Trash2 class="size-3" />
+                                </Button>
+                              </div>
+                            </div>
+                          </template>
+
+                          <!-- Missing or Unaired status sub-line -->
+                          <div
+                            v-else-if="isEpisodeUpcoming(ep)"
+                            class="text-[11px] font-medium text-sky-700 dark:text-sky-400"
+                          >
+                            Unaired
+                          </div>
+                          <div
+                            v-else
+                            class="text-[11px] font-medium text-amber-700 dark:text-amber-400"
+                          >
+                            {{ t('library.missing') }}
+                          </div>
                         </div>
                       </div>
-                      <div class="flex flex-wrap shrink-0 items-center justify-end gap-1.5">
-                        <Badge
-                          v-if="filesForEpisode(ep.id).length > 1"
-                          variant="outline"
-                          class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px]"
-                        >
-                          {{ t('media.seasons.duplicateFiles', { count: filesForEpisode(ep.id).length }) }}
-                        </Badge>
-                        <Badge
-                          v-if="episodeQualityLabel(ep)"
-                          variant="secondary"
-                          class="text-[10px]"
-                        >
-                          {{ episodeQualityLabel(ep) }}
-                        </Badge>
-                        <Badge :variant="episodeHasFile(ep) ? 'success' : 'outline'" class="text-[10px]">
-                          {{ episodeHasFile(ep) ? t('media.seasons.filterOnDisk') : t('library.missing') }}
-                        </Badge>
-                        <Button
-                          v-if="canQueueManage && activeVersion"
-                          size="icon"
-                          variant="ghost"
-                          class="size-10 sm:size-7"
-                          :title="t('media.seasons.autoSearchEpisodeTitle')"
-                          :aria-label="t('media.seasons.autoSearchTarget', { target: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })"
-                          :disabled="autoSearching"
-                          @click="runAutoSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
-                        >
-                          <LoaderCircle
-                            v-if="autoSearchingKey === `ep:${ep.id}`"
-                            class="size-3.5 sm:size-3 animate-spin text-amber-600 dark:text-amber-400"
-                          />
-                          <Zap v-else class="size-3.5 sm:size-3 text-amber-600 dark:text-amber-400" />
-                        </Button>
-                        <Button
-                          v-if="activeVersion"
-                          size="icon"
-                          variant="ghost"
-                          class="size-10 sm:size-7"
-                          :title="t('media.seasons.interactiveSearchEpisodeTitle')"
-                          :aria-label="t('media.seasons.interactiveSearchTarget', { target: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })"
-                          @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
-                        >
-                          <Search class="size-3.5 sm:size-3" />
-                        </Button>
-                      </div>
-                    </div>
 
-                    <!-- Episode file details tucked directly under the episode -->
-                    <div
-                      v-for="f in filesForEpisode(ep.id)"
-                      :key="f.id"
-                      class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 sm:pl-6 text-[11px]"
-                    >
-                      <div class="flex w-full sm:w-auto min-w-0 sm:flex-1 items-start sm:items-center gap-1.5 font-mono text-muted-foreground">
-                        <FileVideoCamera class="mt-0.5 sm:mt-0 size-3 shrink-0" />
-                        <span class="break-all sm:truncate" :title="f.relative_path">{{ activeVersion ? formatRelativeFilePath(f.relative_path, activeVersion.folder_path) : f.relative_path }}</span>
-                      </div>
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <Badge v-if="f.video_codec" variant="outline" class="px-1.5 py-0 text-[10px]">
-                          {{ f.video_codec }}
-                        </Badge>
-                        <Badge v-if="f.audio_codec" variant="outline" class="px-1.5 py-0 text-[10px]">
-                          {{ f.audio_codec }}{{ f.audio_channels ? ` ${f.audio_channels}` : '' }}
-                        </Badge>
-                        <Badge v-if="f.release_group" variant="secondary" class="px-1.5 py-0 text-[10px]">
-                          -{{ f.release_group }}
-                        </Badge>
-                        <span class="font-mono text-muted-foreground">{{ formatSize(f.size_bytes) }}</span>
-                        <Button
-                          v-if="canManage && hasAnyEpisodes"
-                          size="icon"
-                          variant="ghost"
-                          class="size-10 sm:size-7"
-                          :aria-label="t('media.seasons.reassignFileAria')"
-                          :title="t('media.seasons.reassignFileAria')"
-                          @click="openMatchFile(f)"
+                      <!-- Right: Dedicated Air Date Column + Action Icons -->
+                      <div class="flex flex-wrap sm:flex-nowrap items-center justify-between sm:justify-end gap-2 shrink-0 pl-7 sm:pl-0">
+                        <div
+                          v-if="ep.air_date"
+                          class="inline-flex items-center justify-between gap-2 rounded-md border bg-background/80 px-2.5 py-1 text-[11px] tabular-nums sm:w-44"
+                          :title="ep.air_timestamp ? t('media.seasons.airTimeTooltip', { time: formatDateTime(ep.air_timestamp, undefined, locale) }) : undefined"
                         >
-                          <Link2 class="size-3.5 sm:size-3" />
-                        </Button>
-                        <Button
-                          v-if="canDelete"
-                          size="icon"
-                          variant="ghost"
-                          class="size-10 sm:size-7 text-destructive hover:text-destructive"
-                          :aria-label="t('media.versions.deleteFileAria')"
-                          :title="t('media.versions.deleteFileAria')"
-                          @click="openDeleteFile(f)"
-                        >
-                          <Trash2 class="size-3.5 sm:size-3" />
-                        </Button>
+                          <span class="inline-flex items-center gap-1.5 text-foreground">
+                            <Calendar class="size-3 shrink-0 text-muted-foreground" />
+                            <span>{{ formatEpisodeAirDate(ep.air_date) }}</span>
+                          </span>
+                          <span
+                            v-if="formatEpisodeAirRelative(ep)"
+                            class="text-[10px] font-medium"
+                            :class="
+                              isEpisodeUpcoming(ep)
+                                ? 'text-sky-700 dark:text-sky-400'
+                                : 'text-muted-foreground'
+                            "
+                          >
+                            {{ formatEpisodeAirRelative(ep) }}
+                          </span>
+                        </div>
+
+                        <div class="flex items-center gap-1 shrink-0">
+                          <Button
+                            v-if="canQueueManage && activeVersion"
+                            size="icon"
+                            variant="ghost"
+                            class="size-10 sm:size-7"
+                            :title="t('media.seasons.autoSearchEpisodeTitle')"
+                            :aria-label="t('media.seasons.autoSearchTarget', { target: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })"
+                            :disabled="autoSearching"
+                            @click="runAutoSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
+                          >
+                            <LoaderCircle
+                              v-if="autoSearchingKey === `ep:${ep.id}`"
+                              class="size-3.5 animate-spin text-amber-600 dark:text-amber-400"
+                            />
+                            <Zap v-else class="size-3.5 text-amber-600 dark:text-amber-400" />
+                          </Button>
+                          <Button
+                            v-if="activeVersion"
+                            size="icon"
+                            variant="ghost"
+                            class="size-10 sm:size-7"
+                            :title="t('media.seasons.interactiveSearchEpisodeTitle')"
+                            :aria-label="t('media.seasons.interactiveSearchTarget', { target: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })"
+                            @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
+                          >
+                            <Search class="size-3.5" />
+                          </Button>
+                          <Button
+                            v-if="filesForEpisode(ep.id).length === 1 && canManage && hasAnyEpisodes"
+                            size="icon"
+                            variant="ghost"
+                            class="size-10 sm:size-7"
+                            :aria-label="t('media.seasons.reassignFileAria')"
+                            :title="t('media.seasons.reassignFileAria')"
+                            @click="openMatchFile(filesForEpisode(ep.id)[0]!)"
+                          >
+                            <Link2 class="size-3.5" />
+                          </Button>
+                          <Button
+                            v-if="filesForEpisode(ep.id).length === 1 && canDelete"
+                            size="icon"
+                            variant="ghost"
+                            class="size-10 sm:size-7 text-destructive hover:text-destructive"
+                            :aria-label="t('media.versions.deleteFileAria')"
+                            :title="t('media.versions.deleteFileAria')"
+                            @click="openDeleteFile(filesForEpisode(ep.id)[0]!)"
+                          >
+                            <Trash2 class="size-3.5" />
+                          </Button>
+                        </div>
                       </div>
                     </div>
                   </div>
