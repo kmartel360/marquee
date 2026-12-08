@@ -553,7 +553,7 @@ async function saveAndSyncProwlarr() {
   if (!prowlarrUrl.value.trim() || !prowlarrApiKey.value.trim()) return
   syncingProwlarr.value = true
   try {
-    await apiFetch('/api/v1/indexers/prowlarr/config', {
+    await apiFetch('/api/v1/indexers/prowlarr', {
       method: 'PUT',
       body: JSON.stringify({
         base_url: prowlarrUrl.value.trim(),
