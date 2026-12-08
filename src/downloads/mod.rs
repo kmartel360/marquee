@@ -189,8 +189,11 @@ pub struct QueueItem {
     /// Multi-value labels/tags reported by clients that store category and tags together (e.g. Transmission).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
-    /// `queued` | `downloading` | `paused` | `seeding` | `completed` | `failed` | `moving`
+    /// `queued` | `downloading` | `paused` | `verifying` | `repairing` | `unpacking` | `moving` | `seeding` | `completed` | `failed`
     pub status: String,
+    /// Optional human-readable sub-stage detail (e.g. SABnzbd `action_line` or NZBGet `PostInfoText`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
     pub size_bytes: u64,
     pub remaining_bytes: u64,
     pub progress_pct: f64,

@@ -140,11 +140,7 @@ pub async fn fetch_queue(
             let mbleft = s.get("mbleft").and_then(parse_f64_field).unwrap_or(0.0);
             let pct = s.get("percentage").and_then(parse_f64_field).unwrap_or(0.0);
             let raw_status = s.get("status").and_then(Value::as_str).unwrap_or("");
-            let status = match raw_status {
-                "Paused" => "paused",
-                "Queued" => "queued",
-                _ => "downloading",
-            };
+            let (status, status_detail) = map_sab_queue_status(raw_status);
             let slot_speed = if status == "downloading" && !assigned_speed {
                 assigned_speed = true;
                 speed_bps
@@ -171,6 +167,7 @@ pub async fn fetch_queue(
                 category: s.get("cat").and_then(Value::as_str).map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
+                status_detail,
                 size_bytes: (mb.max(0.0) * 1024.0 * 1024.0) as u64,
                 remaining_bytes: (mbleft.max(0.0) * 1024.0 * 1024.0) as u64,
                 progress_pct: pct.clamp(0.0, 100.0),
@@ -207,13 +204,31 @@ pub async fn fetch_queue(
                 .unwrap_or("")
                 .to_string();
             let raw_status = s.get("status").and_then(Value::as_str).unwrap_or("");
-            let status = if raw_status.eq_ignore_ascii_case("Failed") {
-                "failed"
-            } else if raw_status.eq_ignore_ascii_case("Completed") {
-                "completed"
+            let action_line = s
+                .get("action_line")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string);
+            let status = map_sab_history_status(raw_status);
+            let is_post_proc = matches!(status, "verifying" | "repairing" | "unpacking" | "moving");
+            let status_detail = if is_post_proc {
+                action_line.clone().or_else(|| {
+                    let trimmed = raw_status.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
             } else {
-                // History items in Verifying / Repairing / Extracting / Moving have finished downloading.
-                "unpacking"
+                None
+            };
+            let progress_pct = if status == "failed" {
+                0.0
+            } else if status == "completed" {
+                100.0
+            } else {
+                action_line
+                    .as_deref()
+                    .and_then(parse_sab_action_progress)
+                    .unwrap_or(100.0)
             };
             let fail_msg = s
                 .get("fail_message")
@@ -221,6 +236,12 @@ pub async fn fetch_queue(
                 .filter(|m| !m.is_empty())
                 .map(str::to_string);
             let bytes = s.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+
+            // During queue -> history handoff SABnzbd can briefly return the same nzo_id in both;
+            // prefer the history entry which carries the post-processing status and action_line.
+            if !nzo_id.is_empty() {
+                items.retain(|existing| existing.external_id != nzo_id);
+            }
 
             items.push(QueueItem {
                 client_id: client_id.to_string(),
@@ -236,9 +257,10 @@ pub async fn fetch_queue(
                 category: s.get("category").and_then(Value::as_str).map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
+                status_detail,
                 size_bytes: bytes,
                 remaining_bytes: 0,
-                progress_pct: if status == "failed" { 0.0 } else { 100.0 },
+                progress_pct,
                 download_speed_bps: 0,
                 eta_seconds: None,
                 seed_ratio: None,
@@ -312,6 +334,53 @@ fn parse_f64_field(v: &Value) -> Option<f64> {
         .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
 }
 
+fn map_sab_queue_status(raw: &str) -> (&'static str, Option<String>) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "paused" => ("paused", None),
+        "queued" => ("queued", None),
+        "verifying" | "quickcheck" => ("verifying", Some(raw.trim().to_string())),
+        "repairing" => ("repairing", Some(raw.trim().to_string())),
+        "extracting" | "unpacking" | "running" => ("unpacking", Some(raw.trim().to_string())),
+        "moving" => ("moving", Some(raw.trim().to_string())),
+        _ => ("downloading", None),
+    }
+}
+
+fn map_sab_history_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "failed" => "failed",
+        "completed" => "completed",
+        "verifying" | "quickcheck" => "verifying",
+        "repairing" => "repairing",
+        "moving" => "moving",
+        _ => "unpacking",
+    }
+}
+
+/// Extracts a 0..=100 percentage from SABnzbd's `action_line` (e.g. `"Unpacking: 42/100 MB"` or `"Repairing: 65%"`).
+fn parse_sab_action_progress(line: &str) -> Option<f64> {
+    // 1. Explicit percentage token like "65%" or "65.5%"
+    for token in line.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '%');
+        if let Some(num_str) = trimmed.strip_suffix('%')
+            && let Ok(pct) = num_str.parse::<f64>()
+        {
+            return Some(pct.clamp(0.0, 100.0));
+        }
+    }
+    // 2. Ratio token like "42/100" or "1.5/3.0"
+    for token in line.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '/');
+        if let Some((num_s, den_s)) = trimmed.split_once('/')
+            && let (Ok(num), Ok(den)) = (num_s.parse::<f64>(), den_s.parse::<f64>())
+            && den > 0.0
+        {
+            return Some(((num / den) * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    None
+}
+
 /// Parses SABnzbd's `timeleft` string (`HH:MM:SS` or `D:HH:MM:SS`) into total seconds.
 fn parse_sab_timeleft(raw: &str) -> Option<i64> {
     let parts: Vec<i64> = raw
@@ -325,5 +394,26 @@ fn parse_sab_timeleft(raw: &str) -> Option<i64> {
             Some(d.saturating_mul(86400) + h.saturating_mul(3600) + m.saturating_mul(60) + s)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_sab_post_processing_statuses_and_action_progress() {
+        assert_eq!(map_sab_history_status("Verifying"), "verifying");
+        assert_eq!(map_sab_history_status("QuickCheck"), "verifying");
+        assert_eq!(map_sab_history_status("Repairing"), "repairing");
+        assert_eq!(map_sab_history_status("Extracting"), "unpacking");
+        assert_eq!(map_sab_history_status("Moving"), "moving");
+        assert_eq!(map_sab_history_status("Queued"), "unpacking");
+        assert_eq!(map_sab_history_status("Completed"), "completed");
+        assert_eq!(map_sab_history_status("Failed"), "failed");
+
+        assert_eq!(parse_sab_action_progress("Unpacking: 25/100 MB"), Some(25.0));
+        assert_eq!(parse_sab_action_progress("Repairing: 62.5%"), Some(62.5));
+        assert_eq!(parse_sab_action_progress("Verifying..."), None);
     }
 }

@@ -214,6 +214,7 @@ async function updateCollectionField(
     library_id: string
     quality_profile_id: string
     minimum_availability: string
+    search_on_add: boolean
   }>,
 ) {
   busyCollectionId.value = col.id
@@ -240,14 +241,15 @@ async function addMissing(col: CollectionItem) {
       `/api/v1/collections/${col.id}/add-missing`,
       {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({ search_on_add: col.search_on_add }),
       },
     )
     await load()
+    const suffix = col.search_on_add ? ' and started background search.' : '.'
     notice.value =
       added.length === 1
-        ? `Added "${added[0].title}" to your movie library.`
-        : `Added ${added.length} missing movie(s) from "${col.title}".`
+        ? `Added "${added[0].title}" to your movie library${suffix}`
+        : `Added ${added.length} missing movie(s) from "${col.title}"${suffix}`
   } catch (err) {
     error.value = err instanceof Error ? err.message : 'Failed to add missing movies'
   } finally {
@@ -408,7 +410,7 @@ async function addMissing(col: CollectionItem) {
                   class="mr-1 size-3.5 animate-spin"
                 />
                 <Plus v-else class="mr-1 size-3.5" />
-                Add Missing ({{ col.missing_count }})
+                {{ col.search_on_add ? `Add & Search (${col.missing_count})` : `Add Missing (${col.missing_count})` }}
               </Button>
               <Button
                 size="sm"
@@ -501,6 +503,18 @@ async function addMissing(col: CollectionItem) {
                 <RefreshCw v-else class="mr-1.5 size-3.5" />
                 Sync TMDB
               </Button>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5">
+              <label class="inline-flex min-h-10 sm:min-h-7 cursor-pointer items-center gap-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  class="size-4 rounded border-input accent-primary"
+                  :checked="col.search_on_add"
+                  :disabled="busyCollectionId === col.id"
+                  @change="updateCollectionField(col, { search_on_add: ($event.target as HTMLInputElement).checked })"
+                />
+                <span>Search on add (automatically search indexers when adding missing movies)</span>
+              </label>
             </div>
           </div>
 

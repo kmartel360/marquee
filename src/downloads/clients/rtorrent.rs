@@ -397,6 +397,7 @@ pub async fn fetch_queue(
             category: (!category.is_empty()).then_some(category),
             labels: Vec::new(),
             status: status.to_string(),
+            status_detail: None,
             size_bytes,
             remaining_bytes: left_bytes,
             progress_pct,

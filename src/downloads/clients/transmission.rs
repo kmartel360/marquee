@@ -252,6 +252,7 @@ pub async fn fetch_queue(
                 category,
                 labels,
                 status: status.to_string(),
+                status_detail: None,
                 size_bytes: t.get("totalSize").and_then(Value::as_u64).unwrap_or(0),
                 remaining_bytes: t.get("leftUntilDone").and_then(Value::as_u64).unwrap_or(0),
                 progress_pct: (pct * 100.0).clamp(0.0, 100.0),

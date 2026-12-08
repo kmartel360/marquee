@@ -266,6 +266,7 @@ pub async fn fetch_queue(
                 },
                 labels: Vec::new(),
                 status: status.to_string(),
+                status_detail: None,
                 size_bytes: t.size.max(0) as u64,
                 remaining_bytes: t.amount_left.max(0) as u64,
                 progress_pct: (t.progress * 100.0).clamp(0.0, 100.0),

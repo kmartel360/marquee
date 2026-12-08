@@ -18,7 +18,10 @@ use crate::{
     },
     downloads::{
         QueueItem,
-        manager::{fetch_all_queues, fetch_torrent_files, relocate_queue_item, remove_queue_item},
+        manager::{
+            cleanup_queue_item_in_client, fetch_all_queues, fetch_torrent_files,
+            relocate_queue_item,
+        },
     },
     events::AppEvent,
     indexers::search::{InteractiveSearchRequest, run_automatic_search},
@@ -314,16 +317,13 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
         if tracked.state == "imported_seeding" {
             if is_seeding_finished(q_item, &tracked, &cfg, indexer_opt) {
                 if client_row.remove_completed
-                    && let Err(err) = remove_queue_item(
+                    && let Err(err) = cleanup_queue_item_in_client(
                         &deps.db,
                         &deps.secret_key,
                         &deps.http_client,
                         &tracked.client_id,
                         &q_item.external_id,
                         true,
-                        false,
-                        Some(tracked.release_title.clone()),
-                        None,
                     )
                     .await
                 {
@@ -1110,16 +1110,13 @@ async fn handle_completed_download(
 
     let final_state = if importing_row.protocol == "usenet" {
         if client_row.remove_completed
-            && let Err(err) = remove_queue_item(
+            && let Err(err) = cleanup_queue_item_in_client(
                 &deps.db,
                 &deps.secret_key,
                 &deps.http_client,
                 &importing_row.client_id,
                 &q_item.external_id,
                 true,
-                false,
-                Some(importing_row.release_title.clone()),
-                None,
             )
             .await
         {
@@ -1133,20 +1130,17 @@ async fn handle_completed_download(
     } else if client_row.remove_completed
         && is_seeding_finished(q_item, &importing_row, cfg, indexer_opt)
     {
-        match remove_queue_item(
+        match cleanup_queue_item_in_client(
             &deps.db,
             &deps.secret_key,
             &deps.http_client,
             &importing_row.client_id,
             &q_item.external_id,
             true,
-            false,
-            Some(importing_row.release_title.clone()),
-            None,
         )
         .await
         {
-            Ok(()) => "imported",
+            Ok(_) => "imported",
             Err(err) => {
                 tracing::warn!(
                     tracked_id = %importing_row.id,
@@ -1262,7 +1256,17 @@ async fn handle_failed_download_with_reason(
     active.updated_at = Set(now);
     let failed_row = active.update(&deps.db).await?;
 
-    // 2. Insert into download_blocklist
+    // 2. Insert into download_blocklist (use the detailed failure message when the code is generic `download_failed`)
+    let human_reason = if !status_message.trim().is_empty() {
+        status_message.trim()
+    } else {
+        blocklist_reason
+    };
+    let stored_blocklist_reason = if blocklist_reason == "download_failed" {
+        human_reason
+    } else {
+        blocklist_reason
+    };
     download_blocklist::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         media_item_id: Set(failed_row.media_item_id.clone()),
@@ -1270,7 +1274,7 @@ async fn handle_failed_download_with_reason(
         protocol: Set(failed_row.protocol.clone()),
         release_title: Set(failed_row.release_title.clone()),
         download_id: Set(Some(q_item.external_id.clone())),
-        reason: Set(blocklist_reason.to_string()),
+        reason: Set(stored_blocklist_reason.to_string()),
         created_at: Set(now),
     }
     .insert(&deps.db)
@@ -1285,7 +1289,7 @@ async fn handle_failed_download_with_reason(
         client_row,
         serde_json::json!({
             "external_id": q_item.external_id,
-            "reason": status_message,
+            "reason": human_reason,
             "blocklist_reason": blocklist_reason,
             "offending_file": offending_file,
         }),
@@ -1299,24 +1303,22 @@ async fn handle_failed_download_with_reason(
         client_row,
         serde_json::json!({
             "external_id": q_item.external_id,
-            "reason": blocklist_reason,
+            "reason": human_reason,
+            "code": blocklist_reason,
             "offending_file": offending_file,
         }),
     )
     .await?;
 
-    // 4. Remove from client if configured / forced by hygiene
+    // 4. Remove from client if configured / forced by hygiene (without spamming a "removed" history row)
     if remove_from_client
-        && let Err(err) = remove_queue_item(
+        && let Err(err) = cleanup_queue_item_in_client(
             &deps.db,
             &deps.secret_key,
             &deps.http_client,
             &failed_row.client_id,
             &q_item.external_id,
             true,
-            false,
-            Some(failed_row.release_title.clone()),
-            None,
         )
         .await
     {

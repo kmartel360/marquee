@@ -524,18 +524,17 @@ pub async fn fetch_all_queues(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn remove_queue_item(
+/// Remove a completed or failed download from the underlying download client only,
+/// without mutating `tracked_downloads` or inserting a duplicate `"removed"` row in
+/// `activity_history` (used by automated CDH post-import and failure cleanup).
+pub async fn cleanup_queue_item_in_client(
     db: &DatabaseConnection,
     secret_key: &SecretKey,
     http_factory: &HttpClientFactory,
     client_id: &str,
     external_id: &str,
     delete_files: bool,
-    blocklist: bool,
-    release_title: Option<String>,
-    reason: Option<String>,
-) -> Result<()> {
+) -> Result<download_clients::Model> {
     let client_row = download_clients::Entity::find_by_id(client_id)
         .one(db)
         .await?
@@ -567,6 +566,31 @@ pub async fn remove_queue_item(
             clients::nzbget::remove_download(&http, &conn, external_id, delete_files).await?
         }
     }
+
+    Ok(client_row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn remove_queue_item(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    http_factory: &HttpClientFactory,
+    client_id: &str,
+    external_id: &str,
+    delete_files: bool,
+    blocklist: bool,
+    release_title: Option<String>,
+    reason: Option<String>,
+) -> Result<()> {
+    let client_row = cleanup_queue_item_in_client(
+        db,
+        secret_key,
+        http_factory,
+        client_id,
+        external_id,
+        delete_files,
+    )
+    .await?;
 
     // Mark any matching active/stuck tracked_downloads row as removed so it stops
     // consuming max_active_downloads, clears stale Needs Manual Import banners,

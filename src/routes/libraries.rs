@@ -2579,7 +2579,7 @@ async fn add_media_item(
 
 const MAX_SEARCH_ON_ADD_REQUESTS: usize = 25;
 
-async fn run_search_on_add(
+pub(crate) async fn run_search_on_add(
     state: Arc<AppState>,
     item_id: String,
     is_movie: bool,

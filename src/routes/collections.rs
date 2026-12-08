@@ -6,12 +6,12 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 
 use crate::{
     auth::extractor::AuthUser,
-    db::entities::collections,
+    db::entities::{collections, version_targets},
     error::{AppError, ErrorEnvelope},
     library::collections::{
         AddedCollectionMovie, CollectionBatchSyncResult, CollectionSyncResult, CollectionView,
@@ -152,6 +152,12 @@ async fn sync_one(
     let res = sync_collection(&state.db, &state.secret_key, &state.http_client, &id)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if !res.added_movies.is_empty()
+        && let Ok(Some(col)) = collections::Entity::find_by_id(&id).one(&state.db).await
+        && col.search_on_add
+    {
+        spawn_collection_search_on_add(state.clone(), res.added_movies.clone());
+    }
     Ok(Json(res))
 }
 
@@ -159,6 +165,8 @@ async fn sync_one(
 struct AddMissingRequest {
     #[serde(default)]
     tmdb_ids: Option<Vec<i32>>,
+    #[serde(default)]
+    search_on_add: Option<bool>,
 }
 
 async fn add_missing(
@@ -168,15 +176,53 @@ async fn add_missing(
     body: Option<Json<AddMissingRequest>>,
 ) -> Result<Json<Vec<AddedCollectionMovie>>, AppError> {
     auth.require_permission("library.manage")?;
-    let tmdb_ids = body.and_then(|Json(b)| b.tmdb_ids);
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let should_search = match req.search_on_add {
+        Some(flag) => flag,
+        None => collections::Entity::find_by_id(&id)
+            .one(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|c| c.search_on_add)
+            .unwrap_or(false),
+    };
     let added = add_missing_movies(
         &state.db,
         &state.secret_key,
         &state.http_client,
         &id,
-        tmdb_ids,
+        req.tmdb_ids,
     )
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if should_search && !added.is_empty() {
+        spawn_collection_search_on_add(state.clone(), added.clone());
+    }
     Ok(Json(added))
+}
+
+fn spawn_collection_search_on_add(state: Arc<AppState>, added: Vec<AddedCollectionMovie>) {
+    tokio::spawn(async move {
+        for (idx, movie) in added.into_iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            }
+            let targets = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(&movie.media_item_id))
+                .all(&state.db)
+                .await
+                .unwrap_or_default();
+            if targets.is_empty() {
+                continue;
+            }
+            crate::routes::libraries::run_search_on_add(
+                state.clone(),
+                movie.media_item_id,
+                true,
+                targets,
+            )
+            .await;
+        }
+    });
 }

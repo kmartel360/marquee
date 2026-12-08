@@ -127,11 +127,28 @@ pub async fn fetch_queue(
                 0.0
             };
             let raw_status = g.get("Status").and_then(Value::as_str).unwrap_or("");
-            let status = match raw_status {
-                "PAUSED" => "paused",
-                "QUEUED" => "queued",
-                _ => "downloading",
+            let (status, default_detail) = map_nzbget_group_status(raw_status);
+            let is_post_proc =
+                matches!(status, "verifying" | "repairing" | "unpacking" | "moving");
+            let post_stage_pct = is_post_proc
+                .then(|| {
+                    g.get("PostStageProgress")
+                        .and_then(Value::as_u64)
+                        .map(|p| ((p as f64) / 10.0).clamp(0.0, 100.0))
+                })
+                .flatten();
+            let post_info = g
+                .get("PostInfoText")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let status_detail = if is_post_proc {
+                post_info.or_else(|| default_detail.map(str::to_string))
+            } else {
+                None
             };
+            let effective_pct = post_stage_pct.unwrap_or_else(|| pct.clamp(0.0, 100.0));
 
             items.push(QueueItem {
                 client_id: client_id.to_string(),
@@ -151,9 +168,10 @@ pub async fn fetch_queue(
                     .map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
+                status_detail,
                 size_bytes: total_mb * 1024 * 1024,
                 remaining_bytes: rem_mb * 1024 * 1024,
-                progress_pct: pct.clamp(0.0, 100.0),
+                progress_pct: effective_pct,
                 download_speed_bps: 0,
                 eta_seconds: None,
                 seed_ratio: None,
@@ -213,6 +231,7 @@ pub async fn fetch_queue(
                     .map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
+                status_detail: None,
                 size_bytes: total_mb * 1024 * 1024,
                 remaining_bytes: 0,
                 progress_pct: if status == "completed" { 100.0 } else { 0.0 },
@@ -235,7 +254,7 @@ pub async fn fetch_queue(
                     .map(str::to_string),
                 mapped_output_path: None,
                 error_message: if status == "failed" {
-                    Some(format!("NZBGet status: {raw_status}"))
+                    Some(format_nzbget_failure_reason(h, raw_status))
                 } else {
                     None
                 },
@@ -270,4 +289,121 @@ pub async fn remove_download(
         bail!("NZBGet editqueue returned false for NZBID {id_num}");
     }
     Ok(())
+}
+
+fn map_nzbget_group_status(raw: &str) -> (&'static str, Option<&'static str>) {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "PAUSED" => ("paused", None),
+        "QUEUED" => ("queued", None),
+        "LOADING_PARS" => ("verifying", Some("Loading PAR2 files")),
+        "VERIFYING_SOURCES" => ("verifying", Some("Verifying files")),
+        "VERIFYING_REPAIRED" => ("verifying", Some("Verifying repaired files")),
+        "REPAIRING" => ("repairing", Some("Repairing archive")),
+        "RENAMING" => ("unpacking", Some("Renaming files")),
+        "UNPACKING" => ("unpacking", Some("Unpacking archive")),
+        "MOVING" => ("moving", Some("Moving files")),
+        "EXECUTING_SCRIPT" => ("unpacking", Some("Running post-process script")),
+        "PP_QUEUED" => ("unpacking", Some("Queued for post-processing")),
+        "PP_FINISHED" => ("unpacking", Some("Finishing post-processing")),
+        _ => ("downloading", None),
+    }
+}
+
+fn format_nzbget_failure_reason(h: &Value, raw_status: &str) -> String {
+    let unpack = h
+        .get("UnpackStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let par = h
+        .get("ParStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mv = h
+        .get("MoveStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let del = h
+        .get("DeleteStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let health = h.get("Health").and_then(Value::as_u64);
+
+    if unpack.eq_ignore_ascii_case("PASSWORD") {
+        return format!("NZBGet unpack failed: archive is password-protected ({raw_status})");
+    }
+    if unpack.eq_ignore_ascii_case("SPACE") {
+        return format!("NZBGet unpack failed: insufficient disk space ({raw_status})");
+    }
+    if del.eq_ignore_ascii_case("HEALTH") || raw_status.eq_ignore_ascii_case("FAILURE/HEALTH") {
+        if let Some(hp) = health {
+            return format!(
+                "NZBGet aborted: article health dropped to {:.1}% (missing articles / DMCA)",
+                hp as f64 / 10.0
+            );
+        }
+        return "NZBGet aborted: article health too low (missing articles / DMCA)".to_string();
+    }
+    if par.eq_ignore_ascii_case("FAILURE") {
+        if let Some(hp) = health
+            && hp < 1000
+        {
+            return format!(
+                "NZBGet PAR2 repair failed at {:.1}% health (too many damaged/missing blocks)",
+                hp as f64 / 10.0
+            );
+        }
+        return "NZBGet PAR2 repair failed (too many damaged/missing blocks)".to_string();
+    }
+    if unpack.eq_ignore_ascii_case("FAILURE") {
+        return "NZBGet unpack failed (corrupt or incomplete archive)".to_string();
+    }
+    if mv.eq_ignore_ascii_case("FAILURE") {
+        return "NZBGet failed to move unpacked files to destination folder".to_string();
+    }
+    if del.eq_ignore_ascii_case("BAD") || raw_status.eq_ignore_ascii_case("FAILURE/BAD") {
+        return "NZBGet marked download as bad/corrupt".to_string();
+    }
+    if del.eq_ignore_ascii_case("SCAN") || raw_status.eq_ignore_ascii_case("FAILURE/SCAN") {
+        return "NZBGet failed to scan/parse NZB file".to_string();
+    }
+    if let Some(hp) = health
+        && hp < 1000
+    {
+        return format!(
+            "NZBGet failed ({raw_status}, health {:.1}%)",
+            hp as f64 / 10.0
+        );
+    }
+    format!("NZBGet failed ({raw_status})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_nzbget_post_processing_statuses() {
+        assert_eq!(map_nzbget_group_status("UNPACKING").0, "unpacking");
+        assert_eq!(map_nzbget_group_status("VERIFYING_SOURCES").0, "verifying");
+        assert_eq!(map_nzbget_group_status("REPAIRING").0, "repairing");
+        assert_eq!(map_nzbget_group_status("MOVING").0, "moving");
+        assert_eq!(map_nzbget_group_status("PP_QUEUED").0, "unpacking");
+        assert_eq!(map_nzbget_group_status("DOWNLOADING").0, "downloading");
+    }
+
+    #[test]
+    fn formats_human_readable_nzbget_failure_reasons() {
+        let health_fail = json!({ "Status": "FAILURE/HEALTH", "Health": 824, "DeleteStatus": "HEALTH" });
+        assert!(format_nzbget_failure_reason(&health_fail, "FAILURE/HEALTH").contains("82.4%"));
+
+        let pw_fail = json!({ "Status": "FAILURE/UNPACK", "UnpackStatus": "PASSWORD" });
+        assert!(format_nzbget_failure_reason(&pw_fail, "FAILURE/UNPACK").contains("password-protected"));
+
+        let par_fail = json!({ "Status": "FAILURE/PAR", "ParStatus": "FAILURE", "Health": 910 });
+        assert!(format_nzbget_failure_reason(&par_fail, "FAILURE/PAR").contains("PAR2 repair failed"));
+    }
 }

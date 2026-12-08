@@ -148,7 +148,7 @@ pub async fn discover_collections_from_library(db: &DatabaseConnection) -> Resul
             root_folder_id: Set(vt.map(|v| v.root_folder_id.clone())),
             quality_profile_id: Set(vt.and_then(|v| v.quality_profile_id.clone())),
             minimum_availability: Set(sample_movie.minimum_availability.clone()),
-            search_on_add: Set(false),
+            search_on_add: Set(true),
             parts_json: Set("[]".to_string()),
             last_synced_at: Set(None),
             created_at: Set(now),

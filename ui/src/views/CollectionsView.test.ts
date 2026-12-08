@@ -123,6 +123,15 @@ describe('CollectionsView', () => {
           }),
         )
       }
+      if (url === '/api/v1/collections/col-1' && init?.method === 'PUT') {
+        const patch = JSON.parse(String(init.body ?? '{}'))
+        return Promise.resolve(
+          new Response(JSON.stringify({ ...sampleCollections[0], ...patch }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+      }
       if (url === '/api/v1/collections/sync' && init?.method === 'POST') {
         return Promise.resolve(
           new Response(
@@ -230,5 +239,13 @@ describe('CollectionsView', () => {
     await settingsBtn.trigger('click')
     expect(wrapper.find('select[aria-label="Quality profile"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('Sync TMDB')
+    expect(wrapper.text()).toContain('Add Missing (1)')
+
+    // Toggle Search on add and verify button updates to Add & Search (1)
+    const searchCheckbox = wrapper.find('input[type="checkbox"]')
+    expect(searchCheckbox.exists()).toBe(true)
+    await searchCheckbox.setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('Add & Search (1)')
   })
 })

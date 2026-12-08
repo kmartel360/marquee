@@ -47,6 +47,7 @@ interface QueueItem {
   title: string
   category: string | null
   status: string
+  status_detail?: string | null
   size_bytes: number
   remaining_bytes: number
   progress_pct: number
@@ -218,10 +219,38 @@ const unhealthyClients = computed(() =>
   (queue.value?.clients ?? []).filter((c) => !c.ok && c.error),
 )
 
+function isPostProcessingStatus(status: string): boolean {
+  const s = status.toLowerCase()
+  return s === 'unpacking' || s === 'verifying' || s === 'repairing' || s === 'moving'
+}
+
 function isCompletedItem(item: QueueItem): boolean {
   const s = item.status.toLowerCase()
-  if (s === 'unpacking' || s === 'moving' || s === 'failed' || s === 'error') return false
-  return s === 'completed' || s === 'seeding' || s === 'complete' || item.progress_pct >= 100
+  if (
+    isPostProcessingStatus(s) ||
+    s === 'downloading' ||
+    s === 'queued' ||
+    s === 'paused' ||
+    s === 'failed' ||
+    s === 'error'
+  ) {
+    return false
+  }
+  const td = trackedForItem(item)
+  if (td) {
+    const ts = td.state.toLowerCase()
+    // Keep Marquee-tracked downloads in Active until CDH has actually imported them
+    if (
+      ts === 'queued' ||
+      ts === 'downloading' ||
+      ts === 'relocating' ||
+      ts === 'importing' ||
+      ts === 'needs_manual_import'
+    ) {
+      return false
+    }
+  }
+  return s === 'completed' || s === 'seeding' || s === 'complete'
 }
 
 function shouldShowTrackedBadge(item: QueueItem): boolean {
@@ -334,6 +363,33 @@ function trackedStateClass(state: string): string {
   }
 }
 
+function historyDetailSummary(entry: ActivityHistoryItem): string | null {
+  const d = entry.details
+  if (!d || typeof d !== 'object') return null
+  const str = (key: string): string | null => {
+    const val = d[key]
+    return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null
+  }
+  const reason = str('reason') ?? str('error') ?? str('message')
+  const offending = str('offending_file')
+  if (reason) {
+    if (offending && !reason.includes(offending)) {
+      return `${reason} (${offending})`
+    }
+    return reason
+  }
+  const relPath = str('relative_path')
+  const method = str('transfer_method')
+  if (relPath) {
+    return method ? `${method} → ${relPath}` : relPath
+  }
+  return null
+}
+
+function isErrorHistoryEvent(eventType: string): boolean {
+  return eventType === 'failed' || eventType === 'import_failed' || eventType === 'blocklisted'
+}
+
 function historyBadgeClass(eventType: string): string {
   switch (eventType) {
     case 'imported':
@@ -372,6 +428,7 @@ function formatEta(secs: number | null): string {
 function statusBadgeClass(status: string): string {
   const s = status.toLowerCase()
   if (s === 'failed' || s === 'error') return 'bg-destructive/15 text-destructive'
+  if (isPostProcessingStatus(s)) return 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
   if (s === 'completed' || s === 'seeding' || s === 'complete') return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
   if (s === 'paused' || s === 'queued') return 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
   return 'bg-primary/15 text-primary'
@@ -1013,6 +1070,12 @@ onBeforeUnmount(() => {
                   <span class="min-w-0 flex-1 wrap-anywhere">{{ trackedForItem(item)!.status_message }}</span>
                 </p>
                 <p
+                  v-else-if="item.status_detail"
+                  class="wrap-anywhere text-[11px] font-medium text-sky-700 dark:text-sky-400"
+                >
+                  {{ item.status_detail }}
+                </p>
+                <p
                   v-else-if="item.mapped_output_path || item.remote_output_path"
                   class="truncate font-mono text-[11px] text-muted-foreground"
                   :title="item.mapped_output_path || item.remote_output_path || undefined"
@@ -1025,7 +1088,20 @@ onBeforeUnmount(() => {
                 <div class="text-left font-mono text-[11px] tabular-nums text-muted-foreground sm:mr-2 sm:text-right">
                   <div>{{ formatBytes(item.size_bytes - item.remaining_bytes) }} / {{ formatBytes(item.size_bytes) }}</div>
                   <div v-if="!isCompletedItem(item)">
-                    {{ formatSpeed(item.download_speed_bps) }} · {{ t('queue.etaLabel', { eta: formatEta(item.eta_seconds) }) }}
+                    <template v-if="isPostProcessingStatus(item.status)">
+                      <span class="capitalize text-sky-700 dark:text-sky-400">{{ item.status }}…</span>
+                    </template>
+                    <template
+                      v-else-if="
+                        (item.status.toLowerCase() === 'completed' || item.status.toLowerCase() === 'seeding') &&
+                        trackedForItem(item)
+                      "
+                    >
+                      <span class="text-sky-700 dark:text-sky-400">{{ trackedStateLabel(trackedForItem(item)!.state) }}</span>
+                    </template>
+                    <template v-else>
+                      {{ formatSpeed(item.download_speed_bps) }} · {{ t('queue.etaLabel', { eta: formatEta(item.eta_seconds) }) }}
+                    </template>
                   </div>
                 </div>
                 <div v-if="canManageQueue" class="flex flex-wrap items-center gap-1.5">
@@ -1072,9 +1148,13 @@ onBeforeUnmount(() => {
                   :class="
                     item.status.toLowerCase() === 'failed'
                       ? 'bg-destructive'
-                      : isCompletedItem(item)
-                        ? 'bg-emerald-400'
-                        : 'bg-primary'
+                      : isPostProcessingStatus(item.status) ||
+                          trackedForItem(item)?.state === 'importing' ||
+                          trackedForItem(item)?.state === 'relocating'
+                        ? 'bg-sky-500 animate-pulse'
+                        : isCompletedItem(item)
+                          ? 'bg-emerald-400'
+                          : 'bg-primary'
                   "
                   :style="{ width: `${Math.min(100, Math.max(0, item.progress_pct))}%` }"
                 />
@@ -1126,6 +1206,18 @@ onBeforeUnmount(() => {
                   <ExternalLink class="size-3 shrink-0" />
                 </RouterLink>
               </div>
+              <p
+                v-if="historyDetailSummary(entry)"
+                class="wrap-anywhere text-[11px]"
+                :class="
+                  isErrorHistoryEvent(entry.event_type)
+                    ? 'flex items-start gap-1.5 text-destructive'
+                    : 'font-mono text-muted-foreground'
+                "
+              >
+                <TriangleAlert v-if="isErrorHistoryEvent(entry.event_type)" class="mt-0.5 size-3.5 shrink-0" />
+                <span class="min-w-0 flex-1 wrap-anywhere">{{ historyDetailSummary(entry) }}</span>
+              </p>
               <p class="text-muted-foreground wrap-anywhere">
                 <span v-if="entry.indexer_name">{{ entry.indexer_name }} · </span>
                 <span v-if="entry.download_client_name">{{ entry.download_client_name }} · </span>
