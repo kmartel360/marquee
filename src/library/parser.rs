@@ -1130,7 +1130,29 @@ fn extract_release_group(stem: &str) -> Option<String> {
     cleaned = cleaned.trim_end_matches([']', ')']);
 
     // Trailing `-GROUP` (also tolerating trailing revision tags like `-NTb.REPACK` or `-FLUX.PROPER`)
-    if let Some((_, raw_tail)) = cleaned.rsplit_once('-') {
+    // Reject `" - "` (whitespace adjacent to the hyphen) so single-word episode titles like
+    // `House (2004) - S01E01 - Pilot` or `1883 - S01E03 - River [1080p]` are never misread as `-GROUP`.
+    if let Some((prefix, raw_tail)) = cleaned.rsplit_once('-') {
+        if prefix.ends_with(char::is_whitespace) || raw_tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        // Require a release/technical marker (or bracketed metadata) before `-GROUP` so
+        // hyphenated titles like `House (2004) - S03E08 - Whac-A-Mole` or `Half-Wit` are
+        // never misread as `-Mole` / `-Wit` release groups.
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let has_release_context = prefix.ends_with(']')
+            || [
+                "2160p", "1080p", "720p", "576p", "480p", "4k", "uhd", "x264", "x265", "h264",
+                "h.264", "h265", "h.265", "hevc", "av1", "xvid", "divx", "web-dl", "webdl",
+                "webrip", "web.", "bluray", "blu-ray", "bdrip", "brrip", "remux", "hdtv", "dvdrip",
+                "aac", "ac3", "eac3", "ddp", "dd5", "dts", "truehd", "atmos", "flac", "hdr",
+                "10bit", "repack", "proper",
+            ]
+            .iter()
+            .any(|tok| prefix_lower.contains(tok));
+        if !has_release_context {
+            return None;
+        }
         let mut tail = raw_tail.trim();
         for suffix in [
             ".REPACK3", ".REPACK2", ".REPACK", ".PROPER2", ".PROPER", ".RERIP", ".REAL",
@@ -1492,6 +1514,23 @@ mod tests {
         let sera = parse_release_name("House (2004) - S03E06 - Que Será Será.mkv");
         assert_eq!(sera.season, Some(3));
         assert_eq!(sera.episodes, vec![6]);
+
+        // Single-word and hyphenated episode titles must NEVER be parsed as a release group
+        let pilot = parse_release_name("House (2004) - S01E01 - Pilot.mkv");
+        assert_eq!(pilot.release_group, None);
+        let river = parse_release_name("1883 - S01E03 - River [1080p][AAC 2.0][HEVC].mp4");
+        assert_eq!(river.release_group, None);
+        let mole = parse_release_name("House (2004) - S03E08 - Whac-A-Mole.mkv");
+        assert_eq!(mole.release_group, None);
+        let half_wit = parse_release_name("House (2004) - S03E15 - Half-Wit.mkv");
+        assert_eq!(half_wit.release_group, None);
+        let c_word = parse_release_name("House (2004) - S08E19 - The C-Word.mkv");
+        assert_eq!(c_word.release_group, None);
+        // Tight `-GROUP` after brackets or tech tokens MUST still be extracted
+        let elite = parse_release_name(
+            "Happy's Place - S03E06 - Not So Secret Santa [1080p][AC3 5.1][HEVC]-ELiTE.mkv",
+        );
+        assert_eq!(elite.release_group.as_deref(), Some("ELiTE"));
         assert_eq!(cjk.episode, Some(1));
     }
 

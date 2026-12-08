@@ -254,4 +254,26 @@ router.afterEach((to) => {
   }
 })
 
+// Auto-reload once when a lazy-loaded JS/CSS chunk 404s after a container update.
+const CHUNK_RELOAD_KEY = 'marquee_chunk_reload_path'
+
+router.onError((error, to) => {
+  const msg = error instanceof Error ? error.message : String(error ?? '')
+  const isStaleChunk =
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('Unable to preload CSS')
+  if (!isStaleChunk || typeof window === 'undefined') return
+
+  const target = `${getBasePath()}${to.fullPath || '/'}`
+  try {
+    if (window.sessionStorage.getItem(CHUNK_RELOAD_KEY) === target) return
+    window.sessionStorage.setItem(CHUNK_RELOAD_KEY, target)
+  } catch {
+    // Ignore storage restrictions; still attempt a single navigation reload.
+  }
+  window.location.assign(target)
+})
+
 export default router
