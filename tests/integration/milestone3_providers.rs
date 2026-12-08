@@ -240,6 +240,7 @@ async fn plex_pin_oauth_and_pms_server_verification() {
         client_identifier: "marquee-test-client".to_string(),
         server_machine_id: Some("pms-machine-123".to_string()),
         allow_shared_users: true,
+        auto_provision: true,
         api_base_url: mock_plex.uri(),
         ..Default::default()
     };

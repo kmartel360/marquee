@@ -2,18 +2,21 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Redirect},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use axum_extra::extract::{
     CookieJar,
     cookie::{Cookie, SameSite},
 };
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
+use uuid::Uuid;
 
 use crate::{
     auth::{
@@ -21,9 +24,9 @@ use crate::{
         extractor::{AuthMethod, AuthUser},
         jellyfin, oidc,
         permissions::{compute_effective_permissions, load_user_roles},
-        plex::{self, PlexPollResult},
+        plex::{self, PlexPollResult, PlexVerifyResult},
     },
-    db::entities::users,
+    db::entities::{user_identities, users},
     error::AppError,
     middleware::{proxy::RequestContext, rate_limit::auth_rate_limit_middleware},
     routes::{
@@ -64,6 +67,24 @@ struct PlexCallbackResponse {
     user: Option<AuthUserResponse>,
 }
 
+#[derive(Serialize)]
+struct LinkedIdentityView {
+    id: String,
+    provider: String,
+    subject: String,
+    username: Option<String>,
+    email: Option<String>,
+    thumb: Option<String>,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct PlexLinkCallbackResponse {
+    pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<LinkedIdentityView>,
+}
+
 #[derive(Deserialize)]
 struct JellyfinLoginRequest {
     username: String,
@@ -92,6 +113,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/oidc/test", post(oidc_test_discovery))
         .route("/jellyfin/test", post(jellyfin_test_connection))
+        .route("/identities", get(list_my_identities))
+        .route("/identities/{provider}", delete(unlink_my_identity))
+        .route("/plex/link/pin", post(plex_link_create_pin))
+        .route("/plex/link/callback", post(plex_link_callback))
         .merge(rate_limited)
 }
 
@@ -446,6 +471,275 @@ async fn plex_callback(
             ))
         }
     }
+}
+
+fn identity_to_view(model: user_identities::Model) -> LinkedIdentityView {
+    let meta: Option<serde_json::Value> = model
+        .metadata
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    let str_field = |key: &str| {
+        meta.as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    LinkedIdentityView {
+        id: model.id,
+        provider: model.provider,
+        subject: model.provider_subject,
+        username: str_field("username"),
+        email: str_field("email"),
+        thumb: str_field("thumb"),
+        created_at: model.created_at.to_rfc3339(),
+    }
+}
+
+async fn list_my_identities(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<Vec<LinkedIdentityView>>, AppError> {
+    let rows = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(&auth.user.id))
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(rows.into_iter().map(identity_to_view).collect()))
+}
+
+async fn unlink_my_identity(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Path(provider): Path<String>,
+) -> Result<StatusCode, AppError> {
+    if auth.auth_method == AuthMethod::ApiKey {
+        return Err(AppError::Forbidden(
+            "API keys cannot modify linked external identities".to_string(),
+        ));
+    }
+
+    let provider_norm = provider.trim().to_lowercase();
+    let existing = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(&auth.user.id))
+        .filter(user_identities::Column::Provider.eq(&provider_norm))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+
+    let total_identities = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(&auth.user.id))
+        .count(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    if auth.user.password_hash.is_none() && total_identities <= 1 {
+        return Err(AppError::BadRequest(
+            "Cannot unlink your only sign-in method. Set a local password first.".to_string(),
+        ));
+    }
+
+    user_identities::Entity::delete_by_id(&existing.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let ip_str = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "auth.identity.unlinked",
+            provider: Some(&provider_norm),
+            ip_address: Some(&ip_str),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "subject": existing.provider_subject })),
+        },
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn plex_link_create_pin(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    jar: CookieJar,
+) -> Result<impl IntoResponse, AppError> {
+    if auth.auth_method == AuthMethod::ApiKey {
+        return Err(AppError::Forbidden(
+            "API keys cannot link external identities".to_string(),
+        ));
+    }
+
+    let cfg = plex::load_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    if !cfg.enabled {
+        return Err(AppError::Forbidden("Plex login is not enabled".to_string()));
+    }
+
+    let forward_url = format!("{}/account/profile", canonical_base_url(&state, &ctx));
+    let pin = plex::create_pin(&state.http_client, &state.plex_pins, &cfg, Some(&forward_url))
+        .await?;
+
+    let proxy_snap = state.proxy_config.snapshot();
+    let pin_cookie = build_ephemeral_cookie(
+        &proxy_snap,
+        PLEX_PIN_COOKIE,
+        format!("{}:{}", pin.pin_id, pin.code),
+        ctx.is_https,
+    );
+    Ok((jar.add(pin_cookie), Json(pin)))
+}
+
+async fn plex_link_callback(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    jar: CookieJar,
+    Json(body): Json<PlexCallbackRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if auth.auth_method == AuthMethod::ApiKey {
+        return Err(AppError::Forbidden(
+            "API keys cannot link external identities".to_string(),
+        ));
+    }
+
+    let cfg = plex::load_config(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    if !cfg.enabled {
+        return Err(AppError::Forbidden("Plex login is not enabled".to_string()));
+    }
+
+    let cookie_code = jar.get(PLEX_PIN_COOKIE).and_then(|c| {
+        let (id_str, code) = c.value().split_once(':')?;
+        if id_str.parse::<i64>().ok()? == body.pin_id {
+            Some(code.to_string())
+        } else {
+            None
+        }
+    });
+    let caller_code = cookie_code
+        .or_else(|| {
+            body.code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+
+    let verified = match plex::poll_and_verify_user(
+        &state.http_client,
+        &state.plex_pins,
+        &cfg,
+        body.pin_id,
+        &caller_code,
+    )
+    .await?
+    {
+        PlexVerifyResult::Pending => {
+            return Ok((
+                StatusCode::ACCEPTED,
+                jar,
+                Json(PlexLinkCallbackResponse {
+                    pending: true,
+                    identity: None,
+                }),
+            ));
+        }
+        PlexVerifyResult::Verified(v) => v,
+    };
+
+    let now = Utc::now().fixed_offset();
+    let metadata_str = Some(
+        serde_json::json!({
+            "username": verified.username,
+            "email": verified.email,
+            "thumb": verified.thumb,
+        })
+        .to_string(),
+    );
+
+    // Check if this Plex subject is already linked to any user.
+    let existing_subject = user_identities::Entity::find()
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .filter(user_identities::Column::ProviderSubject.eq(&verified.plex_user_id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let saved = if let Some(existing) = existing_subject {
+        if existing.user_id != auth.user.id {
+            return Err(AppError::Conflict(
+                "This Plex account is already linked to another Marquee user".to_string(),
+            ));
+        }
+        let mut active: user_identities::ActiveModel = existing.into();
+        active.metadata = Set(metadata_str);
+        active.updated_at = Set(now);
+        active
+            .update(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+    } else {
+        // Ensure this user doesn't already have a different Plex account linked.
+        let existing_for_user = user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(&auth.user.id))
+            .filter(user_identities::Column::Provider.eq("plex"))
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        if existing_for_user.is_some() {
+            return Err(AppError::Conflict(
+                "A Plex account is already linked to your profile. Unlink it first.".to_string(),
+            ));
+        }
+
+        user_identities::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(auth.user.id.clone()),
+            provider: Set("plex".to_string()),
+            provider_subject: Set(verified.plex_user_id.clone()),
+            metadata: Set(metadata_str),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    };
+
+    let ip_str = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "auth.identity.linked",
+            provider: Some("plex"),
+            ip_address: Some(&ip_str),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({ "subject": verified.plex_user_id })),
+        },
+    )
+    .await;
+
+    let proxy_snap = state.proxy_config.snapshot();
+    let clear_pin = build_ephemeral_removal_cookie(&proxy_snap, PLEX_PIN_COOKIE, ctx.is_https);
+
+    Ok((
+        StatusCode::OK,
+        jar.add(clear_pin),
+        Json(PlexLinkCallbackResponse {
+            pending: false,
+            identity: Some(identity_to_view(saved)),
+        }),
+    ))
 }
 
 async fn jellyfin_login(

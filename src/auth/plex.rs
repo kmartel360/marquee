@@ -32,11 +32,11 @@ pub struct PlexConfig {
     pub client_identifier: String,
     #[serde(default)]
     pub server_machine_id: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_shared_users: bool,
     #[serde(default = "default_role")]
     pub default_role: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_provision: bool,
     /// Overridable API base URL (defaults to `https://plex.tv`, useful for tests).
     #[serde(default = "default_api_base")]
@@ -51,10 +51,6 @@ fn default_role() -> String {
     ROLE_USER.to_string()
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_api_base() -> String {
     DEFAULT_PLEX_API_BASE.to_string()
 }
@@ -65,9 +61,9 @@ impl Default for PlexConfig {
             enabled: false,
             client_identifier: default_client_id(),
             server_machine_id: None,
-            allow_shared_users: true,
+            allow_shared_users: false,
             default_role: default_role(),
-            auto_provision: true,
+            auto_provision: false,
             api_base_url: default_api_base(),
         }
     }
@@ -222,14 +218,39 @@ pub enum PlexPollResult {
     Authenticated(users::Model),
 }
 
-pub async fn poll_and_authenticate(
-    db: &DatabaseConnection,
+pub struct VerifiedPlexAccount {
+    pub plex_user_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub thumb: Option<String>,
+    pub assigned_roles: Vec<String>,
+}
+
+pub enum PlexVerifyResult {
+    Pending,
+    Verified(VerifiedPlexAccount),
+}
+
+/// Polls a Plex PIN, verifies the Plex user profile, and enforces Plex Media Server
+/// membership (fail-closed if `server_machine_id` is missing or empty).
+pub async fn poll_and_verify_user(
     http: &HttpClientFactory,
     pins: &PlexPinStore,
     cfg: &PlexConfig,
     pin_id: i64,
     caller_code: &str,
-) -> Result<PlexPollResult, AppError> {
+) -> Result<PlexVerifyResult, AppError> {
+    let target_machine_id = cfg
+        .server_machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::Forbidden(
+                "Plex authentication is missing a configured Plex Server Machine ID".to_string(),
+            )
+        })?;
+
     let Some(expected_code) = pins.get(pin_id).await else {
         return Err(AppError::BadRequest(
             "Plex login PIN is unknown or expired. Please start again.".to_string(),
@@ -274,7 +295,7 @@ pub async fn poll_and_authenticate(
         .map_err(|e| AppError::Internal(e.into()))?;
 
     let Some(auth_token) = pin_data.auth_token.filter(|t| !t.is_empty()) else {
-        return Ok(PlexPollResult::Pending);
+        return Ok(PlexVerifyResult::Pending);
     };
 
     // Atomic one-time consumption once authorized so concurrent polls cannot mint duplicate sessions.
@@ -309,62 +330,55 @@ pub async fn poll_and_authenticate(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    // Optional Plex Media Server access verification.
-    let mut assigned_roles: Vec<String> = Vec::new();
-    if let Some(target_machine_id) = cfg
-        .server_machine_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let resources_url = format!("{base}/api/v2/resources?includeHttps=1");
-        let res = client
-            .get(&resources_url)
-            .header("Accept", "application/json")
-            .header("X-Plex-Client-Identifier", &cfg.client_identifier)
-            .header("X-Plex-Token", &auth_token)
-            .send()
-            .await
-            .map_err(|e| {
-                AppError::ServiceUnavailable(format!(
-                    "Failed to verify Plex server access: {}",
-                    e.without_url()
-                ))
-            })?;
+    // Mandatory Plex Media Server access verification (fail-closed).
+    let resources_url = format!("{base}/api/v2/resources?includeHttps=1");
+    let res = client
+        .get(&resources_url)
+        .header("Accept", "application/json")
+        .header("X-Plex-Client-Identifier", &cfg.client_identifier)
+        .header("X-Plex-Token", &auth_token)
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!(
+                "Failed to verify Plex server access: {}",
+                e.without_url()
+            ))
+        })?;
 
-        if !res.status().is_success() {
+    if !res.status().is_success() {
+        return Err(AppError::Forbidden(
+            "Could not verify Plex Media Server access for this account".to_string(),
+        ));
+    }
+
+    let resources: Vec<PlexResource> = res
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let matched = resources
+        .iter()
+        .find(|r| r.client_identifier == target_machine_id);
+
+    let mut assigned_roles: Vec<String> = Vec::new();
+    match matched {
+        Some(r) if r.owned => {
+            assigned_roles.push(ROLE_ADMIN.to_string());
+        }
+        Some(_) if cfg.allow_shared_users => {
+            assigned_roles.push(cfg.default_role.clone());
+        }
+        Some(_) => {
             return Err(AppError::Forbidden(
-                "Could not verify Plex Media Server access for this account".to_string(),
+                "Shared Plex users are not permitted on this Marquee instance".to_string(),
             ));
         }
-
-        let resources: Vec<PlexResource> = res
-            .json()
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-
-        let matched = resources
-            .iter()
-            .find(|r| r.client_identifier == target_machine_id);
-
-        match matched {
-            Some(r) if r.owned => {
-                assigned_roles.push(ROLE_ADMIN.to_string());
-            }
-            Some(_) if cfg.allow_shared_users => {
-                assigned_roles.push(cfg.default_role.clone());
-            }
-            Some(_) => {
-                return Err(AppError::Forbidden(
-                    "Shared Plex users are not permitted on this Marquee instance".to_string(),
-                ));
-            }
-            None => {
-                return Err(AppError::Forbidden(
-                    "Your Plex account does not have access to the configured Plex Media Server"
-                        .to_string(),
-                ));
-            }
+        None => {
+            return Err(AppError::Forbidden(
+                "Your Plex account does not have access to the configured Plex Media Server"
+                    .to_string(),
+            ));
         }
     }
 
@@ -379,20 +393,46 @@ pub async fn poll_and_authenticate(
         })
         .unwrap_or_else(|| format!("plex_{}", plex_user.id));
 
+    Ok(PlexVerifyResult::Verified(VerifiedPlexAccount {
+        plex_user_id: plex_user.id.to_string(),
+        username,
+        email: plex_user.email,
+        thumb: plex_user.thumb,
+        assigned_roles,
+    }))
+}
+
+pub async fn poll_and_authenticate(
+    db: &DatabaseConnection,
+    http: &HttpClientFactory,
+    pins: &PlexPinStore,
+    cfg: &PlexConfig,
+    pin_id: i64,
+    caller_code: &str,
+) -> Result<PlexPollResult, AppError> {
+    let verified = match poll_and_verify_user(http, pins, cfg, pin_id, caller_code).await? {
+        PlexVerifyResult::Pending => return Ok(PlexPollResult::Pending),
+        PlexVerifyResult::Verified(v) => v,
+    };
+
     let user = resolve_or_provision_user(
         db,
         ExternalIdentity {
             provider: "plex".to_string(),
-            subject: plex_user.id.to_string(),
-            username,
-            email: plex_user.email,
+            subject: verified.plex_user_id,
+            username: verified.username.clone(),
+            email: verified.email.clone(),
             email_verified: false,
-            metadata: Some(serde_json::json!({ "thumb": plex_user.thumb })),
+            metadata: Some(serde_json::json!({
+                "username": verified.username,
+                "email": verified.email,
+                "thumb": verified.thumb,
+            })),
         },
         ProvisionOptions {
             auto_provision: cfg.auto_provision,
             role_source: "plex_default",
-            desired_role_names: assigned_roles,
+            desired_role_names: verified.assigned_roles,
             default_role_name: &cfg.default_role,
         },
     )

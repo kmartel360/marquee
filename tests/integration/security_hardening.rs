@@ -2653,3 +2653,229 @@ async fn iam_cannot_escalate_by_clearing_deny_overrides() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn plex_fail_closed_defaults_and_authenticated_account_linking() {
+    use wiremock::matchers::{header as mock_header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // 1. Safer defaults: shared users and auto-provisioning are off by default.
+    let defaults = marquee::auth::plex::PlexConfig::default();
+    assert!(!defaults.allow_shared_users);
+    assert!(!defaults.auto_provision);
+
+    let mock_plex = MockServer::start().await;
+    let app = TestApp::new().await;
+
+    // Create local Admin via setup.
+    let setup = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "localadmin",
+                        "email": "admin@example.com",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), StatusCode::CREATED);
+    let admin_cookie = extract_cookie_pair(&setup);
+    let admin_id = body_json(setup).await["id"].as_str().unwrap().to_string();
+
+    // 2. Fail-closed: if a legacy DB config has enabled=true with empty server_machine_id,
+    //    /api/v1/auth/plex/callback must reject with 403 Forbidden (never skip verification).
+    let broken_cfg = marquee::auth::plex::PlexConfig {
+        enabled: true,
+        client_identifier: "marquee-test-client".to_string(),
+        server_machine_id: None,
+        api_base_url: mock_plex.uri(),
+        ..Default::default()
+    };
+    marquee::auth::plex::save_config(&app.state.db, &app.state.secret_key, &broken_cfg)
+        .await
+        .unwrap();
+    app.state.plex_pins.insert(7001, "CODE7001".to_string()).await;
+
+    let fail_closed = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "pin_id": 7001, "code": "CODE7001" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_closed.status(), StatusCode::FORBIDDEN);
+
+    // 3. Configure valid Plex server with auto_provision=false and allow_shared_users=false.
+    let plex_cfg = marquee::auth::plex::PlexConfig {
+        enabled: true,
+        client_identifier: "marquee-test-client".to_string(),
+        server_machine_id: Some("pms-owner-99".to_string()),
+        allow_shared_users: false,
+        auto_provision: false,
+        api_base_url: mock_plex.uri(),
+        ..Default::default()
+    };
+    marquee::auth::plex::save_config(&app.state.db, &app.state.secret_key, &plex_cfg)
+        .await
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 8181,
+            "code": "LINK81",
+            "authToken": null
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/8181"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 8181,
+            "code": "LINK81",
+            "authToken": "plex-owner-tok"
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(mock_header("X-Plex-Token", "plex-owner-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 555123,
+            "username": "plex_kevin",
+            "email": "kevin@plex.test"
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .and(mock_header("X-Plex-Token", "plex-owner-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "clientIdentifier": "pms-owner-99", "owned": true }
+        ])))
+        .mount(&mock_plex)
+        .await;
+
+    // 4. Local Admin links Plex account via /api/v1/auth/plex/link/pin + callback.
+    let link_pin_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/link/pin")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(link_pin_res.status(), StatusCode::OK);
+    let pin_cookie = extract_cookie_pair(&link_pin_res);
+    let combined_cookie = format!("{admin_cookie}; {pin_cookie}");
+
+    let link_cb_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/link/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &combined_cookie)
+                .body(Body::from(json!({ "pin_id": 8181 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(link_cb_res.status(), StatusCode::OK);
+    let linked_body = body_json(link_cb_res).await;
+    assert_eq!(linked_body["pending"], false);
+    assert_eq!(linked_body["identity"]["provider"], "plex");
+    assert_eq!(linked_body["identity"]["username"], "plex_kevin");
+
+    // 5. GET /api/v1/auth/identities lists the linked Plex identity.
+    let list_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/auth/identities")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json = body_json(list_res).await;
+    assert_eq!(list_json.as_array().unwrap().len(), 1);
+    assert_eq!(list_json[0]["subject"], "555123");
+
+    // 6. Now sign in with Plex (with auto_provision=false): must log into the SAME
+    //    existing localadmin account without creating a duplicate user.
+    app.state.plex_pins.insert(8181, "LINK81".to_string()).await;
+    let login_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "pin_id": 8181, "code": "LINK81" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let login_json = body_json(login_res).await;
+    assert_eq!(login_json["user"]["id"], admin_id);
+    assert_eq!(login_json["user"]["username"], "localadmin");
+
+    // 7. Unlink Plex identity (allowed because localadmin has a local password).
+    let unlink_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/v1/auth/identities/plex")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlink_res.status(), StatusCode::NO_CONTENT);
+}
