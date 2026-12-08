@@ -944,6 +944,7 @@ function profileCardTargetLabel(p: QualityProfile): string {
   if (
     allowed.length > 1 &&
     p.cutoff_quality.toLowerCase() === lowest.toLowerCase() &&
+    !p.simple_config?.enabled &&
     p.cutoff_format_score > 0
   ) {
     return t('qualityProfiles.upToTier', { tier: highest })
@@ -963,7 +964,9 @@ async function saveProfile() {
         upgrade_allowed: draft.value.upgrade_allowed,
         cutoff_quality: draft.value.cutoff_quality,
         min_format_score: draft.value.min_format_score,
-        cutoff_format_score: draft.value.cutoff_format_score,
+        cutoff_format_score: draft.value.simple_config?.enabled
+          ? 0
+          : draft.value.cutoff_format_score,
         min_upgrade_increment: draft.value.min_upgrade_increment,
         qualities: draft.value.qualities,
         format_scores: draft.value.format_scores,
@@ -1012,7 +1015,7 @@ async function createNewProfile() {
         upgrade_allowed: chosen.startStage !== chosen.targetStage,
         cutoff_quality: cutoff,
         min_format_score: 0,
-        cutoff_format_score: 10000,
+        cutoff_format_score: simpleCfg.enabled ? 0 : 10000,
         min_upgrade_increment: 1,
         qualities,
         format_scores: {},

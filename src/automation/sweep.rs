@@ -309,7 +309,8 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                         let eval = score_release_with_context(fname, prof, &formats, &ctx);
                         let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
                         let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);
-                        let below_cf_cutoff = eval.custom_format_score < prof.cutoff_format_score;
+                        let below_cf_cutoff =
+                            eval.custom_format_score < prof.effective_cutoff_format_score();
                         below_quality_cutoff || below_cf_cutoff
                     })
                 }
@@ -426,7 +427,8 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                     let eval = score_release_with_context(fname, prof, &formats, &ctx);
                     let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
                     let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);
-                    let below_cf_cutoff = eval.custom_format_score < prof.cutoff_format_score;
+                    let below_cf_cutoff =
+                        eval.custom_format_score < prof.effective_cutoff_format_score();
                     if below_quality_cutoff || below_cf_cutoff {
                         work_queue.push(SweepWork::TvEpisode {
                             target: target.clone(),

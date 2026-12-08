@@ -491,7 +491,7 @@ pub fn compute_target_cutoff_met_with_formats(
         });
 
         let meets_quality = cur_rank <= cutoff_rank;
-        let meets_cf = eval.custom_format_score >= profile.cutoff_format_score;
+        let meets_cf = eval.custom_format_score >= profile.effective_cutoff_format_score();
         meets_quality && meets_cf
     })
 }
@@ -668,4 +668,166 @@ pub async fn compute_file_cf_score_for_target(
         &formats,
     );
     Some(eval.custom_format_score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quality::{QualityProfile, QualityTierConfig, simple::SimpleProfileConfig};
+    use chrono::Utc;
+    use std::collections::BTreeMap;
+
+    fn make_file(filename: &str, tier: &str) -> media_files::Model {
+        media_files::Model {
+            id: "f1".to_string(),
+            version_target_id: "vt1".to_string(),
+            episode_id: None,
+            relative_path: filename.to_string(),
+            size_bytes: 18_400_000_000,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("H.264".to_string()),
+            hdr_format: None,
+            audio_codec: Some("DDP".to_string()),
+            audio_channels: Some("5.1".to_string()),
+            release_group: Some("playHD".to_string()),
+            quality_source: Some("BluRay".to_string()),
+            quality_tier: Some(tier.to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: Some(filename.to_string()),
+            media_info_json: None,
+            discovered_at: Utc::now().fixed_offset(),
+        }
+    }
+
+    #[test]
+    fn simple_profile_with_legacy_10000_cf_cutoff_marks_matching_quality_as_cutoff_met() {
+        let qualities: Vec<QualityTierConfig> = CANONICAL_QUALITIES
+            .iter()
+            .map(|q| QualityTierConfig {
+                name: (*q).to_string(),
+                allowed: matches!(
+                    *q,
+                    "Bluray-1080p"
+                        | "WEBDL-1080p"
+                        | "WEBRip-1080p"
+                        | "Bluray-720p"
+                        | "WEBDL-720p"
+                        | "WEBRip-720p"
+                        | "HDTV-720p"
+                        | "SD"
+                        | "Telesync"
+                        | "CAM"
+                ),
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            })
+            .collect();
+
+        let profile = QualityProfile {
+            id: "p-watch-asap".to_string(),
+            name: "Watch ASAP (Movies)".to_string(),
+            media_type: "movies".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            // Legacy seeded Simple profiles had 10000 stored in DB
+            cutoff_format_score: 10000,
+            min_upgrade_increment: 1,
+            qualities,
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig::default()),
+        };
+
+        let bluray = make_file(
+            "Batman.Begins.2005.1080p.BluRay.DD+5.1.x264-playHD.mkv",
+            "Bluray-1080p",
+        );
+        assert!(
+            compute_target_cutoff_met_with_formats(
+                Some(&profile),
+                &[bluray],
+                &[],
+                &[],
+                Some("en"),
+                Some(140),
+            ),
+            "1080p BluRay must satisfy 1080p Blu-ray Simple profile cutoff even with legacy 10000 CF score"
+        );
+
+        let webdl_720 = make_file(
+            "Batman.Begins.2005.720p.WEB-DL.DDP5.1.H264-GRP.mkv",
+            "WEBDL-720p",
+        );
+        assert!(
+            !compute_target_cutoff_met_with_formats(
+                Some(&profile),
+                &[webdl_720],
+                &[],
+                &[],
+                Some("en"),
+                Some(140),
+            ),
+            "720p WEB-DL must still want upgrade under 1080p Blu-ray cutoff"
+        );
+    }
+
+    #[test]
+    fn anime_dual_audio_simple_preset_still_requires_dual_audio_for_cutoff_met() {
+        let qualities: Vec<QualityTierConfig> = CANONICAL_QUALITIES
+            .iter()
+            .map(|q| QualityTierConfig {
+                name: (*q).to_string(),
+                allowed: matches!(*q, "Bluray-1080p" | "WEBDL-1080p"),
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            })
+            .collect();
+
+        let profile = QualityProfile {
+            id: "p-anime-dual".to_string(),
+            name: "Anime Dual Audio".to_string(),
+            media_type: "anime".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 10000,
+            min_upgrade_increment: 1,
+            qualities,
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: SimpleProfileConfig::for_anime_preset("dual_audio"),
+        };
+
+        let subbed_bd = make_file(
+            "[SubsPlease] Frieren - 01 (1080p BluRay) [A1B2C3D4].mkv",
+            "Bluray-1080p",
+        );
+        assert!(!compute_target_cutoff_met_with_formats(
+            Some(&profile),
+            &[subbed_bd],
+            &[],
+            &[],
+            Some("ja"),
+            Some(24),
+        ));
+
+        let dual_bd = make_file(
+            "[Judas] Frieren - 01 (BD 1080p HEVC 10bit Dual Audio) [DEADBEEF].mkv",
+            "Bluray-1080p",
+        );
+        assert!(compute_target_cutoff_met_with_formats(
+            Some(&profile),
+            &[dual_bd],
+            &[],
+            &[],
+            Some("ja"),
+            Some(24),
+        ));
+    }
 }

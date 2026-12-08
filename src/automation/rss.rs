@@ -716,7 +716,8 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                         effective_quality_rank(&prof.qualities, &prof.cutoff_quality);
                     let cand_rank = cand_eval.quality_rank.unwrap_or(usize::MAX);
                     let meets_q = cutoff_rank.is_some_and(|c| cand_rank <= c);
-                    let meets_cf = cand_eval.custom_format_score >= prof.cutoff_format_score;
+                    let meets_cf =
+                        cand_eval.custom_format_score >= prof.effective_cutoff_format_score();
 
                     (
                         cand_eval.quality,

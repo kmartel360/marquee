@@ -291,6 +291,34 @@ impl QualityProfile {
         self
     }
 
+    /// Effective Custom Format score cutoff used for `cutoff_met` and upgrade-sweep checks.
+    ///
+    /// Simple Lifecycle Mode profiles do not expose a user-configurable CF score cutoff and only
+    /// award small preference bonuses (historically seeded with `10000` from TRaSH defaults), so
+    /// once the target quality tier is met they should be considered cutoff-met (`0`), except for
+    /// the anime `dual_audio` preset which explicitly targets a `+2000` Dual Audio upgrade.
+    ///
+    /// In Custom Format Mode, if no positive Custom Format scores are configured on the profile,
+    /// an unreachable positive `cutoff_format_score` is also clamped to `0`.
+    pub fn effective_cutoff_format_score(&self) -> i32 {
+        if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
+            if simple_cfg
+                .anime_preset
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
+            {
+                return 2000;
+            }
+            return 0;
+        }
+        if self.cutoff_format_score > 0
+            && !self.format_scores.values().any(|&score| score > 0)
+        {
+            return 0;
+        }
+        self.cutoff_format_score
+    }
+
     /// Return a copy of this profile where any tier missing an explicit min/max MB/min
     /// inherits the global file size limit for that tier.
     pub fn with_global_size_limits(&self, global: &GlobalSizeLimits) -> Self {
@@ -644,7 +672,7 @@ pub fn build_profile_summary(
             .find(|q| q.name.eq_ignore_ascii_case(&profile.cutoff_quality))
             .map(|q| quality_display_label(&q.name))
             .unwrap_or_else(|| highest.clone());
-        if entry == target && allowed.len() > 1 && profile.cutoff_format_score > 0 {
+        if entry == target && allowed.len() > 1 && profile.effective_cutoff_format_score() > 0 {
             format!(
                 "Score-driven upgrades: accepts releases up to {highest} and automatically upgrades whenever a better-matching release appears."
             )
@@ -1250,7 +1278,7 @@ async fn seed_simple_defaults(db: &DatabaseConnection) -> Result<()> {
             upgrade_allowed: Set(true),
             cutoff_quality: Set(cutoff.to_string()),
             min_format_score: Set(0),
-            cutoff_format_score: Set(10000),
+            cutoff_format_score: Set(0),
             min_upgrade_increment: Set(1),
             qualities_json: Set(serde_json::to_string(&tiers)?),
             format_scores_json: Set("{}".to_string()),
