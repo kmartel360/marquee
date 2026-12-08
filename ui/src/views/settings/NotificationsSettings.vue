@@ -17,12 +17,17 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+import { formatRelativeTime as formatIntlRelativeTime } from '@/lib/format'
+
+const { t, locale } = useI18n()
 
 type ChannelType = 'discord' | 'ntfy' | 'gotify' | 'pushover' | 'telegram' | 'webhook'
 
@@ -53,14 +58,18 @@ interface NotificationChannel {
   last_sent_at: string | null
 }
 
-const PROVIDER_OPTIONS: { value: ChannelType; label: string; subtitle: string }[] = [
-  { value: 'discord', label: 'Discord', subtitle: 'Rich webhook embeds' },
-  { value: 'ntfy', label: 'ntfy', subtitle: 'Pub-sub push topics' },
-  { value: 'gotify', label: 'Gotify', subtitle: 'Self-hosted push server' },
-  { value: 'pushover', label: 'Pushover', subtitle: 'Mobile & desktop alerts' },
-  { value: 'telegram', label: 'Telegram', subtitle: 'Bot API HTML messages' },
-  { value: 'webhook', label: 'Webhook', subtitle: 'JSON + HMAC-SHA256' },
-]
+const providerOptions = computed<{ value: ChannelType; label: string; subtitle: string }[]>(() => [
+  { value: 'discord', label: 'Discord', subtitle: t('settingsNotifications.providers.discordSubtitle') },
+  { value: 'ntfy', label: 'ntfy', subtitle: t('settingsNotifications.providers.ntfySubtitle') },
+  { value: 'gotify', label: 'Gotify', subtitle: t('settingsNotifications.providers.gotifySubtitle') },
+  { value: 'pushover', label: 'Pushover', subtitle: t('settingsNotifications.providers.pushoverSubtitle') },
+  { value: 'telegram', label: 'Telegram', subtitle: t('settingsNotifications.providers.telegramSubtitle') },
+  {
+    value: 'webhook',
+    label: t('settingsNotifications.providers.webhookLabel'),
+    subtitle: t('settingsNotifications.providers.webhookSubtitle'),
+  },
+])
 
 const channels = ref<NotificationChannel[]>([])
 const loading = ref(true)
@@ -115,7 +124,7 @@ const form = ref({
 })
 
 const triggersSummary = computed(() => {
-  if (!form.value.enabled) return 'Disabled'
+  if (!form.value.enabled) return t('settingsNotifications.triggersDisabled')
   const count = [
     form.value.on_grab,
     form.value.on_import,
@@ -125,7 +134,7 @@ const triggersSummary = computed(() => {
     form.value.on_download_failed,
     form.value.on_health_issue,
   ].filter(Boolean).length
-  return `${count}/7 events active`
+  return t('settingsNotifications.triggersActiveCount', { count })
 })
 
 const advancedSummary = computed(() => {
@@ -134,12 +143,12 @@ const advancedSummary = computed(() => {
     (form.value.channel_type === 'pushover' || form.value.channel_type === 'telegram') &&
     form.value.url.trim()
   ) {
-    parts.push('Custom API URL')
+    parts.push(t('settingsNotifications.customApiUrl'))
   }
   if (form.value.allow_insecure_tls) {
-    parts.push('Self-signed TLS')
+    parts.push(t('settingsNotifications.selfSignedTls'))
   }
-  return parts.length > 0 ? parts.join(' · ') : 'Defaults'
+  return parts.length > 0 ? parts.join(' · ') : t('settingsNotifications.defaults')
 })
 
 const anyModalOpen = computed(() => showForm.value || deleteTarget.value !== null)
@@ -175,8 +184,7 @@ async function load() {
   try {
     channels.value = await apiFetch<NotificationChannel[]>('/api/v1/notifications')
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to load notification channels'
+    error.value = formatApiError(err, t('settingsNotifications.loadFailed'))
   } finally {
     loading.value = false
   }
@@ -345,12 +353,12 @@ async function testFormChannel() {
         secrets: payload.secrets,
       }),
     })
-    modalNotice.value = 'Test notification delivered successfully!'
+    modalNotice.value = t('settingsNotifications.testDelivered')
     if (editingId.value) {
       await load()
     }
   } catch (err) {
-    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Test notification failed'
+    modalError.value = formatApiError(err, t('settingsNotifications.testFailed'))
   } finally {
     testing.value = false
   }
@@ -366,10 +374,10 @@ async function testSavedChannel(ch: NotificationChannel) {
       method: 'POST',
       body: JSON.stringify({ id: ch.id }),
     })
-    notice.value = `Sent test notification to "${ch.name}".`
+    notice.value = t('settingsNotifications.testSentTo', { name: ch.name })
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : `Test failed for "${ch.name}"`
+    error.value = formatApiError(err, t('settingsNotifications.testFailedFor', { name: ch.name }))
     await load()
   } finally {
     const next = { ...testingIds.value }
@@ -402,11 +410,12 @@ async function toggleEnabled(ch: NotificationChannel) {
         secrets: {},
       }),
     })
-    notice.value = `"${ch.name}" ${ch.enabled ? 'disabled' : 'enabled'}.`
+    notice.value = ch.enabled
+      ? t('settingsNotifications.toggledDisabled', { name: ch.name })
+      : t('settingsNotifications.toggledEnabled', { name: ch.name })
     await load()
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : `Failed to update "${ch.name}"`
+    error.value = formatApiError(err, t('settingsNotifications.updateFailedFor', { name: ch.name }))
   } finally {
     const next = { ...togglingIds.value }
     delete next[ch.id]
@@ -428,19 +437,18 @@ async function saveChannel() {
         method: 'PUT',
         body: JSON.stringify(payload),
       })
-      notice.value = `Updated "${form.value.name}".`
+      notice.value = t('settingsNotifications.updatedNotice', { name: form.value.name })
     } else {
       await apiFetch('/api/v1/notifications', {
         method: 'POST',
         body: JSON.stringify(payload),
       })
-      notice.value = `Added "${form.value.name}".`
+      notice.value = t('settingsNotifications.addedNotice', { name: form.value.name })
     }
     showForm.value = false
     await load()
   } catch (err) {
-    modalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to save notification channel'
+    modalError.value = formatApiError(err, t('settingsNotifications.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -455,48 +463,41 @@ async function confirmDeleteChannel() {
   try {
     await apiFetch(`/api/v1/notifications/${target.id}`, { method: 'DELETE' })
     deleteTarget.value = null
-    notice.value = `Removed "${target.name}".`
+    notice.value = t('settingsNotifications.removedNotice', { name: target.name })
     await load()
   } catch (err) {
-    deleteError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to delete notification channel'
+    deleteError.value = formatApiError(err, t('settingsNotifications.deleteFailed'))
   } finally {
     deleting.value = false
   }
 }
 
-function typeLabel(t: ChannelType): string {
+function typeLabel(ct: ChannelType): string {
   const labels: Record<ChannelType, string> = {
     discord: 'Discord',
     ntfy: 'ntfy',
     gotify: 'Gotify',
     pushover: 'Pushover',
     telegram: 'Telegram',
-    webhook: 'Webhook',
+    webhook: t('settingsNotifications.providers.webhookLabel'),
   }
-  return labels[t] ?? t
+  return labels[ct] ?? ct
 }
 
 function channelTargetSummary(ch: NotificationChannel): string | null {
   if (ch.config.url) return ch.config.url
-  if (ch.channel_type === 'telegram' && ch.config.chat_id) return `Chat ${ch.config.chat_id}`
-  if (ch.channel_type === 'discord' && ch.config.username) return `as ${ch.config.username}`
+  if (ch.channel_type === 'telegram' && ch.config.chat_id) {
+    return t('settingsNotifications.chatSummary', { id: ch.config.chat_id })
+  }
+  if (ch.channel_type === 'discord' && ch.config.username) {
+    return t('settingsNotifications.asUsernameSummary', { username: ch.config.username })
+  }
   return null
 }
 
 function formatRelativeTime(iso: string | null): string {
-  if (!iso) return 'Never sent'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return 'Unknown'
-  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000))
-  if (diffSec < 60) return 'Just now'
-  const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) return `${diffMin}m ago`
-  const diffHr = Math.floor(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}h ago`
-  const diffDays = Math.floor(diffHr / 24)
-  if (diffDays < 30) return `${diffDays}d ago`
-  return date.toLocaleDateString()
+  if (!iso) return t('settingsNotifications.neverSent')
+  return formatIntlRelativeTime(iso, undefined, locale.value)
 }
 
 onMounted(() => {
@@ -513,14 +514,13 @@ onMounted(() => {
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div class="min-w-0">
         <p class="text-sm text-muted-foreground">
-          Send rich alerts to Discord, ntfy, Gotify, Pushover, Telegram, or HMAC-signed webhooks on
-          grabs, imports, upgrades, renames, deletions, and failures.
+          {{ t('settingsNotifications.headerDesc') }}
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2 shrink-0">
         <Button size="sm" class="h-10 sm:h-8" @click="openCreate">
           <Plus class="size-4" />
-          Add Channel
+          {{ t('settingsNotifications.addChannel') }}
         </Button>
       </div>
     </div>
@@ -542,28 +542,27 @@ onMounted(() => {
     <!-- Configured Channels List -->
     <Card>
       <CardHeader class="p-4 sm:p-6">
-        <CardTitle class="text-base">Configured Channels</CardTitle>
+        <CardTitle class="text-base">{{ t('settingsNotifications.configuredTitle') }}</CardTitle>
         <CardDescription>
-          Events are delivered asynchronously so external outages never slow down grabs or imports.
+          {{ t('settingsNotifications.configuredDesc') }}
         </CardDescription>
       </CardHeader>
       <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
-        <p v-if="loading" class="text-sm text-muted-foreground">Loading notification channels…</p>
+        <p v-if="loading" class="text-sm text-muted-foreground">{{ t('settingsNotifications.loading') }}</p>
         <div
           v-else-if="channels.length === 0"
           class="flex flex-col items-center justify-center gap-3 rounded-md border border-dashed py-10 px-4 text-center"
         >
           <Bell class="size-8 text-muted-foreground/60" />
           <div class="space-y-1">
-            <p class="text-sm font-medium">No notification channels configured</p>
+            <p class="text-sm font-medium">{{ t('settingsNotifications.emptyTitle') }}</p>
             <p class="max-w-md text-xs text-muted-foreground">
-              Add Discord, ntfy, Gotify, Pushover, Telegram, or a custom webhook to stay notified of
-              activity.
+              {{ t('settingsNotifications.emptyDesc') }}
             </p>
           </div>
           <Button size="sm" class="h-10 sm:h-8" @click="openCreate">
             <Plus class="size-4" />
-            Add Channel
+            {{ t('settingsNotifications.addChannel') }}
           </Button>
         </div>
         <div v-else class="divide-y rounded-md border">
@@ -577,22 +576,22 @@ onMounted(() => {
               <div class="flex flex-wrap items-center gap-2">
                 <span class="max-w-full truncate text-sm font-medium">{{ ch.name }}</span>
                 <Badge variant="outline">{{ typeLabel(ch.channel_type) }}</Badge>
-                <Badge v-if="!ch.enabled" variant="secondary">Disabled</Badge>
+                <Badge v-if="!ch.enabled" variant="secondary">{{ t('settingsNotifications.disabledBadge') }}</Badge>
                 <Badge v-else-if="ch.last_status === 'ok'" variant="success">
                   <CircleCheck class="mr-1 size-3" />
-                  Delivered
+                  {{ t('settingsNotifications.deliveredBadge') }}
                 </Badge>
                 <Badge v-else-if="ch.last_status === 'error'" variant="destructive">
                   <CircleX class="mr-1 size-3" />
-                  Error
+                  {{ t('settingsNotifications.errorBadge') }}
                 </Badge>
-                <Badge v-else variant="outline">Untested</Badge>
+                <Badge v-else variant="outline">{{ t('settingsNotifications.untestedBadge') }}</Badge>
                 <Badge
                   v-if="ch.allow_insecure_tls"
                   variant="outline"
                   class="border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300"
                 >
-                  Self-Signed TLS
+                  {{ t('settingsNotifications.selfSignedTlsBadge') }}
                 </Badge>
               </div>
 
@@ -615,49 +614,49 @@ onMounted(() => {
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Grab
+                  {{ t('settingsNotifications.badgeGrab') }}
                 </Badge>
                 <Badge
                   v-if="ch.on_import"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Import
+                  {{ t('settingsNotifications.badgeImport') }}
                 </Badge>
                 <Badge
                   v-if="ch.on_upgrade"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Upgrade
+                  {{ t('settingsNotifications.badgeUpgrade') }}
                 </Badge>
                 <Badge
                   v-if="ch.on_rename"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Rename
+                  {{ t('settingsNotifications.badgeRename') }}
                 </Badge>
                 <Badge
                   v-if="ch.on_delete"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Delete
+                  {{ t('settingsNotifications.badgeDelete') }}
                 </Badge>
                 <Badge
                   v-if="ch.on_download_failed"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Failed
+                  {{ t('settingsNotifications.badgeFailed') }}
                 </Badge>
                 <Badge
                   v-if="ch.on_health_issue"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Health
+                  {{ t('settingsNotifications.badgeHealth') }}
                 </Badge>
               </div>
 
@@ -675,14 +674,14 @@ onMounted(() => {
                 @click="testSavedChannel(ch)"
               >
                 <Send class="size-3.5" />
-                {{ testingIds[ch.id] ? 'Sending…' : 'Test' }}
+                {{ testingIds[ch.id] ? t('settingsNotifications.sending') : t('settingsNotifications.test') }}
               </Button>
               <Button
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
                 :disabled="Boolean(togglingIds[ch.id])"
-                :aria-label="`${ch.enabled ? 'Disable' : 'Enable'} ${ch.name}`"
+                :aria-label="ch.enabled ? t('settingsNotifications.disableAria', { name: ch.name }) : t('settingsNotifications.enableAria', { name: ch.name })"
                 @click="toggleEnabled(ch)"
               >
                 <Power
@@ -698,7 +697,7 @@ onMounted(() => {
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
-                :aria-label="`Edit ${ch.name}`"
+                :aria-label="t('settingsNotifications.editAria', { name: ch.name })"
                 @click="openEdit(ch)"
               >
                 <Pencil class="size-4 sm:size-3.5" />
@@ -707,7 +706,7 @@ onMounted(() => {
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
-                :aria-label="`Delete ${ch.name}`"
+                :aria-label="t('settingsNotifications.deleteAria', { name: ch.name })"
                 @click="deleteError = null; deleteTarget = ch"
               >
                 <Trash2 class="size-4 text-destructive sm:size-3.5" />
@@ -724,7 +723,7 @@ onMounted(() => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-xs sm:p-4"
       role="dialog"
       aria-modal="true"
-      :aria-label="editingId ? 'Edit Notification Channel' : 'Add Notification Channel'"
+      :aria-label="editingId ? t('settingsNotifications.editModalTitle') : t('settingsNotifications.addModalTitle')"
     >
       <div
         class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
@@ -733,11 +732,10 @@ onMounted(() => {
         <div class="flex items-start justify-between gap-3 border-b px-4 py-3.5 sm:px-6">
           <div class="min-w-0">
             <h2 class="text-base font-semibold">
-              {{ editingId ? 'Edit Notification Channel' : 'Add Notification Channel' }}
+              {{ editingId ? t('settingsNotifications.editModalTitle') : t('settingsNotifications.addModalTitle') }}
             </h2>
             <p class="mt-0.5 text-xs text-muted-foreground">
-              Webhook URLs, tokens, and HMAC signing secrets are encrypted at rest with
-              ChaCha20-Poly1305.
+              {{ t('settingsNotifications.modalSubtitle') }}
             </p>
           </div>
           <Button
@@ -745,7 +743,7 @@ onMounted(() => {
             variant="ghost"
             size="sm"
             class="size-10 shrink-0 p-0 sm:size-8"
-            aria-label="Close modal"
+            :aria-label="t('settingsNotifications.closeModalAria')"
             :disabled="saving"
             @click="showForm = false"
           >
@@ -775,14 +773,14 @@ onMounted(() => {
           <!-- Provider Picker (locked on edit) -->
           <div class="space-y-1.5">
             <div class="flex items-center justify-between gap-2">
-              <Label>Provider</Label>
+              <Label>{{ t('settingsNotifications.providerLabel') }}</Label>
               <Badge v-if="editingId" variant="outline" class="text-xs font-normal">
-                {{ typeLabel(form.channel_type) }} (fixed)
+                {{ t('settingsNotifications.providerFixed', { label: typeLabel(form.channel_type) }) }}
               </Badge>
             </div>
             <div v-if="!editingId" class="grid grid-cols-2 gap-2 sm:grid-cols-3">
               <button
-                v-for="opt in PROVIDER_OPTIONS"
+                v-for="opt in providerOptions"
                 :key="opt.value"
                 type="button"
                 class="flex min-h-12 flex-col items-start rounded-md border p-2.5 text-left transition-colors"
@@ -801,12 +799,12 @@ onMounted(() => {
 
           <!-- Channel Name -->
           <div class="space-y-1.5">
-            <Label for="nf-name">Channel Name</Label>
+            <Label for="nf-name">{{ t('settingsNotifications.channelNameLabel') }}</Label>
             <Input
               id="nf-name"
               v-model="form.name"
               class="text-base sm:text-sm"
-              placeholder="Homelab Discord"
+              :placeholder="t('settingsNotifications.channelNamePlaceholder')"
               required
             />
           </div>
@@ -818,7 +816,7 @@ onMounted(() => {
             class="grid grid-cols-1 gap-4 sm:grid-cols-2"
           >
             <div class="space-y-1.5 sm:col-span-2">
-              <Label for="nf-discord-url">Discord Webhook URL</Label>
+              <Label for="nf-discord-url">{{ t('settingsNotifications.discordWebhookUrlLabel') }}</Label>
               <div class="flex items-center gap-1.5">
                 <Input
                   id="nf-discord-url"
@@ -827,7 +825,7 @@ onMounted(() => {
                   class="min-w-0 flex-1 text-base sm:text-sm"
                   :placeholder="
                     editingId
-                      ? 'Leave blank to keep stored URL'
+                      ? t('settingsNotifications.leaveBlankKeepUrl')
                       : 'https://discord.com/api/webhooks/...'
                   "
                 />
@@ -836,7 +834,7 @@ onMounted(() => {
                   variant="outline"
                   size="sm"
                   class="size-10 shrink-0 p-0 sm:size-9"
-                  :aria-label="showPrimarySecret ? 'Hide webhook URL' : 'Show webhook URL'"
+                  :aria-label="showPrimarySecret ? t('settingsNotifications.hideWebhookUrlAria') : t('settingsNotifications.showWebhookUrlAria')"
                   @click="showPrimarySecret = !showPrimarySecret"
                 >
                   <EyeOff v-if="showPrimarySecret" class="size-4" />
@@ -845,7 +843,7 @@ onMounted(() => {
               </div>
             </div>
             <div class="space-y-1.5 sm:col-span-2">
-              <Label for="nf-discord-user">Bot Username (Optional)</Label>
+              <Label for="nf-discord-user">{{ t('settingsNotifications.botUsernameLabel') }}</Label>
               <Input
                 id="nf-discord-user"
                 v-model="form.username"
@@ -861,7 +859,7 @@ onMounted(() => {
             class="grid grid-cols-1 gap-4 sm:grid-cols-2"
           >
             <div class="space-y-1.5">
-              <Label for="nf-ntfy-url">Topic URL</Label>
+              <Label for="nf-ntfy-url">{{ t('settingsNotifications.ntfyTopicUrlLabel') }}</Label>
               <Input
                 id="nf-ntfy-url"
                 v-model="form.url"
@@ -870,7 +868,7 @@ onMounted(() => {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="nf-ntfy-prio">Priority (1–5)</Label>
+              <Label for="nf-ntfy-prio">{{ t('settingsNotifications.ntfyPriorityLabel') }}</Label>
               <Input
                 id="nf-ntfy-prio"
                 v-model="form.priority"
@@ -883,7 +881,7 @@ onMounted(() => {
               />
             </div>
             <div class="space-y-1.5 sm:col-span-2">
-              <Label for="nf-ntfy-tok">Access Token (Optional)</Label>
+              <Label for="nf-ntfy-tok">{{ t('settingsNotifications.accessTokenOptionalLabel') }}</Label>
               <div class="flex items-center gap-1.5">
                 <Input
                   id="nf-ntfy-tok"
@@ -892,9 +890,9 @@ onMounted(() => {
                   class="min-w-0 flex-1 text-base sm:text-sm"
                   :placeholder="
                     clearOptionalSecret
-                      ? 'Will be cleared on save'
+                      ? t('settingsNotifications.willBeClearedPlaceholder')
                       : editingId && editingHasSecret
-                        ? 'Leave blank to keep stored token'
+                        ? t('settingsNotifications.leaveBlankKeepToken')
                         : 'tk_...'
                   "
                   @input="clearOptionalSecret = false"
@@ -904,7 +902,7 @@ onMounted(() => {
                   variant="outline"
                   size="sm"
                   class="size-10 shrink-0 p-0 sm:size-9"
-                  :aria-label="showPrimarySecret ? 'Hide token' : 'Show token'"
+                  :aria-label="showPrimarySecret ? t('settingsNotifications.hideTokenAria') : t('settingsNotifications.showTokenAria')"
                   @click="showPrimarySecret = !showPrimarySecret"
                 >
                   <EyeOff v-if="showPrimarySecret" class="size-4" />
@@ -921,7 +919,7 @@ onMounted(() => {
                     if (clearOptionalSecret) form.token = ''
                   "
                 >
-                  {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
+                  {{ clearOptionalSecret ? t('settingsNotifications.undoClear') : t('settingsNotifications.clear') }}
                 </Button>
               </div>
             </div>
@@ -933,7 +931,7 @@ onMounted(() => {
             class="grid grid-cols-1 gap-4 sm:grid-cols-2"
           >
             <div class="space-y-1.5">
-              <Label for="nf-gotify-url">Gotify Server URL</Label>
+              <Label for="nf-gotify-url">{{ t('settingsNotifications.gotifyUrlLabel') }}</Label>
               <Input
                 id="nf-gotify-url"
                 v-model="form.url"
@@ -942,7 +940,7 @@ onMounted(() => {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="nf-gotify-prio">Priority (0–10)</Label>
+              <Label for="nf-gotify-prio">{{ t('settingsNotifications.gotifyPriorityLabel') }}</Label>
               <Input
                 id="nf-gotify-prio"
                 v-model="form.priority"
@@ -955,21 +953,21 @@ onMounted(() => {
               />
             </div>
             <div class="space-y-1.5 sm:col-span-2">
-              <Label for="nf-gotify-tok">Application Token</Label>
+              <Label for="nf-gotify-tok">{{ t('settingsNotifications.gotifyTokenLabel') }}</Label>
               <div class="flex items-center gap-1.5">
                 <Input
                   id="nf-gotify-tok"
                   v-model="form.token"
                   :type="showPrimarySecret ? 'text' : 'password'"
                   class="min-w-0 flex-1 text-base sm:text-sm"
-                  :placeholder="editingId ? 'Leave blank to keep stored token' : 'App token'"
+                  :placeholder="editingId ? t('settingsNotifications.leaveBlankKeepToken') : t('settingsNotifications.gotifyTokenPlaceholder')"
                 />
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   class="size-10 shrink-0 p-0 sm:size-9"
-                  :aria-label="showPrimarySecret ? 'Hide token' : 'Show token'"
+                  :aria-label="showPrimarySecret ? t('settingsNotifications.hideTokenAria') : t('settingsNotifications.showTokenAria')"
                   @click="showPrimarySecret = !showPrimarySecret"
                 >
                   <EyeOff v-if="showPrimarySecret" class="size-4" />
@@ -985,7 +983,7 @@ onMounted(() => {
             class="grid grid-cols-1 gap-4 sm:grid-cols-2"
           >
             <div class="space-y-1.5">
-              <Label for="nf-po-tok">API Token</Label>
+              <Label for="nf-po-tok">{{ t('settingsNotifications.pushoverTokenLabel') }}</Label>
               <div class="flex items-center gap-1.5">
                 <Input
                   id="nf-po-tok"
@@ -993,7 +991,7 @@ onMounted(() => {
                   :type="showPrimarySecret ? 'text' : 'password'"
                   class="min-w-0 flex-1 text-base sm:text-sm"
                   :placeholder="
-                    editingId ? 'Leave blank to keep stored token' : 'Pushover app token'
+                    editingId ? t('settingsNotifications.leaveBlankKeepToken') : t('settingsNotifications.pushoverTokenPlaceholder')
                   "
                 />
                 <Button
@@ -1001,7 +999,7 @@ onMounted(() => {
                   variant="outline"
                   size="sm"
                   class="size-10 shrink-0 p-0 sm:size-9"
-                  :aria-label="showPrimarySecret ? 'Hide API token' : 'Show API token'"
+                  :aria-label="showPrimarySecret ? t('settingsNotifications.hideApiTokenAria') : t('settingsNotifications.showApiTokenAria')"
                   @click="showPrimarySecret = !showPrimarySecret"
                 >
                   <EyeOff v-if="showPrimarySecret" class="size-4" />
@@ -1010,7 +1008,7 @@ onMounted(() => {
               </div>
             </div>
             <div class="space-y-1.5">
-              <Label for="nf-po-user">User / Group Key</Label>
+              <Label for="nf-po-user">{{ t('settingsNotifications.pushoverUserKeyLabel') }}</Label>
               <div class="flex items-center gap-1.5">
                 <Input
                   id="nf-po-user"
@@ -1018,7 +1016,7 @@ onMounted(() => {
                   :type="showSecondarySecret ? 'text' : 'password'"
                   class="min-w-0 flex-1 text-base sm:text-sm"
                   :placeholder="
-                    editingId ? 'Leave blank to keep stored user key' : 'Pushover user key'
+                    editingId ? t('settingsNotifications.leaveBlankKeepUserKey') : t('settingsNotifications.pushoverUserKeyPlaceholder')
                   "
                 />
                 <Button
@@ -1026,7 +1024,7 @@ onMounted(() => {
                   variant="outline"
                   size="sm"
                   class="size-10 shrink-0 p-0 sm:size-9"
-                  :aria-label="showSecondarySecret ? 'Hide user key' : 'Show user key'"
+                  :aria-label="showSecondarySecret ? t('settingsNotifications.hideUserKeyAria') : t('settingsNotifications.showUserKeyAria')"
                   @click="showSecondarySecret = !showSecondarySecret"
                 >
                   <EyeOff v-if="showSecondarySecret" class="size-4" />
@@ -1035,17 +1033,17 @@ onMounted(() => {
               </div>
             </div>
             <div class="space-y-1.5 sm:col-span-2">
-              <Label for="nf-po-prio">Priority</Label>
+              <Label for="nf-po-prio">{{ t('settingsNotifications.priorityLabel') }}</Label>
               <select
                 id="nf-po-prio"
                 v-model="form.priority"
                 class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:h-9 sm:text-sm"
               >
-                <option value="">Normal (0 — Default)</option>
-                <option value="-2">Lowest (-2 — No alert)</option>
-                <option value="-1">Low (-1 — Quiet)</option>
-                <option value="0">Normal (0)</option>
-                <option value="1">High (1 — Bypass quiet hours)</option>
+                <option value="">{{ t('settingsNotifications.pushoverPrioDefault') }}</option>
+                <option value="-2">{{ t('settingsNotifications.pushoverPrioLowest') }}</option>
+                <option value="-1">{{ t('settingsNotifications.pushoverPrioLow') }}</option>
+                <option value="0">{{ t('settingsNotifications.pushoverPrioNormal') }}</option>
+                <option value="1">{{ t('settingsNotifications.pushoverPrioHigh') }}</option>
               </select>
             </div>
           </div>
@@ -1056,7 +1054,7 @@ onMounted(() => {
             class="grid grid-cols-1 gap-4 sm:grid-cols-2"
           >
             <div class="space-y-1.5">
-              <Label for="nf-tg-tok">Bot Token</Label>
+              <Label for="nf-tg-tok">{{ t('settingsNotifications.telegramTokenLabel') }}</Label>
               <div class="flex items-center gap-1.5">
                 <Input
                   id="nf-tg-tok"
@@ -1064,7 +1062,7 @@ onMounted(() => {
                   :type="showPrimarySecret ? 'text' : 'password'"
                   class="min-w-0 flex-1 text-base sm:text-sm"
                   :placeholder="
-                    editingId ? 'Leave blank to keep stored token' : '123456:ABC-DEF...'
+                    editingId ? t('settingsNotifications.leaveBlankKeepToken') : '123456:ABC-DEF...'
                   "
                 />
                 <Button
@@ -1072,7 +1070,7 @@ onMounted(() => {
                   variant="outline"
                   size="sm"
                   class="size-10 shrink-0 p-0 sm:size-9"
-                  :aria-label="showPrimarySecret ? 'Hide bot token' : 'Show bot token'"
+                  :aria-label="showPrimarySecret ? t('settingsNotifications.hideBotTokenAria') : t('settingsNotifications.showBotTokenAria')"
                   @click="showPrimarySecret = !showPrimarySecret"
                 >
                   <EyeOff v-if="showPrimarySecret" class="size-4" />
@@ -1081,7 +1079,7 @@ onMounted(() => {
               </div>
             </div>
             <div class="space-y-1.5">
-              <Label for="nf-tg-chat">Chat ID</Label>
+              <Label for="nf-tg-chat">{{ t('settingsNotifications.telegramChatIdLabel') }}</Label>
               <Input
                 id="nf-tg-chat"
                 v-model="form.chat_id"
@@ -1094,7 +1092,7 @@ onMounted(() => {
           <!-- Generic Webhook -->
           <div v-else class="space-y-4">
             <div class="space-y-1.5">
-              <Label for="nf-wh-url">Target URL</Label>
+              <Label for="nf-wh-url">{{ t('settingsNotifications.webhookTargetUrlLabel') }}</Label>
               <Input
                 id="nf-wh-url"
                 v-model="form.url"
@@ -1103,7 +1101,7 @@ onMounted(() => {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="nf-wh-sec">HMAC-SHA256 Signing Secret (Optional)</Label>
+              <Label for="nf-wh-sec">{{ t('settingsNotifications.webhookSigningSecretLabel') }}</Label>
               <div class="flex items-center gap-1.5">
                 <Input
                   id="nf-wh-sec"
@@ -1112,10 +1110,10 @@ onMounted(() => {
                   class="min-w-0 flex-1 text-base sm:text-sm"
                   :placeholder="
                     clearOptionalSecret
-                      ? 'Will be cleared on save'
+                      ? t('settingsNotifications.willBeClearedPlaceholder')
                       : editingId && editingHasSecret
-                        ? 'Leave blank to keep stored secret'
-                        : 'Optional shared secret'
+                        ? t('settingsNotifications.leaveBlankKeepSecret')
+                        : t('settingsNotifications.optionalSharedSecret')
                   "
                   @input="clearOptionalSecret = false"
                 />
@@ -1124,7 +1122,7 @@ onMounted(() => {
                   variant="outline"
                   size="sm"
                   class="size-10 shrink-0 p-0 sm:size-9"
-                  :aria-label="showPrimarySecret ? 'Hide signing secret' : 'Show signing secret'"
+                  :aria-label="showPrimarySecret ? t('settingsNotifications.hideSigningSecretAria') : t('settingsNotifications.showSigningSecretAria')"
                   @click="showPrimarySecret = !showPrimarySecret"
                 >
                   <EyeOff v-if="showPrimarySecret" class="size-4" />
@@ -1141,13 +1139,15 @@ onMounted(() => {
                     if (clearOptionalSecret) form.signing_secret = ''
                   "
                 >
-                  {{ clearOptionalSecret ? 'Undo Clear' : 'Clear' }}
+                  {{ clearOptionalSecret ? t('settingsNotifications.undoClear') : t('settingsNotifications.clear') }}
                 </Button>
               </div>
               <p class="text-xs text-muted-foreground">
-                Requests include <code class="font-mono">X-Marquee-Event</code> and, when a secret
-                is set, <code class="font-mono">X-Marquee-Signature-256: sha256=&lt;hex&gt;</code>
-                computed over the raw JSON body.
+                {{ t('settingsNotifications.webhookSignatureHintPrefix') }}
+                <code class="font-mono">X-Marquee-Event</code>
+                {{ t('settingsNotifications.webhookSignatureHintMiddle') }}
+                <code class="font-mono">X-Marquee-Signature-256: sha256=&lt;hex&gt;</code>
+                {{ t('settingsNotifications.webhookSignatureHintSuffix') }}
               </p>
             </div>
           </div>
@@ -1162,7 +1162,7 @@ onMounted(() => {
               <span class="flex items-center gap-2">
                 <ChevronDown v-if="showTriggersSection" class="size-4 text-muted-foreground" />
                 <ChevronRight v-else class="size-4 text-muted-foreground" />
-                Event Triggers &amp; Status
+                {{ t('settingsNotifications.eventTriggersTitle') }}
               </span>
               <Badge variant="secondary" class="text-xs font-normal">
                 {{ triggersSummary }}
@@ -1171,7 +1171,7 @@ onMounted(() => {
             <div v-if="showTriggersSection" class="space-y-1 border-t px-3.5 py-3 text-sm">
               <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                 <input v-model="form.enabled" type="checkbox" class="size-4 rounded border-input" />
-                <span>Enabled</span>
+                <span>{{ t('settingsNotifications.enabledCheckbox') }}</span>
               </label>
               <div class="grid grid-cols-1 gap-1 pt-1 sm:grid-cols-2">
                 <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
@@ -1180,7 +1180,7 @@ onMounted(() => {
                     type="checkbox"
                     class="size-4 rounded border-input"
                   />
-                  <span>On Grab</span>
+                  <span>{{ t('settingsNotifications.onGrab') }}</span>
                 </label>
                 <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                   <input
@@ -1188,7 +1188,7 @@ onMounted(() => {
                     type="checkbox"
                     class="size-4 rounded border-input"
                   />
-                  <span>On Import</span>
+                  <span>{{ t('settingsNotifications.onImport') }}</span>
                 </label>
                 <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                   <input
@@ -1196,7 +1196,7 @@ onMounted(() => {
                     type="checkbox"
                     class="size-4 rounded border-input"
                   />
-                  <span>On Upgrade</span>
+                  <span>{{ t('settingsNotifications.onUpgrade') }}</span>
                 </label>
                 <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                   <input
@@ -1204,7 +1204,7 @@ onMounted(() => {
                     type="checkbox"
                     class="size-4 rounded border-input"
                   />
-                  <span>On Rename / Organize</span>
+                  <span>{{ t('settingsNotifications.onRename') }}</span>
                 </label>
                 <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                   <input
@@ -1212,7 +1212,7 @@ onMounted(() => {
                     type="checkbox"
                     class="size-4 rounded border-input"
                   />
-                  <span>On Delete</span>
+                  <span>{{ t('settingsNotifications.onDelete') }}</span>
                 </label>
                 <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                   <input
@@ -1220,7 +1220,7 @@ onMounted(() => {
                     type="checkbox"
                     class="size-4 rounded border-input"
                   />
-                  <span>On Download Failed</span>
+                  <span>{{ t('settingsNotifications.onDownloadFailed') }}</span>
                 </label>
                 <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                   <input
@@ -1228,7 +1228,7 @@ onMounted(() => {
                     type="checkbox"
                     class="size-4 rounded border-input"
                   />
-                  <span>On Health Issue</span>
+                  <span>{{ t('settingsNotifications.onHealthIssue') }}</span>
                 </label>
               </div>
             </div>
@@ -1244,7 +1244,7 @@ onMounted(() => {
               <span class="flex items-center gap-2">
                 <ChevronDown v-if="showAdvancedSection" class="size-4 text-muted-foreground" />
                 <ChevronRight v-else class="size-4 text-muted-foreground" />
-                Advanced &amp; TLS
+                {{ t('settingsNotifications.advancedTlsTitle') }}
               </span>
               <Badge variant="secondary" class="text-xs font-normal">
                 {{ advancedSummary }}
@@ -1252,7 +1252,7 @@ onMounted(() => {
             </button>
             <div v-if="showAdvancedSection" class="space-y-3 border-t px-3.5 py-3">
               <div v-if="form.channel_type === 'pushover'" class="space-y-1.5">
-                <Label for="nf-po-url">Custom API URL (Optional)</Label>
+                <Label for="nf-po-url">{{ t('settingsNotifications.customApiUrlLabel') }}</Label>
                 <Input
                   id="nf-po-url"
                   v-model="form.url"
@@ -1261,7 +1261,7 @@ onMounted(() => {
                 />
               </div>
               <div v-if="form.channel_type === 'telegram'" class="space-y-1.5">
-                <Label for="nf-tg-url">Custom Bot API Base URL (Optional)</Label>
+                <Label for="nf-tg-url">{{ t('settingsNotifications.customTelegramUrlLabel') }}</Label>
                 <Input
                   id="nf-tg-url"
                   v-model="form.url"
@@ -1276,9 +1276,9 @@ onMounted(() => {
                   class="mt-0.5 size-4 shrink-0 rounded border-input"
                 />
                 <span class="min-w-0">
-                  <span class="block font-medium">Allow Self-Signed TLS</span>
+                  <span class="block font-medium">{{ t('settingsNotifications.allowSelfSignedTls') }}</span>
                   <span class="block text-xs text-muted-foreground">
-                    Skip certificate verification for self-hosted endpoints using self-signed certs.
+                    {{ t('settingsNotifications.allowSelfSignedTlsHint') }}
                   </span>
                 </span>
               </label>
@@ -1299,7 +1299,7 @@ onMounted(() => {
             @click="testFormChannel"
           >
             <Send class="size-3.5" />
-            {{ testing ? 'Sending…' : 'Send Test' }}
+            {{ testing ? t('settingsNotifications.sending') : t('settingsNotifications.sendTest') }}
           </Button>
           <div class="flex flex-wrap items-center gap-2">
             <Button
@@ -1310,7 +1310,7 @@ onMounted(() => {
               :disabled="saving"
               @click="showForm = false"
             >
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
             <Button
               type="submit"
@@ -1319,7 +1319,7 @@ onMounted(() => {
               class="h-10 sm:h-8"
               :disabled="saving || testing"
             >
-              {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Add Channel' }}
+              {{ saving ? t('common.saving') : editingId ? t('common.saveChanges') : t('settingsNotifications.addChannel') }}
             </Button>
           </div>
         </div>
@@ -1332,7 +1332,7 @@ onMounted(() => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-xs sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Delete Notification Channel"
+      :aria-label="t('settingsNotifications.deleteModalAria')"
     >
       <div
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
@@ -1340,9 +1340,9 @@ onMounted(() => {
         <div class="flex items-start gap-3 border-b px-4 py-3.5 sm:px-5">
           <ShieldAlert class="mt-0.5 size-5 shrink-0 text-destructive" />
           <div class="min-w-0">
-            <h2 class="text-base font-semibold">Remove Notification Channel</h2>
+            <h2 class="text-base font-semibold">{{ t('settingsNotifications.removeTitle') }}</h2>
             <p class="mt-0.5 text-xs text-muted-foreground">
-              Marquee will stop sending alerts to this destination.
+              {{ t('settingsNotifications.removeSubtitle') }}
             </p>
           </div>
         </div>
@@ -1354,9 +1354,8 @@ onMounted(() => {
             {{ deleteError }}
           </div>
           <p>
-            Are you sure you want to remove
-            <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>? This deletes its
-            stored webhook URL, tokens, and signing secrets.
+            {{ t('settingsNotifications.removeConfirmPrefix') }}
+            <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>{{ t('settingsNotifications.removeConfirmSuffix') }}
           </p>
         </div>
         <div class="flex items-center justify-end gap-2 border-t bg-muted/20 px-4 py-3 sm:px-5">
@@ -1368,7 +1367,7 @@ onMounted(() => {
             :disabled="deleting"
             @click="deleteTarget = null"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </Button>
           <Button
             type="button"
@@ -1378,7 +1377,7 @@ onMounted(() => {
             :disabled="deleting"
             @click="confirmDeleteChannel"
           >
-            {{ deleting ? 'Removing…' : 'Remove Channel' }}
+            {{ deleting ? t('settingsNotifications.removing') : t('settingsNotifications.removeChannel') }}
           </Button>
         </div>
       </div>

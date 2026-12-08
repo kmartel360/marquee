@@ -512,11 +512,13 @@ async function submitModal() {
             <div
               v-for="(path, idx) in stagedFolders"
               :key="path"
-              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-xs"
+              class="flex flex-col gap-2 px-3 py-2.5 font-mono text-xs sm:flex-row sm:items-center sm:justify-between"
             >
-              <div class="flex min-w-0 items-center gap-2">
-                <Folder class="size-3.5 shrink-0 text-muted-foreground" />
-                <span class="min-w-0 break-all">{{ path }}</span>
+              <div class="flex min-w-0 flex-1 items-start gap-2">
+                <Folder class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                <span class="min-w-0 flex-1 break-all">{{ path }}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 font-sans sm:shrink-0">
                 <Badge
                   v-if="idx === 0"
                   variant="outline"
@@ -524,20 +526,18 @@ async function submitModal() {
                 >
                   {{ t('libraryModal.defaultBadge') }}
                 </Badge>
-              </div>
-              <div class="flex items-center gap-2 shrink-0 font-sans">
                 <Button
                   v-if="idx > 0"
                   size="sm"
                   variant="outline"
-                  class="h-6 px-2 text-[10px]"
+                  class="h-9 px-2.5 text-xs sm:h-6 sm:px-2 sm:text-[10px]"
                   @click="makeStagedDefault(path)"
                 >
                   {{ t('libraryModal.setDefault') }}
                 </Button>
                 <button
                   type="button"
-                  class="text-muted-foreground hover:text-destructive cursor-pointer"
+                  class="inline-flex size-9 sm:size-6 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive cursor-pointer"
                   :aria-label="t('libraryModal.removeFolder')"
                   :title="t('libraryModal.removeFolder')"
                   @click="removeStagedFolder(path)"
@@ -556,11 +556,13 @@ async function submitModal() {
             <div
               v-for="rf in library.root_folders"
               :key="rf.id"
-              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-xs"
+              class="flex flex-col gap-2 px-3 py-2.5 font-mono text-xs sm:flex-row sm:items-center sm:justify-between"
             >
-              <div class="flex min-w-0 items-center gap-2">
-                <Folder class="size-3.5 shrink-0 text-muted-foreground" />
-                <span class="min-w-0 break-all">{{ rf.path }}</span>
+              <div class="flex min-w-0 flex-1 items-start gap-2">
+                <Folder class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                <span class="min-w-0 flex-1 break-all">{{ rf.path }}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 font-sans sm:shrink-0">
                 <Badge
                   v-if="rf.is_default"
                   variant="outline"
@@ -575,11 +577,9 @@ async function submitModal() {
                 >
                   {{ folderStatus(rf.health).label }}
                 </Badge>
-              </div>
-              <div class="flex items-center gap-2 shrink-0 font-sans">
                 <span
                   v-if="rf.health?.free_bytes != null"
-                  class="font-mono text-[11px] text-muted-foreground"
+                  class="font-mono text-[11px] tabular-nums text-muted-foreground"
                 >
                   {{ t('libraryModal.freeSpace', { free: formatBytes(rf.health.free_bytes) }) }}
                 </span>
@@ -587,7 +587,7 @@ async function submitModal() {
                   v-if="!rf.is_default && library.root_folders.length > 1"
                   size="sm"
                   variant="outline"
-                  class="h-6 px-2 text-[10px]"
+                  class="h-9 px-2.5 text-xs sm:h-6 sm:px-2 sm:text-[10px]"
                   :disabled="settingDefaultRfId === rf.id"
                   @click="emit('set-default-root-folder', library.id, rf.id)"
                 >
@@ -595,7 +595,7 @@ async function submitModal() {
                 </Button>
                 <button
                   type="button"
-                  class="text-muted-foreground hover:text-destructive cursor-pointer"
+                  class="inline-flex size-9 sm:size-6 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive cursor-pointer"
                   :aria-label="t('libraryModal.removeFolder')"
                   :title="t('libraryModal.removeFolder')"
                   @click="emit('request-delete-root-folder', library.id, rf)"

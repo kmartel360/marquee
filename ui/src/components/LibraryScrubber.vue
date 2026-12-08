@@ -83,12 +83,12 @@ onBeforeUnmount(() => {
 <template>
   <aside
     :aria-label="t('scrubber.ariaLabel')"
-    class="sticky top-20 hidden max-h-[calc(100dvh-6.5rem)] w-14 shrink-0 select-none flex-col items-center rounded-xl border bg-card/70 px-1 py-2 backdrop-blur-xs sm:flex"
+    class="sticky top-16 sm:top-20 flex max-h-[calc(100dvh-5rem)] sm:max-h-[calc(100dvh-6.5rem)] w-7 sm:w-14 shrink-0 select-none flex-col items-center rounded-lg sm:rounded-xl border bg-card/80 sm:bg-card/70 px-0.5 sm:px-1 py-1.5 sm:py-2 backdrop-blur-xs"
     style="touch-action: none"
     @pointerdown="onPointerDown"
   >
     <div
-      class="mb-1 w-full truncate border-b pb-1 text-center text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
+      class="mb-1 hidden sm:block w-full truncate border-b pb-1 text-center text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
       :title="t('scrubber.jumpIndexTitle', { label: model.label })"
     >
       {{ model.label }}
@@ -101,7 +101,7 @@ onBeforeUnmount(() => {
         type="button"
         :data-scrubber-key="tick.key"
         :disabled="!tick.active"
-        class="w-full truncate rounded px-0.5 py-0.5 text-center font-mono text-[11px] leading-tight transition-colors"
+        class="w-full truncate rounded px-0.5 py-0.5 text-center font-mono text-[10px] sm:text-[11px] leading-tight transition-colors"
         :class="[
           !tick.active
             ? 'cursor-default text-muted-foreground/30'
@@ -126,7 +126,7 @@ onBeforeUnmount(() => {
     >
       <div
         v-if="hudLabel"
-        class="pointer-events-none fixed right-16 top-1/2 z-50 -translate-y-1/2 rounded-xl border bg-primary px-4 py-2 text-lg font-bold text-primary-foreground shadow-xl"
+        class="pointer-events-none fixed right-10 sm:right-16 top-1/2 z-50 -translate-y-1/2 rounded-xl border bg-primary px-4 py-2 text-lg font-bold text-primary-foreground shadow-xl"
       >
         {{ hudLabel }}
       </div>

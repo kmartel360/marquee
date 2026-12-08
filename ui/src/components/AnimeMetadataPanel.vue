@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { Award, ExternalLink, Layers, Link2, RefreshCw, Sparkles } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
 
 interface TmdbEpisodeGroupSummary {
   id: string
@@ -68,6 +70,8 @@ const emit = defineEmits<{
   updated: []
 }>()
 
+const { t } = useI18n()
+
 const enriching = ref(false)
 const savingOrdering = ref(false)
 const loadingExtras = ref(false)
@@ -96,6 +100,9 @@ const relationGroups = computed(() =>
 )
 
 function formatRelationType(raw: string): string {
+  const key = `animeMetadata.relations.${raw}`
+  const translated = t(key)
+  if (translated !== key) return translated
   return raw
     .toLowerCase()
     .split('_')
@@ -157,11 +164,14 @@ async function enrichAnime() {
       `/api/v1/library/items/${props.mediaItemId}/anime-enrich`,
       { method: 'POST', body: JSON.stringify({}) },
     )
-    notice.value = `Enriched anime metadata (${res.aliases_count} aliases, ${res.xem_episodes_mapped} XEM scene episodes mapped).`
+    notice.value = t('animeMetadata.enrichedNotice', {
+      aliases: res.aliases_count,
+      mapped: res.xem_episodes_mapped,
+    })
     emit('updated')
     await loadExtras()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Anime enrichment failed'
+    error.value = formatApiError(err, t('animeMetadata.enrichFailed'))
   } finally {
     enriching.value = false
   }
@@ -180,11 +190,10 @@ async function applyEpisodeOrdering() {
           selectedOrdering.value === 'tmdb_episode_group' ? selectedGroupId.value : null,
       }),
     })
-    notice.value = 'Episode ordering updated.'
+    notice.value = t('animeMetadata.orderingUpdated')
     emit('updated')
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to update episode ordering'
+    error.value = formatApiError(err, t('animeMetadata.orderingFailed'))
   } finally {
     savingOrdering.value = false
   }
@@ -202,10 +211,10 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
       <div class="min-w-0 space-y-1">
         <CardTitle class="flex flex-wrap items-center gap-2 text-base">
           <Sparkles class="size-4" />
-          Anime Metadata &amp; Episode Ordering
+          {{ t('animeMetadata.title') }}
         </CardTitle>
         <CardDescription>
-          AniList aliases, TMDB Episode Groups, TheXEM scene numbering, and SeaDex release picks.
+          {{ t('animeMetadata.description') }}
         </CardDescription>
       </div>
       <div v-if="canManage" class="flex flex-wrap items-center gap-2 shrink-0">
@@ -218,7 +227,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
           @click="enrichAnime"
         >
           <RefreshCw class="size-3.5" :class="{ 'animate-spin': enriching }" />
-          {{ enriching ? 'Enriching…' : 'Enrich Anime' }}
+          {{ enriching ? t('animeMetadata.enriching') : t('animeMetadata.enrichAnime') }}
         </Button>
       </div>
     </CardHeader>
@@ -248,7 +257,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
           rel="noopener noreferrer"
           class="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-sky-700 hover:bg-muted dark:text-sky-400"
         >
-          AniList #{{ anilistId }}
+          {{ t('animeMetadata.anilistId', { id: anilistId }) }}
           <ExternalLink class="size-3" />
         </a>
         <a
@@ -258,7 +267,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
           rel="noopener noreferrer"
           class="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-foreground hover:bg-muted"
         >
-          AniDB #{{ anidbId }}
+          {{ t('animeMetadata.anidbId', { id: anidbId }) }}
           <ExternalLink class="size-3" />
         </a>
         <a
@@ -268,12 +277,12 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
           rel="noopener noreferrer"
           class="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-foreground hover:bg-muted"
         >
-          MAL #{{ malId }}
+          {{ t('animeMetadata.malId', { id: malId }) }}
           <ExternalLink class="size-3" />
         </a>
         <span v-if="!anilistId && !anidbId && !malId" class="text-muted-foreground">
-          No AniList/AniDB IDs linked yet — click <strong>Enrich Anime</strong> to resolve aliases
-          and mappings.
+          {{ t('animeMetadata.noIdsPrefix') }} <strong>{{ t('animeMetadata.enrichAnime') }}</strong>
+          {{ t('animeMetadata.noIdsSuffix') }}
         </span>
       </div>
 
@@ -293,19 +302,19 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
         <div class="min-w-0 space-y-1.5">
           <Label for="anime-episode-ordering" class="flex items-center gap-1.5 text-xs">
             <Layers class="size-3.5" />
-            Episode Ordering
+            {{ t('animeMetadata.episodeOrderingLabel') }}
           </Label>
           <select
             id="anime-episode-ordering"
             v-model="selectedOrdering"
             class="flex h-10 w-full rounded-md border border-input bg-background px-2.5 text-base sm:h-9 sm:text-sm"
           >
-            <option value="tmdb_aired">TMDB Aired Order (Default)</option>
-            <option value="absolute">Absolute Numbering (001…)</option>
+            <option value="tmdb_aired">{{ t('animeMetadata.orderingTmdbAired') }}</option>
+            <option value="absolute">{{ t('animeMetadata.orderingAbsolute') }}</option>
             <option value="tmdb_episode_group" :disabled="episodeGroups.length === 0">
-              TMDB Episode Group ({{ episodeGroups.length }} available)
+              {{ t('animeMetadata.orderingTmdbGroup', { count: episodeGroups.length }) }}
             </option>
-            <option value="tvdb_aired">TVDB Aired Order</option>
+            <option value="tvdb_aired">{{ t('animeMetadata.orderingTvdbAired') }}</option>
           </select>
         </div>
 
@@ -313,15 +322,23 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
           v-if="selectedOrdering === 'tmdb_episode_group' && episodeGroups.length > 0"
           class="min-w-0 space-y-1.5"
         >
-          <Label for="anime-episode-group" class="text-xs">TMDB Episode Group</Label>
+          <Label for="anime-episode-group" class="text-xs">
+            {{ t('animeMetadata.tmdbEpisodeGroupLabel') }}
+          </Label>
           <select
             id="anime-episode-group"
             v-model="selectedGroupId"
             class="flex h-10 w-full rounded-md border border-input bg-background px-2.5 text-base sm:h-9 sm:text-sm"
           >
-            <option value="" disabled>Select an Episode Group…</option>
+            <option value="" disabled>{{ t('animeMetadata.selectEpisodeGroup') }}</option>
             <option v-for="g in episodeGroups" :key="g.id" :value="g.id">
-              {{ g.name }} ({{ g.group_type_label }} · {{ g.episode_count }} eps)
+              {{
+                t('animeMetadata.episodeGroupOption', {
+                  name: g.name,
+                  type: g.group_type_label,
+                  count: g.episode_count,
+                })
+              }}
             </option>
           </select>
         </div>
@@ -337,7 +354,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
             "
             @click="applyEpisodeOrdering"
           >
-            {{ savingOrdering ? 'Applying…' : 'Apply Ordering' }}
+            {{ savingOrdering ? t('animeMetadata.applying') : t('animeMetadata.applyOrdering') }}
           </Button>
         </div>
       </div>
@@ -346,7 +363,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
       <div v-if="seadex && seadex.releases.length > 0" class="space-y-2 border-t pt-4">
         <div class="flex items-center gap-1.5 text-xs font-medium">
           <Award class="size-3.5 text-amber-600 dark:text-amber-400" />
-          SeaDex Curated Releases
+          {{ t('animeMetadata.seadexTitle') }}
         </div>
         <div class="flex flex-wrap gap-2">
           <div
@@ -358,11 +375,11 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
               :variant="rel.is_best ? 'success' : 'secondary'"
               class="px-1.5 py-0 text-[10px]"
             >
-              {{ rel.is_best ? 'SeaDex Best' : 'SeaDex Alt' }}
+              {{ rel.is_best ? t('animeMetadata.seadexBest') : t('animeMetadata.seadexAlt') }}
             </Badge>
             <span class="font-medium">{{ rel.release_group }}</span>
             <Badge v-if="rel.dual_audio" variant="outline" class="px-1.5 py-0 text-[10px]">
-              Dual Audio
+              {{ t('animeMetadata.dualAudio') }}
             </Badge>
           </div>
         </div>
@@ -375,7 +392,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
       <div v-if="relationGroups.length > 0" class="space-y-2 border-t pt-4">
         <div class="flex items-center gap-1.5 text-xs font-medium">
           <Link2 class="size-3.5" />
-          Franchise &amp; Watch Order
+          {{ t('animeMetadata.franchiseTitle') }}
         </div>
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <div
@@ -399,7 +416,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
               :to="`/media/${rel.local_media_item_id}`"
               class="shrink-0 text-primary underline-offset-4 hover:underline"
             >
-              Open
+              {{ t('animeMetadata.open') }}
             </RouterLink>
             <a
               v-else
@@ -408,7 +425,7 @@ watch(() => [props.mediaItemId, props.anilistId], loadExtras)
               rel="noopener noreferrer"
               class="inline-flex shrink-0 items-center gap-1 text-muted-foreground hover:text-foreground"
             >
-              AniList
+              {{ t('animeMetadata.anilist') }}
               <ExternalLink class="size-3" />
             </a>
           </div>

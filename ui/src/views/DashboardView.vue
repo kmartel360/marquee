@@ -12,6 +12,7 @@ import {
   GripVertical,
   HardDrive,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -23,6 +24,7 @@ import {
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
+import AddMediaModal from '@/components/AddMediaModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -48,12 +50,10 @@ import {
   useDashboardStore,
   type DashboardWidgetId,
 } from '@/stores/dashboard'
+import type { SearchLibraryItem, SearchLibraryOption } from '@/lib/search'
 import { useAuthStore } from '@/stores/auth'
 
-interface LibraryInfo {
-  id: string
-  name: string
-  media_type: string
+interface LibraryInfo extends SearchLibraryOption {
   root_folders?: LibraryRootFolder[]
 }
 
@@ -215,6 +215,7 @@ const notice = ref<string | null>(null)
 const customizing = ref(false)
 const draggingId = ref<DashboardWidgetId | null>(null)
 const dragOverId = ref<DashboardWidgetId | null>(null)
+const showAddModal = ref(false)
 
 // Widget-local tabs
 const recentTab = ref<'all' | 'movies' | 'tv'>('all')
@@ -442,6 +443,17 @@ const firstTvLibrary = computed(() => libraries.value.find((l) => l.media_type !
 const runningTaskIds = ref<Record<string, boolean>>({})
 let loadDashboardSeq = 0
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
+
+async function onMediaAdded(created: SearchLibraryItem) {
+  showAddModal.value = false
+  await loadDashboard()
+  notice.value = t('library.addedNotice', { title: created.title })
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => {
+    notice.value = null
+    noticeTimer = null
+  }, 3000)
+}
 
 async function loadDashboard() {
   const seq = ++loadDashboardSeq
@@ -698,6 +710,15 @@ onBeforeUnmount(() => {
         >
           <SlidersHorizontal class="size-3.5" />
           {{ customizing ? t('dashboard.doneCustomizing') : t('dashboard.customize') }}
+        </Button>
+        <Button
+          v-if="canManageLibraries"
+          size="sm"
+          class="h-10 sm:h-8 text-xs"
+          @click="showAddModal = true"
+        >
+          <Plus class="size-3.5" />
+          {{ t('library.addTitle') }}
         </Button>
         <Button
           v-if="canManageLibraries"
@@ -1620,5 +1641,12 @@ onBeforeUnmount(() => {
         </Card>
       </div>
     </div>
+
+    <AddMediaModal
+      :open="showAddModal"
+      :libraries="libraries"
+      @close="showAddModal = false"
+      @added="onMediaAdded"
+    />
   </div>
 </template>

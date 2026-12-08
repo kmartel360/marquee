@@ -1,0 +1,154 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAuthStore } from '@/stores/auth'
+import QueueView from './QueueView.vue'
+
+describe('QueueView', () => {
+  const fetchMock = vi.fn()
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const auth = useAuthStore()
+    auth.user = {
+      id: 'user-1',
+      username: 'admin',
+      email: null,
+      roles: ['Admin'],
+      permissions: ['queue.view', 'queue.manage', 'system.settings'],
+      auth_method: 'session',
+    }
+    vi.stubGlobal('fetch', fetchMock)
+    window.__MARQUEE_BASE__ = ''
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    fetchMock.mockReset()
+  })
+
+  it('stacks queue, history, and blocklist rows on mobile and wraps long unbroken strings safely', async () => {
+    const longTitle =
+      'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HDR.DV.TrueHD.7.1.Atmos-SuperLongReleaseGroupName'
+    const longError =
+      'Failed to import /downloads/complete/movies/Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX/file.mkv'
+
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/api/v1/downloads/queue')) {
+        return new Response(
+          JSON.stringify({
+            clients: [
+              {
+                client_id: 'c1',
+                client_name: 'qBittorrentPrimaryInstance',
+                ok: true,
+                items_count: 1,
+                error: null,
+              },
+            ],
+            items: [
+              {
+                client_id: 'c1',
+                client_name: 'qBittorrentPrimaryInstance',
+                client_type: 'qbittorrent',
+                protocol: 'torrent',
+                external_id: 'hash-1',
+                title: longTitle,
+                category: 'movies-uhd',
+                status: 'downloading',
+                size_bytes: 50_000_000_000,
+                remaining_bytes: 25_000_000_000,
+                progress_pct: 50,
+                download_speed_bps: 10_000_000,
+                eta_seconds: 2500,
+                remote_output_path: '/downloads/dune',
+                mapped_output_path: null,
+                error_message: longError,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/v1/downloads/history?limit=150')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'hist-1',
+              event_type: 'upgraded',
+              media_item_id: 'media-1',
+              media_title: 'Dune: Part Two',
+              version_target_id: null,
+              episode_id: null,
+              tracked_download_id: null,
+              source_title: longTitle,
+              quality: 'Remux-2160p',
+              custom_format_score: 1200,
+              protocol: 'torrent',
+              indexer_name: 'PrivateTracker',
+              download_client_name: 'qBittorrentPrimaryInstance',
+              details: {},
+              created_at: new Date().toISOString(),
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/v1/downloads/blocklist')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'bl-1',
+              protocol: 'torrent',
+              release_title: longTitle,
+              reason: 'Removed from queue by user',
+              created_at: new Date().toISOString(),
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const wrapper = mount(QueueView, {
+      global: {
+        stubs: {
+          RouterLink: { template: '<a><slot /></a>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    // Active queue item title and error wrap cleanly without forcing horizontal overflow
+    const titleEl = wrapper.findAll('div').find((el) => el.text().trim() === longTitle)
+    expect(titleEl?.classes()).toContain('wrap-anywhere')
+
+    const errSpan = wrapper.findAll('span').find((el) => el.text().trim() === longError)
+    expect(errSpan?.classes()).toContain('min-w-0')
+    expect(errSpan?.classes()).toContain('wrap-anywhere')
+
+    // Switch to History tab
+    const historyTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('History'))
+    expect(historyTab).toBeDefined()
+    await historyTab!.trigger('click')
+    await flushPromises()
+
+    const histTitle = wrapper.findAll('div').find((el) => el.text().trim() === longTitle)
+    expect(histTitle?.classes()).toContain('wrap-anywhere')
+
+    // Switch to Blocklist tab
+    const blocklistTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Blocklist'))
+    expect(blocklistTab).toBeDefined()
+    await blocklistTab!.trigger('click')
+    await flushPromises()
+
+    const blTitle = wrapper.findAll('div').find((el) => el.text().trim() === longTitle)
+    expect(blTitle?.classes()).toContain('wrap-anywhere')
+
+    wrapper.unmount()
+  })
+})

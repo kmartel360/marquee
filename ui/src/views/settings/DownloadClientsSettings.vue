@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import DownloadClientFormModal from '@/components/DownloadClientFormModal.vue'
 import FolderBrowser from '@/components/FolderBrowser.vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
@@ -20,9 +21,11 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 
 interface DownloadClientItem {
@@ -140,11 +143,11 @@ interface QueueResponse {
 type DownloadClientsTab = 'clients' | 'seeding' | 'delay' | 'queue' | 'mappings'
 const activeTab = ref<DownloadClientsTab>('clients')
 const downloadClientTabs = computed<PageTabItem<DownloadClientsTab>[]>(() => [
-  { id: 'clients', label: 'Clients', icon: Download, count: clients.value.length },
-  { id: 'seeding', label: 'Torrent & Seeding', icon: HardDrive },
-  { id: 'delay', label: 'Delay Profiles', icon: Clock, count: delayProfiles.value.length },
-  { id: 'queue', label: 'Live Queue', icon: RefreshCw },
-  { id: 'mappings', label: 'Path Mappings & Blocklist', icon: FolderSync },
+  { id: 'clients', label: t('settingsDownloads.tabClients'), icon: Download, count: clients.value.length },
+  { id: 'seeding', label: t('settingsDownloads.tabSeeding'), icon: HardDrive },
+  { id: 'delay', label: t('settingsDownloads.tabDelay'), icon: Clock, count: delayProfiles.value.length },
+  { id: 'queue', label: t('settingsDownloads.tabQueue'), icon: RefreshCw },
+  { id: 'mappings', label: t('settingsDownloads.tabMappings'), icon: FolderSync },
 ])
 
 function selectTab(next: DownloadClientsTab) {
@@ -224,27 +227,27 @@ function getClientStatus(c: DownloadClientItem): {
   error: string | null
 } {
   if (!c.enabled) {
-    return { state: 'disabled', label: 'Disabled', error: null }
+    return { state: 'disabled', label: t('settingsDownloads.statusDisabled'), error: null }
   }
   const override = clientStatusOverrides.value[c.id]
   if (override) {
     return override.ok
-      ? { state: 'ok', label: 'Working', error: null }
-      : { state: 'error', label: 'Not Working', error: override.error }
+      ? { state: 'ok', label: t('settingsDownloads.statusWorking'), error: null }
+      : { state: 'error', label: t('settingsDownloads.statusNotWorking'), error: override.error }
   }
   const qClient = queue.value?.clients.find((qc) => qc.client_id === c.id)
   if (qClient) {
     return qClient.ok
-      ? { state: 'ok', label: 'Working', error: null }
-      : { state: 'error', label: 'Not Working', error: qClient.error }
+      ? { state: 'ok', label: t('settingsDownloads.statusWorking'), error: null }
+      : { state: 'error', label: t('settingsDownloads.statusNotWorking'), error: qClient.error }
   }
   if (loadingQueue.value) {
-    return { state: 'checking', label: 'Checking…', error: null }
+    return { state: 'checking', label: t('settingsDownloads.statusChecking'), error: null }
   }
   if (c.last_error) {
-    return { state: 'error', label: 'Not Working', error: c.last_error }
+    return { state: 'error', label: t('settingsDownloads.statusNotWorking'), error: c.last_error }
   }
-  return { state: 'unknown', label: 'Untested', error: null }
+  return { state: 'unknown', label: t('settingsDownloads.statusUntested'), error: null }
 }
 
 // Delay Profile Editor State
@@ -269,30 +272,30 @@ const liveDelaySummary = computed(() => {
   if (dpPreferredProtocol.value === 'usenet') {
     parts.push(
       dpFallbackDelayMins.value > 0
-        ? `Prefer Paid NZB (Usenet); hold Torrents for ${dpFallbackDelayMins.value}m before falling back.`
-        : 'Prefer Paid NZB (Usenet) with no fallback delay.',
+        ? t('settingsDownloads.delaySummaryUsenetFallback', { mins: dpFallbackDelayMins.value })
+        : t('settingsDownloads.delaySummaryUsenetNoFallback'),
     )
   } else if (dpPreferredProtocol.value === 'torrent') {
     parts.push(
       dpFallbackDelayMins.value > 0
-        ? `Prefer Torrents; hold Usenet for ${dpFallbackDelayMins.value}m before falling back.`
-        : 'Prefer Torrents with no fallback delay.',
+        ? t('settingsDownloads.delaySummaryTorrentFallback', { mins: dpFallbackDelayMins.value })
+        : t('settingsDownloads.delaySummaryTorrentNoFallback'),
     )
   } else {
-    parts.push('Best quality & custom format score wins regardless of protocol.')
+    parts.push(t('settingsDownloads.delaySummaryScoreOnly'))
   }
   const maxQual = Math.max(dpUsenetDelayMins.value || 0, dpTorrentDelayMins.value || 0)
   if (maxQual > 0) {
-    const bypassNote = dpBypassHighest.value ? ' (instantly bypassed once quality meets cutoff)' : ''
-    parts.push(`Wait up to ${maxQual}m for a better quality release${bypassNote}.`)
+    const bypassNote = dpBypassHighest.value ? t('settingsDownloads.delaySummaryBypassNote') : ''
+    parts.push(t('settingsDownloads.delaySummaryQualityWait', { mins: maxQual, bypassNote }))
   } else {
-    parts.push('Grab eligible releases immediately without waiting for upgrades.')
+    parts.push(t('settingsDownloads.delaySummaryImmediate'))
   }
   if (dpMinUsenetAgeMins.value > 0) {
-    parts.push(`Wait ${dpMinUsenetAgeMins.value}m after publish for Usenet propagation.`)
+    parts.push(t('settingsDownloads.delaySummaryUsenetAge', { mins: dpMinUsenetAgeMins.value }))
   }
   if (broadcastPreAirGuard.value) {
-    parts.push('Block pre-air broadcast TV releases until TVMaze airstamp passes (streaming drops unaffected).')
+    parts.push(t('settingsDownloads.delaySummaryPreAirGuard'))
   }
   return parts.join(' ')
 })
@@ -353,12 +356,12 @@ async function saveDelayProfile() {
       ? []
       : dpTagsText.value
           .split(',')
-          .map((t) => t.trim())
+          .map((tag) => tag.trim())
           .filter(Boolean)
     const cfThresh =
       dpBypassCfScore.value.trim() === '' ? null : Number.parseInt(dpBypassCfScore.value, 10)
     const payload = {
-      name: dpName.value.trim() || 'Delay Profile',
+      name: dpName.value.trim() || t('settingsDownloads.defaultDelayProfileName'),
       priority: Number(dpPriority.value) || 10,
       enabled: dpEnabled.value,
       preferred_protocol: dpPreferredProtocol.value,
@@ -390,11 +393,13 @@ async function saveDelayProfile() {
         }),
       })
     }
-    notice.value = isEdit ? `Delay profile "${saved.name}" updated.` : `Delay profile "${saved.name}" created.`
+    notice.value = isEdit
+      ? t('settingsDownloads.delayUpdatedNotice', { name: saved.name })
+      : t('settingsDownloads.delayCreatedNotice', { name: saved.name })
     delayProfiles.value = await apiFetch<DelayProfileItem[]>('/api/v1/settings/delay-profiles')
     selectDelayProfile(saved)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save delay profile'
+    error.value = formatApiError(err, t('settingsDownloads.delaySaveFailed'))
   } finally {
     savingDelay.value = false
   }
@@ -404,9 +409,9 @@ function requestDeleteCurrentDelayProfile() {
   const target = delayProfiles.value.find((d) => d.id === editingDelayId.value)
   if (!target || target.is_default) return
   openConfirm({
-    title: 'Delete Delay Profile?',
-    description: `Remove delay profile "${target.name}"? Matching tagged titles will fall back to the default delay profile.`,
-    confirmLabel: 'Delete Profile',
+    title: t('settingsDownloads.deleteDelayTitle'),
+    description: t('settingsDownloads.deleteDelayDesc', { name: target.name }),
+    confirmLabel: t('settingsDownloads.deleteDelayConfirm'),
     onConfirm: () => deleteDelayProfile(target),
   })
 }
@@ -420,12 +425,12 @@ async function deleteDelayProfile(p: DelayProfileItem) {
     if (editingDelayId.value === p.id) {
       editingDelayId.value = null
     }
-    notice.value = `Deleted delay profile "${p.name}".`
+    notice.value = t('settingsDownloads.delayDeletedNotice', { name: p.name })
     delayProfiles.value = await apiFetch<DelayProfileItem[]>('/api/v1/settings/delay-profiles')
     const def = delayProfiles.value.find((d) => d.is_default) ?? delayProfiles.value[0]
     if (def) selectDelayProfile(def)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete delay profile'
+    error.value = formatApiError(err, t('settingsDownloads.delayDeleteFailed'))
   }
 }
 const loadingQueue = ref(false)
@@ -511,7 +516,7 @@ async function loadAll() {
       refreshQueue(true).catch(() => null)
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download clients'
+    error.value = formatApiError(err, t('settingsDownloads.loadFailed'))
   }
 }
 
@@ -532,10 +537,10 @@ async function syncClientsFromProwlarr() {
       },
     )
     syncWarnings.value = res.warnings
-    notice.value = `Prowlarr sync complete — ${res.summary}`
+    notice.value = t('settingsDownloads.prowlarrSyncComplete', { summary: res.summary })
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to sync from Prowlarr'
+    error.value = formatApiError(err, t('settingsDownloads.prowlarrSyncFailed'))
   } finally {
     syncingProwlarr.value = false
   }
@@ -552,7 +557,7 @@ async function refreshQueue(silent = false) {
   } catch (err) {
     if (seq !== queueReqSeq) return
     if (!silent) {
-      error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to fetch queue'
+      error.value = formatApiError(err, t('settingsDownloads.queueLoadFailed'))
     }
   } finally {
     if (seq === queueReqSeq) loadingQueue.value = false
@@ -584,7 +589,7 @@ async function testExisting(id: string) {
     }
     notice.value = res.message
   } catch (err) {
-    const msg = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
+    const msg = formatApiError(err, t('settingsDownloads.testFailed'))
     clientStatusOverrides.value = {
       ...clientStatusOverrides.value,
       [id]: { ok: false, error: msg },
@@ -599,9 +604,9 @@ async function testExisting(id: string) {
 
 function requestRemoveClient(c: DownloadClientItem) {
   openConfirm({
-    title: 'Delete Download Client?',
-    description: `Remove "${c.name}" and its encrypted credentials? Active transfers in the external client are not deleted.`,
-    confirmLabel: 'Delete Client',
+    title: t('settingsDownloads.deleteClientTitle'),
+    description: t('settingsDownloads.deleteClientDesc', { name: c.name }),
+    confirmLabel: t('settingsDownloads.deleteClientConfirm'),
     onConfirm: () => removeClient(c.id),
   })
 }
@@ -611,17 +616,17 @@ async function removeClient(id: string) {
   notice.value = null
   try {
     await apiFetch(`/api/v1/downloads/clients/${id}`, { method: 'DELETE' })
-    notice.value = 'Download client deleted.'
+    notice.value = t('settingsDownloads.clientDeletedNotice')
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete client'
+    error.value = formatApiError(err, t('settingsDownloads.clientDeleteFailed'))
   }
 }
 
 async function addMapping() {
   if (savingMapping.value) return
   if (!mapHost.value.trim() || !mapRemote.value.trim() || !mapLocal.value.trim()) {
-    error.value = 'Host, Remote Path, and Local Path are all required.'
+    error.value = t('settingsDownloads.mappingFieldsRequired')
     return
   }
   savingMapping.value = true
@@ -636,10 +641,10 @@ async function addMapping() {
         local_path: mapLocal.value.trim(),
       }),
     })
-    notice.value = 'Remote path mapping added.'
+    notice.value = t('settingsDownloads.mappingAddedNotice')
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add mapping'
+    error.value = formatApiError(err, t('settingsDownloads.mappingAddFailed'))
   } finally {
     savingMapping.value = false
   }
@@ -647,9 +652,13 @@ async function addMapping() {
 
 function requestRemoveMapping(m: RemoteMapping) {
   openConfirm({
-    title: 'Delete Path Mapping?',
-    description: `Remove mapping ${m.host}: ${m.remote_path} → ${m.local_path}?`,
-    confirmLabel: 'Delete Mapping',
+    title: t('settingsDownloads.deleteMappingTitle'),
+    description: t('settingsDownloads.deleteMappingDesc', {
+      host: m.host,
+      remote: m.remote_path,
+      local: m.local_path,
+    }),
+    confirmLabel: t('settingsDownloads.deleteMappingConfirm'),
     onConfirm: () => removeMapping(m.id),
   })
 }
@@ -659,22 +668,36 @@ async function removeMapping(id: string) {
   notice.value = null
   try {
     await apiFetch(`/api/v1/downloads/mappings/${id}`, { method: 'DELETE' })
-    notice.value = 'Remote path mapping deleted.'
+    notice.value = t('settingsDownloads.mappingDeletedNotice')
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove mapping'
+    error.value = formatApiError(err, t('settingsDownloads.mappingDeleteFailed'))
   }
 }
 
 function requestRemoveQueue(item: QueueItem, blocklistItem: boolean) {
   const willDeleteFiles = deleteQueueFiles.value && !auth.readOnlyMode
   const fileNote = willDeleteFiles
-    ? ' Downloaded files on disk WILL also be deleted.'
-    : ' Downloaded files on disk will be kept.'
+    ? t('settingsDownloads.queueFileNoteDelete')
+    : t('settingsDownloads.queueFileNoteKeep')
   openConfirm({
-    title: blocklistItem ? 'Remove & Blocklist Download?' : 'Remove Download from Client?',
-    description: `${blocklistItem ? 'Remove and blocklist' : 'Remove'} "${item.title}" from ${item.client_name}?${fileNote}`,
-    confirmLabel: blocklistItem ? 'Remove & Blocklist' : 'Remove',
+    title: blocklistItem
+      ? t('settingsDownloads.removeBlocklistQueueTitle')
+      : t('settingsDownloads.removeQueueTitle'),
+    description: blocklistItem
+      ? t('settingsDownloads.removeBlocklistQueueDesc', {
+          title: item.title,
+          client: item.client_name,
+          fileNote,
+        })
+      : t('settingsDownloads.removeQueueDesc', {
+          title: item.title,
+          client: item.client_name,
+          fileNote,
+        }),
+    confirmLabel: blocklistItem
+      ? t('settingsDownloads.removeBlocklistQueueConfirm')
+      : t('settingsDownloads.removeQueueConfirm'),
     onConfirm: () => removeQueue(item, blocklistItem),
   })
 }
@@ -695,18 +718,20 @@ async function removeQueue(item: QueueItem, blocklistItem: boolean) {
       { method: 'DELETE' },
     )
     deleteQueueFiles.value = false
-    notice.value = blocklistItem ? 'Removed & added to blocklist.' : 'Removed from client.'
+    notice.value = blocklistItem
+      ? t('settingsDownloads.queueRemovedBlocklisted')
+      : t('settingsDownloads.queueRemoved')
     await Promise.all([refreshQueue(), loadAll()])
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove queue item'
+    error.value = formatApiError(err, t('settingsDownloads.queueRemoveFailed'))
   }
 }
 
 function requestRemoveBlocklistEntry(b: BlocklistItem) {
   openConfirm({
-    title: 'Remove Blocklist Entry?',
-    description: `Remove "${b.release_title}" from the blocklist? Future searches will be allowed to grab this release again.`,
-    confirmLabel: 'Remove Entry',
+    title: t('settingsDownloads.removeBlocklistTitle'),
+    description: t('settingsDownloads.removeBlocklistDesc', { title: b.release_title }),
+    confirmLabel: t('settingsDownloads.removeBlocklistConfirm'),
     onConfirm: () => removeBlocklistEntry(b.id),
   })
 }
@@ -716,10 +741,10 @@ async function removeBlocklistEntry(id: string) {
   notice.value = null
   try {
     await apiFetch(`/api/v1/downloads/blocklist/${id}`, { method: 'DELETE' })
-    notice.value = 'Blocklist entry removed.'
+    notice.value = t('settingsDownloads.blocklistRemovedNotice')
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove blocklist entry'
+    error.value = formatApiError(err, t('settingsDownloads.blocklistRemoveFailed'))
   }
 }
 
@@ -773,9 +798,9 @@ async function saveSeedingDefaults() {
     hasCrossSeedApiKey.value = Boolean(updated.has_cross_seed_api_key)
     crossSeedApiKey.value = ''
     clearCrossSeedApiKey.value = false
-    notice.value = 'Torrent, seeding, hygiene & cross-seed settings saved.'
+    notice.value = t('settingsDownloads.seedingSavedNotice')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save seeding settings'
+    error.value = formatApiError(err, t('settingsDownloads.seedingSaveFailed'))
   } finally {
     savingSeeding.value = false
   }
@@ -801,7 +826,7 @@ function formatSpeed(bps: number): string {
     <PageTabs
       :model-value="activeTab"
       :tabs="downloadClientTabs"
-      aria-label="Download client sections"
+      :aria-label="t('settingsDownloads.tabsAria')"
       @update:model-value="selectTab"
     />
 
@@ -829,17 +854,17 @@ function formatSpeed(bps: number): string {
           @click="syncClientsFromProwlarr"
         >
           <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
-          {{ syncingProwlarr ? 'Syncing…' : 'Sync from Prowlarr' }}
+          {{ syncingProwlarr ? t('settingsDownloads.syncing') : t('settingsDownloads.syncFromProwlarr') }}
         </Button>
         <Button v-else as-child size="sm" variant="outline">
           <RouterLink to="/settings/integrations">
             <RefreshCw class="mr-1.5 size-3.5" />
-            Configure Prowlarr Sync
+            {{ t('settingsDownloads.configureProwlarrSync') }}
           </RouterLink>
         </Button>
         <Button size="sm" @click="openAddModal">
           <Plus class="mr-1.5 size-4" />
-          Add Download Client
+          {{ t('settingsDownloads.addDownloadClient') }}
         </Button>
       </div>
 
@@ -854,7 +879,7 @@ function formatSpeed(bps: number): string {
         v-if="clients.length === 0"
         class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground"
       >
-        No download clients configured yet. Add qBittorrent, Transmission, Deluge, SABnzbd, or NZBGet to start grabbing releases.
+        {{ t('settingsDownloads.emptyClients') }}
       </div>
 
       <div v-else class="space-y-3">
@@ -885,18 +910,18 @@ function formatSpeed(bps: number): string {
                 <Badge variant="outline" class="uppercase text-[10px]">{{ c.client_type }}</Badge>
                 <Badge variant="secondary" class="uppercase text-[10px]">{{ c.protocol }}</Badge>
                 <Badge v-if="c.remove_completed === false" variant="outline" class="text-[10px] text-amber-700 dark:text-amber-400">
-                  Keep Completed
+                  {{ t('settingsDownloads.keepCompletedBadge') }}
                 </Badge>
                 <Badge v-if="c.remove_failed === false" variant="outline" class="text-[10px] text-amber-700 dark:text-amber-400">
-                  Keep Failed
+                  {{ t('settingsDownloads.keepFailedBadge') }}
                 </Badge>
-                <span class="text-xs text-muted-foreground">Priority {{ c.priority }}</span>
+                <span class="text-xs text-muted-foreground">{{ t('settingsDownloads.priorityLabel', { priority: c.priority }) }}</span>
               </div>
               <div class="font-mono text-xs text-muted-foreground break-all">{{ c.base_url }}</div>
               <div class="text-xs text-muted-foreground">
-                Categories: {{ c.category_movies }} / {{ c.category_tv }} / {{ c.category_anime }}
+                {{ t('settingsDownloads.categoriesLine', { movies: c.category_movies, tv: c.category_tv, anime: c.category_anime }) }}
                 <span v-if="c.seed_relocate_path" class="ml-1 font-mono text-foreground">
-                  · Relocate → {{ c.seed_relocate_path }}
+                  {{ t('settingsDownloads.relocateSuffix', { path: c.seed_relocate_path }) }}
                 </span>
               </div>
               <div v-if="c.tags && c.tags.length > 0" class="flex flex-wrap gap-1 pt-0.5">
@@ -915,17 +940,17 @@ function formatSpeed(bps: number): string {
                 :disabled="Boolean(testingClients[c.id])"
                 @click="testExisting(c.id)"
               >
-                {{ testingClients[c.id] ? 'Testing…' : 'Test' }}
+                {{ testingClients[c.id] ? t('settingsDownloads.testing') : t('settingsDownloads.test') }}
               </Button>
               <Button size="sm" variant="outline" @click="openEditModal(c)">
                 <Pencil class="size-3.5" />
-                Edit
+                {{ t('common.edit') }}
               </Button>
               <Button
                 size="icon"
                 variant="ghost"
                 class="size-10 sm:size-8"
-                :aria-label="`Delete client ${c.name}`"
+                :aria-label="t('settingsDownloads.deleteClientAria', { name: c.name })"
                 @click="requestRemoveClient(c)"
               >
                 <Trash2 class="size-4 text-muted-foreground" />
@@ -948,15 +973,15 @@ function formatSpeed(bps: number): string {
     <div v-if="activeTab === 'seeding'" class="space-y-4">
       <Card>
         <CardHeader>
-          <CardTitle class="text-base">Global Torrent &amp; Seeding Defaults</CardTitle>
+          <CardTitle class="text-base">{{ t('settingsDownloads.seedingDefaultsTitle') }}</CardTitle>
           <CardDescription>
-            Fallback seed ratio and seed time goals pushed to torrent clients when an indexer does not define its own override.
+            {{ t('settingsDownloads.seedingDefaultsDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="default-seed-ratio">Default Seed Ratio Limit</Label>
+              <Label for="default-seed-ratio">{{ t('settingsDownloads.defaultSeedRatioLabel') }}</Label>
               <Input
                 id="default-seed-ratio"
                 v-model="defaultSeedRatio"
@@ -964,30 +989,30 @@ function formatSpeed(bps: number): string {
                 step="0.1"
                 min="0"
                 class="h-10 sm:h-9 text-base sm:text-sm"
-                placeholder="Leave blank to use client default (e.g. 1.0 or 2.0)"
+                :placeholder="t('settingsDownloads.defaultSeedRatioPlaceholder')"
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="default-seed-time">Default Seed Time Limit (minutes)</Label>
+              <Label for="default-seed-time">{{ t('settingsDownloads.defaultSeedTimeLabel') }}</Label>
               <Input
                 id="default-seed-time"
                 v-model="defaultSeedTimeMins"
                 type="number"
                 min="0"
                 class="h-10 sm:h-9 text-base sm:text-sm"
-                placeholder="Leave blank to use client default (e.g. 10080 = 7 days)"
+                :placeholder="t('settingsDownloads.defaultSeedTimePlaceholder')"
               />
             </div>
           </div>
 
           <label class="flex cursor-pointer items-center gap-2 text-sm">
             <input v-model="warnOnCopyFallback" type="checkbox" class="accent-primary" />
-            Warn when torrent hardlink falls back to copy (cross-filesystem mount detected)
+            {{ t('settingsDownloads.warnCopyFallback') }}
           </label>
 
           <div class="flex justify-end">
             <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
-              {{ savingSeeding ? 'Saving…' : 'Save Seeding & Hygiene Settings' }}
+              {{ savingSeeding ? t('common.saving') : t('settingsDownloads.saveSeedingHygiene') }}
             </Button>
           </div>
         </CardContent>
@@ -995,25 +1020,25 @@ function formatSpeed(bps: number): string {
 
       <Card>
         <CardHeader>
-          <CardTitle class="text-base">Queue Hygiene, Malware Blocker &amp; Protocol Preference</CardTitle>
+          <CardTitle class="text-base">{{ t('settingsDownloads.hygieneTitle') }}</CardTitle>
           <CardDescription>
-            Block fake/malware releases mid-download (torrents) and prior to import (torrents &amp; Usenet), protect against stalled grabs, and set hybrid Usenet/Torrent preference.
+            {{ t('settingsDownloads.hygieneDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4 text-xs">
           <div class="space-y-2.5">
             <label class="flex cursor-pointer items-center gap-2 text-sm">
               <input v-model="malwareBlockerEnabled" type="checkbox" class="accent-primary" />
-              Enable mid-download &amp; pre-import malware/extension blocker
+              {{ t('settingsDownloads.enableMalwareBlocker') }}
             </label>
             <label class="flex cursor-pointer items-center gap-2 text-sm">
               <input v-model="blockNoVideoTorrents" type="checkbox" class="accent-primary" />
-              Block downloads (torrents &amp; Usenet) containing no video or archive files (.rar/.zip/.7z are preserved safely)
+              {{ t('settingsDownloads.blockNoVideoTorrents') }}
             </label>
           </div>
 
           <div class="space-y-2">
-            <Label>Blocked File Extensions</Label>
+            <Label>{{ t('settingsDownloads.blockedExtensionsLabel') }}</Label>
             <div class="flex flex-wrap gap-1.5">
               <span
                 v-for="ext in blockedExtensions"
@@ -1024,7 +1049,7 @@ function formatSpeed(bps: number): string {
                 <button
                   type="button"
                   class="-mr-1 inline-flex size-6 sm:size-5 items-center justify-center cursor-pointer text-muted-foreground hover:text-destructive"
-                  :aria-label="`Remove blocked extension ${ext}`"
+                  :aria-label="t('settingsDownloads.removeExtAria', { ext })"
                   @click="removeBlockedExtension(ext)"
                 >
                   <X class="size-3" />
@@ -1034,12 +1059,12 @@ function formatSpeed(bps: number): string {
             <div class="flex max-w-xs gap-2">
               <Input
                 v-model="newBlockedExt"
-                aria-label="New blocked file extension"
-                placeholder=".lnk or .exe"
+                :aria-label="t('settingsDownloads.newExtAria')"
+                :placeholder="t('settingsDownloads.newExtPlaceholder')"
                 class="h-10 sm:h-8 font-mono text-base sm:text-xs"
                 @keyup.enter.prevent="addBlockedExtension"
               />
-              <Button size="sm" variant="outline" class="h-10 sm:h-8" @click="addBlockedExtension">Add</Button>
+              <Button size="sm" variant="outline" class="h-10 sm:h-8" @click="addBlockedExtension">{{ t('settingsDownloads.add') }}</Button>
             </div>
           </div>
 
@@ -1047,37 +1072,37 @@ function formatSpeed(bps: number): string {
             <div class="space-y-2">
               <label class="flex cursor-pointer items-center gap-2 font-medium">
                 <input v-model="stalledCleanupEnabled" type="checkbox" class="accent-primary" />
-                Auto-clean stalled torrents (Opt-in)
+                {{ t('settingsDownloads.autoCleanStalled') }}
               </label>
               <p class="text-[11px] text-muted-foreground">
-                Applies to torrent clients only (qBittorrent, Transmission, Deluge). Indexers with "Skip stalled strikes" enabled are never penalized.
+                {{ t('settingsDownloads.autoCleanStalledHint') }}
               </p>
             </div>
             <div class="space-y-1.5">
-              <Label>Max Stalled Time (minutes)</Label>
+              <Label>{{ t('settingsDownloads.maxStalledMinsLabel') }}</Label>
               <Input v-model.number="maxStalledMins" type="number" min="5" max="10080" class="h-9 sm:h-8 text-base sm:text-xs" />
             </div>
             <div class="space-y-1.5">
-              <Label>Max Metadata Wait (minutes)</Label>
+              <Label>{{ t('settingsDownloads.maxMetadataMinsLabel') }}</Label>
               <Input v-model.number="maxMetadataMins" type="number" min="1" max="1440" class="h-9 sm:h-8 text-base sm:text-xs" />
             </div>
           </div>
 
           <div class="grid gap-4 border-t pt-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label>Hybrid Protocol Preference</Label>
+              <Label>{{ t('settingsDownloads.hybridProtocolLabel') }}</Label>
               <select
                 v-model="protocolPreference"
                 class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
               >
-                <option value="score_only">Score Only (quality &amp; CF score decides)</option>
-                <option value="usenet_first">Prefer Usenet (tie-break toward Usenet)</option>
-                <option value="torrent_first">Prefer Torrent (tie-break toward Torrent)</option>
+                <option value="score_only">{{ t('settingsDownloads.protocolScoreOnly') }}</option>
+                <option value="usenet_first">{{ t('settingsDownloads.protocolUsenetFirst') }}</option>
+                <option value="torrent_first">{{ t('settingsDownloads.protocolTorrentFirst') }}</option>
               </select>
             </div>
             <div class="flex items-end justify-end">
               <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
-                {{ savingSeeding ? 'Saving…' : 'Save Seeding & Hygiene Settings' }}
+                {{ savingSeeding ? t('common.saving') : t('settingsDownloads.saveSeedingHygiene') }}
               </Button>
             </div>
           </div>
@@ -1086,9 +1111,9 @@ function formatSpeed(bps: number): string {
 
       <Card>
         <CardHeader>
-          <CardTitle class="text-base">Cache → Array Seed Relocation</CardTitle>
+          <CardTitle class="text-base">{{ t('settingsDownloads.relocationTitle') }}</CardTitle>
           <CardDescription>
-            Configure a per-client Seed Relocation Path by editing any torrent client on the Clients tab.
+            {{ t('settingsDownloads.relocationDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-2 text-xs">
@@ -1100,31 +1125,31 @@ function formatSpeed(bps: number): string {
             <div class="min-w-0 flex-1">
               <span class="font-medium">{{ c.name }}</span>
               <span class="ml-2 break-all font-mono text-muted-foreground">
-                {{ c.seed_relocate_path || 'Disabled (import in-place)' }}
+                {{ c.seed_relocate_path || t('settingsDownloads.relocationDisabled') }}
               </span>
             </div>
-            <Button size="sm" variant="outline" class="shrink-0" @click="openEditModal(c)">Edit</Button>
+            <Button size="sm" variant="outline" class="shrink-0" @click="openEditModal(c)">{{ t('common.edit') }}</Button>
           </div>
           <p
             v-if="clients.filter((cl) => cl.protocol === 'torrent').length === 0"
             class="text-muted-foreground"
           >
-            No torrent download clients configured yet.
+            {{ t('settingsDownloads.noTorrentClients') }}
           </p>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle class="text-base">Cross-Seed Webhook (Optional)</CardTitle>
+          <CardTitle class="text-base">{{ t('settingsDownloads.crossSeedTitle') }}</CardTitle>
           <CardDescription>
-            Notify an external cross-seed instance with <code>infoHash</code> and <code>path</code> immediately after a torrent import succeeds.
+            {{ t('settingsDownloads.crossSeedDescPrefix') }} <code>infoHash</code> {{ t('settingsDownloads.crossSeedDescAnd') }} <code>path</code> {{ t('settingsDownloads.crossSeedDescSuffix') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label>Webhook URL</Label>
+              <Label>{{ t('settingsDownloads.webhookUrlLabel') }}</Label>
               <Input
                 v-model="crossSeedWebhookUrl"
                 class="text-base sm:text-sm"
@@ -1132,7 +1157,7 @@ function formatSpeed(bps: number): string {
               />
             </div>
             <div class="space-y-1.5">
-              <Label>API Key (Optional)</Label>
+              <Label>{{ t('settingsDownloads.apiKeyOptionalLabel') }}</Label>
               <div class="flex items-center gap-2">
                 <Input
                   v-model="crossSeedApiKey"
@@ -1140,10 +1165,10 @@ function formatSpeed(bps: number): string {
                   class="text-base sm:text-sm"
                   :placeholder="
                     clearCrossSeedApiKey
-                      ? 'Will be cleared on save'
+                      ? t('settingsDownloads.crossSeedKeyPlaceholderClear')
                       : hasCrossSeedApiKey
-                        ? 'Encrypted key saved (leave blank to keep)'
-                        : 'Sent via X-Api-Key header'
+                        ? t('settingsDownloads.crossSeedKeyPlaceholderSaved')
+                        : t('settingsDownloads.crossSeedKeyPlaceholderNew')
                   "
                   @input="clearCrossSeedApiKey = false"
                 />
@@ -1155,14 +1180,14 @@ function formatSpeed(bps: number): string {
                   class="shrink-0"
                   @click="clearCrossSeedApiKey = true; crossSeedApiKey = ''"
                 >
-                  Clear
+                  {{ t('settingsDownloads.clear') }}
                 </Button>
               </div>
             </div>
           </div>
           <div class="flex justify-end">
             <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
-              {{ savingSeeding ? 'Saving…' : 'Save Cross-Seed Settings' }}
+              {{ savingSeeding ? t('common.saving') : t('settingsDownloads.saveCrossSeed') }}
             </Button>
           </div>
         </CardContent>
@@ -1181,13 +1206,13 @@ function formatSpeed(bps: number): string {
             @click="selectDelayProfile(p)"
           >
             {{ p.name }}
-            <Badge v-if="p.is_default" variant="secondary" class="ml-1.5 text-[10px]">Default</Badge>
-            <Badge v-if="!p.enabled" variant="outline" class="ml-1.5 text-[10px] text-muted-foreground">Disabled</Badge>
+            <Badge v-if="p.is_default" variant="secondary" class="ml-1.5 text-[10px]">{{ t('settingsDownloads.defaultBadge') }}</Badge>
+            <Badge v-if="!p.enabled" variant="outline" class="ml-1.5 text-[10px] text-muted-foreground">{{ t('settingsDownloads.statusDisabled') }}</Badge>
           </Button>
         </div>
         <Button size="sm" variant="outline" @click="startNewDelayProfile">
           <Plus class="mr-1.5 size-3.5" />
-          New Tag Profile
+          {{ t('settingsDownloads.newTagProfile') }}
         </Button>
       </div>
 
@@ -1195,10 +1220,10 @@ function formatSpeed(bps: number): string {
         <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between space-y-0">
           <div class="min-w-0 space-y-1">
             <CardTitle class="text-base">
-              {{ editingDelayId ? `Edit Delay Profile: ${dpName}` : 'Create Tag-Scoped Delay Profile' }}
+              {{ editingDelayId ? t('settingsDownloads.editDelayProfileTitle', { name: dpName }) : t('settingsDownloads.createDelayProfileTitle') }}
             </CardTitle>
             <CardDescription>
-              Applied automatically during RSS Sync. Manual interactive and automatic searches always grab immediately.
+              {{ t('settingsDownloads.delayProfileDesc') }}
             </CardDescription>
           </div>
           <div class="flex shrink-0 items-center gap-2">
@@ -1210,42 +1235,42 @@ function formatSpeed(bps: number): string {
               @click="requestDeleteCurrentDelayProfile"
             >
               <Trash2 class="mr-1.5 size-3.5" />
-              Delete
+              {{ t('common.delete') }}
             </Button>
             <Button size="sm" :disabled="savingDelay" @click="saveDelayProfile">
-              {{ savingDelay ? 'Saving…' : 'Save Delay Profile' }}
+              {{ savingDelay ? t('common.saving') : t('settingsDownloads.saveDelayProfile') }}
             </Button>
           </div>
         </CardHeader>
         <CardContent class="space-y-5">
           <!-- Live Plain-English Summary -->
           <div class="rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs text-foreground">
-            <span class="font-semibold text-primary">Behavior: </span>
+            <span class="font-semibold text-primary">{{ t('settingsDownloads.behaviorLabel') }}</span>
             {{ liveDelaySummary }}
           </div>
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div class="space-y-1.5">
-              <Label>Profile Name</Label>
-              <Input v-model="dpName" class="text-base sm:text-sm" placeholder="e.g. Primetime Broadcast TV" />
+              <Label>{{ t('settingsDownloads.profileNameLabel') }}</Label>
+              <Input v-model="dpName" class="text-base sm:text-sm" :placeholder="t('settingsDownloads.profileNamePlaceholder')" />
             </div>
             <div v-if="!editingDelayIsDefault" class="space-y-1.5">
-              <Label>Tags (comma-separated)</Label>
-              <Input v-model="dpTagsText" class="text-base sm:text-sm" placeholder="e.g. broadcast, anime, 4k" />
+              <Label>{{ t('settingsDownloads.tagsLabel') }}</Label>
+              <Input v-model="dpTagsText" class="text-base sm:text-sm" :placeholder="t('settingsDownloads.tagsPlaceholder')" />
             </div>
             <div class="space-y-1.5">
-              <Label>Priority (lower = checked first)</Label>
+              <Label>{{ t('settingsDownloads.priorityFieldLabel') }}</Label>
               <Input v-model.number="dpPriority" type="number" min="1" max="100" class="text-base sm:text-sm" />
             </div>
           </div>
           <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
             <input v-model="dpEnabled" type="checkbox" class="size-4 accent-primary" />
-            <span>Delay profile enabled (uncheck to disable delays for matching items)</span>
+            <span>{{ t('settingsDownloads.delayProfileEnabled') }}</span>
           </label>
 
           <!-- Source Priority Cards -->
           <div class="space-y-2">
-            <Label>Source Priority</Label>
+            <Label>{{ t('settingsDownloads.sourcePriorityLabel') }}</Label>
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               <button
                 type="button"
@@ -1253,8 +1278,8 @@ function formatSpeed(bps: number): string {
                 :class="dpPreferredProtocol === 'usenet' ? 'border-primary bg-primary/10' : 'bg-card hover:bg-accent/50'"
                 @click="dpPreferredProtocol = 'usenet'"
               >
-                <div class="font-semibold">Prefer Paid NZB (Usenet)</div>
-                <p class="mt-0.5 text-muted-foreground">Hold torrents briefly so Usenet can land first.</p>
+                <div class="font-semibold">{{ t('settingsDownloads.preferUsenetTitle') }}</div>
+                <p class="mt-0.5 text-muted-foreground">{{ t('settingsDownloads.preferUsenetDesc') }}</p>
               </button>
               <button
                 type="button"
@@ -1262,8 +1287,8 @@ function formatSpeed(bps: number): string {
                 :class="dpPreferredProtocol === 'torrent' ? 'border-primary bg-primary/10' : 'bg-card hover:bg-accent/50'"
                 @click="dpPreferredProtocol = 'torrent'"
               >
-                <div class="font-semibold">Prefer Torrents</div>
-                <p class="mt-0.5 text-muted-foreground">Hold Usenet briefly so private trackers can land first.</p>
+                <div class="font-semibold">{{ t('settingsDownloads.preferTorrentsTitle') }}</div>
+                <p class="mt-0.5 text-muted-foreground">{{ t('settingsDownloads.preferTorrentsDesc') }}</p>
               </button>
               <button
                 type="button"
@@ -1271,27 +1296,27 @@ function formatSpeed(bps: number): string {
                 :class="dpPreferredProtocol === 'none' ? 'border-primary bg-primary/10' : 'bg-card hover:bg-accent/50'"
                 @click="dpPreferredProtocol = 'none'"
               >
-                <div class="font-semibold">Best Score Wins</div>
-                <p class="mt-0.5 text-muted-foreground">No protocol wait; quality &amp; CF score decide.</p>
+                <div class="font-semibold">{{ t('settingsDownloads.bestScoreTitle') }}</div>
+                <p class="mt-0.5 text-muted-foreground">{{ t('settingsDownloads.bestScoreDesc') }}</p>
               </button>
             </div>
             <div v-if="dpPreferredProtocol !== 'none'" class="max-w-xs space-y-1.5 pt-1">
-              <Label class="text-xs">Fallback Protocol Wait Window (minutes)</Label>
+              <Label class="text-xs">{{ t('settingsDownloads.fallbackWindowLabel') }}</Label>
               <Input v-model.number="dpFallbackDelayMins" type="number" min="0" max="10080" class="text-base sm:text-sm" />
             </div>
           </div>
 
           <!-- Quality Patience Presets -->
           <div class="space-y-2 border-t pt-4">
-            <Label>Quality Patience (Wait for Higher Quality)</Label>
+            <Label>{{ t('settingsDownloads.qualityPatienceLabel') }}</Label>
             <div class="flex flex-wrap gap-1.5">
               <Button
                 v-for="opt in [
-                  { k: '0', label: 'Immediate (0m)' },
-                  { k: '60', label: 'Short Wait (1h)' },
-                  { k: '180', label: 'Balanced (3h)' },
-                  { k: '360', label: 'Overnight Wait (6h)' },
-                  { k: 'custom', label: 'Custom' },
+                  { k: '0', label: t('settingsDownloads.presetImmediate') },
+                  { k: '60', label: t('settingsDownloads.presetShort') },
+                  { k: '180', label: t('settingsDownloads.presetBalanced') },
+                  { k: '360', label: t('settingsDownloads.presetOvernight') },
+                  { k: 'custom', label: t('settingsDownloads.presetCustom') },
                 ] as const"
                 :key="opt.k"
                 size="sm"
@@ -1303,11 +1328,11 @@ function formatSpeed(bps: number): string {
             </div>
             <div v-if="dpQualityPreset === 'custom'" class="grid grid-cols-1 gap-3 pt-2 sm:grid-cols-2">
               <div class="space-y-1.5">
-                <Label class="text-xs">Usenet Quality Wait (minutes)</Label>
+                <Label class="text-xs">{{ t('settingsDownloads.usenetQualityWaitLabel') }}</Label>
                 <Input v-model.number="dpUsenetDelayMins" type="number" min="0" max="10080" class="text-base sm:text-sm" />
               </div>
               <div class="space-y-1.5">
-                <Label class="text-xs">Torrent Quality Wait (minutes)</Label>
+                <Label class="text-xs">{{ t('settingsDownloads.torrentQualityWaitLabel') }}</Label>
                 <Input v-model.number="dpTorrentDelayMins" type="number" min="0" max="10080" class="text-base sm:text-sm" />
               </div>
             </div>
@@ -1318,22 +1343,22 @@ function formatSpeed(bps: number): string {
             <div class="space-y-2.5">
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
                 <input v-model="dpBypassHighest" type="checkbox" class="accent-primary" />
-                <span>Bypass Quality Patience wait when release meets quality &amp; CF cutoff (Usenet propagation age &amp; protocol wait still apply)</span>
+                <span>{{ t('settingsDownloads.bypassHighestLabel') }}</span>
               </label>
               <div class="space-y-1.5">
-                <Label class="text-xs">Optional CF Score Bypass Threshold</Label>
+                <Label class="text-xs">{{ t('settingsDownloads.bypassCfLabel') }}</Label>
                 <Input
                   v-model="dpBypassCfScore"
                   type="number"
                   class="text-base sm:text-sm"
-                  placeholder="Leave blank to disable"
+                  :placeholder="t('settingsDownloads.bypassCfPlaceholder')"
                 />
               </div>
             </div>
 
             <div class="space-y-2.5">
               <div class="space-y-1.5">
-                <Label class="text-xs">Minimum Usenet Propagation Age: {{ dpMinUsenetAgeMins }} min</Label>
+                <Label class="text-xs">{{ t('settingsDownloads.minUsenetAgeLabel', { mins: dpMinUsenetAgeMins }) }}</Label>
                 <input
                   v-model.number="dpMinUsenetAgeMins"
                   type="range"
@@ -1345,7 +1370,7 @@ function formatSpeed(bps: number): string {
               </div>
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs sm:min-h-0">
                 <input v-model="broadcastPreAirGuard" type="checkbox" class="accent-primary" />
-                <span>Broadcast Pre-Air Guard (TVMaze, global) — block broadcast TV before airstamp</span>
+                <span>{{ t('settingsDownloads.preAirGuardLabel') }}</span>
               </label>
             </div>
           </div>
@@ -1362,7 +1387,11 @@ function formatSpeed(bps: number): string {
             :key="ch.client_id"
             :variant="ch.ok ? 'secondary' : 'destructive'"
           >
-            {{ ch.client_name }}: {{ ch.ok ? `${ch.items_count} item(s)` : ch.error }}
+            {{
+              ch.ok
+                ? t('settingsDownloads.clientQueueItems', { name: ch.client_name, count: ch.items_count })
+                : t('settingsDownloads.clientQueueError', { name: ch.client_name, error: ch.error })
+            }}
           </Badge>
         </div>
         <div class="flex flex-wrap items-center gap-3">
@@ -1376,11 +1405,11 @@ function formatSpeed(bps: number): string {
               :disabled="auth.readOnlyMode"
               class="accent-destructive"
             />
-            <span>Delete files on remove</span>
+            <span>{{ t('settingsDownloads.deleteFilesOnRemove') }}</span>
           </label>
           <Button size="sm" variant="outline" :disabled="loadingQueue" @click="refreshQueue">
             <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': loadingQueue }" />
-            Refresh
+            {{ t('common.refresh') }}
           </Button>
         </div>
       </div>
@@ -1389,7 +1418,7 @@ function formatSpeed(bps: number): string {
         v-if="!queue || queue.items.length === 0"
         class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground"
       >
-        Queue is empty across all enabled download clients.
+        {{ t('settingsDownloads.queueEmpty') }}
       </div>
 
       <template v-else>
@@ -1429,7 +1458,7 @@ function formatSpeed(bps: number): string {
                 @click="requestRemoveQueue(item, false)"
               >
                 <Trash2 class="mr-1.5 size-3.5" />
-                Remove
+                {{ t('settingsDownloads.removeQueueConfirm') }}
               </Button>
               <Button
                 size="sm"
@@ -1438,7 +1467,7 @@ function formatSpeed(bps: number): string {
                 @click="requestRemoveQueue(item, true)"
               >
                 <Ban class="mr-1.5 size-3.5" />
-                Blocklist
+                {{ t('settingsDownloads.blocklistAction') }}
               </Button>
             </div>
           </div>
@@ -1449,13 +1478,13 @@ function formatSpeed(bps: number): string {
           <table class="w-full text-left text-xs">
             <thead class="border-b bg-muted/40 text-muted-foreground">
               <tr>
-                <th class="px-3 py-2">Status</th>
-                <th class="px-3 py-2">Title & Output Path</th>
-                <th class="px-3 py-2">Client</th>
-                <th class="px-3 py-2">Progress</th>
-                <th class="px-3 py-2">Size</th>
-                <th class="px-3 py-2">Speed</th>
-                <th class="px-3 py-2">Actions</th>
+                <th class="px-3 py-2">{{ t('settingsDownloads.colStatus') }}</th>
+                <th class="px-3 py-2">{{ t('settingsDownloads.colTitleOutput') }}</th>
+                <th class="px-3 py-2">{{ t('settingsDownloads.colClient') }}</th>
+                <th class="px-3 py-2">{{ t('settingsDownloads.colProgress') }}</th>
+                <th class="px-3 py-2">{{ t('settingsDownloads.colSize') }}</th>
+                <th class="px-3 py-2">{{ t('settingsDownloads.colSpeed') }}</th>
+                <th class="px-3 py-2">{{ t('settingsDownloads.colActions') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y">
@@ -1487,8 +1516,8 @@ function formatSpeed(bps: number): string {
                       size="icon"
                       variant="ghost"
                       class="size-8"
-                      title="Remove"
-                      :aria-label="`Remove ${item.title}`"
+                      :title="t('settingsDownloads.removeQueueConfirm')"
+                      :aria-label="t('settingsDownloads.removeAria', { title: item.title })"
                       @click="requestRemoveQueue(item, false)"
                     >
                       <Trash2 class="size-3.5" />
@@ -1497,8 +1526,8 @@ function formatSpeed(bps: number): string {
                       size="icon"
                       variant="ghost"
                       class="size-8"
-                      title="Remove & Blocklist"
-                      :aria-label="`Remove and blocklist ${item.title}`"
+                      :title="t('settingsDownloads.removeBlocklistQueueConfirm')"
+                      :aria-label="t('settingsDownloads.removeBlocklistAria', { title: item.title })"
                       @click="requestRemoveQueue(item, true)"
                     >
                       <Ban class="size-3.5 text-destructive" />
@@ -1516,24 +1545,24 @@ function formatSpeed(bps: number): string {
     <div v-if="activeTab === 'mappings'" class="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle class="text-base">Remote Path Mappings (Docker / Unraid)</CardTitle>
+          <CardTitle class="text-base">{{ t('settingsDownloads.mappingsTitle') }}</CardTitle>
           <CardDescription>
-            Translate paths reported by your download client (e.g. <code>/downloads</code>) into the path Marquee sees inside its container (e.g. <code>/data/downloads</code>).
+            {{ t('settingsDownloads.mappingsDescPrefix') }} <code>/downloads</code>{{ t('settingsDownloads.mappingsDescMiddle') }} <code>/data/downloads</code>{{ t('settingsDownloads.mappingsDescSuffix') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div class="space-y-1.5">
-              <Label for="map-host">Client Host (or * for all)</Label>
+              <Label for="map-host">{{ t('settingsDownloads.clientHostLabel') }}</Label>
               <Input
                 id="map-host"
                 v-model="mapHost"
                 class="h-10 sm:h-9 text-base sm:text-sm"
-                placeholder="* or download-client-host"
+                :placeholder="t('settingsDownloads.clientHostPlaceholder')"
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="map-remote">Remote Path (Client sees)</Label>
+              <Label for="map-remote">{{ t('settingsDownloads.remotePathLabel') }}</Label>
               <Input
                 id="map-remote"
                 v-model="mapRemote"
@@ -1542,7 +1571,7 @@ function formatSpeed(bps: number): string {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="map-local">Local Path (Marquee sees)</Label>
+              <Label for="map-local">{{ t('settingsDownloads.localPathLabel') }}</Label>
               <div class="flex gap-2">
                 <Input
                   id="map-local"
@@ -1557,7 +1586,7 @@ function formatSpeed(bps: number): string {
                   class="h-10 sm:h-9 shrink-0"
                   @click="showMapLocalBrowser = !showMapLocalBrowser"
                 >
-                  Browse
+                  {{ t('settingsDownloads.browse') }}
                 </Button>
               </div>
             </div>
@@ -1575,7 +1604,7 @@ function formatSpeed(bps: number): string {
             @click="addMapping"
           >
             <Plus class="mr-1.5 size-4" />
-            {{ savingMapping ? 'Adding…' : 'Add Mapping' }}
+            {{ savingMapping ? t('settingsDownloads.adding') : t('settingsDownloads.addMapping') }}
           </Button>
 
           <div v-if="mappings.length > 0" class="space-y-2 pt-2">
@@ -1589,7 +1618,7 @@ function formatSpeed(bps: number): string {
                 size="icon"
                 variant="ghost"
                 class="size-10 sm:size-8 shrink-0"
-                :aria-label="`Delete mapping ${m.remote_path}`"
+                :aria-label="t('settingsDownloads.deleteMappingAria', { path: m.remote_path })"
                 @click="requestRemoveMapping(m)"
               >
                 <Trash2 class="size-3.5 text-muted-foreground" />
@@ -1601,12 +1630,12 @@ function formatSpeed(bps: number): string {
 
       <Card>
         <CardHeader>
-          <CardTitle class="text-base">Blocklist ({{ blocklist.length }})</CardTitle>
-          <CardDescription>Failed or manually rejected releases prevented from re-grabbing.</CardDescription>
+          <CardTitle class="text-base">{{ t('settingsDownloads.blocklistTitle', { count: blocklist.length }) }}</CardTitle>
+          <CardDescription>{{ t('settingsDownloads.blocklistDesc') }}</CardDescription>
         </CardHeader>
         <CardContent>
           <div v-if="blocklist.length === 0" class="text-sm text-muted-foreground">
-            Blocklist is empty.
+            {{ t('settingsDownloads.blocklistEmpty') }}
           </div>
           <div v-else class="space-y-2">
             <div
@@ -1622,7 +1651,7 @@ function formatSpeed(bps: number): string {
                 size="icon"
                 variant="ghost"
                 class="size-10 sm:size-8 shrink-0"
-                :aria-label="`Remove blocklist entry ${b.release_title}`"
+                :aria-label="t('settingsDownloads.removeBlocklistEntryAria', { title: b.release_title })"
                 @click="requestRemoveBlocklistEntry(b)"
               >
                 <Trash2 class="size-3.5 text-muted-foreground" />
@@ -1654,7 +1683,7 @@ function formatSpeed(bps: number): string {
             :disabled="confirmBusy"
             @click="closeConfirm"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </Button>
           <Button
             size="sm"
@@ -1663,7 +1692,7 @@ function formatSpeed(bps: number): string {
             :disabled="confirmBusy"
             @click="executeConfirm"
           >
-            {{ confirmBusy ? 'Working…' : confirmDialog.confirmLabel }}
+            {{ confirmBusy ? t('settingsDownloads.working') : confirmDialog.confirmLabel }}
           </Button>
         </div>
       </Card>

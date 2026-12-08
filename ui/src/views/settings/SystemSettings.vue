@@ -18,15 +18,20 @@ import {
   Upload,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
+import { formatDateTime } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth'
+
+const { t, locale } = useI18n()
 
 type SystemTabId = 'tasks' | 'backups' | 'logs' | 'diagnostics'
 
@@ -128,10 +133,10 @@ let loadSeq = 0
 let logSeq = 0
 
 const tabs = computed<PageTabItem<SystemTabId>[]>(() => [
-  { id: 'tasks', label: 'Tasks & Automation', icon: SlidersHorizontal, count: tasks.value.length },
-  { id: 'backups', label: 'Backups & Setup', icon: Archive, count: backups.value.length },
-  { id: 'logs', label: 'Logs', icon: FileText },
-  { id: 'diagnostics', label: 'Diagnostics', icon: Activity },
+  { id: 'tasks', label: t('settingsSystem.tabTasks'), icon: SlidersHorizontal, count: tasks.value.length },
+  { id: 'backups', label: t('settingsSystem.tabBackups'), icon: Archive, count: backups.value.length },
+  { id: 'logs', label: t('settingsSystem.tabLogs'), icon: FileText },
+  { id: 'diagnostics', label: t('settingsSystem.tabDiagnostics'), icon: Activity },
 ])
 
 const filteredLogLines = computed(() => {
@@ -165,7 +170,7 @@ function flash(msg: string) {
 
 async function fetchLogs() {
   if (!canViewLogs.value) {
-    logsError.value = 'Viewing application logs requires the system.audit permission.'
+    logsError.value = t('settingsSystem.logsForbidden')
     logLines.value = []
     return
   }
@@ -179,10 +184,8 @@ async function fetchLogs() {
     if (seq !== logSeq) return
     logsError.value =
       err instanceof ApiError && err.status === 403
-        ? 'Viewing application logs requires the system.audit permission.'
-        : err instanceof ApiError
-          ? err.displayMessage()
-          : 'Failed to load application logs.'
+        ? t('settingsSystem.logsForbidden')
+        : formatApiError(err, t('settingsSystem.logsLoadFailed'))
     logLines.value = []
   }
 }
@@ -191,7 +194,7 @@ async function loadTasks() {
   try {
     tasks.value = await apiFetch<TaskItem[]>('/api/v1/system/tasks')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh tasks'
+    error.value = formatApiError(err, t('settingsSystem.tasksRefreshFailed'))
   }
 }
 
@@ -199,7 +202,7 @@ async function loadBackups() {
   try {
     backups.value = await apiFetch<BackupItem[]>('/api/v1/system/backups')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh backups'
+    error.value = formatApiError(err, t('settingsSystem.backupsRefreshFailed'))
   }
 }
 
@@ -208,7 +211,7 @@ async function loadAll() {
   loading.value = true
   error.value = null
   try {
-    const [t, b, d, auto, lvl] = await Promise.all([
+    const [taskList, b, d, auto, lvl] = await Promise.all([
       apiFetch<TaskItem[]>('/api/v1/system/tasks'),
       apiFetch<BackupItem[]>('/api/v1/system/backups'),
       apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
@@ -219,7 +222,7 @@ async function loadAll() {
       fetchLogs(),
     ])
     if (seq !== loadSeq) return
-    tasks.value = t
+    tasks.value = taskList
     backups.value = b
     diag.value = d
     if (auto) automation.value = auto
@@ -230,7 +233,7 @@ async function loadAll() {
     loadedOnce.value = true
   } catch (err) {
     if (seq !== loadSeq) return
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load system data'
+    error.value = formatApiError(err, t('settingsSystem.loadFailed'))
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -246,12 +249,12 @@ onBeforeUnmount(() => {
 
 function validateInt(val: unknown, label: string, min: number, max: number): number | null {
   if (typeof val !== 'number' || !Number.isFinite(val)) {
-    error.value = `${label} must be a valid number between ${min} and ${max}.`
+    error.value = t('settingsSystem.validateNumberRange', { label, min, max })
     return null
   }
   const rounded = Math.trunc(val)
   if (rounded < min || rounded > max) {
-    error.value = `${label} must be between ${min} and ${max}.`
+    error.value = t('settingsSystem.validateBetween', { label, min, max })
     return null
   }
   return rounded
@@ -263,21 +266,21 @@ async function saveAutomation() {
   error.value = null
 
   const a = automation.value
-  const cdh_interval_secs = validateInt(a.cdh_interval_secs, 'CDH Poll Interval', 15, 3600)
+  const cdh_interval_secs = validateInt(a.cdh_interval_secs, t('settingsSystem.fieldCdhInterval'), 15, 3600)
   if (cdh_interval_secs === null) return
-  const max_import_retries = validateInt(a.max_import_retries, 'Max Import Retries', 1, 20)
+  const max_import_retries = validateInt(a.max_import_retries, t('settingsSystem.fieldMaxRetries'), 1, 20)
   if (max_import_retries === null) return
-  const rss_interval_secs = validateInt(a.rss_interval_secs, 'RSS Poll Interval', 60, 86400)
+  const rss_interval_secs = validateInt(a.rss_interval_secs, t('settingsSystem.fieldRssInterval'), 60, 86400)
   if (rss_interval_secs === null) return
-  const sweep_interval_secs = validateInt(a.sweep_interval_secs, 'Sweep Interval', 300, 604800)
+  const sweep_interval_secs = validateInt(a.sweep_interval_secs, t('settingsSystem.fieldSweepInterval'), 300, 604800)
   if (sweep_interval_secs === null) return
-  const sweep_batch_size = validateInt(a.sweep_batch_size, 'Sweep Batch Size', 1, 100)
+  const sweep_batch_size = validateInt(a.sweep_batch_size, t('settingsSystem.fieldSweepBatch'), 1, 100)
   if (sweep_batch_size === null) return
-  const sweep_cooldown_hours = validateInt(a.sweep_cooldown_hours, 'Sweep Cooldown', 0, 168)
+  const sweep_cooldown_hours = validateInt(a.sweep_cooldown_hours, t('settingsSystem.fieldSweepCooldown'), 0, 168)
   if (sweep_cooldown_hours === null) return
-  const max_active_downloads = validateInt(a.max_active_downloads, 'Max Active Queue', 1, 500)
+  const max_active_downloads = validateInt(a.max_active_downloads, t('settingsSystem.fieldMaxActive'), 1, 500)
   if (max_active_downloads === null) return
-  const max_auto_grabs_per_hour = validateInt(a.max_auto_grabs_per_hour, 'Max Grabs / Hour', 1, 500)
+  const max_auto_grabs_per_hour = validateInt(a.max_auto_grabs_per_hour, t('settingsSystem.fieldMaxGrabs'), 1, 500)
   if (max_auto_grabs_per_hour === null) return
 
   savingAutomation.value = true
@@ -296,11 +299,10 @@ async function saveAutomation() {
         max_auto_grabs_per_hour,
       }),
     })
-    flash('Automation settings saved and scheduler intervals updated.')
+    flash(t('settingsSystem.automationSaved'))
     await loadTasks()
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to save automation settings'
+    error.value = formatApiError(err, t('settingsSystem.automationSaveFailed'))
   } finally {
     savingAutomation.value = false
   }
@@ -316,7 +318,7 @@ async function runTask(id: string) {
     flash(`${updated.name}: ${updated.last_message ?? updated.status}`)
     await loadTasks()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Task execution failed'
+    error.value = formatApiError(err, t('settingsSystem.taskRunFailed'))
   } finally {
     const next = { ...runningTasks.value }
     delete next[id]
@@ -331,10 +333,10 @@ async function createBackup() {
   creatingBackup.value = true
   try {
     const created = await apiFetch<BackupItem>('/api/v1/system/backups', { method: 'POST' })
-    flash(`Backup created: ${created.filename}`)
+    flash(t('settingsSystem.backupCreated', { filename: created.filename }))
     await loadBackups()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Backup creation failed'
+    error.value = formatApiError(err, t('settingsSystem.backupCreateFailed'))
   } finally {
     creatingBackup.value = false
   }
@@ -352,10 +354,10 @@ async function restoreBackup(filename: string) {
     )
     confirmRestoreFilename.value = null
     const total = res.total_records ?? res.restored_settings
-    flash(`Restored ${total} record(s) (${res.restored_settings} settings) from ${filename}.`)
+    flash(t('settingsSystem.backupRestored', { total, settings: res.restored_settings, filename }))
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Backup restore failed'
+    error.value = formatApiError(err, t('settingsSystem.backupRestoreFailed'))
   } finally {
     restoringBackup.value = false
   }
@@ -369,10 +371,10 @@ async function deleteBackup(filename: string) {
   try {
     await apiFetch(`/api/v1/system/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' })
     confirmDeleteBackup.value = null
-    flash(`Deleted backup ${filename}.`)
+    flash(t('settingsSystem.backupDeleted', { filename }))
     await loadBackups()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete backup'
+    error.value = formatApiError(err, t('settingsSystem.backupDeleteFailed'))
   } finally {
     deletingBackup.value = null
   }
@@ -400,10 +402,10 @@ async function confirmUploadRestore() {
     )
     pendingUploadFile.value = null
     const total = res.total_records ?? res.restored_settings
-    flash(`Restored ${total} record(s) (${res.restored_settings} settings) from ${file.name}.`)
+    flash(t('settingsSystem.backupRestored', { total, settings: res.restored_settings, filename: file.name }))
     await loadAll()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Backup upload restore failed'
+    error.value = formatApiError(err, t('settingsSystem.backupUploadRestoreFailed'))
   } finally {
     restoringBackup.value = false
   }
@@ -424,7 +426,7 @@ async function refreshDiagnostics() {
   try {
     diag.value = await apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh diagnostics'
+    error.value = formatApiError(err, t('settingsSystem.diagnosticsRefreshFailed'))
   } finally {
     refreshingDiag.value = false
   }
@@ -442,10 +444,10 @@ async function updateLogLevel() {
       body: JSON.stringify({ level: nextLevel }),
     })
     savedLogLevel.value = nextLevel
-    flash(`Runtime log level set to ${nextLevel.toUpperCase()} (resets on restart).`)
+    flash(t('settingsSystem.logLevelUpdated', { level: nextLevel.toUpperCase() }))
   } catch (err) {
     logLevel.value = prevLevel
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update log level'
+    error.value = formatApiError(err, t('settingsSystem.logLevelUpdateFailed'))
   } finally {
     updatingLogLevel.value = false
   }
@@ -479,7 +481,7 @@ async function copyText(key: string, text: string) {
       copyTimer = null
     }, 2000)
   } else {
-    error.value = 'Could not copy to clipboard — please select and copy manually.'
+    error.value = t('settingsSystem.copyFailed')
   }
 }
 </script>
@@ -492,7 +494,7 @@ async function copyText(key: string, text: string) {
       class="flex items-center gap-2 rounded-lg border bg-card p-6 text-sm text-muted-foreground"
     >
       <RefreshCw class="size-4 animate-spin" />
-      Loading system &amp; diagnostics data…
+      {{ t('settingsSystem.loading') }}
     </div>
 
     <div
@@ -502,12 +504,12 @@ async function copyText(key: string, text: string) {
       <span>{{ error }}</span>
       <Button size="sm" variant="outline" class="h-10 shrink-0 sm:h-8" @click="loadAll">
         <RefreshCw class="size-3.5" />
-        Retry
+        {{ t('settingsSystem.retry') }}
       </Button>
     </div>
 
     <template v-if="loadedOnce">
-      <PageTabs v-model="activeTab" :tabs="tabs" aria-label="System and diagnostics sections" />
+      <PageTabs v-model="activeTab" :tabs="tabs" :aria-label="t('settingsSystem.tabsAria')" />
 
       <div
         v-if="notice"
@@ -530,10 +532,10 @@ async function copyText(key: string, text: string) {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2 text-base">
                 <SlidersHorizontal class="size-4 text-muted-foreground" />
-                Automation &amp; Backpressure
+                {{ t('settingsSystem.automationTitle') }}
               </CardTitle>
               <CardDescription>
-                Control Completed Download Handling, RSS Sync, and bounded Missing/Upgrade Sweeps.
+                {{ t('settingsSystem.automationDesc') }}
               </CardDescription>
             </div>
             <Button
@@ -542,7 +544,7 @@ async function copyText(key: string, text: string) {
               :disabled="savingAutomation"
               @click="saveAutomation"
             >
-              {{ savingAutomation ? 'Saving…' : 'Save Automation' }}
+              {{ savingAutomation ? t('common.saving') : t('settingsSystem.saveAutomation') }}
             </Button>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 text-xs sm:p-6 sm:pt-0">
@@ -550,11 +552,11 @@ async function copyText(key: string, text: string) {
               <div class="space-y-2.5 rounded-lg border bg-background/50 p-3">
                 <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium sm:min-h-0">
                   <input v-model="automation.cdh_enabled" type="checkbox" class="size-4 accent-primary" />
-                  Completed Download Handling
+                  {{ t('settingsSystem.cdhLabel') }}
                 </label>
                 <div class="grid grid-cols-2 gap-2">
                   <div class="space-y-1">
-                    <Label for="auto-cdh-interval" class="text-[11px]">Poll Interval (sec)</Label>
+                    <Label for="auto-cdh-interval" class="text-[11px]">{{ t('settingsSystem.pollIntervalSec') }}</Label>
                     <Input
                       id="auto-cdh-interval"
                       v-model.number="automation.cdh_interval_secs"
@@ -565,7 +567,7 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label for="auto-max-retries" class="text-[11px]">Max Import Retries</Label>
+                    <Label for="auto-max-retries" class="text-[11px]">{{ t('settingsSystem.maxImportRetries') }}</Label>
                     <Input
                       id="auto-max-retries"
                       v-model.number="automation.max_import_retries"
@@ -578,17 +580,17 @@ async function copyText(key: string, text: string) {
                 </div>
                 <label class="flex min-h-9 cursor-pointer items-center gap-2 text-muted-foreground sm:min-h-0">
                   <input v-model="automation.auto_fallback_on_failure" type="checkbox" class="size-4 accent-primary" />
-                  1× fallback search on failure
+                  {{ t('settingsSystem.fallbackSearchLabel') }}
                 </label>
               </div>
 
               <div class="space-y-2.5 rounded-lg border bg-background/50 p-3">
                 <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium sm:min-h-0">
                   <input v-model="automation.rss_enabled" type="checkbox" class="size-4 accent-primary" />
-                  RSS Sync
+                  {{ t('settingsSystem.rssSyncLabel') }}
                 </label>
                 <div class="space-y-1">
-                  <Label for="auto-rss-interval" class="text-[11px]">Poll Interval (sec)</Label>
+                  <Label for="auto-rss-interval" class="text-[11px]">{{ t('settingsSystem.pollIntervalSec') }}</Label>
                   <Input
                     id="auto-rss-interval"
                     v-model.number="automation.rss_interval_secs"
@@ -603,15 +605,15 @@ async function copyText(key: string, text: string) {
               <div class="space-y-2.5 rounded-lg border bg-background/50 p-3 sm:col-span-2 lg:col-span-1">
                 <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium sm:min-h-0">
                   <input v-model="automation.sweep_enabled" type="checkbox" class="size-4 accent-primary" />
-                  Missing Sweep
+                  {{ t('settingsSystem.missingSweepLabel') }}
                 </label>
                 <label class="flex min-h-9 cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:min-h-0">
                   <input v-model="automation.upgrade_sweep_enabled" type="checkbox" class="size-4 shrink-0 accent-primary" />
-                  Upgrade Sweep (Opt-in — hunts higher-quality replacements)
+                  {{ t('settingsSystem.upgradeSweepLabel') }}
                 </label>
                 <div class="grid grid-cols-2 gap-2">
                   <div class="space-y-1">
-                    <Label for="auto-sweep-interval" class="text-[11px]">Interval (sec)</Label>
+                    <Label for="auto-sweep-interval" class="text-[11px]">{{ t('settingsSystem.intervalSec') }}</Label>
                     <Input
                       id="auto-sweep-interval"
                       v-model.number="automation.sweep_interval_secs"
@@ -622,7 +624,7 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label for="auto-sweep-batch" class="text-[11px]">Batch Size</Label>
+                    <Label for="auto-sweep-batch" class="text-[11px]">{{ t('settingsSystem.batchSize') }}</Label>
                     <Input
                       id="auto-sweep-batch"
                       v-model.number="automation.sweep_batch_size"
@@ -633,7 +635,7 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label for="auto-sweep-cooldown" class="text-[11px]">Cooldown (hrs)</Label>
+                    <Label for="auto-sweep-cooldown" class="text-[11px]">{{ t('settingsSystem.cooldownHrs') }}</Label>
                     <Input
                       id="auto-sweep-cooldown"
                       v-model.number="automation.sweep_cooldown_hours"
@@ -644,7 +646,7 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label for="auto-max-active" class="text-[11px]">Max Active Queue</Label>
+                    <Label for="auto-max-active" class="text-[11px]">{{ t('settingsSystem.maxActiveQueue') }}</Label>
                     <Input
                       id="auto-max-active"
                       v-model.number="automation.max_active_downloads"
@@ -655,7 +657,7 @@ async function copyText(key: string, text: string) {
                     />
                   </div>
                   <div class="col-span-2 space-y-1 sm:col-span-1">
-                    <Label for="auto-max-grabs" class="text-[11px]">Max Grabs / Hour</Label>
+                    <Label for="auto-max-grabs" class="text-[11px]">{{ t('settingsSystem.maxGrabsHour') }}</Label>
                     <Input
                       id="auto-max-grabs"
                       v-model.number="automation.max_auto_grabs_per_hour"
@@ -673,40 +675,40 @@ async function copyText(key: string, text: string) {
 
         <Card>
           <CardHeader class="p-4 sm:p-6">
-            <CardTitle class="text-base">Scheduled Tasks</CardTitle>
+            <CardTitle class="text-base">{{ t('settingsSystem.scheduledTasksTitle') }}</CardTitle>
             <CardDescription>
-              Background jobs managed by Marquee's built-in scheduler.
+              {{ t('settingsSystem.scheduledTasksDesc') }}
             </CardDescription>
           </CardHeader>
           <CardContent class="divide-y p-4 pt-0 text-sm sm:p-6 sm:pt-0">
             <div
-              v-for="t in tasks"
-              :key="t.id"
+              v-for="task in tasks"
+              :key="task.id"
               class="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
             >
               <div class="min-w-0 flex-1 space-y-0.5">
                 <div class="flex flex-wrap items-center gap-2 font-medium">
-                  <span>{{ t.name }}</span>
-                  <Badge variant="outline" class="text-[10px] uppercase">{{ t.status }}</Badge>
+                  <span>{{ task.name }}</span>
+                  <Badge variant="outline" class="text-[10px] uppercase">{{ task.status }}</Badge>
                   <span class="font-mono text-[11px] font-normal text-muted-foreground">
-                    every {{ formatInterval(t.interval_secs) }}
+                    {{ t('settingsSystem.everyInterval', { interval: formatInterval(task.interval_secs) }) }}
                   </span>
                 </div>
-                <p class="text-xs text-muted-foreground">{{ t.description }}</p>
-                <p v-if="t.last_message" class="break-all font-mono text-xs text-muted-foreground">
-                  {{ t.last_message }}
+                <p class="text-xs text-muted-foreground">{{ task.description }}</p>
+                <p v-if="task.last_message" class="break-all font-mono text-xs text-muted-foreground">
+                  {{ task.last_message }}
                 </p>
               </div>
               <Button
                 size="sm"
                 variant="outline"
                 class="h-10 shrink-0 sm:h-8"
-                :disabled="Boolean(runningTasks[t.id])"
-                @click="runTask(t.id)"
+                :disabled="Boolean(runningTasks[task.id])"
+                @click="runTask(task.id)"
               >
-                <RefreshCw v-if="runningTasks[t.id]" class="size-3.5 animate-spin" />
+                <RefreshCw v-if="runningTasks[task.id]" class="size-3.5 animate-spin" />
                 <Play v-else class="size-3.5" />
-                {{ runningTasks[t.id] ? 'Running…' : 'Run Now' }}
+                {{ runningTasks[task.id] ? t('settingsSystem.running') : t('settingsSystem.runNow') }}
               </Button>
             </div>
           </CardContent>
@@ -720,10 +722,11 @@ async function copyText(key: string, text: string) {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2 text-base">
                 <Archive class="size-4 text-muted-foreground" />
-                Full Config Backups
+                {{ t('settingsSystem.backupsTitle') }}
               </CardTitle>
               <CardDescription>
-                Full JSON snapshots (settings, users, roles, libraries, download clients, indexers, media servers, notifications, and quality profiles) stored in <code class="font-mono">$CONFIG_DIR/backups/</code>.
+                {{ t('settingsSystem.backupsDescPrefix') }}
+                <code class="font-mono">$CONFIG_DIR/backups/</code>{{ t('settingsSystem.backupsDescSuffix') }}
               </CardDescription>
             </div>
             <div v-if="canManageBackups" class="flex shrink-0 flex-wrap gap-2">
@@ -742,7 +745,7 @@ async function copyText(key: string, text: string) {
                 @click="uploadInputEl?.click()"
               >
                 <Upload class="size-3.5" />
-                Upload &amp; Restore
+                {{ t('settingsSystem.uploadAndRestore') }}
               </Button>
               <Button
                 size="sm"
@@ -750,7 +753,7 @@ async function copyText(key: string, text: string) {
                 :disabled="creatingBackup"
                 @click="createBackup"
               >
-                {{ creatingBackup ? 'Creating…' : 'Create Backup' }}
+                {{ creatingBackup ? t('settingsSystem.creating') : t('settingsSystem.createBackup') }}
               </Button>
             </div>
           </CardHeader>
@@ -762,8 +765,9 @@ async function copyText(key: string, text: string) {
               class="flex flex-col gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300 sm:flex-row sm:items-center sm:justify-between"
             >
               <span class="break-all">
-                Restore configuration from uploaded file <code class="font-mono">{{ pendingUploadFile.name }}</code>
-                ({{ formatBytes(pendingUploadFile.size) }})? Existing records present in this snapshot will be overwritten.
+                {{ t('settingsSystem.uploadConfirmPrefix') }}
+                <code class="font-mono">{{ pendingUploadFile.name }}</code>
+                {{ t('settingsSystem.uploadConfirmSuffix', { size: formatBytes(pendingUploadFile.size) }) }}
               </span>
               <div class="flex shrink-0 gap-2">
                 <Button
@@ -773,7 +777,7 @@ async function copyText(key: string, text: string) {
                   :disabled="restoringBackup"
                   @click="pendingUploadFile = null"
                 >
-                  Cancel
+                  {{ t('common.cancel') }}
                 </Button>
                 <Button
                   size="sm"
@@ -782,7 +786,7 @@ async function copyText(key: string, text: string) {
                   :disabled="restoringBackup"
                   @click="confirmUploadRestore"
                 >
-                  {{ restoringBackup ? 'Restoring…' : 'Confirm Upload & Restore' }}
+                  {{ restoringBackup ? t('settingsSystem.restoring') : t('settingsSystem.confirmUploadRestore') }}
                 </Button>
               </div>
             </div>
@@ -793,11 +797,11 @@ async function copyText(key: string, text: string) {
                   <div class="min-w-0 flex-1">
                     <div class="break-all font-mono text-xs">{{ b.filename }}</div>
                     <div class="text-xs text-muted-foreground">
-                      {{ formatBytes(b.size_bytes) }} · {{ new Date(b.created_at).toLocaleString() }}
+                      {{ formatBytes(b.size_bytes) }} · {{ formatDateTime(b.created_at, undefined, locale) }}
                     </div>
                   </div>
                   <div v-if="canManageBackups && confirmDeleteBackup === b.filename" class="flex shrink-0 items-center gap-2">
-                    <span class="text-xs font-medium text-destructive">Delete?</span>
+                    <span class="text-xs font-medium text-destructive">{{ t('settingsSystem.deleteShortPrompt') }}</span>
                     <Button
                       size="sm"
                       variant="ghost"
@@ -805,7 +809,7 @@ async function copyText(key: string, text: string) {
                       :disabled="deletingBackup === b.filename"
                       @click="confirmDeleteBackup = null"
                     >
-                      Cancel
+                      {{ t('common.cancel') }}
                     </Button>
                     <Button
                       size="sm"
@@ -814,7 +818,7 @@ async function copyText(key: string, text: string) {
                       :disabled="deletingBackup === b.filename"
                       @click="deleteBackup(b.filename)"
                     >
-                      {{ deletingBackup === b.filename ? 'Deleting…' : 'Confirm' }}
+                      {{ deletingBackup === b.filename ? t('settingsSystem.deleting') : t('settingsSystem.confirm') }}
                     </Button>
                   </div>
                   <div v-else-if="canManageBackups" class="flex shrink-0 flex-wrap gap-2">
@@ -826,7 +830,7 @@ async function copyText(key: string, text: string) {
                       class="h-10 sm:h-8"
                     >
                       <Download class="size-3.5" />
-                      Download
+                      {{ t('settingsSystem.download') }}
                     </Button>
                     <Button
                       size="sm"
@@ -836,13 +840,13 @@ async function copyText(key: string, text: string) {
                       @click="confirmRestoreFilename = b.filename; confirmDeleteBackup = null"
                     >
                       <RotateCcw class="size-3.5" />
-                      Restore
+                      {{ t('settingsSystem.restore') }}
                     </Button>
                     <Button
                       size="icon"
                       variant="ghost"
                       class="size-10 sm:size-8"
-                      :aria-label="`Delete backup ${b.filename}`"
+                      :aria-label="t('settingsSystem.deleteBackupAria', { filename: b.filename })"
                       @click="confirmDeleteBackup = b.filename; confirmRestoreFilename = null"
                     >
                       <Trash2 class="size-4 text-destructive" />
@@ -855,7 +859,8 @@ async function copyText(key: string, text: string) {
                   class="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <span class="break-all">
-                    Restore configuration from <code class="font-mono">{{ b.filename }}</code>? Existing records present in this snapshot will be overwritten.
+                    {{ t('settingsSystem.restoreConfirmPrefix') }}
+                    <code class="font-mono">{{ b.filename }}</code>{{ t('settingsSystem.restoreConfirmSuffix') }}
                   </span>
                   <div class="flex shrink-0 gap-2">
                     <Button
@@ -865,7 +870,7 @@ async function copyText(key: string, text: string) {
                       :disabled="restoringBackup"
                       @click="confirmRestoreFilename = null"
                     >
-                      Cancel
+                      {{ t('common.cancel') }}
                     </Button>
                     <Button
                       size="sm"
@@ -874,14 +879,14 @@ async function copyText(key: string, text: string) {
                       :disabled="restoringBackup"
                       @click="restoreBackup(b.filename)"
                     >
-                      {{ restoringBackup ? 'Restoring…' : 'Confirm Restore' }}
+                      {{ restoringBackup ? t('settingsSystem.restoring') : t('settingsSystem.confirmRestore') }}
                     </Button>
                   </div>
                 </div>
               </div>
 
               <p v-if="backups.length === 0" class="py-6 text-center text-xs text-muted-foreground">
-                No backups yet. Click "Create Backup" to generate one.
+                {{ t('settingsSystem.noBackups') }}
               </p>
             </div>
           </CardContent>
@@ -893,14 +898,14 @@ async function copyText(key: string, text: string) {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2 text-base">
                 <Sparkles class="size-4 text-muted-foreground" />
-                First-Run Setup Wizard
+                {{ t('settingsSystem.setupWizardTitle') }}
               </CardTitle>
               <CardDescription>
-                Re-open the guided Quick or Full setup wizard anytime to configure TMDB, libraries, download clients, indexers, or media servers.
+                {{ t('settingsSystem.setupWizardDesc') }}
               </CardDescription>
             </div>
             <Button as-child size="sm" variant="outline" class="h-10 shrink-0 sm:h-8">
-              <RouterLink to="/setup">Launch Setup Wizard</RouterLink>
+              <RouterLink to="/setup">{{ t('settingsSystem.launchSetupWizard') }}</RouterLink>
             </Button>
           </CardHeader>
         </Card>
@@ -912,16 +917,16 @@ async function copyText(key: string, text: string) {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2 text-base">
               <FileText class="size-4 text-muted-foreground" />
-              Application &amp; UI Logs
+              {{ t('settingsSystem.logsTitle') }}
             </CardTitle>
             <CardDescription>
-              Unified backend + browser error stream from marquee.log. Runtime log level changes reset on restart.
+              {{ t('settingsSystem.logsDesc') }}
             </CardDescription>
           </div>
           <div class="flex shrink-0 flex-wrap items-center gap-2">
             <select
               v-model="logLevel"
-              aria-label="Runtime log level"
+              :aria-label="t('settingsSystem.logLevelAria')"
               :disabled="updatingLogLevel"
               class="h-10 rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
               @change="updateLogLevel"
@@ -942,7 +947,7 @@ async function copyText(key: string, text: string) {
               @click="refreshLogs"
             >
               <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingLogs }" />
-              Refresh
+              {{ t('common.refresh') }}
             </Button>
             <Button
               v-if="canViewLogs"
@@ -953,7 +958,7 @@ async function copyText(key: string, text: string) {
               class="h-10 sm:h-8"
             >
               <Download class="size-3.5" />
-              Download
+              {{ t('settingsSystem.download') }}
             </Button>
           </div>
         </CardHeader>
@@ -967,21 +972,21 @@ async function copyText(key: string, text: string) {
                 <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   v-model="logFilter"
-                  aria-label="Filter log lines"
-                  placeholder="Filter log lines…"
+                  :aria-label="t('settingsSystem.filterLogsAria')"
+                  :placeholder="t('settingsSystem.filterLogsPlaceholder')"
                   class="h-10 pl-8 text-base sm:h-8 sm:text-xs"
                 />
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <select
                   v-model.number="logLineCount"
-                  aria-label="Number of log lines"
+                  :aria-label="t('settingsSystem.logLineCountAria')"
                   class="h-10 rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                   @change="refreshLogs"
                 >
-                  <option :value="100">Last 100 lines</option>
-                  <option :value="250">Last 250 lines</option>
-                  <option :value="500">Last 500 lines</option>
+                  <option :value="100">{{ t('settingsSystem.lastLines', { count: 100 }) }}</option>
+                  <option :value="250">{{ t('settingsSystem.lastLines', { count: 250 }) }}</option>
+                  <option :value="500">{{ t('settingsSystem.lastLines', { count: 500 }) }}</option>
                 </select>
                 <Button
                   type="button"
@@ -993,14 +998,14 @@ async function copyText(key: string, text: string) {
                 >
                   <Check v-if="copiedKey === 'logs'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
                   <Copy v-else class="size-3.5" />
-                  {{ copiedKey === 'logs' ? 'Copied' : 'Copy' }}
+                  {{ copiedKey === 'logs' ? t('settingsSystem.copied') : t('settingsSystem.copy') }}
                 </Button>
               </div>
             </div>
 
             <pre
               class="max-h-[28rem] overflow-auto rounded-md border bg-background p-3 font-mono text-[11px] leading-relaxed text-muted-foreground"
-            >{{ filteredLogLines.length > 0 ? filteredLogLines.join('\n') : 'No matching log lines.' }}</pre>
+            >{{ filteredLogLines.length > 0 ? filteredLogLines.join('\n') : t('settingsSystem.noMatchingLogs') }}</pre>
           </template>
         </CardContent>
       </Card>
@@ -1011,23 +1016,23 @@ async function copyText(key: string, text: string) {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2 text-base">
               <Activity class="size-4 text-muted-foreground" />
-              Proxy &amp; Auth Diagnostics
+              {{ t('settingsSystem.diagnosticsTitle') }}
             </CardTitle>
-            <CardDescription>Live inspection of how Marquee sees your current request.</CardDescription>
+            <CardDescription>{{ t('settingsSystem.diagnosticsDesc') }}</CardDescription>
           </div>
           <div class="flex shrink-0 flex-wrap gap-2">
             <Button size="sm" variant="outline" class="h-10 sm:h-8" @click="testSse">
               <Radio class="size-3.5" />
-              Test SSE
+              {{ t('settingsSystem.testSse') }}
               <Badge
                 v-if="sseStatus === 'connected'"
                 variant="secondary"
                 class="ml-1 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400"
               >
-                OK
+                {{ t('settingsSystem.sseOk') }}
               </Badge>
               <Badge v-else-if="sseStatus === 'error'" variant="destructive" class="ml-1 text-[10px]">
-                Err
+                {{ t('settingsSystem.sseErr') }}
               </Badge>
             </Button>
             <Button
@@ -1038,7 +1043,7 @@ async function copyText(key: string, text: string) {
               @click="refreshDiagnostics"
             >
               <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingDiag }" />
-              Refresh
+              {{ t('common.refresh') }}
             </Button>
           </div>
         </CardHeader>
@@ -1053,7 +1058,7 @@ async function copyText(key: string, text: string) {
 
           <div class="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
             <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-muted-foreground">TCP Peer IP</div>
+              <div class="text-muted-foreground">{{ t('settingsSystem.tcpPeerIp') }}</div>
               <div class="mt-1 flex flex-wrap items-center gap-2 font-mono">
                 <span class="break-all">{{ diag.observed_peer_ip }}</span>
                 <Badge
@@ -1065,22 +1070,22 @@ async function copyText(key: string, text: string) {
                       : 'text-muted-foreground'
                   "
                 >
-                  {{ diag.matched_trusted_proxy ? 'Trusted Proxy' : 'Direct / Untrusted' }}
+                  {{ diag.matched_trusted_proxy ? t('settingsSystem.trustedProxy') : t('settingsSystem.directUntrusted') }}
                 </Badge>
               </div>
             </div>
             <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-muted-foreground">Resolved Client IP</div>
+              <div class="text-muted-foreground">{{ t('settingsSystem.resolvedClientIp') }}</div>
               <div class="mt-1 break-all font-mono">{{ diag.resolved_client_ip }}</div>
             </div>
             <div class="rounded-lg border bg-background/50 p-3 sm:col-span-2 lg:col-span-1">
-              <div class="text-muted-foreground">Effective Origin ({{ diag.effective_scheme }})</div>
-              <div class="mt-1 break-all font-mono">{{ diag.effective_origin || '(unknown)' }}</div>
+              <div class="text-muted-foreground">{{ t('settingsSystem.effectiveOrigin', { scheme: diag.effective_scheme }) }}</div>
+              <div class="mt-1 break-all font-mono">{{ diag.effective_origin || t('settingsSystem.unknownOrigin') }}</div>
             </div>
           </div>
 
           <div class="space-y-1.5 rounded-lg border bg-background/50 p-3 text-xs">
-            <div class="font-medium text-muted-foreground">Observed Proxy &amp; Forward-Auth Headers</div>
+            <div class="font-medium text-muted-foreground">{{ t('settingsSystem.observedHeadersTitle') }}</div>
             <div class="grid grid-cols-1 gap-x-4 gap-y-1 font-mono text-[11px] sm:grid-cols-2">
               <div class="break-all"><span class="text-muted-foreground">Host:</span> {{ diag.observed_host || '—' }}</div>
               <div class="break-all"><span class="text-muted-foreground">X-Forwarded-Host:</span> {{ diag.observed_x_forwarded_host || '—' }}</div>
@@ -1088,11 +1093,11 @@ async function copyText(key: string, text: string) {
               <div class="break-all"><span class="text-muted-foreground">X-Forwarded-For:</span> {{ diag.observed_x_forwarded_for || '—' }}</div>
               <div class="break-all"><span class="text-muted-foreground">CF-Connecting-IP:</span> {{ diag.observed_cf_connecting_ip || '—' }}</div>
               <div class="break-all">
-                <span class="text-muted-foreground">Forward-Auth Headers:</span>
+                <span class="text-muted-foreground">{{ t('settingsSystem.forwardAuthHeadersLabel') }}</span>
                 {{
                   Object.keys(diag.detected_forward_auth_headers || {}).length > 0
                     ? Object.keys(diag.detected_forward_auth_headers).join(', ')
-                    : 'none'
+                    : t('settingsSystem.none')
                 }}
               </div>
             </div>
@@ -1101,14 +1106,14 @@ async function copyText(key: string, text: string) {
           <div class="space-y-2 text-xs">
             <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
               <div class="min-w-0 flex-1">
-                <span class="text-muted-foreground">OIDC Callback URL: </span>
+                <span class="text-muted-foreground">{{ t('settingsSystem.oidcCallbackLabel') }}</span>
                 <code class="break-all font-mono">{{ diag.oidc_callback_url }}</code>
               </div>
               <Button
                 size="icon"
                 variant="ghost"
                 class="size-10 shrink-0 sm:size-8"
-                aria-label="Copy OIDC callback URL"
+                :aria-label="t('settingsSystem.copyOidcAria')"
                 @click="copyText('oidc', diag.oidc_callback_url)"
               >
                 <Check v-if="copiedKey === 'oidc'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -1117,14 +1122,14 @@ async function copyText(key: string, text: string) {
             </div>
             <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
               <div class="min-w-0 flex-1">
-                <span class="text-muted-foreground">Plex Forward URL: </span>
+                <span class="text-muted-foreground">{{ t('settingsSystem.plexForwardLabel') }}</span>
                 <code class="break-all font-mono">{{ diag.plex_callback_url }}</code>
               </div>
               <Button
                 size="icon"
                 variant="ghost"
                 class="size-10 shrink-0 sm:size-8"
-                aria-label="Copy Plex forward URL"
+                :aria-label="t('settingsSystem.copyPlexAria')"
                 @click="copyText('plex', diag.plex_callback_url)"
               >
                 <Check v-if="copiedKey === 'plex'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />

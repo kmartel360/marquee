@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use moka::future::Cache;
-use sea_orm::DatabaseConnection;
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 use uuid::Uuid;
@@ -14,7 +15,7 @@ use crate::{
     },
     crypto::SecretKey,
     db::{
-        entities::users,
+        entities::{user_identities, users},
         settings_store::{get_setting, set_setting},
     },
     error::AppError,
@@ -32,6 +33,8 @@ pub struct PlexConfig {
     pub client_identifier: String,
     #[serde(default)]
     pub server_machine_id: Option<String>,
+    #[serde(default)]
+    pub server_name: Option<String>,
     #[serde(default)]
     pub allow_shared_users: bool,
     #[serde(default = "default_role")]
@@ -61,6 +64,7 @@ impl Default for PlexConfig {
             enabled: false,
             client_identifier: default_client_id(),
             server_machine_id: None,
+            server_name: None,
             allow_shared_users: false,
             default_role: default_role(),
             auto_provision: false,
@@ -223,7 +227,7 @@ pub struct VerifiedPlexAccount {
     pub username: String,
     pub email: Option<String>,
     pub thumb: Option<String>,
-    pub assigned_roles: Vec<String>,
+    pub is_owner: bool,
 }
 
 pub enum PlexVerifyResult {
@@ -361,26 +365,12 @@ pub async fn poll_and_verify_user(
         .iter()
         .find(|r| r.client_identifier == target_machine_id);
 
-    let mut assigned_roles: Vec<String> = Vec::new();
-    match matched {
-        Some(r) if r.owned => {
-            assigned_roles.push(ROLE_ADMIN.to_string());
-        }
-        Some(_) if cfg.allow_shared_users => {
-            assigned_roles.push(cfg.default_role.clone());
-        }
-        Some(_) => {
-            return Err(AppError::Forbidden(
-                "Shared Plex users are not permitted on this Marquee instance".to_string(),
-            ));
-        }
-        None => {
-            return Err(AppError::Forbidden(
-                "Your Plex account does not have access to the configured Plex Media Server"
-                    .to_string(),
-            ));
-        }
-    }
+    let Some(matched_server) = matched else {
+        return Err(AppError::Forbidden(
+            "Your Plex account does not have access to the configured Plex Media Server"
+                .to_string(),
+        ));
+    };
 
     let username = plex_user
         .username
@@ -398,7 +388,7 @@ pub async fn poll_and_verify_user(
         username,
         email: plex_user.email,
         thumb: plex_user.thumb,
-        assigned_roles,
+        is_owner: matched_server.owned,
     }))
 }
 
@@ -415,24 +405,78 @@ pub async fn poll_and_authenticate(
         PlexVerifyResult::Verified(v) => v,
     };
 
+    let metadata_json = serde_json::json!({
+        "username": verified.username,
+        "email": verified.email,
+        "thumb": verified.thumb,
+    });
+
+    // 1. Explicitly linked/granted Plex accounts are always allowed to sign in (as long as they
+    //    still have access to the configured Plex Media Server, verified above), without
+    //    requiring `auto_provision` or `allow_shared_users` and without clobbering manual roles.
+    if let Some(link) = user_identities::Entity::find()
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .filter(user_identities::Column::ProviderSubject.eq(&verified.plex_user_id))
+        .one(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    {
+        let Some(user) = users::Entity::find_by_id(&link.user_id)
+            .one(db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            return Err(AppError::Unauthorized(
+                "Linked user account not found".to_string(),
+            ));
+        };
+        if user.disabled {
+            return Err(AppError::Forbidden("User account is disabled".to_string()));
+        }
+
+        let next_meta = Some(metadata_json.to_string());
+        if link.metadata != next_meta {
+            let mut active: user_identities::ActiveModel = link.into();
+            active.metadata = Set(next_meta);
+            active.updated_at = Set(Utc::now().fixed_offset());
+            let _ = active.update(db).await;
+        }
+        return Ok(PlexPollResult::Authenticated(user));
+    }
+
+    // 2. Unlinked Plex account: blocked by default unless admin explicitly enabled
+    //    auto-provisioning (and allow_shared_users for non-owner accounts).
+    if !cfg.auto_provision {
+        return Err(AppError::Forbidden(
+            "Your Plex account has not been granted access to this Marquee instance. Ask an administrator to grant access."
+                .to_string(),
+        ));
+    }
+
+    let assigned_roles = if verified.is_owner {
+        vec![ROLE_ADMIN.to_string()]
+    } else if cfg.allow_shared_users {
+        vec![cfg.default_role.clone()]
+    } else {
+        return Err(AppError::Forbidden(
+            "Shared Plex users are not permitted on this Marquee instance".to_string(),
+        ));
+    };
+
     let user = resolve_or_provision_user(
         db,
         ExternalIdentity {
             provider: "plex".to_string(),
             subject: verified.plex_user_id,
-            username: verified.username.clone(),
-            email: verified.email.clone(),
+            username: verified.username,
+            email: verified.email,
             email_verified: false,
-            metadata: Some(serde_json::json!({
-                "username": verified.username,
-                "email": verified.email,
-                "thumb": verified.thumb,
-            })),
+            metadata: Some(metadata_json),
         },
         ProvisionOptions {
             auto_provision: cfg.auto_provision,
             role_source: "plex_default",
-            desired_role_names: verified.assigned_roles,
+            desired_role_names: assigned_roles,
             default_role_name: &cfg.default_role,
         },
     )

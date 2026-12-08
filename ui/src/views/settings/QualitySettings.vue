@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { HardDrive, Layers, ListFilter, Plus, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import CommunitySyncTab from '@/components/quality/CommunitySyncTab.vue'
 import FileSizeLimitsTab from '@/components/quality/FileSizeLimitsTab.vue'
 import QualityProfilesTab from '@/components/quality/QualityProfilesTab.vue'
 import SavedProfilesTab from '@/components/quality/SavedProfilesTab.vue'
 import { Button } from '@/components/ui/button'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
 import type {
   CustomFormat,
   GlobalSizeLimits,
@@ -15,6 +17,8 @@ import type {
   SimpleProfileConfig,
   SyncSource,
 } from '@/lib/quality'
+
+const { t } = useI18n()
 
 interface AnimeSimplePreset {
   id: string
@@ -43,44 +47,39 @@ const simpleCount = computed(() => profiles.value.filter((p) => p.simple_config?
 const advancedCount = computed(() => profiles.value.filter((p) => !p.simple_config?.enabled).length)
 
 const qualityTabs = computed<PageTabItem<QualityTabId>[]>(() => [
-  { id: 'simple', label: 'Simple', icon: SlidersHorizontal, count: simpleCount.value },
-  { id: 'advanced', label: 'TRaSH / Profilarr', icon: Layers, count: advancedCount.value },
-  { id: 'saved', label: 'Saved Profiles', icon: ListFilter, count: profiles.value.length },
-  { id: 'sizes', label: 'File Size', icon: HardDrive },
-  { id: 'sync', label: 'Sync', icon: Sparkles },
+  { id: 'simple', label: t('settingsQuality.tabSimple'), icon: SlidersHorizontal, count: simpleCount.value },
+  { id: 'advanced', label: t('settingsQuality.tabAdvanced'), icon: Layers, count: advancedCount.value },
+  { id: 'saved', label: t('settingsQuality.tabSaved'), icon: ListFilter, count: profiles.value.length },
+  { id: 'sizes', label: t('settingsQuality.tabSizes'), icon: HardDrive },
+  { id: 'sync', label: t('settingsQuality.tabSync'), icon: Sparkles },
 ])
 
 const activeTabMeta = computed(() => {
   switch (activeTab.value) {
     case 'simple':
       return {
-        title: 'Simple Lifecycle Profiles',
-        description:
-          'Plain-English movie and TV upgrade timelines, codec/language rules, and auto-updating bad-group protection.',
+        title: t('settingsQuality.simpleTitle'),
+        description: t('settingsQuality.simpleDesc'),
       }
     case 'advanced':
       return {
-        title: 'TRaSH / Profilarr Profiles',
-        description:
-          'Granular Custom Format point scoring and tier controls synced from TRaSH Guides or Profilarr.',
+        title: t('settingsQuality.advancedTitle'),
+        description: t('settingsQuality.advancedDesc'),
       }
     case 'saved':
       return {
-        title: 'Saved Profiles',
-        description:
-          'All Simple, Built-in, TRaSH, and Profilarr profiles currently saved on this server.',
+        title: t('settingsQuality.savedTitle'),
+        description: t('settingsQuality.savedDesc'),
       }
     case 'sizes':
       return {
-        title: 'File Size Limits',
-        description:
-          'Configure minimum, preferred, and maximum GB/hr limits per quality tier across your library.',
+        title: t('settingsQuality.sizesTitle'),
+        description: t('settingsQuality.sizesDesc'),
       }
     case 'sync':
       return {
-        title: 'Sync & Profilarr',
-        description:
-          'Connect external Profilarr or sync TRaSH Guides community profiles and custom formats.',
+        title: t('settingsQuality.syncTitle'),
+        description: t('settingsQuality.syncDesc'),
       }
   }
 })
@@ -117,7 +116,7 @@ async function loadAll() {
     sizeLimits.value = lim
     animePresets.value = ap
   } catch (err) {
-    error.value = err instanceof ApiError ? err.message : 'Failed to load quality configuration'
+    error.value = formatApiError(err, t('settingsQuality.loadFailed'))
   } finally {
     loading.value = false
   }
@@ -148,9 +147,9 @@ async function createAnimePresetProfile(preset: AnimeSimplePreset) {
     })
     await loadAll()
     focusProfileId.value = created.id
-    showNotice(`Created anime preset profile "${created.name}".`)
+    showNotice(t('settingsQuality.animePresetCreated', { name: created.name }))
   } catch (err) {
-    showError(err instanceof ApiError ? err.displayMessage() : 'Failed to create anime preset')
+    showError(formatApiError(err, t('settingsQuality.animePresetFailed')))
   } finally {
     creatingPresetId.value = null
   }
@@ -165,12 +164,12 @@ onMounted(loadAll)
     <PageTabs
       v-model="activeTab"
       :tabs="qualityTabs"
-      aria-label="Quality settings sections"
+      :aria-label="t('settingsQuality.tabsAria')"
     >
       <template #actions>
         <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
-          Refresh
+          {{ t('common.refresh') }}
         </Button>
       </template>
     </PageTabs>
@@ -208,11 +207,10 @@ onMounted(loadAll)
         <div class="min-w-0">
           <div class="flex items-center gap-1.5 text-xs font-semibold">
             <Sparkles class="size-3.5 text-primary" />
-            Quick-Add Anime Presets
+            {{ t('settingsQuality.quickAddAnimeTitle') }}
           </div>
           <p class="text-xs text-muted-foreground">
-            One-click anime profiles with trusted simulcast groups, Dual Audio auto-upgrades, and
-            native SeaDex scoring.
+            {{ t('settingsQuality.quickAddAnimeDesc') }}
           </p>
         </div>
       </div>
@@ -237,7 +235,7 @@ onMounted(loadAll)
             @click="createAnimePresetProfile(preset)"
           >
             <Plus class="size-3.5" />
-            {{ creatingPresetId === preset.id ? 'Creating…' : 'Create Profile' }}
+            {{ creatingPresetId === preset.id ? t('settingsQuality.creating') : t('settingsQuality.createProfile') }}
           </Button>
         </div>
       </div>

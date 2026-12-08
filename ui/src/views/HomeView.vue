@@ -20,6 +20,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import AddMediaModal from '@/components/AddMediaModal.vue'
 import LibraryScrubber from '@/components/LibraryScrubber.vue'
+import MassEditModal from '@/components/MassEditModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -96,8 +97,9 @@ const selectMode = ref(false)
 const selectedIds = ref<Set<string>>(new Set())
 const bulkBusy = ref(false)
 
-// Add Title modal state
+// Add Title & Mass Edit modal state
 const showAddModal = ref(false)
+const showMassEditModal = ref(false)
 
 let eventSource: EventSource | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
@@ -185,11 +187,11 @@ const missingCount = computed(() => items.value.filter((i) => isItemMissing(i)).
 const posterGridClass = computed(() => {
   switch (displayOpts.density) {
     case 1:
-      return 'grid grid-cols-[repeat(auto-fill,minmax(118px,1fr))] gap-2.5'
+      return 'grid grid-cols-4 gap-1.5 sm:grid-cols-[repeat(auto-fill,minmax(118px,1fr))] sm:gap-2.5'
     case 3:
-      return 'grid grid-cols-[repeat(auto-fill,minmax(185px,1fr))] gap-4'
+      return 'grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(185px,1fr))] sm:gap-4'
     default:
-      return 'grid grid-cols-[repeat(auto-fill,minmax(148px,1fr))] gap-3.5'
+      return 'grid grid-cols-3 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(148px,1fr))] sm:gap-3.5'
   }
 })
 
@@ -560,6 +562,14 @@ async function onMediaAdded(created: SearchLibraryItem) {
   showAddModal.value = false
   await loadItems()
   showNotice(t('library.addedNotice', { title: created.title }))
+}
+
+async function onMassEditApplied(summary: string) {
+  showMassEditModal.value = false
+  selectedIds.value = new Set()
+  selectMode.value = false
+  await loadItems()
+  showNotice(summary)
 }
 
 function onDocumentClick(e: MouseEvent) {
@@ -1007,7 +1017,7 @@ watch(sortedItems, (visible) => {
       <div
         v-if="loading && items.length === 0"
         aria-busy="true"
-        class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+        class="grid grid-cols-3 gap-2 sm:gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
       >
         <span class="sr-only">{{ t('library.loadingLibrary') }}</span>
         <div v-for="n in 12" :key="n" class="overflow-hidden rounded-xl border bg-card">
@@ -1061,13 +1071,13 @@ watch(sortedItems, (visible) => {
       </div>
 
       <!-- Main Grouped Library Content + Side Scrubber Rail -->
-      <div v-else class="flex items-start gap-4">
-        <div class="min-w-0 flex-1 space-y-7" :class="selectMode ? 'pb-32 sm:pb-20' : 'pb-16'">
+      <div v-else class="flex items-start gap-1.5 sm:gap-4">
+        <div class="min-w-0 flex-1 space-y-6 sm:space-y-7" :class="selectMode ? 'pb-32 sm:pb-20' : 'pb-16'">
           <section
             v-for="(group, groupIdx) in groupedItems"
             :id="group.anchorId"
             :key="group.key"
-            class="scroll-mt-20 space-y-3"
+            class="scroll-mt-20 space-y-2.5 sm:space-y-3 [content-visibility:auto] [contain-intrinsic-size:auto_320px]"
           >
             <!-- Section Divider Header with Horizontal Line -->
             <div
@@ -1089,12 +1099,13 @@ watch(sortedItems, (visible) => {
                 v-for="item in group.items"
                 :key="item.id"
                 :to="`/media/${item.id}`"
-                class="group relative block cursor-pointer overflow-hidden rounded-xl border bg-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                :class="
+                class="group relative block cursor-pointer overflow-hidden border bg-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:110px_200px]"
+                :class="[
+                  displayOpts.density === 1 ? 'rounded-lg sm:rounded-xl' : 'rounded-xl',
                   selectedIds.has(item.id)
                     ? 'border-primary ring-2 ring-primary/50'
-                    : 'hover:border-primary/50'
-                "
+                    : 'hover:border-primary/50',
+                ]"
                 @click="onCardLinkClick(item, $event)"
               >
                 <div class="relative aspect-[2/3] w-full bg-muted">
@@ -1104,13 +1115,17 @@ watch(sortedItems, (visible) => {
                     :alt="item.title"
                     class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                     loading="lazy"
+                    decoding="async"
                   />
-                  <div v-else class="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground">
+                  <div v-else class="flex h-full items-center justify-center p-2 sm:p-4 text-center text-[11px] sm:text-xs text-muted-foreground">
                     {{ item.title }}
                   </div>
 
                   <!-- Top-left: Checkbox & Monitored dot -->
-                  <div class="absolute left-2 top-2 flex items-center gap-1.5">
+                  <div
+                    class="absolute flex items-center gap-1.5"
+                    :class="displayOpts.density === 1 ? 'left-1 top-1 sm:left-2 sm:top-2' : 'left-1.5 top-1.5 sm:left-2 sm:top-2'"
+                  >
                     <input
                       v-if="selectMode"
                       type="checkbox"
@@ -1122,38 +1137,49 @@ watch(sortedItems, (visible) => {
                     <span
                       v-if="displayOpts.showMonitored"
                       :title="isItemMonitored(item) ? t('library.monitored') : t('library.unmonitored')"
-                      class="size-2.5 rounded-full border border-black/50 shadow-xs"
-                      :class="isItemMonitored(item) ? 'bg-emerald-500' : 'bg-zinc-500/80'"
+                      class="rounded-full border border-black/50 shadow-xs"
+                      :class="[
+                        displayOpts.density === 1 ? 'size-2 sm:size-2.5' : 'size-2.5',
+                        isItemMonitored(item) ? 'bg-emerald-500' : 'bg-zinc-500/80',
+                      ]"
                     />
                   </div>
 
                   <!-- Top-right: Quality / HDR / Multi-Version Badges -->
-                  <div v-if="displayOpts.showBadges" class="absolute right-2 top-2 flex flex-col items-end gap-1">
+                  <div
+                    v-if="displayOpts.showBadges"
+                    class="absolute flex flex-col items-end gap-0.5 sm:gap-1"
+                    :class="displayOpts.density === 1 ? 'right-1 top-1 sm:right-2 sm:top-2' : 'right-1.5 top-1.5 sm:right-2 sm:top-2'"
+                  >
                     <Badge
                       v-if="isItemMissing(item)"
                       variant="destructive"
-                      class="text-[10px] shadow-xs"
+                      class="shadow-xs"
+                      :class="displayOpts.density === 1 ? 'px-1 py-0 text-[8px] sm:px-2 sm:py-0.5 sm:text-[10px]' : 'px-1.5 py-0 text-[9px] sm:px-2 sm:py-0.5 sm:text-[10px]'"
                     >
                       {{ t('library.missing') }}
                     </Badge>
                     <Badge
                       v-else-if="getItemResolution(item)"
                       variant="secondary"
-                      class="bg-background/85 text-[10px] backdrop-blur-xs"
+                      class="bg-background/85 backdrop-blur-xs"
+                      :class="displayOpts.density === 1 ? 'px-1 py-0 text-[8px] sm:px-2 sm:py-0.5 sm:text-[10px]' : 'px-1.5 py-0 text-[9px] sm:px-2 sm:py-0.5 sm:text-[10px]'"
                     >
                       {{ getItemResolution(item) }}
                     </Badge>
                     <Badge
                       v-if="getItemHdr(item)"
                       variant="secondary"
-                      class="bg-background/85 text-[10px] text-amber-700 dark:text-amber-400 backdrop-blur-xs"
+                      class="bg-background/85 text-amber-700 dark:text-amber-400 backdrop-blur-xs"
+                      :class="displayOpts.density === 1 ? 'hidden sm:inline-flex text-[10px]' : 'px-1.5 py-0 text-[9px] sm:px-2 sm:py-0.5 sm:text-[10px]'"
                     >
                       {{ getItemHdr(item) }}
                     </Badge>
                     <Badge
                       v-if="item.versions.length > 1"
                       variant="secondary"
-                      class="bg-background/85 text-[10px] text-sky-700 dark:text-sky-400 backdrop-blur-xs"
+                      class="bg-background/85 text-sky-700 dark:text-sky-400 backdrop-blur-xs"
+                      :class="displayOpts.density === 1 ? 'hidden sm:inline-flex text-[10px]' : 'px-1.5 py-0 text-[9px] sm:px-2 sm:py-0.5 sm:text-[10px]'"
                     >
                       {{ t('library.versionsShort', { count: item.versions.length }) }}
                     </Badge>
@@ -1162,9 +1188,13 @@ watch(sortedItems, (visible) => {
                   <!-- Bottom TV Episode Progress Bar -->
                   <div
                     v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0"
-                    class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-2 pt-5"
+                    class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent"
+                    :class="displayOpts.density === 1 ? 'p-1.5 pt-3 sm:p-2 sm:pt-5' : 'p-1.5 pt-4 sm:p-2 sm:pt-5'"
                   >
-                    <div class="mb-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-white/90">
+                    <div
+                      class="mb-1 flex items-center justify-between font-mono text-[9px] sm:text-[10px] tabular-nums text-white/90"
+                      :class="displayOpts.density === 1 ? 'hidden sm:flex' : 'flex'"
+                    >
                       <span>{{ t('library.episodesShort', { available: item.available_episode_count ?? 0, total: item.episode_count }) }}</span>
                       <span>{{ getEpisodeProgressPct(item) }}%</span>
                     </div>
@@ -1178,14 +1208,25 @@ watch(sortedItems, (visible) => {
                   </div>
                 </div>
 
-                <div class="p-2">
-                  <p class="truncate text-xs font-medium leading-snug">{{ item.title }}</p>
-                  <div class="mt-0.5 flex items-center justify-between text-[11px] text-muted-foreground">
-                    <span>{{ item.year || '—' }}</span>
-                    <span v-if="item.media_type === 'movies' && getItemSizeBytes(item) > 0" class="font-mono text-[10px]">
+                <div :class="displayOpts.density === 1 ? 'p-1 sm:p-2' : 'p-1.5 sm:p-2'">
+                  <p
+                    class="truncate font-medium leading-snug"
+                    :class="displayOpts.density === 1 ? 'text-[10px] sm:text-xs' : 'text-[11px] sm:text-xs'"
+                  >
+                    {{ item.title }}
+                  </p>
+                  <div
+                    class="mt-0.5 items-center justify-between gap-1 text-[10px] sm:text-[11px] text-muted-foreground"
+                    :class="displayOpts.density === 1 ? 'hidden sm:flex' : 'flex'"
+                  >
+                    <span class="shrink-0 tabular-nums">{{ item.year || '—' }}</span>
+                    <span
+                      v-if="item.media_type === 'movies' && getItemSizeBytes(item) > 0"
+                      class="hidden sm:inline truncate font-mono text-[10px] tabular-nums"
+                    >
                       {{ formatBytes(getItemSizeBytes(item)) }}
                     </span>
-                    <span v-else class="capitalize">{{ item.status || item.media_type }}</span>
+                    <span v-else class="hidden sm:inline truncate capitalize">{{ item.status || item.media_type }}</span>
                   </div>
                 </div>
               </RouterLink>
@@ -1448,6 +1489,9 @@ watch(sortedItems, (visible) => {
           </Button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="default" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="showMassEditModal = true">
+            {{ t('library.bulk.editSelected') }}
+          </Button>
           <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(true)">
             {{ t('library.bulk.monitor') }}
           </Button>
@@ -1471,5 +1515,15 @@ watch(sortedItems, (visible) => {
       :libraries="libraries"
       @close="showAddModal = false"
       @added="onMediaAdded"
+    />
+
+    <MassEditModal
+      :open="showMassEditModal"
+      :selected-ids="Array.from(selectedIds)"
+      :library-id="activeLibraryId || null"
+      :media-type="activeMediaType"
+      :root-folders="activeLibrary?.root_folders"
+      @close="showMassEditModal = false"
+      @applied="onMassEditApplied"
     />
 </template>

@@ -10,6 +10,8 @@ pub struct Model {
     pub media_type: String,
     pub default_tier: String,
     pub default_quality_profile_id: Option<String>,
+    pub scan_quality_profile_mode: String,
+    pub scan_quality_profile_id: Option<String>,
     pub default_monitor_preset: String,
     pub default_minimum_availability: String,
     pub default_use_season_folders: bool,

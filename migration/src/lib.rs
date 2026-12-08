@@ -20,6 +20,7 @@ mod m20260117_000001_media_server_triggers;
 mod m20260118_000001_notification_events;
 mod m20260119_000001_media_unique_indexes;
 mod m20260120_000001_anime_foundation;
+mod m20260121_000001_library_scan_profile_mode;
 
 pub struct Migrator;
 
@@ -47,6 +48,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260118_000001_notification_events::Migration),
             Box::new(m20260119_000001_media_unique_indexes::Migration),
             Box::new(m20260120_000001_anime_foundation::Migration),
+            Box::new(m20260121_000001_library_scan_profile_mode::Migration),
         ]
     }
 }

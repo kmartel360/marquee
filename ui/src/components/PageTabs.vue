@@ -1,5 +1,6 @@
 <script setup lang="ts" generic="T extends string = string">
 import type { Component } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
 
 export interface PageTabItem<K extends string = string> {
@@ -18,6 +19,8 @@ defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: T]
 }>()
+
+const { t } = useI18n()
 </script>
 
 <template>
@@ -25,7 +28,7 @@ const emit = defineEmits<{
     <div class="scrollbar-none min-w-0 max-w-full overflow-x-auto">
       <div
         role="tablist"
-        :aria-label="ariaLabel || 'Section tabs'"
+        :aria-label="ariaLabel || t('pageTabs.defaultAriaLabel')"
         class="flex w-max items-center gap-1.5 whitespace-nowrap pr-1"
       >
         <Button
@@ -48,7 +51,7 @@ const emit = defineEmits<{
       </div>
     </div>
 
-    <div v-if="$slots.actions" class="flex shrink-0 items-center gap-2">
+    <div v-if="$slots.actions" class="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:shrink-0">
       <slot name="actions" />
     </div>
   </div>

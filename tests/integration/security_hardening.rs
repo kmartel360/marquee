@@ -2879,3 +2879,293 @@ async fn plex_fail_closed_defaults_and_authenticated_account_linking() {
         .unwrap();
     assert_eq!(unlink_res.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn plex_explicit_server_user_discovery_grant_and_revoke() {
+    use wiremock::matchers::{header as mock_header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock_plex = MockServer::start().await;
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // Configure Plex with strict defaults (allow_shared_users=false, auto_provision=false).
+    let plex_cfg = marquee::auth::plex::PlexConfig {
+        enabled: true,
+        client_identifier: "marquee-test-client".to_string(),
+        server_machine_id: Some("pms-main-1".to_string()),
+        server_name: Some("Home Plex".to_string()),
+        allow_shared_users: false,
+        auto_provision: false,
+        api_base_url: mock_plex.uri(),
+        ..Default::default()
+    };
+    marquee::auth::plex::save_config(&app.state.db, &app.state.secret_key, &plex_cfg)
+        .await
+        .unwrap();
+
+    // Mock admin discovery PIN + server resources + owner profile + shared users XML.
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9100,
+            "code": "DISC91",
+            "authToken": null
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/9100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 9100,
+            "code": "DISC91",
+            "authToken": "admin-plex-tok"
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .and(mock_header("X-Plex-Token", "admin-plex-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "name": "Home Plex",
+                "clientIdentifier": "pms-main-1",
+                "provides": "server",
+                "productVersion": "1.41.0",
+                "owned": true,
+                "accessToken": "srv-tok-1",
+                "connections": []
+            }
+        ])))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(mock_header("X-Plex-Token", "admin-plex-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1001,
+            "username": "owner_kevin",
+            "email": "kevin@plex.test"
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/users"))
+        .and(mock_header("X-Plex-Token", "admin-plex-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <MediaContainer>
+              <User id="2002" title="alice_friend" username="alice_friend" email="alice@plex.test" thumb="https://plex.tv/a.png">
+                <Server machineIdentifier="pms-main-1" name="Home Plex"/>
+              </User>
+              <User id="3003" title="bob_other_server" username="bob_other_server" email="bob@plex.test">
+                <Server machineIdentifier="pms-other-999" name="Other Plex"/>
+              </User>
+            </MediaContainer>"#,
+        ))
+        .mount(&mock_plex)
+        .await;
+
+    // Mock Alice's Plex sign-in PIN + user + resources.
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/9200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 9200,
+            "code": "ALICE92",
+            "authToken": "alice-plex-tok"
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(mock_header("X-Plex-Token", "alice-plex-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 2002,
+            "username": "alice_friend",
+            "email": "alice@plex.test"
+        })))
+        .mount(&mock_plex)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .and(mock_header("X-Plex-Token", "alice-plex-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "clientIdentifier": "pms-main-1", "owned": false }
+        ])))
+        .mount(&mock_plex)
+        .await;
+
+    // 1. Before any explicit grant, Alice (shared friend on pms-main-1) is DENIED (403).
+    app.state.plex_pins.insert(9200, "ALICE92".to_string()).await;
+    let denied_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "pin_id": 9200, "code": "ALICE92" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_res.status(), StatusCode::FORBIDDEN);
+
+    // 2. Admin signs in via discovery PIN and lists server users for pms-main-1.
+    let pin_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/settings/auth/plex/discovery/pin")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pin_res.status(), StatusCode::OK);
+
+    let poll_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/settings/auth/plex/discovery/pin/9100")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_res.status(), StatusCode::OK);
+    let poll_json = body_json(poll_res).await;
+    assert_eq!(poll_json["status"], "authenticated");
+    let dt = poll_json["discovery_token"].as_str().unwrap().to_string();
+
+    let users_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/settings/auth/plex/users?discovery_token={dt}&machine_id=pms-main-1"
+                ))
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(users_res.status(), StatusCode::OK);
+    let users_json = body_json(users_res).await;
+    let server_users = users_json["server_users"].as_array().unwrap();
+    // Owner + Alice on pms-main-1; Bob on pms-other-999 must NOT be included.
+    assert_eq!(server_users.len(), 2);
+    assert_eq!(server_users[0]["plex_id"], "1001");
+    assert_eq!(server_users[0]["is_owner"], true);
+    assert_eq!(server_users[1]["plex_id"], "2002");
+    assert_eq!(server_users[1]["username"], "alice_friend");
+
+    // 3. Admin explicitly grants Alice access as a Viewer.
+    let grant_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/settings/auth/plex/users/grant")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "plex_id": "2002",
+                        "plex_username": "alice_friend",
+                        "plex_email": "alice@plex.test",
+                        "role_name": "Viewer"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant_res.status(), StatusCode::OK);
+    let grant_json = body_json(grant_res).await;
+    assert_eq!(grant_json["username"], "alice_friend");
+    assert_eq!(grant_json["roles"], json!(["Viewer"]));
+
+    // 4. Alice can now sign in via Plex even though allow_shared_users=false & auto_provision=false!
+    app.state.plex_pins.insert(9200, "ALICE92".to_string()).await;
+    let allowed_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "pin_id": 9200, "code": "ALICE92" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_res.status(), StatusCode::OK);
+    let allowed_json = body_json(allowed_res).await;
+    assert_eq!(allowed_json["user"]["username"], "alice_friend");
+    assert_eq!(allowed_json["user"]["roles"], json!(["Viewer"]));
+
+    // 5. Admin revokes Alice's Plex access -> Alice is immediately denied again (403).
+    let revoke_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/v1/settings/auth/plex/users/2002")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+
+    app.state.plex_pins.insert(9200, "ALICE92".to_string()).await;
+    let revoked_login = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "pin_id": 9200, "code": "ALICE92" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_login.status(), StatusCode::FORBIDDEN);
+}

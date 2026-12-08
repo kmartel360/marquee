@@ -491,19 +491,13 @@ pub async fn rescan_media_item(
                         fp.quality_source.as_deref(),
                     );
 
-                    let default_profile = library
-                        .default_quality_profile_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .and_then(|pid| all_profiles.iter().find(|p| p.id == pid));
-                    let matched_profile = if is_multi_file_folder && tier.is_some() {
-                        match_profile_for_quality_tier(&all_profiles, "movies", tier.as_deref())
-                            .or(default_profile)
-                    } else {
-                        default_profile.or_else(|| {
-                            match_profile_for_quality_tier(&all_profiles, "movies", tier.as_deref())
-                        })
-                    };
+                    let matched_profile = resolve_scan_profile(
+                        &library,
+                        &all_profiles,
+                        "movies",
+                        tier.as_deref(),
+                        is_multi_file_folder,
+                    );
 
                     let profile_id = matched_profile.map(|p| p.id.clone());
                     let profile_name = matched_profile.map(|p| p.name.clone());
@@ -800,21 +794,13 @@ async fn scan_movies_root(
                 fp.quality_source.as_deref(),
             );
 
-            // For multi-version folders (e.g. 1080p + 4K in the same directory), prefer matching
-            // each file's detected quality tier so distinct versions don't collapse into one target.
-            let default_profile = library
-                .default_quality_profile_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|pid| all_profiles.iter().find(|p| p.id == pid));
-            let matched_profile = if is_multi_file_folder && tier.is_some() {
-                match_profile_for_quality_tier(all_profiles, "movies", tier.as_deref())
-                    .or(default_profile)
-            } else {
-                default_profile.or_else(|| {
-                    match_profile_for_quality_tier(all_profiles, "movies", tier.as_deref())
-                })
-            };
+            let matched_profile = resolve_scan_profile(
+                library,
+                all_profiles,
+                "movies",
+                tier.as_deref(),
+                is_multi_file_folder,
+            );
 
             let profile_id = matched_profile.map(|p| p.id.clone());
             let profile_name = matched_profile.map(|p| p.name.clone());
@@ -1041,18 +1027,13 @@ async fn scan_series_root(
         let sample_tier = sample_parsed.as_ref().and_then(|p| {
             derive_quality_tier(p.resolution.as_deref(), p.quality_source.as_deref())
         });
-        let matched_profile = match library
-            .default_quality_profile_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            Some(pid) => all_profiles.iter().find(|p| p.id == pid),
-            None => match_profile_for_quality_tier(
-                all_profiles,
-                media_type.as_str(),
-                sample_tier.as_deref(),
-            ),
-        };
+        let matched_profile = resolve_scan_profile(
+            library,
+            all_profiles,
+            media_type.as_str(),
+            sample_tier.as_deref(),
+            false,
+        );
         let label = derive_version_label(
             matched_profile.map(|p| p.name.as_str()),
             sample_parsed.as_ref().and_then(|p| p.resolution.as_deref()),
@@ -1648,6 +1629,49 @@ async fn upsert_media_item(
     .await?;
 
     Ok((id, enriched))
+}
+
+fn resolve_scan_profile<'a>(
+    library: &libraries::Model,
+    all_profiles: &'a [quality_profiles::Model],
+    media_type: &str,
+    tier: Option<&str>,
+    is_multi_file_folder: bool,
+) -> Option<&'a quality_profiles::Model> {
+    match library
+        .scan_quality_profile_mode
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "profile" => library
+            .scan_quality_profile_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                library
+                    .default_quality_profile_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            })
+            .and_then(|pid| all_profiles.iter().find(|p| p.id == pid)),
+        "match" => {
+            let default_profile = library
+                .default_quality_profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|pid| all_profiles.iter().find(|p| p.id == pid));
+            if is_multi_file_folder && tier.is_some() {
+                match_profile_for_quality_tier(all_profiles, media_type, tier).or(default_profile)
+            } else {
+                default_profile
+                    .or_else(|| match_profile_for_quality_tier(all_profiles, media_type, tier))
+            }
+        }
+        // Default "none": keep existing files unmanaged (`quality_profile_id = None`) while still
+        // parsing all filename/ffprobe quality tags.
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

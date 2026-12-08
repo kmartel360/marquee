@@ -12,13 +12,17 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import IndexerFormModal from '@/components/IndexerFormModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 
 interface IndexerItem {
   id: string
@@ -111,7 +115,7 @@ const notice = ref<string | null>(null)
 
 function isProwlarrSynced(idx: IndexerItem): boolean {
   return Boolean(
-    idx.prowlarr_synced || (idx.tags ?? []).some((t) => t.toLowerCase() === 'prowlarr'),
+    idx.prowlarr_synced || (idx.tags ?? []).some((tag) => tag.toLowerCase() === 'prowlarr'),
   )
 }
 
@@ -148,7 +152,7 @@ async function load() {
       searchProfileId.value = prof[0].id
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load indexers'
+    error.value = formatApiError(err, t('settingsIndexers.loadFailed'))
   }
 }
 
@@ -187,10 +191,10 @@ async function testExisting(id: string) {
         body: JSON.stringify({ id }),
       },
     )
-    notice.value = `Test passed (${caps.categories.length} categories reported).`
+    notice.value = t('settingsIndexers.testPassed', { count: caps.categories.length })
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Indexer test failed'
+    error.value = formatApiError(err, t('settingsIndexers.testFailed'))
   } finally {
     busyIndexerId.value = null
   }
@@ -231,7 +235,7 @@ async function toggleIndexerEnabled(idx: IndexerItem) {
     })
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update indexer'
+    error.value = formatApiError(err, t('settingsIndexers.updateFailed'))
   } finally {
     busyIndexerId.value = null
   }
@@ -245,7 +249,7 @@ async function resetHealth(id: string) {
     await apiFetch(`/api/v1/indexers/${id}/reset-health`, { method: 'POST' })
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to reset health'
+    error.value = formatApiError(err, t('settingsIndexers.resetHealthFailed'))
   } finally {
     busyIndexerId.value = null
   }
@@ -263,10 +267,10 @@ async function confirmDeleteIndexer() {
   try {
     await apiFetch(`/api/v1/indexers/${target.id}`, { method: 'DELETE' })
     deleteTarget.value = null
-    notice.value = `Deleted indexer "${target.name}".`
+    notice.value = t('settingsIndexers.deletedNotice', { name: target.name })
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete indexer'
+    error.value = formatApiError(err, t('settingsIndexers.deleteFailed'))
   } finally {
     deletingIndexer.value = false
   }
@@ -288,7 +292,7 @@ async function runSearch() {
     })
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Search failed'
+    error.value = formatApiError(err, t('settingsIndexers.searchFailed'))
   } finally {
     searching.value = false
   }
@@ -321,9 +325,12 @@ async function grabRelease(row: ScoredRelease) {
         media_type: searchType.value === 'tvsearch' ? 'tv' : 'movies',
       }),
     })
-    notice.value = `Sent to ${res.client_name} (category: ${res.category}).`
+    notice.value = t('settingsIndexers.grabSentNotice', {
+      client: res.client_name,
+      category: res.category,
+    })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab release'
+    error.value = formatApiError(err, t('settingsIndexers.grabFailed'))
   } finally {
     grabbingToken.value = null
   }
@@ -332,53 +339,53 @@ async function grabRelease(row: ScoredRelease) {
 
 <template>
   <div class="space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div class="min-w-0">
         <p class="text-sm text-muted-foreground">
-          Connect Usenet (Newznab) and Torrent / Prowlarr / Jackett (Torznab) indexers directly with encrypted API keys, per-tracker seeding rules, and automatic health backoff.
+          {{ t('settingsIndexers.headerDesc') }}
         </p>
       </div>
-      <Button size="sm" class="min-h-10 sm:min-h-9 shrink-0" @click="openAddModal">
+      <Button size="sm" class="h-10 sm:h-8 shrink-0 self-start sm:self-auto" @click="openAddModal">
         <Plus class="mr-1.5 size-4" />
-        Add Indexer
+        {{ t('settingsIndexers.addIndexer') }}
       </Button>
     </div>
 
     <div
       v-if="error"
-      class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+      role="alert"
+      class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive wrap-anywhere"
     >
       {{ error }}
     </div>
     <div
       v-if="notice"
-      class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400"
+      role="status"
+      class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400 wrap-anywhere"
     >
       {{ notice }}
     </div>
 
     <!-- Prowlarr Shortcut Banner -->
-    <div class="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/20 px-4 py-3 text-sm">
-      <div class="flex min-w-0 items-center gap-2.5">
-        <Plug class="size-4 shrink-0 text-muted-foreground" />
-        <p v-if="prowlarrCount > 0" class="text-xs text-muted-foreground">
-          <span class="font-medium text-foreground">{{ prowlarrCount }}</span>
-          {{ prowlarrCount === 1 ? 'indexer' : 'indexers' }} synced via
+    <div class="flex flex-col gap-3 rounded-md border bg-muted/20 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+      <div class="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
+        <Plug class="mt-0.5 size-4 shrink-0 text-muted-foreground sm:mt-0" />
+        <p v-if="prowlarrCount > 0" class="min-w-0 text-xs text-muted-foreground">
+          {{ t('settingsIndexers.prowlarrSyncedCount', { count: prowlarrCount }) }}
           <span class="font-medium text-foreground">Prowlarr</span>
           <template v-if="nativeCount > 0">
-            · <span class="font-medium text-foreground">{{ nativeCount }}</span> native to Marquee
-          </template>
-          . Manage or remove the Prowlarr integration under
-          <span class="font-medium text-foreground">Integrations</span>.
+            · {{ t('settingsIndexers.nativeToMarquee', { count: nativeCount }) }}
+          </template>{{ t('settingsIndexers.prowlarrManageHintPrefix') }}
+          <span class="font-medium text-foreground">{{ t('settingsIndexers.integrationsLabel') }}</span>.
         </p>
-        <p v-else class="text-xs text-muted-foreground">
-          Using <span class="font-medium text-foreground">Prowlarr</span>? Sync your indexers and download clients automatically under
-          <span class="font-medium text-foreground">Integrations</span>.
+        <p v-else class="min-w-0 text-xs text-muted-foreground">
+          {{ t('settingsIndexers.prowlarrEmptyPrefix') }} <span class="font-medium text-foreground">Prowlarr</span>{{ t('settingsIndexers.prowlarrEmptyMiddle') }}
+          <span class="font-medium text-foreground">{{ t('settingsIndexers.integrationsLabel') }}</span>.
         </p>
       </div>
-      <Button as-child size="sm" variant="outline" class="shrink-0">
+      <Button as-child size="sm" variant="outline" class="h-10 sm:h-8 shrink-0 self-start sm:self-auto">
         <RouterLink to="/settings/integrations">
-          {{ prowlarrCount > 0 ? 'Manage Prowlarr Sync' : 'Open Prowlarr Sync' }}
+          {{ prowlarrCount > 0 ? t('settingsIndexers.manageProwlarrSync') : t('settingsIndexers.openProwlarrSync') }}
           <ArrowRight class="size-3.5" />
         </RouterLink>
       </Button>
@@ -386,99 +393,101 @@ async function grabRelease(row: ScoredRelease) {
 
     <!-- Configured Indexers List -->
     <div v-if="indexers.length === 0" class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
-      No indexers configured yet. Add a Newznab or Torznab indexer to start searching releases.
+      {{ t('settingsIndexers.emptyState') }}
     </div>
 
     <div v-else class="space-y-3">
       <Card v-for="idx in indexers" :key="idx.id">
-        <CardContent class="flex flex-wrap items-center justify-between gap-3 py-4">
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-2 font-medium">
-              <span class="truncate">{{ idx.name }}</span>
+        <CardContent class="flex flex-col gap-3 py-4 lg:flex-row lg:items-center lg:justify-between">
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="font-medium leading-snug text-foreground wrap-anywhere">
+              {{ idx.name }}
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
               <Badge variant="outline" class="uppercase text-[10px]">{{ idx.protocol }}</Badge>
               <Badge
                 v-if="isProwlarrSynced(idx)"
                 variant="outline"
                 class="gap-1 border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-400"
               >
-                <Plug class="size-2.5" />
-                Prowlarr Synced
+                <Plug class="size-2.5 shrink-0" />
+                {{ t('settingsIndexers.prowlarrSyncedBadge') }}
               </Badge>
               <Badge
                 v-else
                 variant="outline"
                 class="border-sky-500/30 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-400"
               >
-                Native
+                {{ t('settingsIndexers.nativeBadge') }}
               </Badge>
-              <Badge v-if="!idx.enabled" variant="secondary" class="text-[10px]">Disabled</Badge>
+              <Badge v-if="!idx.enabled" variant="secondary" class="text-[10px]">{{ t('settingsIndexers.disabledBadge') }}</Badge>
               <Badge :variant="idx.healthy ? 'secondary' : 'destructive'" class="text-[10px]">
-                {{ idx.healthy ? 'Healthy' : 'Backoff' }}
+                {{ idx.healthy ? t('settingsIndexers.healthyBadge') : t('settingsIndexers.backoffBadge') }}
               </Badge>
-              <span class="text-xs text-muted-foreground">Priority {{ idx.priority }}</span>
+              <span class="text-xs tabular-nums text-muted-foreground">{{ t('settingsIndexers.priorityLabel', { priority: idx.priority }) }}</span>
             </div>
             <div class="font-mono text-xs text-muted-foreground break-all">{{ idx.base_url }}</div>
-            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-              <span>Queries: {{ idx.total_queries }} · Failures: {{ idx.total_failures }} · Avg: {{ idx.avg_response_ms }}ms</span>
-              <span v-if="idx.enable_rss === false" class="text-amber-700 dark:text-amber-400">· RSS Off</span>
-              <span v-if="idx.enable_automatic_search === false" class="text-amber-700 dark:text-amber-400">· Auto Off</span>
-              <span v-if="idx.enable_interactive_search === false" class="text-amber-700 dark:text-amber-400">· Interactive Off</span>
-              <span v-if="idx.seed_ratio_limit != null">· Ratio {{ idx.seed_ratio_limit }}</span>
-              <span v-if="idx.seed_time_limit_mins != null">· Seed {{ idx.seed_time_limit_mins }}m</span>
-              <span v-if="idx.season_pack_seed_time_mins != null">· Pack {{ idx.season_pack_seed_time_mins }}m</span>
-              <span v-if="idx.freeleech_mode && idx.freeleech_mode !== 'none'">· FL: {{ idx.freeleech_mode }}</span>
-              <span v-if="idx.skip_stalled_strikes">· Stalled-Protected</span>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums text-muted-foreground">
+              <span>{{ t('settingsIndexers.statsLine', { queries: idx.total_queries, failures: idx.total_failures, avg: idx.avg_response_ms }) }}</span>
+              <span v-if="idx.enable_rss === false" class="text-amber-700 dark:text-amber-400">{{ t('settingsIndexers.rssOff') }}</span>
+              <span v-if="idx.enable_automatic_search === false" class="text-amber-700 dark:text-amber-400">{{ t('settingsIndexers.autoOff') }}</span>
+              <span v-if="idx.enable_interactive_search === false" class="text-amber-700 dark:text-amber-400">{{ t('settingsIndexers.interactiveOff') }}</span>
+              <span v-if="idx.seed_ratio_limit != null">{{ t('settingsIndexers.ratioStat', { ratio: idx.seed_ratio_limit }) }}</span>
+              <span v-if="idx.seed_time_limit_mins != null">{{ t('settingsIndexers.seedStat', { mins: idx.seed_time_limit_mins }) }}</span>
+              <span v-if="idx.season_pack_seed_time_mins != null">{{ t('settingsIndexers.packStat', { mins: idx.season_pack_seed_time_mins }) }}</span>
+              <span v-if="idx.freeleech_mode && idx.freeleech_mode !== 'none'">{{ t('settingsIndexers.freeleechStat', { mode: idx.freeleech_mode }) }}</span>
+              <span v-if="idx.skip_stalled_strikes">{{ t('settingsIndexers.stalledProtected') }}</span>
             </div>
-            <div v-if="idx.last_error" class="text-xs break-all text-destructive">
-              Error: {{ idx.last_error }}
+            <div v-if="idx.last_error" class="text-xs wrap-anywhere text-destructive">
+              {{ t('settingsIndexers.errorPrefix', { error: idx.last_error }) }}
             </div>
           </div>
-          <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 lg:shrink-0 lg:border-t-0 lg:pt-0">
             <Button
               size="sm"
               variant="outline"
-              class="min-h-9 sm:min-h-8"
+              class="h-10 sm:h-8"
               :disabled="busyIndexerId !== null"
               @click="openEditModal(idx)"
             >
               <Pencil class="mr-1 size-3.5" />
-              Edit
+              {{ t('common.edit') }}
             </Button>
             <Button
               size="sm"
               variant="outline"
-              class="min-h-9 sm:min-h-8"
+              class="h-10 sm:h-8"
               :disabled="busyIndexerId !== null"
               @click="toggleIndexerEnabled(idx)"
             >
-              {{ idx.enabled ? 'Disable' : 'Enable' }}
+              {{ idx.enabled ? t('settingsIndexers.disable') : t('settingsIndexers.enable') }}
             </Button>
             <Button
               size="sm"
               variant="outline"
-              class="min-h-9 sm:min-h-8"
+              class="h-10 sm:h-8"
               :disabled="busyIndexerId !== null"
               @click="testExisting(idx.id)"
             >
-              {{ busyIndexerId === idx.id ? 'Working…' : 'Test' }}
+              {{ busyIndexerId === idx.id ? t('settingsIndexers.working') : t('settingsIndexers.test') }}
             </Button>
             <Button
               v-if="!idx.healthy"
               size="sm"
               variant="outline"
-              class="min-h-9 sm:min-h-8"
+              class="h-10 sm:h-8"
               :disabled="busyIndexerId !== null"
               @click="resetHealth(idx.id)"
             >
               <RefreshCw class="mr-1 size-3.5" />
-              Reset
+              {{ t('settingsIndexers.reset') }}
             </Button>
             <Button
               size="icon"
               variant="ghost"
-              class="size-9 sm:size-8"
+              class="size-10 sm:size-8"
               :disabled="busyIndexerId !== null"
-              :aria-label="`Delete indexer ${idx.name}`"
+              :aria-label="t('settingsIndexers.deleteAria', { name: idx.name })"
               @click="requestDeleteIndexer(idx)"
             >
               <Trash2 class="size-4 text-muted-foreground" />
@@ -491,41 +500,41 @@ async function grabRelease(row: ScoredRelease) {
     <!-- Interactive Search Workbench -->
     <Card>
       <CardHeader>
-        <CardTitle class="text-base">Interactive Search</CardTitle>
+        <CardTitle class="text-base">{{ t('settingsIndexers.interactiveTitle') }}</CardTitle>
         <CardDescription>
-          Query all enabled indexers concurrently and inspect Quality Profile + Custom Format scoring and rejection reasons.
+          {{ t('settingsIndexers.interactiveDesc') }}
         </CardDescription>
       </CardHeader>
       <CardContent class="space-y-4">
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Input
             v-model="searchQuery"
-            placeholder="e.g. Dune Part Two 2024"
+            :placeholder="t('settingsIndexers.searchPlaceholder')"
             class="text-base sm:text-sm sm:col-span-2"
             @keyup.enter="runSearch"
           />
           <select
             v-model="searchType"
-            aria-label="Search type"
+            :aria-label="t('settingsIndexers.searchTypeAria')"
             class="h-10 sm:h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
-            <option value="movie">Movies</option>
-            <option value="tvsearch">TV Shows</option>
-            <option value="search">General</option>
+            <option value="movie">{{ t('settingsIndexers.searchTypeMovies') }}</option>
+            <option value="tvsearch">{{ t('settingsIndexers.searchTypeTv') }}</option>
+            <option value="search">{{ t('settingsIndexers.searchTypeGeneral') }}</option>
           </select>
           <select
             v-model="searchProfileId"
-            aria-label="Quality profile"
+            :aria-label="t('settingsIndexers.qualityProfileAria')"
             class="h-10 sm:h-9 rounded-md border border-input bg-background px-3 text-base sm:text-sm"
           >
-            <option value="">No Quality Profile</option>
+            <option value="">{{ t('settingsIndexers.noQualityProfile') }}</option>
             <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
         </div>
 
         <Button size="sm" class="min-h-10 sm:min-h-9" :disabled="searching || !searchQuery.trim()" @click="runSearch">
           <Search class="mr-1.5 size-4" />
-          {{ searching ? 'Searching Indexers…' : 'Search All Indexers' }}
+          {{ searching ? t('settingsIndexers.searching') : t('settingsIndexers.searchAll') }}
         </Button>
 
         <div v-if="searchResult" class="space-y-3">
@@ -534,17 +543,20 @@ async function grabRelease(row: ScoredRelease) {
               v-for="st in searchResult.indexer_statuses"
               :key="st.indexer_name"
               :variant="st.status === 'ok' ? 'secondary' : 'destructive'"
+              class="h-auto max-w-full whitespace-normal py-1 text-left wrap-anywhere tabular-nums"
             >
               {{
                 st.status === 'ok'
-                  ? `${st.indexer_name}: ${st.results_count} results (${st.elapsed_ms}ms)`
-                  : `${st.indexer_name}: ${st.error ? `${st.status} — ${st.error}` : st.status}`
+                  ? t('settingsIndexers.statusOk', { name: st.indexer_name, count: st.results_count, ms: st.elapsed_ms })
+                  : st.error
+                    ? t('settingsIndexers.statusErrorWithMsg', { name: st.indexer_name, status: st.status, error: st.error })
+                    : t('settingsIndexers.statusError', { name: st.indexer_name, status: st.status })
               }}
             </Badge>
           </div>
 
           <div v-if="searchResult.releases.length === 0" class="text-sm text-muted-foreground">
-            No releases returned.
+            {{ t('settingsIndexers.noReleases') }}
           </div>
 
           <template v-else>
@@ -556,22 +568,22 @@ async function grabRelease(row: ScoredRelease) {
                 class="rounded-md border p-3 space-y-2 text-xs"
               >
                 <div class="flex items-start justify-between gap-2">
-                  <div class="min-w-0 flex-1 font-mono break-all text-foreground">
+                  <div class="min-w-0 flex-1 font-mono leading-snug wrap-anywhere text-foreground">
                     {{ row.release.title }}
                   </div>
                   <Badge :variant="row.accepted ? 'default' : 'destructive'" class="shrink-0 gap-1 text-[10px]">
                     <Check v-if="row.accepted" class="size-3" />
                     <X v-else class="size-3" />
-                    {{ row.accepted ? 'OK' : 'Rejected' }}
+                    {{ row.accepted ? t('settingsIndexers.acceptedOk') : t('settingsIndexers.rejected') }}
                   </Badge>
                 </div>
-                <div v-if="row.rejection_reasons.length" class="text-[11px] text-destructive">
+                <div v-if="row.rejection_reasons.length" class="text-[11px] wrap-anywhere text-destructive">
                   {{ row.rejection_reasons.join(' · ') }}
                 </div>
-                <div class="flex flex-wrap items-center gap-1.5 text-muted-foreground">
-                  <Badge variant="outline">{{ row.evaluation?.quality || '—' }}</Badge>
+                <div class="flex flex-wrap items-center gap-1.5 tabular-nums text-muted-foreground">
+                  <Badge variant="outline" class="max-w-full truncate">{{ row.evaluation?.quality || '—' }}</Badge>
                   <span class="font-semibold text-foreground">
-                    CF
+                    {{ t('settingsIndexers.cfShort') }}
                     {{
                       row.evaluation
                         ? row.evaluation.custom_format_score > 0
@@ -581,8 +593,8 @@ async function grabRelease(row: ScoredRelease) {
                     }}
                   </span>
                   <span>· {{ formatSize(row.release.size_bytes) }}</span>
-                  <span v-if="row.release.seeders != null">· {{ row.release.seeders }} seeders</span>
-                  <span>· {{ row.release.indexer_name }}</span>
+                  <span v-if="row.release.seeders != null">{{ t('settingsIndexers.seedersCount', { count: row.release.seeders }) }}</span>
+                  <span class="min-w-0 wrap-anywhere">· {{ row.release.indexer_name }}</span>
                 </div>
                 <Button
                   size="sm"
@@ -594,10 +606,10 @@ async function grabRelease(row: ScoredRelease) {
                   <Download class="mr-1.5 size-3.5" />
                   {{
                     grabbingToken === row.release_token
-                      ? 'Grabbing…'
+                      ? t('settingsIndexers.grabbing')
                       : row.accepted
-                        ? 'Grab'
-                        : 'Override'
+                        ? t('settingsIndexers.grab')
+                        : t('settingsIndexers.override')
                   }}
                 </Button>
               </div>
@@ -608,14 +620,14 @@ async function grabRelease(row: ScoredRelease) {
               <table class="w-full text-left text-xs">
                 <thead class="border-b bg-muted/40 text-muted-foreground">
                   <tr>
-                    <th class="px-3 py-2">Status</th>
-                    <th class="px-3 py-2">Release</th>
-                    <th class="px-3 py-2">Quality</th>
-                    <th class="px-3 py-2">CF Score</th>
-                    <th class="px-3 py-2">Size</th>
-                    <th class="px-3 py-2">Seeders</th>
-                    <th class="px-3 py-2">Indexer</th>
-                    <th class="px-3 py-2">Grab</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colStatus') }}</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colRelease') }}</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colQuality') }}</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colCfScore') }}</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colSize') }}</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colSeeders') }}</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colIndexer') }}</th>
+                    <th class="px-3 py-2">{{ t('settingsIndexers.colGrab') }}</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y">
@@ -624,19 +636,19 @@ async function grabRelease(row: ScoredRelease) {
                       <Badge :variant="row.accepted ? 'default' : 'destructive'" class="gap-1 text-[10px]">
                         <Check v-if="row.accepted" class="size-3" />
                         <X v-else class="size-3" />
-                        {{ row.accepted ? 'OK' : 'Rejected' }}
+                        {{ row.accepted ? t('settingsIndexers.acceptedOk') : t('settingsIndexers.rejected') }}
                       </Badge>
                     </td>
                     <td class="px-3 py-2 max-w-md">
                       <div class="font-mono truncate" :title="row.release.title">{{ row.release.title }}</div>
-                      <div v-if="row.rejection_reasons.length" class="text-[11px] text-destructive">
+                      <div v-if="row.rejection_reasons.length" class="text-[11px] wrap-anywhere text-destructive">
                         {{ row.rejection_reasons.join(' · ') }}
                       </div>
                     </td>
                     <td class="px-3 py-2 whitespace-nowrap">
                       <Badge variant="outline">{{ row.evaluation?.quality || '—' }}</Badge>
                     </td>
-                    <td class="px-3 py-2 whitespace-nowrap font-semibold">
+                    <td class="px-3 py-2 whitespace-nowrap font-semibold tabular-nums">
                       {{
                         row.evaluation
                           ? row.evaluation.custom_format_score > 0
@@ -645,8 +657,8 @@ async function grabRelease(row: ScoredRelease) {
                           : '—'
                       }}
                     </td>
-                    <td class="px-3 py-2 whitespace-nowrap">{{ formatSize(row.release.size_bytes) }}</td>
-                    <td class="px-3 py-2 whitespace-nowrap">
+                    <td class="px-3 py-2 whitespace-nowrap tabular-nums">{{ formatSize(row.release.size_bytes) }}</td>
+                    <td class="px-3 py-2 whitespace-nowrap tabular-nums">
                       {{ row.release.seeders ?? '—' }}
                     </td>
                     <td class="px-3 py-2 whitespace-nowrap">{{ row.release.indexer_name }}</td>
@@ -660,10 +672,10 @@ async function grabRelease(row: ScoredRelease) {
                         <Download class="mr-1 size-3" />
                         {{
                           grabbingToken === row.release_token
-                            ? 'Grabbing…'
+                            ? t('settingsIndexers.grabbing')
                             : row.accepted
-                              ? 'Grab'
-                              : 'Override'
+                              ? t('settingsIndexers.grab')
+                              : t('settingsIndexers.override')
                         }}
                       </Button>
                     </td>
@@ -690,32 +702,34 @@ async function grabRelease(row: ScoredRelease) {
       v-if="deleteTarget"
       role="dialog"
       aria-modal="true"
-      aria-label="Delete indexer confirmation"
+      :aria-label="t('settingsIndexers.deleteDialogAria')"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
     >
-      <div class="w-full max-w-md rounded-lg border bg-card p-5 shadow-lg space-y-4">
-        <div class="space-y-1">
-          <h3 class="text-base font-semibold">Delete Indexer</h3>
-          <p class="text-sm text-muted-foreground">
-            Remove <span class="font-medium text-foreground">{{ deleteTarget.name }}</span>? Scheduled RSS and release searches will no longer query this indexer.
+      <div class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-lg border bg-card p-5 shadow-lg space-y-4">
+        <div class="min-w-0 space-y-1">
+          <h3 class="text-base font-semibold">{{ t('settingsIndexers.deleteDialogTitle') }}</h3>
+          <p class="text-sm text-muted-foreground wrap-anywhere">
+            {{ t('settingsIndexers.deleteDialogPrefix') }} <span class="font-medium text-foreground">{{ deleteTarget.name }}</span>{{ t('settingsIndexers.deleteDialogSuffix') }}
           </p>
         </div>
-        <div class="flex justify-end gap-2">
+        <div class="flex shrink-0 justify-end gap-2">
           <Button
             size="sm"
             variant="outline"
+            class="h-10 sm:h-9"
             :disabled="deletingIndexer"
             @click="deleteTarget = null"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </Button>
           <Button
             size="sm"
             variant="destructive"
+            class="h-10 sm:h-9"
             :disabled="deletingIndexer"
             @click="confirmDeleteIndexer"
           >
-            {{ deletingIndexer ? 'Deleting…' : 'Delete Indexer' }}
+            {{ deletingIndexer ? t('settingsIndexers.deleting') : t('settingsIndexers.deleteDialogTitle') }}
           </Button>
         </div>
       </div>

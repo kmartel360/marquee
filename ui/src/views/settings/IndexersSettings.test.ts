@@ -193,4 +193,107 @@ describe('IndexersSettings', () => {
     expect(body.freeleech_mode).toBe('prefer')
     expect(body.enable_rss).toBe(true)
   })
+
+  it('applies mobile-safe stacking and wrapping classes for long indexer names, URLs, and search errors', async () => {
+    const longName = 'UltraLongIndexerNameWithoutSpacesForMobileOverflowVerification2026'
+    const longUrl = 'https://prowlarr.internal.example.com/99/api/v1/torznab/very/long/unbroken/path'
+    const longErr = 'https://indexer.example.com/api?t=caps&apikey=redacted&reason=connection_refused_timeout'
+
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/v1/indexers') && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'idx-long',
+              name: longName,
+              protocol: 'torznab',
+              base_url: longUrl,
+              has_api_key: true,
+              categories: [2000],
+              enabled: true,
+              priority: 10,
+              rate_limit_per_min: 30,
+              minimum_seeders: 1,
+              tags: [],
+              prowlarr_synced: false,
+              seed_ratio_limit: null,
+              seed_time_limit_mins: null,
+              season_pack_seed_time_mins: null,
+              freeleech_mode: 'none',
+              skip_stalled_strikes: false,
+              total_queries: 12,
+              total_failures: 3,
+              consecutive_failures: 3,
+              avg_response_ms: 420,
+              last_error: longErr,
+              backoff_until: null,
+              healthy: false,
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/v1/quality/profiles')) {
+        return new Response(JSON.stringify([{ id: 'prof-1', name: 'Remux 2160p' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/v1/downloads/clients')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/v1/indexers/search') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            query_used: 'Dune',
+            profile_name: 'Remux 2160p',
+            indexer_statuses: [
+              {
+                indexer_name: longName,
+                protocol: 'torznab',
+                status: 'error',
+                results_count: 0,
+                elapsed_ms: 500,
+                error: longErr,
+              },
+            ],
+            releases: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const wrapper = mount(IndexersSettings, {
+      global: {
+        stubs: {
+          RouterLink: { template: '<a><slot /></a>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    // Indexer name and error wrap safely instead of forcing horizontal overflow
+    const nameEl = wrapper.findAll('div').find((el) => el.text().trim() === longName)
+    expect(nameEl?.classes()).toContain('wrap-anywhere')
+
+    const errEl = wrapper.findAll('div').find((el) => el.text().trim() === `Error: ${longErr}`)
+    expect(errEl?.classes()).toContain('wrap-anywhere')
+
+    // Run interactive search to verify status error badge allows wrapping
+    const input = wrapper.find('input[placeholder*="Dune"]')
+    await input.setValue('Dune')
+    const searchBtn = wrapper.findAll('button').find((b) => b.text().includes('Search All Indexers'))
+    await searchBtn!.trigger('click')
+    await flushPromises()
+
+    const statusBadge = wrapper.findAll('span').find((el) => el.text().includes(longErr))
+    expect(statusBadge?.classes()).toContain('max-w-full')
+    expect(statusBadge?.classes()).toContain('whitespace-normal')
+    expect(statusBadge?.classes()).toContain('wrap-anywhere')
+  })
 })

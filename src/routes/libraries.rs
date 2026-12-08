@@ -60,6 +60,9 @@ struct LibraryView {
     default_tier: String,
     default_quality_profile_id: Option<String>,
     default_quality_profile_name: Option<String>,
+    scan_quality_profile_mode: String,
+    scan_quality_profile_id: Option<String>,
+    scan_quality_profile_name: Option<String>,
     default_monitor_preset: String,
     default_minimum_availability: String,
     default_use_season_folders: bool,
@@ -79,6 +82,10 @@ struct CreateLibraryRequest {
     default_tier: String,
     #[serde(default)]
     default_quality_profile_id: Option<String>,
+    #[serde(default)]
+    scan_quality_profile_mode: Option<String>,
+    #[serde(default)]
+    scan_quality_profile_id: Option<String>,
     #[serde(default)]
     default_monitor_preset: Option<String>,
     #[serde(default)]
@@ -101,6 +108,10 @@ struct UpdateLibraryRequest {
     default_tier: Option<String>,
     #[serde(default)]
     default_quality_profile_id: Option<String>,
+    #[serde(default)]
+    scan_quality_profile_mode: Option<String>,
+    #[serde(default)]
+    scan_quality_profile_id: Option<String>,
     #[serde(default)]
     default_monitor_preset: Option<String>,
     #[serde(default)]
@@ -305,6 +316,8 @@ struct UpdateVersionTargetRequest {
     label: Option<String>,
     #[serde(default)]
     quality_profile_id: Option<String>,
+    #[serde(default)]
+    clear_quality_profile: bool,
     #[serde(default)]
     root_folder_id: Option<String>,
     #[serde(default)]
@@ -535,6 +548,7 @@ pub fn library_items_router() -> Router<Arc<AppState>> {
         .route("/search", get(unified_search))
         .route("/tmdb/search", get(search_tmdb))
         .route("/items", get(list_media_items).post(add_media_item))
+        .route("/items/bulk-edit", post(bulk_edit_media_items))
         .route(
             "/items/{id}",
             get(get_media_item)
@@ -640,6 +654,13 @@ async fn list_libraries(
         let resolved_pname = resolved_pid
             .as_ref()
             .and_then(|id| profile_names.get(id).cloned());
+        let resolved_scan_pid = lib
+            .scan_quality_profile_id
+            .clone()
+            .filter(|id| profile_names.contains_key(id));
+        let resolved_scan_pname = resolved_scan_pid
+            .as_ref()
+            .and_then(|id| profile_names.get(id).cloned());
         let item_count = lib_item_sets.get(&lib.id).map(HashSet::len).unwrap_or(0);
         let total_size_bytes = lib_sizes.get(&lib.id).copied().unwrap_or(0);
         let default_tags = parse_tags_json(&lib.default_tags_json);
@@ -662,6 +683,9 @@ async fn list_libraries(
             default_tier: lib.default_tier,
             default_quality_profile_id: resolved_pid,
             default_quality_profile_name: resolved_pname,
+            scan_quality_profile_mode: lib.scan_quality_profile_mode,
+            scan_quality_profile_id: resolved_scan_pid,
+            scan_quality_profile_name: resolved_scan_pname,
             default_monitor_preset: lib.default_monitor_preset,
             default_minimum_availability: lib.default_minimum_availability,
             default_use_season_folders: lib.default_use_season_folders,
@@ -745,12 +769,44 @@ async fn create_library(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    let scan_profile_mode = match body
+        .scan_quality_profile_mode
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("profile") => "profile".to_string(),
+        Some("match") => "match".to_string(),
+        _ => "none".to_string(),
+    };
+    let (scan_profile_id, scan_profile_name) = if scan_profile_mode == "profile" {
+        match body
+            .scan_quality_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pid) => {
+                let found = profiles.iter().find(|p| p.id == pid).ok_or_else(|| {
+                    AppError::BadRequest("Selected scan_quality_profile_id does not exist".to_string())
+                })?;
+                (Some(found.id.clone()), Some(found.name.clone()))
+            }
+            None => (default_profile_id.clone(), default_profile_name.clone()),
+        }
+    } else {
+        (None, None)
+    };
+
     let created = libraries::ActiveModel {
         id: Set(lib_id.clone()),
         name: Set(name),
         media_type: Set(media_type.as_str().to_string()),
         default_tier: Set(tier),
         default_quality_profile_id: Set(default_profile_id),
+        scan_quality_profile_mode: Set(scan_profile_mode),
+        scan_quality_profile_id: Set(scan_profile_id),
         default_monitor_preset: Set(default_monitor_preset),
         default_minimum_availability: Set(default_minimum_availability),
         default_use_season_folders: Set(body.default_use_season_folders),
@@ -812,6 +868,9 @@ async fn create_library(
             default_tier: created.default_tier,
             default_quality_profile_id: created.default_quality_profile_id,
             default_quality_profile_name: default_profile_name,
+            scan_quality_profile_mode: created.scan_quality_profile_mode,
+            scan_quality_profile_id: created.scan_quality_profile_id,
+            scan_quality_profile_name: scan_profile_name,
             default_monitor_preset: created.default_monitor_preset,
             default_minimum_availability: created.default_minimum_availability,
             default_use_season_folders: created.default_use_season_folders,
@@ -872,6 +931,29 @@ async fn update_library(
             active.default_quality_profile_id = Set(Some(pid.to_string()));
         }
     }
+    if let Some(mode) = body.scan_quality_profile_mode.as_deref().map(str::trim) {
+        let normalized = match mode.to_ascii_lowercase().as_str() {
+            "profile" => "profile",
+            "match" => "match",
+            _ => "none",
+        };
+        active.scan_quality_profile_mode = Set(normalized.to_string());
+        if normalized != "profile" {
+            active.scan_quality_profile_id = Set(None);
+        }
+    }
+    if let Some(pid) = body.scan_quality_profile_id.as_deref().map(str::trim) {
+        if pid.is_empty() {
+            active.scan_quality_profile_id = Set(None);
+        } else {
+            if !profiles.iter().any(|p| p.id == pid) {
+                return Err(AppError::BadRequest(
+                    "Selected scan_quality_profile_id does not exist".to_string(),
+                ));
+            }
+            active.scan_quality_profile_id = Set(Some(pid.to_string()));
+        }
+    }
     if let Some(preset) = body.default_monitor_preset.as_deref() {
         active.default_monitor_preset = Set(normalize_monitor_preset(Some(preset), "all"));
     }
@@ -911,6 +993,13 @@ async fn update_library(
         .clone()
         .filter(|pid| profiles.iter().any(|p| p.id == *pid));
     let resolved_pname = resolved_pid
+        .as_ref()
+        .and_then(|pid| profiles.iter().find(|p| p.id == *pid).map(|p| p.name.clone()));
+    let resolved_scan_pid = updated
+        .scan_quality_profile_id
+        .clone()
+        .filter(|pid| profiles.iter().any(|p| p.id == *pid));
+    let resolved_scan_pname = resolved_scan_pid
         .as_ref()
         .and_then(|pid| profiles.iter().find(|p| p.id == *pid).map(|p| p.name.clone()));
 
@@ -957,6 +1046,9 @@ async fn update_library(
         default_tier: updated.default_tier,
         default_quality_profile_id: resolved_pid,
         default_quality_profile_name: resolved_pname,
+        scan_quality_profile_mode: updated.scan_quality_profile_mode,
+        scan_quality_profile_id: resolved_scan_pid,
+        scan_quality_profile_name: resolved_scan_pname,
         default_monitor_preset: updated.default_monitor_preset,
         default_minimum_availability: updated.default_minimum_availability,
         default_use_season_folders: updated.default_use_season_folders,
@@ -3355,19 +3447,23 @@ async fn update_version_target(
     {
         active.label = Set(label.to_string());
     }
-    if let Some(pid) = body.quality_profile_id.as_deref().map(str::trim)
-        && !pid.is_empty()
-    {
-        let exists = quality_profiles::Entity::find_by_id(pid)
-            .one(&state.db)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-        if exists.is_none() {
-            return Err(AppError::BadRequest(
-                "Quality profile does not exist".to_string(),
-            ));
+    if body.clear_quality_profile {
+        active.quality_profile_id = Set(None);
+    } else if let Some(pid) = body.quality_profile_id.as_deref().map(str::trim) {
+        if pid.is_empty() {
+            active.quality_profile_id = Set(None);
+        } else {
+            let exists = quality_profiles::Entity::find_by_id(pid)
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            if exists.is_none() {
+                return Err(AppError::BadRequest(
+                    "Quality profile does not exist".to_string(),
+                ));
+            }
+            active.quality_profile_id = Set(Some(pid.to_string()));
         }
-        active.quality_profile_id = Set(Some(pid.to_string()));
     }
     let mut effective_rf_id = target.root_folder_id.clone();
     let mut needs_folder_rerender = false;
@@ -5406,4 +5502,294 @@ async fn sync_anime_mappings(
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(Json(summary))
+}
+
+#[derive(Deserialize, Default)]
+struct BulkEditMediaRequest {
+    media_item_ids: Vec<String>,
+    #[serde(default)]
+    library_id: Option<String>,
+    #[serde(default)]
+    monitored: Option<bool>,
+    #[serde(default)]
+    quality_profile_id: Option<String>,
+    #[serde(default)]
+    clear_quality_profile: bool,
+    #[serde(default)]
+    root_folder_id: Option<String>,
+    #[serde(default)]
+    minimum_availability: Option<String>,
+    /// Season Pass preset (`all`, `future`, `missing`, `existing`, `first_season`, `latest_season`, `pilot`, `none`)
+    #[serde(default)]
+    monitor_preset: Option<String>,
+    /// `"add"` | `"remove"` | `"replace"`
+    #[serde(default)]
+    tag_mode: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    delete: bool,
+    #[serde(default)]
+    delete_files: bool,
+    #[serde(default)]
+    add_exclusion: bool,
+}
+
+#[derive(Serialize)]
+struct BulkEditMediaResponse {
+    updated_items: usize,
+    updated_targets: usize,
+    deleted_items: usize,
+}
+
+async fn bulk_edit_media_items(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(req): Json<BulkEditMediaRequest>,
+) -> Result<Json<BulkEditMediaResponse>, AppError> {
+    if req.delete {
+        auth.require_permission("library.delete")?;
+        if req.delete_files
+            && crate::library::media_management::is_read_only_effective(
+                &state.db,
+                &state.secret_key,
+                state.config.read_only_mode,
+            )
+            .await
+        {
+            return Err(AppError::Forbidden(
+                "Read-Only Safe Mode is enabled: deleting files on disk is blocked.".to_string(),
+            ));
+        }
+    } else {
+        auth.require_permission("library.manage")?;
+    }
+
+    let ids: Vec<String> = req
+        .media_item_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::BadRequest(
+            "At least one media_item_id is required".to_string(),
+        ));
+    }
+
+    if let Some(ref qp_id) = req.quality_profile_id
+        && !qp_id.trim().is_empty()
+        && quality_profiles::Entity::find_by_id(qp_id.trim())
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .is_none()
+    {
+        return Err(AppError::BadRequest(format!(
+            "Quality profile '{}' not found",
+            qp_id
+        )));
+    }
+
+    let validated_rf = if let Some(ref rf_id) = req.root_folder_id
+        && !rf_id.trim().is_empty()
+    {
+        let rf = root_folders::Entity::find_by_id(rf_id.trim())
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .ok_or_else(|| AppError::BadRequest(format!("Root folder '{}' not found", rf_id)))?;
+        Some(rf)
+    } else {
+        None
+    };
+
+    let norm_tags = normalize_tags(&req.tags);
+    let tag_mode = req
+        .tag_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let norm_min_avail = req
+        .minimum_availability
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|v| normalize_min_availability(Some(v), "released"));
+    let norm_preset = req
+        .monitor_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|v| normalize_monitor_preset(Some(v), "all"));
+
+    let now = Utc::now().fixed_offset();
+    let mut updated_items = 0usize;
+    let mut updated_targets = 0usize;
+    let mut deleted_items = 0usize;
+
+    for item_id in ids {
+        let Some(item) = media_items::Entity::find_by_id(&item_id)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            continue;
+        };
+
+        let mut target_q =
+            version_targets::Entity::find().filter(version_targets::Column::MediaItemId.eq(&item_id));
+        if let Some(ref lib_id) = req.library_id
+            && !lib_id.trim().is_empty()
+        {
+            target_q = target_q.filter(version_targets::Column::LibraryId.eq(lib_id.trim()));
+        }
+        let targets = target_q
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        if req.delete {
+            for vt in &targets {
+                if req.delete_files {
+                    delete_target_files_on_disk(
+                        &state.db,
+                        &state.secret_key,
+                        vt,
+                        std::slice::from_ref(&vt.id),
+                    )
+                    .await;
+                }
+                let _ = version_targets::Entity::delete_by_id(&vt.id)
+                    .exec(&state.db)
+                    .await;
+            }
+            let remaining = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(&item_id))
+                .all(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            if remaining.is_empty() {
+                if req.add_exclusion
+                    && let Some(tmdb_id) = item.tmdb_id
+                {
+                    let exists = import_exclusions::Entity::find()
+                        .filter(import_exclusions::Column::MediaType.eq(&item.media_type))
+                        .filter(import_exclusions::Column::TmdbId.eq(tmdb_id))
+                        .one(&state.db)
+                        .await
+                        .map_err(|e| AppError::Internal(e.into()))?;
+                    if exists.is_none() {
+                        let _ = import_exclusions::ActiveModel {
+                            id: Set(Uuid::new_v4().to_string()),
+                            media_type: Set(item.media_type.clone()),
+                            tmdb_id: Set(tmdb_id),
+                            title: Set(item.title.clone()),
+                            year: Set(item.year),
+                            created_at: Set(now),
+                        }
+                        .insert(&state.db)
+                        .await;
+                    }
+                }
+                let _ = media_items::Entity::delete_by_id(&item_id)
+                    .exec(&state.db)
+                    .await;
+                deleted_items += 1;
+            }
+            continue;
+        }
+
+        let mut item_changed = false;
+        let mut item_active: media_items::ActiveModel = item.clone().into();
+        if let Some(ref mode) = tag_mode {
+            let mut cur_tags = parse_tags_json(&item.tags_json);
+            match mode.as_str() {
+                "add" => {
+                    for t in &norm_tags {
+                        if !cur_tags.iter().any(|c| c.eq_ignore_ascii_case(t)) {
+                            cur_tags.push(t.clone());
+                        }
+                    }
+                }
+                "remove" => {
+                    cur_tags.retain(|c| !norm_tags.iter().any(|t| t.eq_ignore_ascii_case(c)));
+                }
+                "replace" => {
+                    cur_tags = norm_tags.clone();
+                }
+                _ => {}
+            }
+            item_active.tags_json =
+                Set(serde_json::to_string(&cur_tags).unwrap_or_else(|_| "[]".to_string()));
+            item_changed = true;
+        }
+        if item.media_type.eq_ignore_ascii_case("movies")
+            && let Some(ref min_av) = norm_min_avail
+        {
+            item_active.minimum_availability = Set(min_av.clone());
+            item_changed = true;
+        }
+        if item_changed {
+            item_active.updated_at = Set(now);
+            item_active
+                .update(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            updated_items += 1;
+        }
+
+        for vt in targets {
+            let mut vt_changed = false;
+            let mut active: version_targets::ActiveModel = vt.clone().into();
+            if let Some(mon) = req.monitored {
+                active.monitored = Set(mon);
+                vt_changed = true;
+            }
+            if let Some(ref qp_id) = req.quality_profile_id
+                && !qp_id.trim().is_empty()
+            {
+                active.quality_profile_id = Set(Some(qp_id.trim().to_string()));
+                vt_changed = true;
+            }
+            if let Some(ref rf) = validated_rf
+                && rf.library_id == vt.library_id
+            {
+                active.root_folder_id = Set(rf.id.clone());
+                vt_changed = true;
+            }
+            if item.media_type.eq_ignore_ascii_case("movies")
+                && let Some(ref min_av) = norm_min_avail
+            {
+                active.minimum_availability = Set(Some(min_av.clone()));
+                vt_changed = true;
+            }
+            if !item.media_type.eq_ignore_ascii_case("movies")
+                && let Some(ref preset) = norm_preset
+            {
+                active.monitor_preset = Set(preset.clone());
+                vt_changed = true;
+            }
+            if vt_changed {
+                active.updated_at = Set(now);
+                active
+                    .update(&state.db)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?;
+                updated_targets += 1;
+            }
+            if !item.media_type.eq_ignore_ascii_case("movies")
+                && let Some(ref preset) = norm_preset
+            {
+                let _ = apply_monitor_preset_to_target(&state.db, &item_id, &vt.id, preset).await;
+            }
+        }
+    }
+
+    Ok(Json(BulkEditMediaResponse {
+        updated_items,
+        updated_targets,
+        deleted_items,
+    }))
 }

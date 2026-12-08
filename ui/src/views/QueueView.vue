@@ -339,7 +339,7 @@ function historyBadgeClass(eventType: string): string {
     case 'imported':
       return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
     case 'upgraded':
-      return 'bg-violet-500/15 text-violet-300'
+      return 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
     case 'relocated':
       return 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
     case 'failed':
@@ -748,13 +748,13 @@ onBeforeUnmount(() => {
             v-for="c in queue.clients"
             :key="c.client_id"
             type="button"
-            class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs tabular-nums transition-colors"
+            class="flex min-h-10 max-w-full sm:min-h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs tabular-nums transition-colors"
             :class="clientFilter === c.client_id ? 'border-primary bg-accent font-medium' : 'bg-card hover:bg-accent/60'"
             @click="clientFilter = clientFilter === c.client_id ? '' : c.client_id"
           >
             <span class="size-2 shrink-0 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
-            <span>{{ c.client_name }}</span>
-            <span class="font-mono text-muted-foreground">({{ c.items_count }})</span>
+            <span class="truncate">{{ c.client_name }}</span>
+            <span class="shrink-0 font-mono text-muted-foreground">({{ c.items_count }})</span>
           </button>
         </div>
         <div
@@ -764,7 +764,7 @@ onBeforeUnmount(() => {
         >
           <div v-for="c in unhealthyClients" :key="c.client_id" class="flex items-start gap-1.5">
             <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
-            <span class="min-w-0 break-words"><span class="font-medium">{{ c.client_name }}:</span> {{ c.error }}</span>
+            <span class="min-w-0 flex-1 wrap-anywhere"><span class="font-medium">{{ c.client_name }}:</span> {{ c.error }}</span>
           </div>
         </div>
       </div>
@@ -788,7 +788,7 @@ onBeforeUnmount(() => {
         role="alert"
         class="flex items-start justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
       >
-        <span class="min-w-0 break-words">{{ error }}</span>
+        <span class="min-w-0 flex-1 wrap-anywhere">{{ error }}</span>
         <button
           type="button"
           class="shrink-0 cursor-pointer rounded p-1 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
@@ -802,7 +802,7 @@ onBeforeUnmount(() => {
       <div
         v-if="notice"
         role="status"
-        class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400"
+        class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400 wrap-anywhere"
       >
         {{ notice }}
       </div>
@@ -813,36 +813,36 @@ onBeforeUnmount(() => {
         class="space-y-2 rounded-lg border border-sky-500/35 bg-sky-500/5 p-3.5 text-xs"
       >
         <div class="flex items-center gap-2 font-medium text-sky-700 dark:text-sky-400">
-          <Clock class="size-4" />
+          <Clock class="size-4 shrink-0" />
           {{ t('queue.delayed.header', delayed.length) }}
         </div>
         <div
           v-for="d in delayed"
           :key="d.id"
-          class="flex flex-wrap items-center justify-between gap-2 rounded border border-sky-500/25 bg-background/70 px-3 py-2"
+          class="flex flex-col gap-2.5 rounded border border-sky-500/25 bg-background/70 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
         >
-          <div class="min-w-0 flex-1 space-y-0.5">
-            <div class="flex flex-wrap items-center gap-2">
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="font-medium leading-snug text-foreground wrap-anywhere">{{ d.release_title }}</div>
+            <div class="flex flex-wrap items-center gap-1.5">
               <Badge variant="secondary" class="bg-sky-500/15 text-[10px] text-sky-700 dark:text-sky-400">
                 {{ t('queue.delayed.badge') }}
               </Badge>
-              <span class="break-all font-medium">{{ d.release_title }}</span>
               <Badge variant="outline" class="text-[10px] uppercase">{{ d.protocol }}</Badge>
-              <Badge v-if="d.quality" variant="secondary" class="text-[10px]">{{ d.quality }}</Badge>
+              <Badge v-if="d.quality" variant="secondary" class="max-w-full truncate text-[10px]">{{ d.quality }}</Badge>
               <RouterLink
                 :to="`/media/${d.media_item_id}`"
-                class="inline-flex items-center gap-1 text-primary hover:underline"
+                class="inline-flex min-w-0 max-w-full items-center gap-1 text-primary hover:underline"
               >
-                {{ d.media_title || t('queue.viewMedia') }}
-                <ExternalLink class="size-3" />
+                <span class="truncate">{{ d.media_title || t('queue.viewMedia') }}</span>
+                <ExternalLink class="size-3 shrink-0" />
               </RouterLink>
             </div>
-            <p class="text-muted-foreground">
+            <p class="text-muted-foreground wrap-anywhere">
               {{ d.reason }} · {{ t('queue.delayed.grabsCountdown', { countdown: formatCountdown(d.grab_after_at) }) }}
               <span v-if="d.indexer_name"> · {{ d.indexer_name }}</span>
             </p>
           </div>
-          <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
+          <div v-if="canManageQueue" class="flex flex-wrap items-center gap-1.5 sm:shrink-0">
             <Button
               size="sm"
               class="h-10 text-xs sm:h-7 sm:text-[11px]"
@@ -871,29 +871,28 @@ onBeforeUnmount(() => {
         class="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs"
       >
         <div class="flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
-          <TriangleAlert class="size-4" />
+          <TriangleAlert class="size-4 shrink-0" />
           {{ t('queue.manualAttention.header', manualAttentionItems.length) }}
         </div>
         <div
           v-for="td in manualAttentionItems"
           :key="td.id"
-          class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/60 px-3 py-2"
+          class="flex flex-col gap-2.5 rounded border border-amber-500/30 bg-background/60 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
         >
-          <div class="min-w-0 flex-1 space-y-0.5">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="break-all font-medium">{{ td.release_title }}</span>
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="font-medium leading-snug text-foreground wrap-anywhere">{{ td.release_title }}</div>
+            <div v-if="td.media_item_id" class="flex flex-wrap items-center gap-1.5">
               <RouterLink
-                v-if="td.media_item_id"
                 :to="`/media/${td.media_item_id}`"
-                class="inline-flex items-center gap-1 text-primary hover:underline"
+                class="inline-flex min-w-0 max-w-full items-center gap-1 text-primary hover:underline"
               >
-                {{ td.media_title || t('queue.viewMedia') }}
-                <ExternalLink class="size-3" />
+                <span class="truncate">{{ td.media_title || t('queue.viewMedia') }}</span>
+                <ExternalLink class="size-3 shrink-0" />
               </RouterLink>
             </div>
-            <p v-if="td.status_message" class="break-words text-amber-700 dark:text-amber-300/90">{{ td.status_message }}</p>
+            <p v-if="td.status_message" class="wrap-anywhere text-amber-700 dark:text-amber-300/90">{{ td.status_message }}</p>
           </div>
-          <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
+          <div v-if="canManageQueue" class="flex flex-wrap items-center gap-1.5 sm:shrink-0">
             <Button
               size="sm"
               variant="outline"
@@ -972,10 +971,12 @@ onBeforeUnmount(() => {
             :key="`${item.client_id}:${item.external_id}`"
             class="rounded-lg border bg-card p-3.5 text-xs space-y-2.5"
           >
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="min-w-0 flex-1 space-y-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-medium text-foreground break-all">{{ item.title }}</span>
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div class="min-w-0 flex-1 space-y-1.5">
+                <div class="text-sm font-medium leading-snug text-foreground wrap-anywhere">
+                  {{ item.title }}
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
                   <Badge variant="secondary" class="text-[10px] capitalize" :class="statusBadgeClass(item.status)">
                     {{ item.status }}
                   </Badge>
@@ -987,76 +988,80 @@ onBeforeUnmount(() => {
                   >
                     {{ trackedStateLabel(trackedForItem(item)!.state) }}
                   </Badge>
+                  <Badge variant="outline" class="max-w-full truncate text-[10px]">{{ item.client_name }}</Badge>
+                  <Badge v-if="item.category" variant="secondary" class="max-w-full truncate font-mono text-[10px]">
+                    {{ item.category }}
+                  </Badge>
                   <RouterLink
                     v-if="trackedForItem(item)?.media_item_id"
                     :to="`/media/${trackedForItem(item)!.media_item_id}`"
-                    class="inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
+                    class="inline-flex min-w-0 max-w-full items-center gap-1 text-[11px] text-primary hover:underline"
                   >
-                    {{ trackedForItem(item)!.media_title || t('queue.viewMedia') }}
-                    <ExternalLink class="size-3" />
+                    <span class="truncate">{{ trackedForItem(item)!.media_title || t('queue.viewMedia') }}</span>
+                    <ExternalLink class="size-3 shrink-0" />
                   </RouterLink>
-                  <Badge variant="outline" class="text-[10px]">{{ item.client_name }}</Badge>
-                  <Badge v-if="item.category" variant="secondary" class="font-mono text-[10px]">
-                    {{ item.category }}
-                  </Badge>
                 </div>
-                <p v-if="item.error_message" class="flex items-center gap-1.5 text-destructive">
-                  <TriangleAlert class="size-3.5 shrink-0" />
-                  <span>{{ item.error_message }}</span>
+                <p v-if="item.error_message" class="flex items-start gap-1.5 text-destructive">
+                  <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
+                  <span class="min-w-0 flex-1 wrap-anywhere">{{ item.error_message }}</span>
                 </p>
                 <p
                   v-else-if="trackedForItem(item)?.status_message"
-                  class="flex items-center gap-1.5 text-amber-700 dark:text-amber-300"
+                  class="flex items-start gap-1.5 text-amber-700 dark:text-amber-300"
                 >
-                  <TriangleAlert class="size-3.5 shrink-0" />
-                  <span>{{ trackedForItem(item)!.status_message }}</span>
+                  <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
+                  <span class="min-w-0 flex-1 wrap-anywhere">{{ trackedForItem(item)!.status_message }}</span>
                 </p>
-                <p v-else-if="item.mapped_output_path || item.remote_output_path" class="truncate font-mono text-[11px] text-muted-foreground">
+                <p
+                  v-else-if="item.mapped_output_path || item.remote_output_path"
+                  class="truncate font-mono text-[11px] text-muted-foreground"
+                  :title="item.mapped_output_path || item.remote_output_path || undefined"
+                >
                   {{ item.mapped_output_path || item.remote_output_path }}
                 </p>
               </div>
 
-              <div class="flex shrink-0 flex-wrap items-center gap-2">
-                <div class="mr-2 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
+              <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 sm:shrink-0 sm:justify-end sm:border-t-0 sm:pt-0">
+                <div class="text-left font-mono text-[11px] tabular-nums text-muted-foreground sm:mr-2 sm:text-right">
                   <div>{{ formatBytes(item.size_bytes - item.remaining_bytes) }} / {{ formatBytes(item.size_bytes) }}</div>
                   <div v-if="!isCompletedItem(item)">
                     {{ formatSpeed(item.download_speed_bps) }} · {{ t('queue.etaLabel', { eta: formatEta(item.eta_seconds) }) }}
                   </div>
                 </div>
-                <Button
-                  v-if="canManageQueue && trackedForItem(item)?.state === 'needs_manual_import'"
-                  size="sm"
-                  variant="secondary"
-                  class="h-10 text-xs sm:h-7 sm:text-[11px]"
-                  @click="openManualImport(trackedForItem(item)!, item.mapped_output_path || item.remote_output_path)"
-                >
-                  <FolderInput class="size-3" />
-                  {{ t('queue.manualAttention.manualImport') }}
-                </Button>
-                <Button
-                  v-if="canManageQueue"
-                  size="sm"
-                  variant="outline"
-                  class="h-10 text-xs sm:h-7 sm:text-[11px]"
-                  :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
-                  :title="t('queue.blocklistTitle')"
-                  @click="openRemoveModal(item, { blocklist: true })"
-                >
-                  <Ban class="size-3" />
-                  {{ t('queue.blocklistAction') }}
-                </Button>
-                <Button
-                  v-if="canManageQueue"
-                  size="icon"
-                  variant="ghost"
-                  class="size-10 sm:size-7 text-destructive hover:text-destructive"
-                  :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
-                  :title="t('queue.removeTitle')"
-                  :aria-label="t('queue.removeAria', { title: item.title })"
-                  @click="openRemoveModal(item, { blocklist: false })"
-                >
-                  <Trash2 class="size-3.5" />
-                </Button>
+                <div v-if="canManageQueue" class="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    v-if="trackedForItem(item)?.state === 'needs_manual_import'"
+                    size="sm"
+                    variant="secondary"
+                    class="h-10 text-xs sm:h-7 sm:text-[11px]"
+                    @click="openManualImport(trackedForItem(item)!, item.mapped_output_path || item.remote_output_path)"
+                  >
+                    <FolderInput class="size-3" />
+                    {{ t('queue.manualAttention.manualImport') }}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    class="h-10 text-xs sm:h-7 sm:text-[11px]"
+                    :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
+                    :title="t('queue.blocklistTitle')"
+                    @click="openRemoveModal(item, { blocklist: true })"
+                  >
+                    <Ban class="size-3" />
+                    {{ t('queue.blocklistAction') }}
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    class="size-10 sm:size-7 text-destructive hover:text-destructive"
+                    :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
+                    :title="t('queue.removeTitle')"
+                    :aria-label="t('queue.removeAria', { title: item.title })"
+                    @click="openRemoveModal(item, { blocklist: false })"
+                  >
+                    <Trash2 class="size-3.5" />
+                  </Button>
+                </div>
               </div>
             </div>
 
@@ -1099,10 +1104,11 @@ onBeforeUnmount(() => {
           <div
             v-for="entry in visibleHistory"
             :key="entry.id"
-            class="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+            class="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
           >
-            <div class="min-w-0 flex-1 space-y-1">
-              <div class="flex flex-wrap items-center gap-2">
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="font-medium leading-snug text-foreground wrap-anywhere">{{ entry.source_title }}</div>
+              <div class="flex flex-wrap items-center gap-1.5">
                 <Badge
                   variant="secondary"
                   class="text-[10px] uppercase"
@@ -1110,26 +1116,24 @@ onBeforeUnmount(() => {
                 >
                   {{ entry.event_type.replace('_', ' ') }}
                 </Badge>
-                <span class="break-all font-medium">{{ entry.source_title }}</span>
-                <Badge v-if="entry.quality" variant="outline" class="text-[10px]">{{ entry.quality }}</Badge>
+                <Badge v-if="entry.quality" variant="outline" class="max-w-full truncate text-[10px]">{{ entry.quality }}</Badge>
                 <RouterLink
                   v-if="entry.media_item_id"
                   :to="`/media/${entry.media_item_id}`"
-                  class="inline-flex items-center gap-1 text-primary hover:underline"
+                  class="inline-flex min-w-0 max-w-full items-center gap-1 text-primary hover:underline"
                 >
-                  {{ entry.media_title || t('queue.viewMedia') }}
-                  <ExternalLink class="size-3" />
+                  <span class="truncate">{{ entry.media_title || t('queue.viewMedia') }}</span>
+                  <ExternalLink class="size-3 shrink-0" />
                 </RouterLink>
               </div>
-              <p class="text-muted-foreground">
+              <p class="text-muted-foreground wrap-anywhere">
                 <span v-if="entry.indexer_name">{{ entry.indexer_name }} · </span>
                 <span v-if="entry.download_client_name">{{ entry.download_client_name }} · </span>
                 <span>{{ formatRelativeTime(entry.created_at, Date.now(), locale) }}</span>
               </p>
             </div>
-            <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
+            <div v-if="canManageQueue && entry.media_item_id" class="flex shrink-0 items-center gap-1.5">
               <Button
-                v-if="entry.media_item_id"
                 size="sm"
                 variant="outline"
                 class="h-10 text-xs sm:h-7 sm:text-[11px]"
@@ -1161,22 +1165,22 @@ onBeforeUnmount(() => {
           <div
             v-for="entry in visibleBlocklist"
             :key="entry.id"
-            class="flex items-center justify-between gap-3 px-4 py-3"
+            class="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
           >
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="break-all font-medium">{{ entry.release_title }}</span>
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="font-medium leading-snug text-foreground wrap-anywhere">{{ entry.release_title }}</div>
+              <div class="flex flex-wrap items-center gap-1.5">
                 <Badge variant="outline" class="text-[10px] uppercase">{{ entry.protocol }}</Badge>
+                <span class="min-w-0 text-muted-foreground wrap-anywhere">
+                  {{ entry.reason }} · {{ formatRelativeTime(entry.created_at, Date.now(), locale) }}
+                </span>
               </div>
-              <p class="text-muted-foreground">
-                {{ entry.reason }} · {{ formatRelativeTime(entry.created_at, Date.now(), locale) }}
-              </p>
             </div>
             <Button
               v-if="canManageQueue"
               size="sm"
               variant="ghost"
-              class="h-10 sm:h-7 shrink-0 text-xs text-destructive hover:text-destructive"
+              class="h-10 self-start sm:h-7 sm:self-center shrink-0 text-xs text-destructive hover:text-destructive"
               :disabled="isBusy(entry.id)"
               @click="openBlocklistDeleteModal(entry)"
             >
@@ -1199,12 +1203,12 @@ onBeforeUnmount(() => {
               <CardTitle class="text-base text-destructive">
                 {{ removeModalBlocklist ? t('queue.removeModal.titleBlocklist') : t('queue.removeModal.titleRemove') }}
               </CardTitle>
-              <CardDescription class="break-all">{{ removeModalTarget.title }}</CardDescription>
+              <CardDescription class="wrap-anywhere">{{ removeModalTarget.title }}</CardDescription>
             </div>
             <Button
               size="icon"
               variant="ghost"
-              class="size-9 sm:size-8 shrink-0"
+              class="size-10 sm:size-8 shrink-0"
               :aria-label="t('queue.removeModal.closeAria')"
               :disabled="removeModalSubmitting"
               @click="closeRemoveModal"
@@ -1215,7 +1219,7 @@ onBeforeUnmount(() => {
           <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto pt-4 text-xs">
             <div
               v-if="removeModalError"
-              class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive"
+              class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive wrap-anywhere"
             >
               {{ removeModalError }}
             </div>
@@ -1279,7 +1283,7 @@ onBeforeUnmount(() => {
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0">
             <CardTitle class="text-base">{{ t('queue.blocklistDeleteModal.title') }}</CardTitle>
-            <CardDescription class="break-all">{{ blocklistDeleteTarget.release_title }}</CardDescription>
+            <CardDescription class="wrap-anywhere">{{ blocklistDeleteTarget.release_title }}</CardDescription>
           </CardHeader>
           <CardContent class="text-xs text-muted-foreground">
             {{ t('queue.blocklistDeleteModal.description') }}
@@ -1319,12 +1323,12 @@ onBeforeUnmount(() => {
           <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
             <div class="min-w-0">
               <CardTitle class="text-base">{{ t('queue.manualModal.title') }}</CardTitle>
-              <CardDescription class="break-all">{{ manualTarget.release_title }}</CardDescription>
+              <CardDescription class="wrap-anywhere">{{ manualTarget.release_title }}</CardDescription>
             </div>
             <Button
               size="icon"
               variant="ghost"
-              class="size-9 sm:size-8 shrink-0"
+              class="size-10 sm:size-8 shrink-0"
               :aria-label="t('queue.manualModal.closeAria')"
               :disabled="manualSubmitting"
               @click="closeManualImport"
@@ -1335,7 +1339,7 @@ onBeforeUnmount(() => {
           <CardContent class="flex-1 min-h-0 space-y-4 overflow-y-auto pt-4 text-xs">
             <div
               v-if="manualError"
-              class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive"
+              class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive wrap-anywhere"
             >
               {{ manualError }}
             </div>
@@ -1343,7 +1347,7 @@ onBeforeUnmount(() => {
             <!-- Target summary -->
             <div v-if="manualCandidates?.target_label" class="rounded-md border bg-muted/30 px-3 py-2 space-y-0.5">
               <div class="text-[11px] text-muted-foreground">{{ t('queue.manualModal.destinationTarget') }}</div>
-              <div class="font-medium text-foreground">{{ manualCandidates.target_label }}</div>
+              <div class="font-medium text-foreground wrap-anywhere">{{ manualCandidates.target_label }}</div>
             </div>
             <div v-else class="space-y-1.5">
               <Label for="manual-version-target">{{ t('queue.manualModal.versionTargetId') }}</Label>

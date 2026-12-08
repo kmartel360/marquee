@@ -25,6 +25,8 @@ struct PendingPlexPin {
 struct DiscoveredPlexSession {
     user_id: String,
     account_auth_token: String,
+    client_identifier: String,
+    api_base_url: String,
     /// Map of `machine_id` -> server-specific `access_token` (or account token fallback).
     server_tokens: HashMap<String, String>,
 }
@@ -67,6 +69,22 @@ impl PlexDiscoveryStore {
         }
         Some(session.account_auth_token)
     }
+
+    pub async fn resolve_account_session(
+        &self,
+        user_id: &str,
+        discovery_token: &str,
+    ) -> Option<(String, String, String)> {
+        let session = self.sessions.get(discovery_token).await?;
+        if session.user_id != user_id {
+            return None;
+        }
+        Some((
+            session.account_auth_token,
+            session.client_identifier,
+            session.api_base_url,
+        ))
+    }
 }
 
 impl Default for PlexDiscoveryStore {
@@ -90,6 +108,24 @@ pub struct DiscoveredPlexServer {
     pub product_version: String,
     pub owned: bool,
     pub connections: Vec<DiscoveredPlexConnection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredPlexUser {
+    pub plex_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub thumb: Option<String>,
+    pub is_owner: bool,
+}
+
+#[derive(Deserialize)]
+struct PlexUserApi {
+    id: i64,
+    username: Option<String>,
+    title: Option<String>,
+    email: Option<String>,
+    thumb: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +413,8 @@ pub async fn poll_discovery_pin(
             DiscoveredPlexSession {
                 user_id: user_id.to_string(),
                 account_auth_token: auth_token,
+                client_identifier: pending.client_identifier,
+                api_base_url: pending.api_base_url,
                 server_tokens,
             },
         )
@@ -386,4 +424,207 @@ pub async fn poll_discovery_pin(
         discovery_token,
         servers,
     })
+}
+
+/// Fetches the Plex server owner and all shared Plex users who have access to `machine_id`,
+/// using the server-side token from a short-lived `PlexDiscoveryStore` session.
+pub async fn fetch_server_users(
+    http: &HttpClientFactory,
+    store: &PlexDiscoveryStore,
+    user_id: &str,
+    discovery_token: &str,
+    machine_id: &str,
+) -> Result<Vec<DiscoveredPlexUser>, AppError> {
+    let target_machine = machine_id.trim();
+    if target_machine.is_empty() {
+        return Err(AppError::BadRequest(
+            "Plex Server Machine ID is required".to_string(),
+        ));
+    }
+
+    let Some((auth_token, client_identifier, api_base_url)) =
+        store.resolve_account_session(user_id, discovery_token).await
+    else {
+        return Err(AppError::BadRequest(
+            "Plex discovery session expired. Please sign in with Plex again.".to_string(),
+        ));
+    };
+
+    crate::http_client::reject_cloud_metadata_url(&api_base_url)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let client = http
+        .build_no_redirects(false, None)
+        .map_err(AppError::Internal)?;
+
+    let mut users: Vec<DiscoveredPlexUser> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    // 1. Fetch the authenticated Plex account (server owner).
+    let owner_url = format!("{api_base_url}/api/v2/user");
+    let owner_res = client
+        .get(&owner_url)
+        .header("Accept", "application/json")
+        .header("X-Plex-Token", &auth_token)
+        .header("X-Plex-Client-Identifier", &client_identifier)
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!(
+                "Failed to fetch Plex account profile: {}",
+                e.without_url()
+            ))
+        })?;
+
+    if owner_res.status().is_success()
+        && let Ok(owner) = owner_res.json::<PlexUserApi>().await
+    {
+        let plex_id = owner.id.to_string();
+        let username = owner
+            .username
+            .or(owner.title)
+            .or_else(|| {
+                owner
+                    .email
+                    .as_deref()
+                    .and_then(|e| e.split('@').next().map(str::to_string))
+            })
+            .unwrap_or_else(|| format!("plex_{plex_id}"));
+        seen_ids.insert(plex_id.clone());
+        users.push(DiscoveredPlexUser {
+            plex_id,
+            username,
+            email: owner.email.filter(|s| !s.trim().is_empty()),
+            thumb: owner.thumb.filter(|s| !s.trim().is_empty()),
+            is_owner: true,
+        });
+    }
+
+    // 2. Fetch shared Plex users via /api/users (XML) and filter to those with access to `target_machine`.
+    let shared_url = format!("{api_base_url}/api/users");
+    let shared_res = client
+        .get(&shared_url)
+        .header("X-Plex-Token", &auth_token)
+        .header("X-Plex-Client-Identifier", &client_identifier)
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!(
+                "Failed to fetch Plex shared users: {}",
+                e.without_url()
+            ))
+        })?;
+
+    if shared_res.status().is_success() {
+        let xml = shared_res.text().await.unwrap_or_default();
+        for shared in parse_plex_shared_users_xml(&xml, target_machine) {
+            if seen_ids.insert(shared.plex_id.clone()) {
+                users.push(shared);
+            }
+        }
+    }
+
+    // Owner first, then alphabetical by username.
+    users.sort_by(|a, b| {
+        b.is_owner
+            .cmp(&a.is_owner)
+            .then_with(|| a.username.to_ascii_lowercase().cmp(&b.username.to_ascii_lowercase()))
+    });
+
+    Ok(users)
+}
+
+fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<DiscoveredPlexUser> {
+    use quick_xml::{Reader, XmlVersion, events::Event};
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+
+    struct PendingUser {
+        plex_id: String,
+        username: String,
+        email: Option<String>,
+        thumb: Option<String>,
+        has_target_server: bool,
+    }
+
+    let mut current: Option<PendingUser> = None;
+
+    let read_attr = |e: &quick_xml::events::BytesStart<'_>, name: &str| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            let key = attr.key.as_ref();
+            if key.eq_ignore_ascii_case(name) {
+                return attr
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+        None
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let qname = e.name();
+                let tag = qname.as_ref();
+                if tag.eq_ignore_ascii_case("User") {
+                    if let Some(id) = read_attr(e, "id") {
+                        let email = read_attr(e, "email");
+                        let username = read_attr(e, "username")
+                            .or_else(|| read_attr(e, "title"))
+                            .or_else(|| {
+                                email
+                                    .as_deref()
+                                    .and_then(|em| em.split('@').next().map(str::to_string))
+                            })
+                            .unwrap_or_else(|| format!("plex_{id}"));
+                        current = Some(PendingUser {
+                            plex_id: id,
+                            username,
+                            email,
+                            thumb: read_attr(e, "thumb"),
+                            has_target_server: false,
+                        });
+                    }
+                } else if tag.eq_ignore_ascii_case("Server")
+                    && let Some(ref mut user) = current
+                    && read_attr(e, "machineIdentifier").as_deref() == Some(target_machine_id)
+                {
+                    user.has_target_server = true;
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let qname = e.name();
+                let tag = qname.as_ref();
+                if tag.eq_ignore_ascii_case("Server")
+                    && let Some(ref mut user) = current
+                    && read_attr(e, "machineIdentifier").as_deref() == Some(target_machine_id)
+                {
+                    user.has_target_server = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if e.name().as_ref().eq_ignore_ascii_case("User")
+                    && let Some(u) = current.take()
+                    && u.has_target_server
+                {
+                    out.push(DiscoveredPlexUser {
+                        plex_id: u.plex_id,
+                        username: u.username,
+                        email: u.email,
+                        thumb: u.thumb,
+                        is_owner: false,
+                    });
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    out
 }

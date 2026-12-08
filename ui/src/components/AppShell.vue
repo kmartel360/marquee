@@ -10,6 +10,7 @@ import {
   Headphones,
   Layers,
   LayoutDashboard,
+  ListChecks,
   LogOut,
   Menu,
   Moon,
@@ -524,6 +525,25 @@ async function handleLogout() {
                   <Calendar class="size-4 shrink-0" />
                   <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
                     {{ t('nav.calendar') }}
+                  </span>
+                </span>
+              </RouterLink>
+              <RouterLink
+                to="/wanted"
+                :title="t('nav.wanted')"
+                :aria-label="t('nav.wanted')"
+                class="relative flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
+                :class="[
+                  route.path === '/wanted'
+                    ? 'bg-accent font-medium text-accent-foreground'
+                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                  shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                ]"
+              >
+                <span class="flex min-w-0 items-center gap-2.5">
+                  <ListChecks class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    {{ t('nav.wanted') }}
                   </span>
                 </span>
               </RouterLink>

@@ -2,22 +2,25 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, put},
+    routing::{delete, get, post, put},
 };
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     auth::{
         audit::{AuditEvent, record_audit},
-        extractor::AuthUser,
+        extractor::{AuthMethod, AuthUser},
         forward_auth::{self, ForwardAuthConfig},
         jellyfin::{self, JellyfinConfig},
         oidc::{self, OidcConfig},
+        permissions::{ROLE_USER, compute_effective_permissions, load_user_roles},
         plex::{self, PlexConfig},
     },
     automation::config::{
@@ -26,10 +29,11 @@ use crate::{
     },
     crypto::SecretKeySource,
     db::{
-        entities::delay_profiles,
+        entities::{delay_profiles, roles, user_identities, user_roles, users},
         settings_store::{SETTING_LOCAL_AUTH_ENABLED, get_bool_setting, set_setting},
     },
     error::AppError,
+    media_servers::plex_discovery::{self, PlexDiscoveryPollResponse},
     middleware::proxy::{ObservedProxyHeaders, RequestContext},
     routes::AppState,
     runtime_config::RuntimeProxyConfig,
@@ -100,6 +104,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/auth/local", put(update_local_auth))
         .route("/auth/oidc", put(update_oidc))
         .route("/auth/plex", put(update_plex))
+        .route("/auth/plex/discovery/pin", post(create_plex_auth_discovery_pin))
+        .route("/auth/plex/discovery/pin/{pin_id}", get(poll_plex_auth_discovery_pin))
+        .route("/auth/plex/users", get(list_plex_auth_users))
+        .route("/auth/plex/users/grant", post(grant_plex_auth_user))
+        .route("/auth/plex/users/{plex_id}", delete(revoke_plex_auth_user))
         .route("/auth/jellyfin", put(update_jellyfin))
         .route("/auth/forward-auth", put(update_forward_auth))
         .route("/automation", get(get_automation).put(update_automation))
@@ -505,6 +514,538 @@ async fn update_plex(
     .await;
 
     Ok(Json(serde_json::json!({ "saved": true })))
+}
+
+#[derive(Deserialize)]
+struct PlexUsersQuery {
+    discovery_token: Option<String>,
+    machine_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PlexServerUserAccessView {
+    plex_id: String,
+    username: String,
+    email: Option<String>,
+    thumb: Option<String>,
+    is_owner: bool,
+    linked_user_id: Option<String>,
+    linked_username: Option<String>,
+    linked_roles: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PlexLinkedUserView {
+    plex_id: String,
+    plex_username: Option<String>,
+    plex_email: Option<String>,
+    user_id: String,
+    username: String,
+    email: Option<String>,
+    roles: Vec<String>,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct MarqueeUserOption {
+    id: String,
+    username: String,
+    email: Option<String>,
+    roles: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PlexAuthUsersResponse {
+    server_users: Vec<PlexServerUserAccessView>,
+    linked_users: Vec<PlexLinkedUserView>,
+    marquee_users: Vec<MarqueeUserOption>,
+}
+
+#[derive(Deserialize)]
+struct GrantPlexUserRequest {
+    plex_id: String,
+    plex_username: String,
+    plex_email: Option<String>,
+    plex_thumb: Option<String>,
+    /// Link to an existing Marquee user ID; when omitted, creates a new Marquee user.
+    existing_user_id: Option<String>,
+    /// Role assigned when creating a new Marquee user (defaults to `User`).
+    role_name: Option<String>,
+}
+
+async fn create_plex_auth_discovery_pin(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<plex::PlexPinResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    let pin = plex_discovery::create_discovery_pin(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        &state.plex_discovery,
+        &auth.user.id,
+    )
+    .await?;
+    Ok(Json(pin))
+}
+
+async fn poll_plex_auth_discovery_pin(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(pin_id): Path<i64>,
+) -> Result<Json<PlexDiscoveryPollResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    let res = plex_discovery::poll_discovery_pin(
+        &state.http_client,
+        &state.plex_discovery,
+        &auth.user.id,
+        pin_id,
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+async fn list_plex_auth_users(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<PlexUsersQuery>,
+) -> Result<Json<PlexAuthUsersResponse>, AppError> {
+    auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
+
+    let all_users = users::Entity::find()
+        .order_by_asc(users::Column::Username)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let mut user_map = std::collections::HashMap::new();
+    let mut user_roles_map: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for u in &all_users {
+        let r = load_user_roles(&state.db, &u.id)
+            .await
+            .map_err(AppError::Internal)?;
+        let role_names: Vec<String> = r.into_iter().map(|role| role.name).collect();
+        user_roles_map.insert(u.id.clone(), role_names);
+        user_map.insert(u.id.clone(), u);
+    }
+
+    let plex_identities = user_identities::Entity::find()
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let mut identity_by_subject: std::collections::HashMap<String, &user_identities::Model> =
+        std::collections::HashMap::new();
+    let mut linked_users = Vec::new();
+    for id in &plex_identities {
+        identity_by_subject.insert(id.provider_subject.clone(), id);
+        if let Some(u) = user_map.get(&id.user_id) {
+            let meta: Option<serde_json::Value> = id
+                .metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            linked_users.push(PlexLinkedUserView {
+                plex_id: id.provider_subject.clone(),
+                plex_username: meta
+                    .as_ref()
+                    .and_then(|v| v.get("username"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                plex_email: meta
+                    .as_ref()
+                    .and_then(|v| v.get("email"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                user_id: u.id.clone(),
+                username: u.username.clone(),
+                email: u.email.clone(),
+                roles: user_roles_map.get(&u.id).cloned().unwrap_or_default(),
+                created_at: id.created_at.to_rfc3339(),
+            });
+        }
+    }
+
+    let mut server_users = Vec::new();
+    if let (Some(dt), Some(mid)) = (
+        query
+            .discovery_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        query
+            .machine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let discovered = plex_discovery::fetch_server_users(
+            &state.http_client,
+            &state.plex_discovery,
+            &auth.user.id,
+            dt,
+            mid,
+        )
+        .await?;
+
+        for du in discovered {
+            let linked = identity_by_subject
+                .get(&du.plex_id)
+                .and_then(|ident| user_map.get(&ident.user_id));
+            server_users.push(PlexServerUserAccessView {
+                plex_id: du.plex_id,
+                username: du.username,
+                email: du.email,
+                thumb: du.thumb,
+                is_owner: du.is_owner,
+                linked_user_id: linked.map(|u| u.id.clone()),
+                linked_username: linked.map(|u| u.username.clone()),
+                linked_roles: linked
+                    .and_then(|u| user_roles_map.get(&u.id).cloned())
+                    .unwrap_or_default(),
+            });
+        }
+    }
+
+    let marquee_users = all_users
+        .iter()
+        .filter(|u| !u.disabled)
+        .map(|u| MarqueeUserOption {
+            id: u.id.clone(),
+            username: u.username.clone(),
+            email: u.email.clone(),
+            roles: user_roles_map.get(&u.id).cloned().unwrap_or_default(),
+        })
+        .collect();
+
+    Ok(Json(PlexAuthUsersResponse {
+        server_users,
+        linked_users,
+        marquee_users,
+    }))
+}
+
+async fn grant_plex_auth_user(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Json(body): Json<GrantPlexUserRequest>,
+) -> Result<Json<PlexLinkedUserView>, AppError> {
+    auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
+    if auth.auth_method == AuthMethod::ApiKey {
+        return Err(AppError::Forbidden(
+            "API keys cannot grant Plex user access".to_string(),
+        ));
+    }
+
+    let plex_id = body.plex_id.trim();
+    if plex_id.is_empty() {
+        return Err(AppError::BadRequest("plex_id is required".to_string()));
+    }
+
+    if user_identities::Entity::find()
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .filter(user_identities::Column::ProviderSubject.eq(plex_id))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .is_some()
+    {
+        return Err(AppError::Conflict(
+            "This Plex account is already granted access to a Marquee user".to_string(),
+        ));
+    }
+
+    let now = Utc::now().fixed_offset();
+    let meta_str = Some(
+        serde_json::json!({
+            "username": body.plex_username.trim(),
+            "email": body.plex_email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            "thumb": body.plex_thumb.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        })
+        .to_string(),
+    );
+
+    let (target_user, assigned_roles) = if let Some(existing_uid) = body
+        .existing_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(target) = users::Entity::find_by_id(existing_uid)
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            return Err(AppError::NotFound);
+        };
+
+        let target_roles = load_user_roles(&state.db, &target.id)
+            .await
+            .map_err(AppError::Internal)?;
+        let target_overrides = target
+            .policy_overrides
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let effective = compute_effective_permissions(&target_roles, target_overrides.as_ref());
+        for perm in &effective {
+            if !auth.has_permission(perm) {
+                return Err(AppError::Forbidden(format!(
+                    "Cannot link Plex to a user with permission '{perm}' that you do not hold"
+                )));
+            }
+        }
+
+        if user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(&target.id))
+            .filter(user_identities::Column::Provider.eq("plex"))
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .is_some()
+        {
+            return Err(AppError::Conflict(
+                "That Marquee user already has a Plex account linked. Revoke it first.".to_string(),
+            ));
+        }
+
+        user_identities::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(target.id.clone()),
+            provider: Set("plex".to_string()),
+            provider_subject: Set(plex_id.to_string()),
+            metadata: Set(meta_str),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+        let role_names = target_roles.into_iter().map(|r| r.name).collect();
+        (target, role_names)
+    } else {
+        let role_name = body
+            .role_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ROLE_USER);
+        ensure_caller_dominates_role_names(&state.db, &auth, &[role_name]).await?;
+
+        let Some(role) = roles::Entity::find()
+            .filter(roles::Column::Name.eq(role_name))
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        else {
+            return Err(AppError::BadRequest(format!("Unknown role '{role_name}'")));
+        };
+
+        let base: String = body
+            .plex_username
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(48)
+            .collect();
+        let base = if base.len() >= 2 {
+            base
+        } else {
+            format!("plex_{plex_id}")
+        };
+        let mut username = base.clone();
+        if users::Entity::find()
+            .filter(users::Column::Username.eq(&username))
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .is_some()
+        {
+            for i in 2..1000 {
+                let cand = format!("{base}_{i}");
+                if users::Entity::find()
+                    .filter(users::Column::Username.eq(&cand))
+                    .one(&state.db)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?
+                    .is_none()
+                {
+                    username = cand;
+                    break;
+                }
+            }
+        }
+
+        let normalized_email = body
+            .plex_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let email_to_store = match normalized_email {
+            Some(em) => {
+                let exists = users::Entity::find()
+                    .filter(users::Column::Email.eq(&em))
+                    .one(&state.db)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?
+                    .is_some();
+                if exists { None } else { Some(em) }
+            }
+            None => None,
+        };
+
+        let txn = state
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let user_id = Uuid::new_v4().to_string();
+        let created = users::ActiveModel {
+            id: Set(user_id.clone()),
+            username: Set(username),
+            email: Set(email_to_store),
+            password_hash: Set(None),
+            disabled: Set(false),
+            policy_overrides: Set(None),
+            preferences: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+        user_roles::ActiveModel {
+            user_id: Set(user_id.clone()),
+            role_id: Set(role.id),
+            source: Set("manual".to_string()),
+        }
+        .insert(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+        user_identities::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(user_id),
+            provider: Set("plex".to_string()),
+            provider_subject: Set(plex_id.to_string()),
+            metadata: Set(meta_str),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+        txn.commit()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        (created, vec![role.name])
+    };
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.auth.plex_user_granted",
+            provider: Some("plex"),
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "plex_id": plex_id,
+                "target_user_id": target_user.id,
+                "target_username": target_user.username,
+            })),
+        },
+    )
+    .await;
+
+    Ok(Json(PlexLinkedUserView {
+        plex_id: plex_id.to_string(),
+        plex_username: Some(body.plex_username.trim().to_string()),
+        plex_email: body.plex_email,
+        user_id: target_user.id,
+        username: target_user.username,
+        email: target_user.email,
+        roles: assigned_roles,
+        created_at: now.to_rfc3339(),
+    }))
+}
+
+async fn revoke_plex_auth_user(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ctx: RequestContext,
+    Path(plex_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("system.settings")?;
+    auth.require_permission("system.users")?;
+    if auth.auth_method == AuthMethod::ApiKey {
+        return Err(AppError::Forbidden(
+            "API keys cannot revoke Plex user access".to_string(),
+        ));
+    }
+
+    let existing = user_identities::Entity::find()
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .filter(user_identities::Column::ProviderSubject.eq(plex_id.trim()))
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+
+    if let Some(target) = users::Entity::find_by_id(&existing.user_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    {
+        let target_roles = load_user_roles(&state.db, &target.id)
+            .await
+            .map_err(AppError::Internal)?;
+        let target_overrides = target
+            .policy_overrides
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let effective = compute_effective_permissions(&target_roles, target_overrides.as_ref());
+        for perm in &effective {
+            if !auth.has_permission(perm) {
+                return Err(AppError::Forbidden(format!(
+                    "Cannot revoke Plex access for a user with permission '{perm}' that you do not hold"
+                )));
+            }
+        }
+    }
+
+    user_identities::Entity::delete_by_id(&existing.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let ip = ctx.client_ip.to_string();
+    record_audit(
+        &state.db,
+        AuditEvent {
+            user_id: Some(&auth.user.id),
+            event_type: "settings.auth.plex_user_revoked",
+            provider: Some("plex"),
+            ip_address: Some(&ip),
+            user_agent: ctx.user_agent.as_deref(),
+            details: Some(serde_json::json!({
+                "plex_id": existing.provider_subject,
+                "target_user_id": existing.user_id,
+            })),
+        },
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn update_jellyfin(

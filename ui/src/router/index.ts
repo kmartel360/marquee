@@ -31,6 +31,12 @@ const router = createRouter({
           meta: { title: 'Calendar', requiredPermission: 'calendar.view' },
         },
         {
+          path: 'wanted',
+          name: 'wanted',
+          component: () => import('@/views/WantedView.vue'),
+          meta: { title: 'Wanted', requiredPermission: 'library.view' },
+        },
+        {
           path: 'library/:libraryId',
           name: 'library',
           component: () => import('@/views/HomeView.vue'),

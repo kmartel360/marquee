@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import FolderBrowser from '@/components/FolderBrowser.vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
@@ -20,8 +21,12 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+import { formatDate } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth'
+
+const { t, locale } = useI18n()
 
 interface MediaManagementConfig {
   rename_movies: boolean
@@ -218,7 +223,9 @@ const movieMultiVersionHint = computed(() => {
   const missing: string[] = []
   if (!hasQuality) missing.push('{Quality Full}')
   if (!hasEdition) missing.push('{edition-{Edition}}')
-  return `Multi-version tip: your Movie File Format omits ${missing.join(' and ')}. Single-version movies will follow it as-is, and if multiple versions share a root folder Marquee will automatically append a Plex/Jellyfin-style suffix (e.g. {edition-Extended} or - 2160p) to prevent overwrites.`
+  return t('settingsMediaManagement.multiVersionHint', {
+    missing: missing.join(t('settingsMediaManagement.multiVersionAnd')),
+  })
 })
 
 async function load() {
@@ -249,7 +256,7 @@ async function load() {
       selectedLibraryId.value = libs[0].id
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load media management settings'
+    error.value = formatApiError(err, t('settingsMediaManagement.loadFailed'))
   }
 }
 
@@ -258,11 +265,11 @@ async function addExclusion() {
   const tmdbId = Number.parseInt(newExclTmdbId.value.trim(), 10)
   const title = newExclTitle.value.trim()
   if (!Number.isFinite(tmdbId) || tmdbId <= 0) {
-    error.value = 'Enter a valid positive TMDB ID.'
+    error.value = t('settingsMediaManagement.validTmdbIdRequired')
     return
   }
   if (!title) {
-    error.value = 'Enter a title for the exclusion.'
+    error.value = t('settingsMediaManagement.exclusionTitleRequired')
     return
   }
   const yearNum = newExclYear.value.trim() ? Number.parseInt(newExclYear.value.trim(), 10) : null
@@ -283,9 +290,9 @@ async function addExclusion() {
     newExclTitle.value = ''
     newExclYear.value = ''
     exclusions.value = await apiFetch<ImportExclusionItem[]>('/api/v1/media-management/exclusions')
-    notice.value = `Added '${title}' (TMDB #${tmdbId}) to Import Exclusions.`
+    notice.value = t('settingsMediaManagement.exclusionAdded', { title, tmdbId })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add import exclusion'
+    error.value = formatApiError(err, t('settingsMediaManagement.exclusionAddFailed'))
   } finally {
     addingExclusion.value = false
   }
@@ -303,10 +310,9 @@ async function removeExclusion(excl: ImportExclusionItem) {
     })
     exclusions.value = exclusions.value.filter((e) => e.id !== excl.id)
     confirmExclusion.value = null
-    notice.value = `Removed '${excl.title}' from Import Exclusions.`
+    notice.value = t('settingsMediaManagement.exclusionRemoved', { title: excl.title })
   } catch (err) {
-    exclusionModalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to remove import exclusion'
+    exclusionModalError.value = formatApiError(err, t('settingsMediaManagement.exclusionRemoveFailed'))
   } finally {
     deletingExclusionId.value = null
   }
@@ -361,7 +367,7 @@ function applyPreset(name: 'trash' | 'plex' | 'jellyfin') {
     daily_episode_format: p.daily_episode_format,
     anime_episode_format: p.anime_episode_format,
   }
-  notice.value = `Applied ${name.toUpperCase()} naming preset — click Save Settings to persist.`
+  notice.value = t('settingsMediaManagement.presetApplied', { name: name.toUpperCase() })
 }
 
 async function save() {
@@ -387,9 +393,9 @@ async function save() {
       recycleBinConfigured: Boolean(res.config.recycle_bin_path?.trim()),
     })
     savedSnapshot.value = JSON.stringify(buildPayload())
-    notice.value = 'Media management settings saved.'
+    notice.value = t('settingsMediaManagement.savedNotice')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save settings'
+    error.value = formatApiError(err, t('settingsMediaManagement.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -411,7 +417,7 @@ async function runOrganizePreview(preserveBanner = false) {
       },
     )
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to preview organize'
+    error.value = formatApiError(err, t('settingsMediaManagement.previewOrganizeFailed'))
   } finally {
     previewingOrganize.value = false
   }
@@ -435,15 +441,20 @@ async function applyOrganize() {
       body: JSON.stringify({ library_id: selectedLibraryId.value }),
     })
     confirmOrganizeOpen.value = false
-    notice.value = `Organized ${res.renamed} file(s) and ${res.sidecars_moved} sidecar(s)${res.failed > 0 ? ` (${res.failed} failed)` : ''}.`
+    const failedSuffix =
+      res.failed > 0 ? t('settingsMediaManagement.organizedFailedSuffix', { failed: res.failed }) : ''
+    notice.value = t('settingsMediaManagement.organizedNotice', {
+      renamed: res.renamed,
+      sidecars: res.sidecars_moved,
+      failedSuffix,
+    })
     if (res.errors.length > 0) {
       error.value = res.errors.join(' · ')
     }
     applyingOrganize.value = false
     await runOrganizePreview(true)
   } catch (err) {
-    organizeModalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to organize files'
+    organizeModalError.value = formatApiError(err, t('settingsMediaManagement.organizeFailed'))
   } finally {
     applyingOrganize.value = false
   }
@@ -451,10 +462,10 @@ async function applyOrganize() {
 
 const activeTab = ref<'naming' | 'handling' | 'organize' | 'exclusions'>('naming')
 const tabs = computed<PageTabItem<'naming' | 'handling' | 'organize' | 'exclusions'>[]>(() => [
-  { id: 'naming', label: 'Naming Templates', icon: FileCodeCorner },
-  { id: 'handling', label: 'Import & File Handling', icon: HardDrive },
-  { id: 'organize', label: 'Bulk Organize', icon: FolderSync },
-  { id: 'exclusions', label: 'Import Exclusions', icon: Ban, count: exclusions.value.length },
+  { id: 'naming', label: t('settingsMediaManagement.tabNaming'), icon: FileCodeCorner },
+  { id: 'handling', label: t('settingsMediaManagement.tabHandling'), icon: HardDrive },
+  { id: 'organize', label: t('settingsMediaManagement.tabOrganize'), icon: FolderSync },
+  { id: 'exclusions', label: t('settingsMediaManagement.tabExclusions'), icon: Ban, count: exclusions.value.length },
 ])
 
 watch(activeTab, () => {
@@ -504,7 +515,7 @@ onBeforeUnmount(() => {
       <PageTabs
         v-model="activeTab"
         :tabs="tabs"
-        aria-label="Media management sections"
+        :aria-label="t('settingsMediaManagement.tabsAria')"
       />
 
       <!-- Naming Templates -->
@@ -514,29 +525,29 @@ onBeforeUnmount(() => {
             <div>
               <CardTitle class="flex items-center gap-2">
                 <FileCodeCorner class="size-4" />
-                File &amp; Directory Naming
+                {{ t('settingsMediaManagement.namingTitle') }}
               </CardTitle>
               <CardDescription>
-                Configure Plex, Jellyfin, and TRaSH-Guides compatible naming templates for post-download imports and bulk organizing.
+                {{ t('settingsMediaManagement.namingDesc') }}
               </CardDescription>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
               <Button size="sm" variant="outline" @click="applyPreset('trash')">
                 <Sparkles class="size-3.5" />
-                TRaSH Preset
+                {{ t('settingsMediaManagement.trashPreset') }}
               </Button>
-              <Button size="sm" variant="outline" @click="applyPreset('plex')">Plex Preset</Button>
-              <Button size="sm" variant="outline" @click="applyPreset('jellyfin')">Jellyfin Preset</Button>
+              <Button size="sm" variant="outline" @click="applyPreset('plex')">{{ t('settingsMediaManagement.plexPreset') }}</Button>
+              <Button size="sm" variant="outline" @click="applyPreset('jellyfin')">{{ t('settingsMediaManagement.jellyfinPreset') }}</Button>
               <Badge
                 v-if="isDirty"
                 variant="outline"
                 class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
               >
-                Unsaved changes
+                {{ t('settingsMediaManagement.unsavedChanges') }}
               </Badge>
               <Button size="sm" :disabled="saving" @click="save">
                 <Save class="size-3.5" />
-                {{ saving ? 'Saving…' : 'Save Settings' }}
+                {{ saving ? t('common.saving') : t('settingsMediaManagement.saveSettings') }}
               </Button>
             </div>
           </div>
@@ -546,11 +557,11 @@ onBeforeUnmount(() => {
           <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input v-model="config.rename_movies" type="checkbox" class="size-4 accent-primary" />
-              Rename Movie Files
+              {{ t('settingsMediaManagement.renameMovies') }}
             </label>
             <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input v-model="config.rename_episodes" type="checkbox" class="size-4 accent-primary" />
-              Rename Episode Files
+              {{ t('settingsMediaManagement.renameEpisodes') }}
             </label>
             <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input
@@ -558,50 +569,50 @@ onBeforeUnmount(() => {
                 type="checkbox"
                 class="size-4 accent-primary"
               />
-              Replace Illegal Characters
+              {{ t('settingsMediaManagement.replaceIllegal') }}
             </label>
           </div>
           <p class="text-xs text-muted-foreground">
-            Folder formats always apply when creating or organizing library folders (matching Radarr/Sonarr). Disabling file renaming keeps the original release filename.
+            {{ t('settingsMediaManagement.folderFormatsNote') }}
           </p>
 
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="mm-colon-replacement">Colon Replacement</Label>
+              <Label for="mm-colon-replacement">{{ t('settingsMediaManagement.colonReplacementLabel') }}</Label>
               <select
                 id="mm-colon-replacement"
                 v-model="config.colon_replacement"
                 class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
               >
-                <option value="smart">Smart Replace (Title: Sub → Title - Sub, 12:30 → 12-30)</option>
-                <option value="space_dash_space">Space Dash Space ( - )</option>
-                <option value="space_dash">Space Dash ( -)</option>
-                <option value="dash">Dash (-)</option>
-                <option value="delete">Delete</option>
+                <option value="smart">{{ t('settingsMediaManagement.colonSmart') }}</option>
+                <option value="space_dash_space">{{ t('settingsMediaManagement.colonSpaceDashSpace') }}</option>
+                <option value="space_dash">{{ t('settingsMediaManagement.colonSpaceDash') }}</option>
+                <option value="dash">{{ t('settingsMediaManagement.colonDash') }}</option>
+                <option value="delete">{{ t('settingsMediaManagement.colonDelete') }}</option>
               </select>
             </div>
             <div class="space-y-1.5">
-              <Label for="mm-multi-episode-style">Multi-Episode Style</Label>
+              <Label for="mm-multi-episode-style">{{ t('settingsMediaManagement.multiEpisodeStyleLabel') }}</Label>
               <select
                 id="mm-multi-episode-style"
                 v-model="config.multi_episode_style"
                 class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
               >
-                <option value="prefixed_range">Prefixed Range (S01E01-E03)</option>
-                <option value="range">Range (S01E01-03)</option>
-                <option value="extend">Extend (S01E01-02-03)</option>
-                <option value="scene">Scene (S01E01-E02-E03)</option>
-                <option value="repeat">Repeat (S01E01E02E03)</option>
-                <option value="duplicate">Duplicate (S01E01.S01E02)</option>
+                <option value="prefixed_range">{{ t('settingsMediaManagement.multiPrefixedRange') }}</option>
+                <option value="range">{{ t('settingsMediaManagement.multiRange') }}</option>
+                <option value="extend">{{ t('settingsMediaManagement.multiExtend') }}</option>
+                <option value="scene">{{ t('settingsMediaManagement.multiScene') }}</option>
+                <option value="repeat">{{ t('settingsMediaManagement.multiRepeat') }}</option>
+                <option value="duplicate">{{ t('settingsMediaManagement.multiDuplicate') }}</option>
               </select>
             </div>
           </div>
 
           <!-- Movie Templates -->
           <div class="space-y-3 border-t pt-4">
-            <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Movies</h3>
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{{ t('common.movies') }}</h3>
             <div class="space-y-1.5">
-              <Label>Movie Folder Format</Label>
+              <Label>{{ t('settingsMediaManagement.movieFolderFormat') }}</Label>
               <Input
                 v-model="config.movie_folder_format"
                 class="font-mono text-base sm:text-xs"
@@ -609,7 +620,7 @@ onBeforeUnmount(() => {
               />
             </div>
             <div class="space-y-1.5">
-              <Label>Movie File Format</Label>
+              <Label>{{ t('settingsMediaManagement.movieFileFormat') }}</Label>
               <Input
                 v-model="config.movie_file_format"
                 class="font-mono text-base sm:text-xs"
@@ -627,11 +638,11 @@ onBeforeUnmount(() => {
           <!-- TV & Anime Templates -->
           <div class="space-y-3 border-t pt-4">
             <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              TV Shows &amp; Anime
+              {{ t('settingsMediaManagement.tvAndAnimeHeading') }}
             </h3>
             <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div class="space-y-1.5 sm:col-span-1">
-                <Label>Series Folder Format</Label>
+                <Label>{{ t('settingsMediaManagement.seriesFolderFormat') }}</Label>
                 <Input
                   v-model="config.series_folder_format"
                   class="font-mono text-base sm:text-xs"
@@ -639,7 +650,7 @@ onBeforeUnmount(() => {
                 />
               </div>
               <div class="space-y-1.5">
-                <Label>Season Folder Format</Label>
+                <Label>{{ t('settingsMediaManagement.seasonFolderFormat') }}</Label>
                 <Input
                   v-model="config.season_folder_format"
                   class="font-mono text-base sm:text-xs"
@@ -647,7 +658,7 @@ onBeforeUnmount(() => {
                 />
               </div>
               <div class="space-y-1.5">
-                <Label>Specials Folder Format</Label>
+                <Label>{{ t('settingsMediaManagement.specialsFolderFormat') }}</Label>
                 <Input
                   v-model="config.specials_folder_format"
                   class="font-mono text-base sm:text-xs"
@@ -656,7 +667,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="space-y-1.5">
-              <Label>Standard Episode Format</Label>
+              <Label>{{ t('settingsMediaManagement.standardEpisodeFormat') }}</Label>
               <Input
                 v-model="config.standard_episode_format"
                 class="font-mono text-base sm:text-xs"
@@ -664,7 +675,7 @@ onBeforeUnmount(() => {
               />
             </div>
             <div class="space-y-1.5">
-              <Label>Daily Episode Format</Label>
+              <Label>{{ t('settingsMediaManagement.dailyEpisodeFormat') }}</Label>
               <Input
                 v-model="config.daily_episode_format"
                 class="font-mono text-base sm:text-xs"
@@ -672,7 +683,7 @@ onBeforeUnmount(() => {
               />
             </div>
             <div class="space-y-1.5">
-              <Label>Anime Episode Format</Label>
+              <Label>{{ t('settingsMediaManagement.animeEpisodeFormat') }}</Label>
               <Input
                 v-model="config.anime_episode_format"
                 class="font-mono text-base sm:text-xs"
@@ -684,30 +695,30 @@ onBeforeUnmount(() => {
           <!-- Live Preview -->
           <div v-if="previews" class="space-y-2 rounded-lg border bg-muted/40 p-3.5 text-xs">
             <div class="flex items-center justify-between gap-2">
-              <span class="font-semibold text-foreground">Live Preview</span>
+              <span class="font-semibold text-foreground">{{ t('settingsMediaManagement.livePreviewTitle') }}</span>
               <Button size="sm" variant="ghost" class="h-9 sm:h-7 text-xs" @click="showTokens = !showTokens">
-                {{ showTokens ? 'Hide Tokens' : 'Show Available Tokens' }}
+                {{ showTokens ? t('settingsMediaManagement.hideTokens') : t('settingsMediaManagement.showTokens') }}
               </Button>
             </div>
             <div class="grid gap-1.5 font-mono text-[11px] text-muted-foreground">
               <div class="min-w-0 break-all">
-                <span class="text-foreground/70">Movie: </span>
+                <span class="text-foreground/70">{{ t('settingsMediaManagement.previewMovie') }}</span>
                 <span class="text-emerald-700 dark:text-emerald-300">{{ previews.movie_folder }}/{{ previews.movie_file }}</span>
               </div>
               <div class="min-w-0 break-all">
-                <span class="text-foreground/70">TV Standard: </span>
+                <span class="text-foreground/70">{{ t('settingsMediaManagement.previewTvStandard') }}</span>
                 <span class="text-sky-700 dark:text-sky-300">{{ previews.series_folder }}/{{ previews.season_folder }}/{{ previews.standard_episode }}</span>
               </div>
               <div class="min-w-0 break-all">
-                <span class="text-foreground/70">TV Multi-Ep: </span>
+                <span class="text-foreground/70">{{ t('settingsMediaManagement.previewTvMultiEp') }}</span>
                 <span class="text-sky-700 dark:text-sky-300">{{ previews.multi_episode }}</span>
               </div>
               <div class="min-w-0 break-all">
-                <span class="text-foreground/70">TV Daily: </span>
+                <span class="text-foreground/70">{{ t('settingsMediaManagement.previewTvDaily') }}</span>
                 <span class="text-sky-700 dark:text-sky-300">{{ previews.daily_episode }}</span>
               </div>
               <div class="min-w-0 break-all">
-                <span class="text-foreground/70">Anime: </span>
+                <span class="text-foreground/70">{{ t('settingsMediaManagement.previewAnime') }}</span>
                 <span class="text-violet-300">{{ previews.anime_episode }}</span>
               </div>
             </div>
@@ -716,18 +727,18 @@ onBeforeUnmount(() => {
           <!-- Token Reference Drawer -->
           <div v-if="showTokens" class="space-y-2 rounded-lg border p-3">
             <p class="text-[11px] text-muted-foreground">
-              Click any token to insert it into <span class="font-mono text-foreground">{{ activeTemplateField }}</span>:
+              {{ t('settingsMediaManagement.insertTokenHintPrefix') }} <span class="font-mono text-foreground">{{ activeTemplateField }}</span>:
             </p>
             <div class="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3 text-xs">
               <button
-                v-for="t in tokens"
-                :key="t.token"
+                v-for="tok in tokens"
+                :key="tok.token"
                 type="button"
                 class="min-w-0 break-words rounded border bg-muted/30 px-2 py-1.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/60 cursor-pointer"
-                @click="insertToken(t.token)"
+                @click="insertToken(tok.token)"
               >
-                <div class="font-mono text-[11px] font-medium text-foreground break-all">{{ t.token }}</div>
-                <div class="text-[11px] text-muted-foreground">{{ t.description }} ({{ t.example }})</div>
+                <div class="font-mono text-[11px] font-medium text-foreground break-all">{{ tok.token }}</div>
+                <div class="text-[11px] text-muted-foreground">{{ tok.description }} ({{ tok.example }})</div>
               </button>
             </div>
           </div>
@@ -739,10 +750,10 @@ onBeforeUnmount(() => {
         <CardHeader>
           <CardTitle class="flex items-center gap-2">
             <HardDrive class="size-4" />
-            File Handling, Hardlinks &amp; Import Hygiene
+            {{ t('settingsMediaManagement.handlingTitle') }}
           </CardTitle>
           <CardDescription>
-            Control how completed downloads are hardlinked/moved into your library, sidecar subtitle handling, MediaInfo verification, and Recycle Bin.
+            {{ t('settingsMediaManagement.handlingDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
@@ -750,9 +761,9 @@ onBeforeUnmount(() => {
             <label class="flex items-start gap-2.5 rounded-md border p-3 text-sm">
               <input v-model="config.use_hardlinks" type="checkbox" class="mt-0.5 size-4 accent-primary" />
               <div>
-                <div class="font-medium">Use Hardlinks instead of Copy</div>
+                <div class="font-medium">{{ t('settingsMediaManagement.useHardlinksTitle') }}</div>
                 <div class="text-xs text-muted-foreground">
-                  Zero duplicate disk space while seeding torrents on the same filesystem; automatically falls back to atomic copy across mounts.
+                  {{ t('settingsMediaManagement.useHardlinksDesc') }}
                 </div>
               </div>
             </label>
@@ -761,13 +772,13 @@ onBeforeUnmount(() => {
               <input v-model="config.use_ffprobe" type="checkbox" class="mt-0.5 size-4 accent-primary" />
               <div>
                 <div class="flex items-center gap-2 font-medium">
-                  Inspect Files with ffprobe
+                  {{ t('settingsMediaManagement.useFfprobeTitle') }}
                   <Badge :variant="ffprobeAvailable ? 'success' : 'secondary'" class="text-[10px]">
-                    {{ ffprobeAvailable ? 'Installed' : 'Not Detected' }}
+                    {{ ffprobeAvailable ? t('settingsMediaManagement.ffprobeInstalled') : t('settingsMediaManagement.ffprobeNotDetected') }}
                   </Badge>
                 </div>
                 <div class="text-xs text-muted-foreground">
-                  Verify actual resolution, HEVC/AV1 codec, Dolby Vision/HDR10, and audio channels from the file itself.
+                  {{ t('settingsMediaManagement.useFfprobeDesc') }}
                 </div>
               </div>
             </label>
@@ -775,9 +786,9 @@ onBeforeUnmount(() => {
             <label class="flex items-start gap-2.5 rounded-md border p-3 text-sm">
               <input v-model="config.import_extra_files" type="checkbox" class="mt-0.5 size-4 accent-primary" />
               <div>
-                <div class="font-medium">Import Sidecar / Extra Files</div>
+                <div class="font-medium">{{ t('settingsMediaManagement.importExtraTitle') }}</div>
                 <div class="text-xs text-muted-foreground">
-                  Automatically import and rename matching subtitles (.srt, .ass) and metadata files alongside the video.
+                  {{ t('settingsMediaManagement.importExtraDesc') }}
                 </div>
               </div>
             </label>
@@ -785,9 +796,9 @@ onBeforeUnmount(() => {
             <label class="flex items-start gap-2.5 rounded-md border p-3 text-sm">
               <input v-model="config.delete_empty_folders" type="checkbox" class="mt-0.5 size-4 accent-primary" />
               <div>
-                <div class="font-medium">Delete Empty Folders</div>
+                <div class="font-medium">{{ t('settingsMediaManagement.deleteEmptyTitle') }}</div>
                 <div class="text-xs text-muted-foreground">
-                  Clean up empty old movie/season directories after organizing or deleting files.
+                  {{ t('settingsMediaManagement.deleteEmptyDesc') }}
                 </div>
               </div>
             </label>
@@ -795,9 +806,9 @@ onBeforeUnmount(() => {
             <label class="flex items-start gap-2.5 rounded-md border p-3 text-sm">
               <input v-model="config.create_empty_folders" type="checkbox" class="mt-0.5 size-4 accent-primary" />
               <div>
-                <div class="font-medium">Create Empty Media Folders</div>
+                <div class="font-medium">{{ t('settingsMediaManagement.createEmptyTitle') }}</div>
                 <div class="text-xs text-muted-foreground">
-                  Pre-create the target movie/series folder on disk when adding a new title to a library.
+                  {{ t('settingsMediaManagement.createEmptyDesc') }}
                 </div>
               </div>
             </label>
@@ -805,9 +816,9 @@ onBeforeUnmount(() => {
             <label class="flex items-start gap-2.5 rounded-md border p-3 text-sm">
               <input v-model="config.unmonitor_deleted_media" type="checkbox" class="mt-0.5 size-4 accent-primary" />
               <div>
-                <div class="font-medium">Unmonitor Deleted Media</div>
+                <div class="font-medium">{{ t('settingsMediaManagement.unmonitorDeletedTitle') }}</div>
                 <div class="text-xs text-muted-foreground">
-                  Automatically unmonitor movies or episodes when their files are removed from disk and pruned on scan.
+                  {{ t('settingsMediaManagement.unmonitorDeletedDesc') }}
                 </div>
               </div>
             </label>
@@ -826,17 +837,17 @@ onBeforeUnmount(() => {
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2 font-medium">
                   <ShieldAlert class="size-4 text-amber-700 dark:text-amber-300" />
-                  Read-Only Safe Mode
+                  {{ t('settingsMediaManagement.readOnlyTitle') }}
                   <Badge
                     v-if="readOnlyEnvLocked"
                     variant="outline"
                     class="border-amber-500/50 text-[10px] text-amber-800 dark:text-amber-300"
                   >
-                    Locked via MARQUEE_READ_ONLY
+                    {{ t('settingsMediaManagement.readOnlyLockedBadge') }}
                   </Badge>
                 </div>
                 <div class="text-xs text-muted-foreground">
-                  Blocks all disk writes, imports, renames, recycle bin purges, and file deletions across Marquee while still allowing read-only library scanning and UI browsing. Ideal when testing against a large library.
+                  {{ t('settingsMediaManagement.readOnlyDesc') }}
                 </div>
               </div>
             </label>
@@ -844,7 +855,7 @@ onBeforeUnmount(() => {
 
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label>Sidecar Extensions (comma-separated)</Label>
+              <Label>{{ t('settingsMediaManagement.sidecarExtensionsLabel') }}</Label>
               <Input
                 v-model="extraExtsText"
                 :disabled="!config.import_extra_files"
@@ -854,7 +865,7 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="space-y-1.5">
-              <Label>Minimum Free Space (MB)</Label>
+              <Label>{{ t('settingsMediaManagement.minFreeSpaceLabel') }}</Label>
               <Input
                 v-model.number="config.minimum_free_space_mb"
                 type="number"
@@ -863,14 +874,14 @@ onBeforeUnmount(() => {
                 class="font-mono text-base sm:text-xs"
               />
               <p class="text-[11px] text-muted-foreground">
-                Prevent imports when the destination drive has less free space than this threshold (0 disables).
+                {{ t('settingsMediaManagement.minFreeSpaceHint') }}
               </p>
             </div>
           </div>
 
           <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div class="space-y-1.5 lg:col-span-2">
-              <Label for="mm-recycle-path">Recycle Bin Path (optional)</Label>
+              <Label for="mm-recycle-path">{{ t('settingsMediaManagement.recyclePathLabel') }}</Label>
               <div class="flex gap-2">
                 <Input
                   id="mm-recycle-path"
@@ -884,7 +895,7 @@ onBeforeUnmount(() => {
                   class="h-10 sm:h-9 shrink-0"
                   @click="showRecycleBrowser = !showRecycleBrowser"
                 >
-                  Browse
+                  {{ t('settingsMediaManagement.browse') }}
                 </Button>
               </div>
               <div
@@ -894,13 +905,14 @@ onBeforeUnmount(() => {
               >
                 <ShieldAlert class="mt-0.5 size-3.5 shrink-0" />
                 <span>
-                  <strong>Recycle Bin is not configured.</strong> Quality upgrades and disk deletions will permanently delete files with no recovery. Set a dedicated folder outside your library roots to enable safe recycling.
+                  <strong>{{ t('settingsMediaManagement.recycleNotConfiguredTitle') }}</strong>
+                  {{ t('settingsMediaManagement.recycleNotConfiguredDesc') }}
                 </span>
               </div>
             </div>
 
             <div class="space-y-1.5">
-              <Label for="mm-recycle-days">Recycle Bin Cleanup (Days)</Label>
+              <Label for="mm-recycle-days">{{ t('settingsMediaManagement.recycleCleanupDaysLabel') }}</Label>
               <Input
                 id="mm-recycle-days"
                 v-model.number="config.recycle_bin_cleanup_days"
@@ -911,7 +923,7 @@ onBeforeUnmount(() => {
                 class="h-10 sm:h-9 font-mono text-base sm:text-xs"
               />
               <p class="text-[11px] text-muted-foreground">
-                0 keeps recycled files indefinitely.
+                {{ t('settingsMediaManagement.recycleCleanupDaysHint') }}
               </p>
             </div>
           </div>
@@ -926,10 +938,10 @@ onBeforeUnmount(() => {
           <div class="grid gap-4 border-t pt-4 sm:grid-cols-2 lg:grid-cols-3">
             <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-2 text-sm">
               <input v-model="config.set_permissions" type="checkbox" class="size-4 accent-primary" />
-              Set Unix Permissions (chmod)
+              {{ t('settingsMediaManagement.setPermissionsLabel') }}
             </label>
             <div class="space-y-1">
-              <Label>Folder chmod</Label>
+              <Label>{{ t('settingsMediaManagement.folderChmodLabel') }}</Label>
               <Input
                 v-model="config.chmod_folder"
                 :disabled="!config.set_permissions"
@@ -937,7 +949,7 @@ onBeforeUnmount(() => {
               />
             </div>
             <div class="space-y-1">
-              <Label>File chmod</Label>
+              <Label>{{ t('settingsMediaManagement.fileChmodLabel') }}</Label>
               <Input
                 v-model="config.chmod_file"
                 :disabled="!config.set_permissions"
@@ -952,11 +964,11 @@ onBeforeUnmount(() => {
               variant="outline"
               class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
             >
-              Unsaved changes
+              {{ t('settingsMediaManagement.unsavedChanges') }}
             </Badge>
             <Button size="sm" :disabled="saving" @click="save">
               <Save class="size-3.5" />
-              {{ saving ? 'Saving…' : 'Save Settings' }}
+              {{ saving ? t('common.saving') : t('settingsMediaManagement.saveSettings') }}
             </Button>
           </div>
         </CardContent>
@@ -967,10 +979,10 @@ onBeforeUnmount(() => {
         <CardHeader>
           <CardTitle class="flex items-center gap-2">
             <FolderSync class="size-4" />
-            Bulk Organize &amp; Rename Existing Library
+            {{ t('settingsMediaManagement.organizeTitle') }}
           </CardTitle>
           <CardDescription>
-            Dry-run preview and rename existing library folders and files to match your current naming templates.
+            {{ t('settingsMediaManagement.organizeDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4">
@@ -978,18 +990,18 @@ onBeforeUnmount(() => {
             v-if="!canManageLibrary"
             class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200"
           >
-            Your role does not include <code class="font-mono">library.manage</code>, so bulk organize preview and rename are disabled.
+            {{ t('settingsMediaManagement.organizeNoPermissionPrefix') }} <code class="font-mono">library.manage</code>{{ t('settingsMediaManagement.organizeNoPermissionSuffix') }}
           </div>
           <div
             v-if="isDirty"
             class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200"
           >
-            You have unsaved naming template edits. Bulk Organize uses your last saved templates — click Save Settings first if you want to organize with your changes.
+            {{ t('settingsMediaManagement.organizeDirtyWarning') }}
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <select
               v-model="selectedLibraryId"
-              aria-label="Library to organize"
+              :aria-label="t('settingsMediaManagement.selectLibraryAria')"
               class="flex h-10 sm:h-9 w-full sm:w-auto sm:min-w-[220px] rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
             >
               <option v-for="lib in libraries" :key="lib.id" :value="lib.id">
@@ -1004,7 +1016,7 @@ onBeforeUnmount(() => {
               @click="runOrganizePreview(false)"
             >
               <FolderSync class="size-3.5" />
-              {{ previewingOrganize ? 'Calculating…' : 'Preview Rename' }}
+              {{ previewingOrganize ? t('settingsMediaManagement.calculating') : t('settingsMediaManagement.previewRename') }}
             </Button>
             <Button
               v-if="organizePreview && organizePreview.changes_count > 0"
@@ -1013,7 +1025,7 @@ onBeforeUnmount(() => {
               :disabled="!canManageLibrary || applyingOrganize || previewingOrganize"
               @click="organizeModalError = null; confirmOrganizeOpen = true"
             >
-              {{ applyingOrganize ? 'Renaming…' : `Apply ${organizePreview.changes_count} Rename(s)` }}
+              {{ applyingOrganize ? t('settingsMediaManagement.renaming') : t('settingsMediaManagement.applyRenames', { count: organizePreview.changes_count }) }}
             </Button>
           </div>
 
@@ -1025,15 +1037,15 @@ onBeforeUnmount(() => {
               <p v-for="(w, idx) in organizePreview.warnings" :key="idx">{{ w }}</p>
             </div>
             <div class="flex flex-wrap gap-2 text-xs">
-              <Badge variant="secondary">{{ organizePreview.total_files }} total</Badge>
+              <Badge variant="secondary">{{ t('settingsMediaManagement.totalFilesBadge', { count: organizePreview.total_files }) }}</Badge>
               <Badge :variant="organizePreview.changes_count > 0 ? 'default' : 'success'">
-                {{ organizePreview.changes_count }} to rename
+                {{ t('settingsMediaManagement.toRenameBadge', { count: organizePreview.changes_count }) }}
               </Badge>
               <Badge v-if="organizePreview.conflicts_count > 0" variant="destructive">
-                {{ organizePreview.conflicts_count }} conflict(s)
+                {{ t('settingsMediaManagement.conflictsBadge', { count: organizePreview.conflicts_count }) }}
               </Badge>
               <Badge v-if="organizePreview.missing_count > 0" variant="outline">
-                {{ organizePreview.missing_count }} missing on disk
+                {{ t('settingsMediaManagement.missingOnDiskBadge', { count: organizePreview.missing_count }) }}
               </Badge>
             </div>
 
@@ -1047,7 +1059,7 @@ onBeforeUnmount(() => {
                       variant="outline"
                       class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
                     >
-                      Auto-disambiguated
+                      {{ t('settingsMediaManagement.autoDisambiguated') }}
                     </Badge>
                     <Badge
                       :variant="plan.status === 'ready' ? 'success' : 'destructive'"
@@ -1065,7 +1077,7 @@ onBeforeUnmount(() => {
                   <span>{{ plan.target_relative_path }}</span>
                 </div>
                 <div v-if="plan.sidecars.length > 0" class="text-[11px] text-muted-foreground">
-                  + {{ plan.sidecars.length }} matching sidecar file(s)
+                  {{ t('settingsMediaManagement.sidecarsCount', { count: plan.sidecars.length }) }}
                 </div>
                 <div
                   v-if="plan.reason"
@@ -1077,7 +1089,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <p v-else class="text-xs text-muted-foreground">
-              All files in this library already match your naming templates.
+              {{ t('settingsMediaManagement.allFilesMatch') }}
             </p>
           </div>
         </CardContent>
@@ -1088,10 +1100,10 @@ onBeforeUnmount(() => {
         <CardHeader class="p-4 sm:p-6">
           <CardTitle class="flex items-center gap-2 text-base">
             <Ban class="size-4" />
-            Import Exclusions ({{ exclusions.length }})
+            {{ t('settingsMediaManagement.exclusionsTitle', { count: exclusions.length }) }}
           </CardTitle>
           <CardDescription>
-            Titles on this list are skipped during disk scans and blocked from re-adding via Discover until removed.
+            {{ t('settingsMediaManagement.exclusionsDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -1099,47 +1111,47 @@ onBeforeUnmount(() => {
             v-if="!canManageLibrary"
             class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200"
           >
-            Your role does not include <code class="font-mono">library.manage</code>, so adding or removing import exclusions is disabled.
+            {{ t('settingsMediaManagement.organizeNoPermissionPrefix') }} <code class="font-mono">library.manage</code>{{ t('settingsMediaManagement.exclusionsNoPermissionSuffix') }}
           </div>
           <div class="grid grid-cols-1 gap-3 rounded-md border p-3 sm:grid-cols-2 lg:grid-cols-4">
             <div class="space-y-1">
-              <Label for="excl-media-type" class="text-xs">Media Type</Label>
+              <Label for="excl-media-type" class="text-xs">{{ t('settingsMediaManagement.mediaTypeLabel') }}</Label>
               <select
                 id="excl-media-type"
                 v-model="newExclType"
                 :disabled="!canManageLibrary"
                 class="flex h-10 w-full rounded-md border border-input bg-background px-2.5 text-base sm:h-9 sm:text-sm"
               >
-                <option value="movies">Movies</option>
-                <option value="tv">TV Shows</option>
-                <option value="anime">Anime</option>
+                <option value="movies">{{ t('common.movies') }}</option>
+                <option value="tv">{{ t('common.tvShows') }}</option>
+                <option value="anime">{{ t('common.anime') }}</option>
               </select>
             </div>
             <div class="space-y-1">
-              <Label for="excl-tmdb-id" class="text-xs">TMDB ID</Label>
+              <Label for="excl-tmdb-id" class="text-xs">{{ t('settingsMediaManagement.tmdbIdLabel') }}</Label>
               <Input
                 id="excl-tmdb-id"
                 v-model="newExclTmdbId"
                 type="number"
                 min="1"
                 :disabled="!canManageLibrary"
-                placeholder="e.g. 27205"
+                :placeholder="t('settingsMediaManagement.tmdbIdPlaceholder')"
                 class="h-10 text-base sm:h-9 sm:text-sm"
               />
             </div>
             <div class="space-y-1">
-              <Label for="excl-title" class="text-xs">Title</Label>
+              <Label for="excl-title" class="text-xs">{{ t('settingsMediaManagement.titleLabel') }}</Label>
               <Input
                 id="excl-title"
                 v-model="newExclTitle"
                 :disabled="!canManageLibrary"
-                placeholder="e.g. Inception"
+                :placeholder="t('settingsMediaManagement.titlePlaceholder')"
                 class="h-10 text-base sm:h-9 sm:text-sm"
               />
             </div>
             <div class="flex items-end gap-2">
               <div class="w-24 space-y-1">
-                <Label for="excl-year" class="text-xs">Year</Label>
+                <Label for="excl-year" class="text-xs">{{ t('settingsMediaManagement.yearLabel') }}</Label>
                 <Input
                   id="excl-year"
                   v-model="newExclYear"
@@ -1158,7 +1170,7 @@ onBeforeUnmount(() => {
                 @click="addExclusion"
               >
                 <Plus class="size-3.5" />
-                {{ addingExclusion ? 'Adding…' : 'Add' }}
+                {{ addingExclusion ? t('settingsMediaManagement.adding') : t('settingsMediaManagement.add') }}
               </Button>
             </div>
           </div>
@@ -1166,7 +1178,7 @@ onBeforeUnmount(() => {
           <div v-if="exclusions.length > 0" class="space-y-2.5">
             <Input
               v-model="exclusionSearch"
-              placeholder="Filter exclusions by title, TMDB ID, or media type…"
+              :placeholder="t('settingsMediaManagement.filterExclusionsPlaceholder')"
               class="h-10 text-base sm:h-8 sm:text-sm"
             />
             <div v-if="filteredExclusions.length > 0" class="divide-y rounded-md border">
@@ -1184,7 +1196,7 @@ onBeforeUnmount(() => {
                     <Badge variant="outline" class="font-mono text-[10px]">TMDB #{{ excl.tmdb_id }}</Badge>
                   </div>
                   <p class="text-[11px] text-muted-foreground">
-                    Excluded {{ new Date(excl.created_at).toLocaleDateString() }}
+                    {{ t('settingsMediaManagement.excludedOn', { date: formatDate(excl.created_at, undefined, locale) }) }}
                   </p>
                 </div>
                 <Button
@@ -1192,22 +1204,24 @@ onBeforeUnmount(() => {
                   size="sm"
                   variant="ghost"
                   class="h-10 sm:h-8 shrink-0 text-destructive hover:text-destructive"
-                  :aria-label="`Remove exclusion for ${excl.title}`"
+                  :aria-label="t('settingsMediaManagement.removeExclusionAria', { title: excl.title })"
                   :disabled="deletingExclusionId === excl.id"
                   @click="exclusionModalError = null; confirmExclusion = excl"
                 >
                   <Trash2 class="size-4" />
-                  Remove
+                  {{ t('settingsMediaManagement.remove') }}
                 </Button>
               </div>
             </div>
             <p v-else class="rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground">
-              No exclusions match "{{ exclusionSearch }}".
+              {{ t('settingsMediaManagement.noMatchingExclusions', { query: exclusionSearch }) }}
             </p>
           </div>
 
           <p v-else class="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
-            No import exclusions yet. Check <span class="font-medium text-foreground">Add to Import Exclusion list</span> when deleting a title, or add one manually above.
+            {{ t('settingsMediaManagement.noExclusionsPrefix') }}
+            <span class="font-medium text-foreground">{{ t('settingsMediaManagement.noExclusionsStrong') }}</span>
+            {{ t('settingsMediaManagement.noExclusionsSuffix') }}
           </p>
         </CardContent>
       </Card>
@@ -1217,14 +1231,14 @@ onBeforeUnmount(() => {
         v-if="confirmOrganizeOpen && organizePreview"
         role="dialog"
         aria-modal="true"
-        :aria-label="`Apply ${organizePreview.changes_count} renames`"
+        :aria-label="t('settingsMediaManagement.confirmOrganizeAria', { count: organizePreview.changes_count })"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 p-4 sm:p-6">
-            <CardTitle class="text-base">Apply {{ organizePreview.changes_count }} Rename(s)?</CardTitle>
+            <CardTitle class="text-base">{{ t('settingsMediaManagement.confirmOrganizeTitle', { count: organizePreview.changes_count }) }}</CardTitle>
             <CardDescription>
-              This will rename and move {{ organizePreview.changes_count }} media file(s) (and any matching sidecars) on disk according to your saved naming templates.
+              {{ t('settingsMediaManagement.confirmOrganizeDesc', { count: organizePreview.changes_count }) }}
             </CardDescription>
           </CardHeader>
           <CardContent v-if="organizeModalError" class="pt-0">
@@ -1240,7 +1254,7 @@ onBeforeUnmount(() => {
               :disabled="applyingOrganize"
               @click="confirmOrganizeOpen = false"
             >
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
             <Button
               size="sm"
@@ -1248,7 +1262,7 @@ onBeforeUnmount(() => {
               :disabled="applyingOrganize"
               @click="applyOrganize"
             >
-              {{ applyingOrganize ? 'Renaming…' : 'Confirm Rename' }}
+              {{ applyingOrganize ? t('settingsMediaManagement.renaming') : t('settingsMediaManagement.confirmRename') }}
             </Button>
           </div>
         </Card>
@@ -1259,14 +1273,16 @@ onBeforeUnmount(() => {
         v-if="confirmExclusion"
         role="dialog"
         aria-modal="true"
-        aria-label="Remove Import Exclusion"
+        :aria-label="t('settingsMediaManagement.removeExclusionModalAria')"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 p-4 sm:p-6">
-            <CardTitle class="text-base text-destructive">Remove Import Exclusion?</CardTitle>
+            <CardTitle class="text-base text-destructive">{{ t('settingsMediaManagement.removeExclusionModalTitle') }}</CardTitle>
             <CardDescription>
-              Remove <span class="font-medium text-foreground">{{ confirmExclusion.title }}</span> (TMDB #{{ confirmExclusion.tmdb_id }}) from Import Exclusions? It will be allowed in future scans and Discover adds.
+              {{ t('settingsMediaManagement.removeExclusionModalPrefix') }}
+              <span class="font-medium text-foreground">{{ confirmExclusion.title }}</span>
+              {{ t('settingsMediaManagement.removeExclusionModalSuffix', { tmdbId: confirmExclusion.tmdb_id }) }}
             </CardDescription>
           </CardHeader>
           <CardContent v-if="exclusionModalError" class="pt-0">
@@ -1282,7 +1298,7 @@ onBeforeUnmount(() => {
               :disabled="Boolean(deletingExclusionId)"
               @click="confirmExclusion = null"
             >
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
             <Button
               size="sm"
@@ -1291,7 +1307,7 @@ onBeforeUnmount(() => {
               :disabled="deletingExclusionId === confirmExclusion.id"
               @click="confirmExclusion && removeExclusion(confirmExclusion)"
             >
-              {{ deletingExclusionId === confirmExclusion.id ? 'Removing…' : 'Remove' }}
+              {{ deletingExclusionId === confirmExclusion.id ? t('settingsMediaManagement.removing') : t('settingsMediaManagement.remove') }}
             </Button>
           </div>
         </Card>

@@ -4,20 +4,26 @@ import {
   ChevronDown,
   CircleCheck,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   Info,
   KeyRound,
+  LoaderCircle,
   Lock,
   Play,
   Plus,
   RefreshCw,
+  Server,
   ShieldAlert,
   Tv,
   Undo2,
+  UserCheck,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
@@ -55,6 +61,7 @@ interface AuthSettingsPayload {
     enabled: boolean
     client_identifier: string
     server_machine_id: string | null
+    server_name?: string | null
     allow_shared_users: boolean
     default_role: string
     auto_provision: boolean
@@ -117,7 +124,230 @@ const copiedCallback = ref(false)
 
 const availableRoles = ref<string[]>(['Admin', 'Moderator', 'User', 'Viewer'])
 const showOidcAdvanced = ref(false)
+const showPlexAdvanced = ref(false)
 const showJellyfinAdvanced = ref(false)
+
+interface DiscoveredPlexServer {
+  name: string
+  machine_id: string
+  product_version: string
+  owned: boolean
+}
+
+interface PlexServerUserAccess {
+  plex_id: string
+  username: string
+  email: string | null
+  thumb: string | null
+  is_owner: boolean
+  linked_user_id: string | null
+  linked_username: string | null
+  linked_roles: string[]
+}
+
+interface PlexLinkedUser {
+  plex_id: string
+  plex_username: string | null
+  plex_email: string | null
+  user_id: string
+  username: string
+  email: string | null
+  roles: string[]
+  created_at: string
+}
+
+interface MarqueeUserOption {
+  id: string
+  username: string
+  email: string | null
+  roles: string[]
+}
+
+const plexDiscovering = ref(false)
+const plexDiscoveryUrl = ref<string | null>(null)
+const plexPopupBlocked = ref(false)
+const plexDiscoveryToken = ref<string | null>(null)
+const plexDiscoveredServers = ref<DiscoveredPlexServer[]>([])
+const plexServerUsers = ref<PlexServerUserAccess[]>([])
+const plexLinkedUsers = ref<PlexLinkedUser[]>([])
+const plexMarqueeUsers = ref<MarqueeUserOption[]>([])
+const loadingPlexUsers = ref(false)
+const grantingPlexId = ref<string | null>(null)
+const revokingPlexId = ref<string | null>(null)
+/** Maps plex_id -> `"new:<role>"` or `"link:<marquee_user_id>"` */
+const plexGrantSelection = ref<Record<string, string>>({})
+
+let plexDiscoveryTimer: ReturnType<typeof setInterval> | null = null
+let plexDiscoveryPollInFlight = false
+let componentUnmounted = false
+
+function stopPlexDiscoveryPolling() {
+  if (plexDiscoveryTimer) {
+    clearInterval(plexDiscoveryTimer)
+    plexDiscoveryTimer = null
+  }
+  plexDiscovering.value = false
+  plexDiscoveryPollInFlight = false
+  plexDiscoveryUrl.value = null
+  plexPopupBlocked.value = false
+}
+
+async function loadPlexUsers() {
+  if (!authStore.hasPermission('system.users')) return
+  loadingPlexUsers.value = true
+  try {
+    const params = new URLSearchParams()
+    if (plexDiscoveryToken.value && settings.value?.plex.server_machine_id?.trim()) {
+      params.set('discovery_token', plexDiscoveryToken.value)
+      params.set('machine_id', settings.value.plex.server_machine_id.trim())
+    }
+    const qs = params.toString()
+    const data = await apiFetch<{
+      server_users: PlexServerUserAccess[]
+      linked_users: PlexLinkedUser[]
+      marquee_users: MarqueeUserOption[]
+    }>(`/api/v1/settings/auth/plex/users${qs ? `?${qs}` : ''}`)
+    plexServerUsers.value = data.server_users
+    plexLinkedUsers.value = data.linked_users
+    plexMarqueeUsers.value = data.marquee_users
+
+    // Seed default grant selections for any unlinked Plex server users
+    const nextSel: Record<string, string> = { ...plexGrantSelection.value }
+    for (const u of data.server_users) {
+      if (!u.linked_user_id && !nextSel[u.plex_id]) {
+        nextSel[u.plex_id] = u.is_owner && authStore.user?.id
+          ? `link:${authStore.user.id}`
+          : `new:${settings.value?.plex.default_role || 'User'}`
+      }
+    }
+    plexGrantSelection.value = nextSel
+  } catch (err) {
+    error.value = formatApiError(err, t('settingsAuth.plexUsersLoadFailed'))
+  } finally {
+    loadingPlexUsers.value = false
+  }
+}
+
+async function startPlexDiscovery() {
+  error.value = null
+  stopPlexDiscoveryPolling()
+  plexDiscovering.value = true
+  try {
+    const pin = await apiFetch<{ pin_id: number; code: string; auth_url: string }>(
+      '/api/v1/settings/auth/plex/discovery/pin',
+      { method: 'POST' },
+    )
+    if (componentUnmounted) return
+    plexDiscoveryUrl.value = pin.auth_url
+    const popup = window.open(pin.auth_url, 'marquee_plex_auth_setup', 'width=720,height=780')
+    plexPopupBlocked.value = !popup
+
+    const startedAt = Date.now()
+    plexDiscoveryTimer = setInterval(async () => {
+      if (componentUnmounted || plexDiscoveryPollInFlight) return
+      if (Date.now() - startedAt > 180_000) {
+        stopPlexDiscoveryPolling()
+        error.value = t('settingsAuth.plexDiscoveryTimedOut')
+        return
+      }
+      plexDiscoveryPollInFlight = true
+      try {
+        const res = await apiFetch<
+          | { status: 'pending' }
+          | { status: 'authenticated'; discovery_token: string; servers: DiscoveredPlexServer[] }
+        >(`/api/v1/settings/auth/plex/discovery/pin/${pin.pin_id}`)
+        if (res.status === 'authenticated') {
+          stopPlexDiscoveryPolling()
+          if (popup && !popup.closed) popup.close()
+          plexDiscoveryToken.value = res.discovery_token
+          plexDiscoveredServers.value = res.servers
+          if (settings.value && !settings.value.plex.server_machine_id?.trim() && res.servers.length > 0) {
+            const first = res.servers[0]
+            if (first) {
+              settings.value.plex.server_machine_id = first.machine_id
+              settings.value.plex.server_name = first.name
+            }
+          }
+          await loadPlexUsers()
+        }
+      } catch (err) {
+        stopPlexDiscoveryPolling()
+        error.value = formatApiError(err, t('settingsAuth.plexDiscoveryFailed'))
+      } finally {
+        plexDiscoveryPollInFlight = false
+      }
+    }, 2000)
+  } catch (err) {
+    stopPlexDiscoveryPolling()
+    error.value = formatApiError(err, t('settingsAuth.plexDiscoveryFailed'))
+  }
+}
+
+function selectDiscoveredPlexServer(machineId: string) {
+  if (!settings.value) return
+  settings.value.plex.server_machine_id = machineId || null
+  const found = plexDiscoveredServers.value.find((s) => s.machine_id === machineId)
+  settings.value.plex.server_name = found?.name ?? null
+  if (machineId && plexDiscoveryToken.value) {
+    void loadPlexUsers()
+  }
+}
+
+async function grantPlexUser(u: PlexServerUserAccess) {
+  error.value = null
+  grantingPlexId.value = u.plex_id
+  try {
+    const choice = plexGrantSelection.value[u.plex_id] || `new:${settings.value?.plex.default_role || 'User'}`
+    const payload: Record<string, unknown> = {
+      plex_id: u.plex_id,
+      plex_username: u.username,
+      plex_email: u.email,
+      plex_thumb: u.thumb,
+    }
+    if (choice.startsWith('link:')) {
+      payload.existing_user_id = choice.slice('link:'.length)
+    } else if (choice.startsWith('new:')) {
+      payload.role_name = choice.slice('new:'.length)
+    }
+    await apiFetch('/api/v1/settings/auth/plex/users/grant', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    flash(t('settingsAuth.plexUserGrantedNotice', { username: u.username }))
+    await loadPlexUsers()
+  } catch (err) {
+    error.value = formatApiError(err, t('settingsAuth.plexUserGrantFailed'))
+  } finally {
+    grantingPlexId.value = null
+  }
+}
+
+async function revokePlexUser(plexId: string) {
+  error.value = null
+  revokingPlexId.value = plexId
+  try {
+    await apiFetch(`/api/v1/settings/auth/plex/users/${encodeURIComponent(plexId)}`, {
+      method: 'DELETE',
+    })
+    flash(t('settingsAuth.plexUserRevokedNotice'))
+    await loadPlexUsers()
+  } catch (err) {
+    error.value = formatApiError(err, t('settingsAuth.plexUserRevokeFailed'))
+  } finally {
+    revokingPlexId.value = null
+  }
+}
+
+watch(activeTab, (tab) => {
+  if (tab === 'plex' && settings.value?.plex.enabled) {
+    void loadPlexUsers()
+  }
+})
+
+onUnmounted(() => {
+  componentUnmounted = true
+  stopPlexDiscoveryPolling()
+})
 const newOidcGroup = ref('')
 const newOidcRole = ref('User')
 const newFaGroup = ref('')
@@ -1008,65 +1238,329 @@ async function saveForwardAuth() {
           </label>
         </CardHeader>
 
-        <CardContent v-if="settings.plex.enabled" class="space-y-4 border-t p-4 sm:p-6">
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <Label for="plex-machine-id">
-                {{ t('settingsAuth.pmsMachineIdLabel') }} <span class="text-destructive">*</span>
-              </Label>
-              <Input
-                id="plex-machine-id"
-                v-model="settings.plex.server_machine_id"
-                class="text-base sm:text-sm"
-                :placeholder="t('settingsAuth.pmsMachineIdPlaceholder')"
-              />
+        <CardContent v-if="settings.plex.enabled" class="space-y-5 border-t p-4 sm:p-6">
+          <!-- Step 1: Connect Plex & Select Server -->
+          <div class="rounded-lg border bg-background/50 p-4 space-y-3">
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
+                  <Server class="size-4 shrink-0 text-muted-foreground" />
+                  {{ t('settingsAuth.plexConnectTitle') }}
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  {{ t('settingsAuth.plexConnectDesc') }}
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  size="sm"
+                  :variant="plexDiscoveryToken ? 'outline' : 'default'"
+                  class="h-10 sm:h-8"
+                  :disabled="plexDiscovering"
+                  @click="startPlexDiscovery"
+                >
+                  <LoaderCircle v-if="plexDiscovering" class="size-3.5 animate-spin" />
+                  <Play v-else class="size-3.5" />
+                  {{
+                    plexDiscovering
+                      ? t('settingsAuth.plexWaitingForAuth')
+                      : plexDiscoveryToken
+                        ? t('settingsAuth.plexReconnect')
+                        : t('settingsAuth.plexSignInToDiscover')
+                  }}
+                </Button>
+                <Button
+                  v-if="plexDiscovering"
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-8"
+                  :aria-label="t('settingsAuth.plexCancelDiscovery')"
+                  @click="stopPlexDiscoveryPolling"
+                >
+                  <X class="size-3.5" />
+                </Button>
+              </div>
             </div>
-            <div class="space-y-1.5">
-              <Label for="plex-default-role">{{ t('settingsAuth.plexDefaultRoleLabel') }}</Label>
-              <select
-                id="plex-default-role"
-                v-model="settings.plex.default_role"
-                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+
+            <div
+              v-if="plexDiscovering && plexDiscoveryUrl"
+              class="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+            >
+              <span v-if="plexPopupBlocked">{{ t('settingsAuth.plexPopupBlocked') }} </span>
+              <span v-else>{{ t('settingsAuth.plexWindowMissing') }} </span>
+              <a
+                :href="plexDiscoveryUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 font-medium underline underline-offset-2"
               >
-                <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+                {{ t('settingsAuth.plexOpenAuth') }}
+                <ExternalLink class="size-3" />
+              </a>
+            </div>
+
+            <div v-if="plexDiscoveredServers.length > 0" class="space-y-1.5">
+              <Label for="plex-server-select">{{ t('settingsAuth.plexSelectServerLabel') }}</Label>
+              <select
+                id="plex-server-select"
+                :value="settings.plex.server_machine_id ?? ''"
+                class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                @change="selectDiscoveredPlexServer(($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">{{ t('settingsAuth.plexSelectServerPlaceholder') }}</option>
+                <option
+                  v-for="srv in plexDiscoveredServers"
+                  :key="srv.machine_id"
+                  :value="srv.machine_id"
+                >
+                  {{ srv.name }} ({{ srv.owned ? t('settingsAuth.plexServerOwnerTag') : t('settingsAuth.plexServerSharedTag') }})
+                </option>
               </select>
             </div>
-          </div>
 
-          <div
-            v-if="plexMissingMachineId"
-            class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
-          >
-            <strong>{{ t('settingsAuth.plexMissingMachinePrefix') }}</strong>
-            {{ t('settingsAuth.plexMissingMachineBeforeEm') }}
-            <em>{{ t('settingsAuth.pmsMachineIdLabel') }}</em>
-            {{ t('settingsAuth.plexMissingMachineAfterEm') }}
-            <strong>{{ t('settingsAuth.plexMissingMachineSettingsPath') }}</strong>
-            {{ t('settingsAuth.plexMissingMachineBeforeCode') }}<code class="font-mono">machineIdentifier</code>{{ t('settingsAuth.plexMissingMachineAfterCode') }}
-          </div>
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div class="space-y-1.5 sm:col-span-2">
+                <Label for="plex-machine-id">
+                  {{ t('settingsAuth.pmsMachineIdLabel') }} <span class="text-destructive">*</span>
+                </Label>
+                <Input
+                  id="plex-machine-id"
+                  v-model="settings.plex.server_machine_id"
+                  class="font-mono text-base sm:text-sm"
+                  :placeholder="t('settingsAuth.pmsMachineIdPlaceholder')"
+                />
+                <p v-if="settings.plex.server_name" class="text-xs text-muted-foreground">
+                  {{ t('settingsAuth.plexConfiguredServerLabel') }} <strong class="text-foreground">{{ settings.plex.server_name }}</strong>
+                </p>
+              </div>
+            </div>
 
-          <div class="flex flex-wrap gap-x-6 gap-y-2">
-            <label
-              class="flex min-h-10 items-center gap-2 text-sm sm:min-h-0"
-              :class="!plexMissingMachineId ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'"
+            <div
+              v-if="plexMissingMachineId"
+              class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
             >
-              <input
-                v-model="settings.plex.allow_shared_users"
-                type="checkbox"
-                class="size-4 rounded accent-primary"
-                :disabled="plexMissingMachineId"
-              />
-              {{ t('settingsAuth.allowSharedPlexUsers') }}
-            </label>
-            <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
-              <input v-model="settings.plex.auto_provision" type="checkbox" class="size-4 rounded accent-primary" />
-              {{ t('settingsAuth.autoProvisionLabel') }}
-            </label>
+              <strong>{{ t('settingsAuth.plexMissingMachinePrefix') }}</strong>
+              {{ t('settingsAuth.plexMissingMachineBeforeEm') }}
+              <em>{{ t('settingsAuth.pmsMachineIdLabel') }}</em>
+              {{ t('settingsAuth.plexMissingMachineAfterEm') }}
+              <strong>{{ t('settingsAuth.plexMissingMachineSettingsPath') }}</strong>
+              {{ t('settingsAuth.plexMissingMachineBeforeCode') }}<code class="font-mono">machineIdentifier</code>{{ t('settingsAuth.plexMissingMachineAfterCode') }}
+            </div>
+
+            <!-- Collapsible Advanced: Automatic Provisioning -->
+            <div class="border-t pt-3">
+              <button
+                type="button"
+                class="flex min-h-10 items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground sm:min-h-0"
+                @click="showPlexAdvanced = !showPlexAdvanced"
+              >
+                <ChevronDown class="size-3.5 transition-transform" :class="showPlexAdvanced ? 'rotate-180' : ''" />
+                {{ t('settingsAuth.plexAdvancedProvisioning') }}
+              </button>
+              <div v-if="showPlexAdvanced" class="mt-3 space-y-3">
+                <div class="flex flex-wrap gap-x-6 gap-y-2">
+                  <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
+                    <input v-model="settings.plex.auto_provision" type="checkbox" class="size-4 rounded accent-primary" />
+                    {{ t('settingsAuth.autoProvisionLabel') }}
+                  </label>
+                  <label
+                    class="flex min-h-10 items-center gap-2 text-sm sm:min-h-0"
+                    :class="!plexMissingMachineId && settings.plex.auto_provision ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'"
+                  >
+                    <input
+                      v-model="settings.plex.allow_shared_users"
+                      type="checkbox"
+                      class="size-4 rounded accent-primary"
+                      :disabled="plexMissingMachineId || !settings.plex.auto_provision"
+                    />
+                    {{ t('settingsAuth.allowSharedPlexUsers') }}
+                  </label>
+                </div>
+                <div v-if="settings.plex.auto_provision" class="space-y-1.5 sm:max-w-xs">
+                  <Label for="plex-default-role">{{ t('settingsAuth.plexDefaultRoleLabel') }}</Label>
+                  <select
+                    id="plex-default-role"
+                    v-model="settings.plex.default_role"
+                    class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
+                  >
+                    <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="pt-1">
+              <Button size="sm" class="h-10 sm:h-8" :disabled="savingPlex || plexMissingMachineId" @click="savePlex">
+                {{ savingPlex ? t('common.saving') : t('settingsAuth.savePlex') }}
+              </Button>
+            </div>
           </div>
 
-          <Button size="sm" class="h-10 sm:h-8" :disabled="savingPlex || plexMissingMachineId" @click="savePlex">
-            {{ savingPlex ? t('common.saving') : t('settingsAuth.savePlex') }}
-          </Button>
+          <!-- Strict Default Info Banner -->
+          <div class="flex items-start gap-2 rounded-md border border-border bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground">
+            <Info class="mt-0.5 size-3.5 shrink-0 text-primary" />
+            <span>{{ t('settingsAuth.plexStrictDefaultNotice') }}</span>
+          </div>
+
+          <!-- Step 2: Discovered Plex Server Users (when signed in to Plex) -->
+          <div
+            v-if="plexDiscoveryToken && settings.plex.server_machine_id?.trim() && authStore.hasPermission('system.users')"
+            class="rounded-lg border bg-background/50 p-4 space-y-3"
+          >
+            <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex items-center gap-2 text-sm font-medium">
+                  <Users class="size-4 shrink-0 text-muted-foreground" />
+                  {{ t('settingsAuth.plexServerUsersTitle') }}
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  {{ t('settingsAuth.plexServerUsersDesc') }}
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                class="h-10 sm:h-8 shrink-0"
+                :disabled="loadingPlexUsers"
+                @click="loadPlexUsers"
+              >
+                <RefreshCw class="size-3.5" :class="loadingPlexUsers ? 'animate-spin' : ''" />
+                {{ t('settingsAuth.plexRefreshUsers') }}
+              </Button>
+            </div>
+
+            <div v-if="plexServerUsers.length === 0 && !loadingPlexUsers" class="text-xs text-muted-foreground">
+              {{ t('settingsAuth.plexNoServerUsers') }}
+            </div>
+
+            <div v-else class="divide-y rounded-md border bg-background">
+              <div
+                v-for="u in plexServerUsers"
+                :key="u.plex_id"
+                class="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div class="min-w-0 space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="truncate text-sm font-medium">{{ u.username }}</span>
+                    <Badge variant="outline" class="text-[10px]">
+                      {{ u.is_owner ? t('settingsAuth.plexServerOwnerTag') : t('settingsAuth.plexServerSharedTag') }}
+                    </Badge>
+                    <Badge
+                      v-if="u.linked_user_id"
+                      variant="secondary"
+                      class="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-[10px]"
+                    >
+                      {{ t('settingsAuth.plexAccessGrantedBadge') }}
+                    </Badge>
+                    <Badge v-else variant="outline" class="text-[10px] text-muted-foreground">
+                      {{ t('settingsAuth.plexNoAccessBadge') }}
+                    </Badge>
+                  </div>
+                  <p v-if="u.email" class="break-all text-xs text-muted-foreground">{{ u.email }}</p>
+                  <p v-if="u.linked_username" class="text-xs text-emerald-700 dark:text-emerald-400">
+                    {{ t('settingsAuth.plexLinkedToLabel', { username: u.linked_username }) }}
+                    <span v-if="u.linked_roles.length"> ({{ u.linked_roles.join(', ') }})</span>
+                  </p>
+                </div>
+
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center shrink-0">
+                  <template v-if="u.linked_user_id">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-10 sm:h-8"
+                      :disabled="revokingPlexId === u.plex_id"
+                      @click="revokePlexUser(u.plex_id)"
+                    >
+                      {{ revokingPlexId === u.plex_id ? t('settingsAuth.plexRevoking') : t('settingsAuth.plexRevokeAccess') }}
+                    </Button>
+                  </template>
+                  <template v-else>
+                    <select
+                      v-model="plexGrantSelection[u.plex_id]"
+                      :aria-label="t('settingsAuth.plexGrantTargetLabel')"
+                      class="flex h-10 sm:h-8 w-full sm:w-52 rounded-md border border-input bg-background px-2.5 py-1 text-base sm:text-xs"
+                    >
+                      <optgroup label="Link to existing Marquee user">
+                        <option v-for="mu in plexMarqueeUsers" :key="mu.id" :value="`link:${mu.id}`">
+                          {{ t('settingsAuth.plexLinkExistingOption', { username: mu.username }) }}
+                        </option>
+                      </optgroup>
+                      <optgroup label="Create new Marquee user">
+                        <option v-for="r in availableRoles" :key="r" :value="`new:${r}`">
+                          {{ t('settingsAuth.plexCreateNewUserOption', { role: r }) }}
+                        </option>
+                      </optgroup>
+                    </select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      class="h-10 sm:h-8 shrink-0"
+                      :disabled="grantingPlexId === u.plex_id"
+                      @click="grantPlexUser(u)"
+                    >
+                      <UserPlus class="size-3.5" />
+                      {{ grantingPlexId === u.plex_id ? t('settingsAuth.plexGranting') : t('settingsAuth.plexGrantAccess') }}
+                    </Button>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Currently Granted Plex Accounts (always visible when system.users is held) -->
+          <div
+            v-if="authStore.hasPermission('system.users')"
+            class="rounded-lg border bg-background/50 p-4 space-y-3"
+          >
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2 text-sm font-medium">
+                <UserCheck class="size-4 shrink-0 text-muted-foreground" />
+                {{ t('settingsAuth.plexGrantedUsersTitle') }}
+              </div>
+              <p class="text-xs text-muted-foreground">
+                {{ t('settingsAuth.plexGrantedUsersDesc') }}
+              </p>
+            </div>
+
+            <p v-if="plexLinkedUsers.length === 0 && !loadingPlexUsers" class="text-xs text-muted-foreground">
+              {{ t('settingsAuth.plexNoGrantedUsers') }}
+            </p>
+
+            <div v-else-if="plexLinkedUsers.length > 0" class="divide-y rounded-md border bg-background">
+              <div
+                v-for="lu in plexLinkedUsers"
+                :key="lu.plex_id"
+                class="flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div class="min-w-0 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="truncate text-sm font-medium">{{ lu.username }}</span>
+                    <Badge v-for="r in lu.roles" :key="r" variant="secondary" class="text-[10px]">
+                      {{ r }}
+                    </Badge>
+                  </div>
+                  <p class="break-all text-xs text-muted-foreground">
+                    Plex: {{ lu.plex_username || lu.plex_email || lu.plex_id }}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-8 shrink-0"
+                  :disabled="revokingPlexId === lu.plex_id"
+                  @click="revokePlexUser(lu.plex_id)"
+                >
+                  {{ revokingPlexId === lu.plex_id ? t('settingsAuth.plexRevoking') : t('settingsAuth.plexRevokeAccess') }}
+                </Button>
+              </div>
+            </div>
+          </div>
         </CardContent>
 
         <CardContent

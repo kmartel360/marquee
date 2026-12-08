@@ -294,6 +294,7 @@ const episodeFilter = ref<'all' | 'missing' | 'on_disk'>('all')
 
 // Edit Media Item drawer
 const showEdit = ref(false)
+const editQualityProfileId = ref('')
 const editMinAvail = ref('released')
 const editSeriesType = ref('standard')
 const editSeasonFolders = ref(true)
@@ -734,10 +735,26 @@ function initExpandedSeasons(seasons: SeasonItem[]) {
 let loadSeq = 0
 
 function syncEditFieldsFromItem(loaded: MediaItemDetail) {
+  const currentTarget =
+    loaded.versions.find((v) => v.id === activeVersionId.value) ?? loaded.versions[0] ?? null
+  editQualityProfileId.value = currentTarget?.quality_profile_id ?? ''
   editMinAvail.value = loaded.minimum_availability ?? 'released'
   editSeriesType.value = loaded.series_type ?? 'standard'
   editSeasonFolders.value = loaded.use_season_folders ?? true
   editTags.value = (loaded.tags ?? []).join(', ')
+}
+
+function buildProfilePatchPayload(vt: VersionTarget, nextProfileId: string): Record<string, unknown> {
+  const payload: Record<string, unknown> = { quality_profile_id: nextProfileId }
+  const nextProfile = compatibleProfiles.value.find((p) => p.id === nextProfileId)
+  if (nextProfile) {
+    const currentLabel = vt.label.trim().toLowerCase()
+    const prevProfileName = (vt.quality_profile_name ?? '').trim().toLowerCase()
+    if (!currentLabel || currentLabel === 'default' || (prevProfileName && currentLabel === prevProfileName)) {
+      payload.label = nextProfile.name
+    }
+  }
+  return payload
 }
 
 const backToLibraryPath = computed(() => {
@@ -884,6 +901,21 @@ async function saveEdit() {
         tags,
       }),
     })
+    const target =
+      item.value.versions.find((v) => v.id === activeVersionId.value) ?? item.value.versions[0] ?? null
+    if (
+      target &&
+      editQualityProfileId.value &&
+      editQualityProfileId.value !== (target.quality_profile_id ?? '')
+    ) {
+      item.value = await apiFetch<MediaItemDetail>(
+        `/api/v1/library/items/${item.value.id}/versions/${target.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(buildProfilePatchPayload(target, editQualityProfileId.value)),
+        },
+      )
+    }
     syncEditFieldsFromItem(item.value)
     showEdit.value = false
     notice.value = t('media.notices.settingsUpdated')
@@ -1608,6 +1640,19 @@ watch(activeVersionId, () => {
           </CardHeader>
           <CardContent class="space-y-4">
             <div class="grid gap-3 sm:grid-cols-2">
+              <div v-if="activeVersion && compatibleProfiles.length > 0" class="min-w-0 space-y-1">
+                <Label for="edit-quality-profile" class="text-xs">{{ t('media.versions.qualityProfileLabel') }}</Label>
+                <select
+                  id="edit-quality-profile"
+                  v-model="editQualityProfileId"
+                  class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
+                >
+                  <option v-if="!editQualityProfileId" value="">{{ t('media.versions.selectProfile') }}</option>
+                  <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
+                    {{ p.name }}
+                  </option>
+                </select>
+              </div>
               <div v-if="isMovie" class="min-w-0 space-y-1">
                 <Label for="edit-min-avail" class="text-xs">{{ t('media.editDrawer.minAvailability') }}</Label>
                 <select
@@ -2011,7 +2056,7 @@ watch(activeVersionId, () => {
                         class="h-10 sm:h-8 max-w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                         :title="t('media.versions.qualityProfileLabel')"
                         :aria-label="t('media.versions.qualityProfileLabel')"
-                        @change="patchVersion(activeVersion, { quality_profile_id: ($event.target as HTMLSelectElement).value })"
+                        @change="patchVersion(activeVersion, buildProfilePatchPayload(activeVersion, ($event.target as HTMLSelectElement).value))"
                       >
                         <option v-if="!activeVersion.quality_profile_id" value="">{{ t('media.versions.selectProfile') }}</option>
                         <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">

@@ -185,7 +185,8 @@ describe('DashboardView', () => {
 
     const wrapper = await mountDashboard([])
 
-    // Restricted user should not see Scan All or Queue link button
+    // Restricted user should not see Add Title, Scan All, or Queue link button
+    expect(wrapper.text()).not.toContain('Add Title')
     expect(wrapper.text()).not.toContain('Scan All')
     expect(wrapper.text()).toContain('Queue access restricted')
 
@@ -203,5 +204,29 @@ describe('DashboardView', () => {
     const lastMoveDown = wrapper.find('button[aria-label="Move Services & Integrations later"]')
     expect(lastMoveDown.exists()).toBe(true)
     expect(lastMoveDown.attributes('disabled')).toBeDefined()
+  })
+
+  it('shows Add Title button for library managers and opens the AddMediaModal', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.endsWith('/api/v1/libraries')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([{ id: 'lib-movies', name: 'Movies', media_type: 'movies', default_tier: '4k', root_folders: [] }]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+      }
+      return Promise.resolve(new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    })
+
+    const wrapper = await mountDashboard(['library.view', 'library.manage'])
+
+    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Title'))
+    expect(addBtn).toBeDefined()
+    await addBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 })
