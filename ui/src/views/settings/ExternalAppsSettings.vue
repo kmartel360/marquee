@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import {
   ArrowRight,
+  BookOpen,
   Check,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   Info,
@@ -13,6 +15,7 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import PageTabs from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
@@ -20,8 +23,12 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch, getBasePath } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
+import { formatDateTime } from '@/lib/format'
+
+const { t, locale } = useI18n()
 
 interface ProwlarrConfig {
   base_url: string
@@ -52,38 +59,39 @@ interface ProwlarrDeleteResult {
   removed_indexers: number
 }
 
-const activeTab = ref('prowlarr')
-const tabs = [
-  { id: 'prowlarr', label: 'Prowlarr Sync', icon: Plug },
-  { id: 'arr-v3', label: 'Arr v3 API (External Apps)', icon: KeyRound },
-]
+const activeTab = ref('native-api')
+const tabs = computed(() => [
+  { id: 'native-api', label: t('settingsExternalApps.tabNativeApi'), icon: BookOpen },
+  { id: 'prowlarr', label: t('settingsExternalApps.tabProwlarr'), icon: Plug },
+  { id: 'arr-v3', label: t('settingsExternalApps.tabArrV3'), icon: KeyRound },
+])
 
-const COMPANION_APPS = [
+const companionApps = computed(() => [
   {
     id: 'recyclarr',
     name: 'Recyclarr & Profilarr',
-    role: 'Quality Profiles, Custom Formats, Size Definitions & Naming Config',
+    role: t('settingsExternalApps.apps.recyclarrRole'),
     scopes: ['library.view', 'system.settings'],
   },
   {
     id: 'seerr',
     name: 'Overseerr / Jellyseerr / Seerr',
-    role: 'User Requests, Media Lookup, Auto-Add & Search Triggers',
+    role: t('settingsExternalApps.apps.seerrRole'),
     scopes: ['library.view', 'library.manage', 'queue.manage'],
   },
   {
     id: 'bazarr',
     name: 'Bazarr',
-    role: 'Automated Subtitles (Movies, Series, Episodes, Files & Tags)',
+    role: t('settingsExternalApps.apps.bazarrRole'),
     scopes: ['library.view'],
   },
   {
     id: 'homepage',
     name: 'Homepage / Homarr / Organizr',
-    role: 'Dashboard Widgets (Counts, Queue, Calendar & Health)',
+    role: t('settingsExternalApps.apps.homepageRole'),
     scopes: ['library.view', 'queue.view', 'calendar.view'],
   },
-] as const
+])
 
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -145,9 +153,9 @@ const prowlarrBusy = computed(
 )
 
 const syncDisabledReason = computed(() => {
-  if (!prowlarrUrl.value.trim()) return 'Enter your Prowlarr URL to enable syncing.'
+  if (!prowlarrUrl.value.trim()) return t('settingsExternalApps.syncDisabledNoUrl')
   if ((!prowlarrHasKey.value || clearProwlarrApiKey.value) && !prowlarrApiKey.value.trim()) {
-    return 'Enter your Prowlarr API key to enable syncing.'
+    return t('settingsExternalApps.syncDisabledNoKey')
   }
   return null
 })
@@ -162,19 +170,64 @@ const appOrigin = computed(() => {
   return `${window.location.origin}${getBasePath()}`
 })
 
+const nativeEndpoints = computed(() => [
+  {
+    id: 'native-base',
+    label: t('settingsExternalApps.nativeBaseLabel'),
+    description: t('settingsExternalApps.nativeBaseDesc'),
+    url: `${appOrigin.value}/api/v1`,
+  },
+  {
+    id: 'openapi-spec',
+    label: t('settingsExternalApps.openApiLabel'),
+    description: t('settingsExternalApps.openApiDesc'),
+    url: `${appOrigin.value}/api/v1/openapi.json`,
+  },
+  {
+    id: 'system-summary',
+    label: t('settingsExternalApps.systemSummaryLabel'),
+    description: t('settingsExternalApps.systemSummaryDesc'),
+    url: `${appOrigin.value}/api/v1/system/summary`,
+  },
+])
+
+const homepageWidgetSnippet = computed(
+  () => `- Marquee:
+    icon: marquee.png
+    href: ${appOrigin.value || 'http://marquee:9898'}
+    widget:
+      type: customapi
+      url: ${appOrigin.value || 'http://marquee:9898'}/api/v1/system/summary
+      method: GET
+      headers:
+        Authorization: Bearer YOUR_MARQUEE_API_KEY
+      mappings:
+        - field: movies.total
+          label: Movies
+        - field: series.total
+          label: Series
+        - field: movies.missing
+          label: Missing
+        - field: queue.active
+          label: Queue`,
+)
+
+const curlQuickTestSnippet = computed(
+  () => `curl -sS -H "Authorization: Bearer YOUR_MARQUEE_API_KEY" \\
+  "${appOrigin.value || 'http://marquee:9898'}/api/v1/system/summary"`,
+)
+
 const arrEndpoints = computed(() => [
   {
     id: 'radarr',
-    label: 'Radarr v3 Base URL',
-    description:
-      'For Recyclarr & Profilarr (Movies — Quality Profiles, Custom Formats & Definitions)',
+    label: t('settingsExternalApps.radarrEndpointLabel'),
+    description: t('settingsExternalApps.radarrEndpointDesc'),
     url: `${appOrigin.value}/radarr`,
   },
   {
     id: 'sonarr',
-    label: 'Sonarr v3 Base URL',
-    description:
-      'For Recyclarr & Profilarr (TV & Anime — Quality Profiles, Custom Formats & Definitions)',
+    label: t('settingsExternalApps.sonarrEndpointLabel'),
+    description: t('settingsExternalApps.sonarrEndpointDesc'),
     url: `${appOrigin.value}/sonarr`,
   },
 ])
@@ -220,8 +273,7 @@ async function load() {
     const pw = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr')
     applyProwlarrConfig(pw)
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to load integration settings'
+    error.value = formatApiError(err, 'settingsExternalApps.loadFailed')
   } finally {
     loading.value = false
   }
@@ -248,11 +300,10 @@ async function saveProwlarr() {
     applyProwlarrConfig(saved)
     confirmDeleteProwlarr.value = false
     notice.value = saved.has_api_key
-      ? 'Prowlarr settings saved (API key encrypted at rest).'
-      : 'Prowlarr settings saved.'
+      ? t('settingsExternalApps.prowlarrSavedWithKey')
+      : t('settingsExternalApps.prowlarrSaved')
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to save Prowlarr settings'
+    error.value = formatApiError(err, 'settingsExternalApps.prowlarrSaveFailed')
   } finally {
     savingProwlarr.value = false
   }
@@ -273,8 +324,7 @@ async function testProwlarr() {
     })
     notice.value = res.message
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Prowlarr connection test failed'
+    error.value = formatApiError(err, 'settingsExternalApps.prowlarrTestFailed')
   } finally {
     testingProwlarr.value = false
   }
@@ -313,10 +363,10 @@ async function syncProwlarrNow() {
       }),
     })
     prowlarrWarnings.value = res.warnings
-    notice.value = `Prowlarr sync complete — ${res.summary}`
+    notice.value = t('settingsExternalApps.prowlarrSyncComplete', { summary: res.summary })
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr sync failed'
+    error.value = formatApiError(err, 'settingsExternalApps.prowlarrSyncFailed')
   } finally {
     syncingProwlarr.value = false
   }
@@ -350,11 +400,14 @@ async function deleteProwlarr() {
     })
     notice.value =
       res.removed_indexers > 0
-        ? `Prowlarr integration deleted and removed ${res.removed_indexers} synced indexer${res.removed_indexers === 1 ? '' : 's'}.`
-        : 'Prowlarr integration deleted.'
+        ? t(
+            'settingsExternalApps.prowlarrDeletedWithIndexers',
+            { count: res.removed_indexers },
+            res.removed_indexers,
+          )
+        : t('settingsExternalApps.prowlarrDeleted')
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to delete Prowlarr integration'
+    error.value = formatApiError(err, 'settingsExternalApps.prowlarrDeleteFailed')
   } finally {
     deletingProwlarr.value = false
   }
@@ -371,7 +424,7 @@ async function copyText(id: string, value: string) {
       copyTimer = null
     }, 2000)
   } else {
-    copyError.value = 'Could not copy to clipboard — please select and copy manually.'
+    copyError.value = t('settingsExternalApps.copyFailed')
   }
 }
 
@@ -383,10 +436,141 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="space-y-6">
-    <PageTabs v-model="activeTab" :tabs="tabs" aria-label="External integrations sections" />
+    <PageTabs v-model="activeTab" :tabs="tabs" :aria-label="t('settingsExternalApps.tabsAria')" />
+
+    <!-- Native API Tab (Recommended) -->
+    <template v-if="activeTab === 'native-api'">
+      <div
+        v-if="copyError"
+        role="alert"
+        class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive"
+      >
+        {{ copyError }}
+      </div>
+
+      <Card>
+        <CardHeader
+          class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0"
+        >
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+              <BookOpen class="size-4" />
+              {{ t('settingsExternalApps.nativeCardTitle') }}
+              <Badge
+                variant="outline"
+                class="border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-400"
+              >
+                OpenAPI 3.1
+              </Badge>
+            </CardTitle>
+            <CardDescription>
+              {{ t('settingsExternalApps.nativeCardDesc') }}
+            </CardDescription>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <Button as-child size="sm" class="h-10 sm:h-8">
+              <a :href="`${appOrigin}/api/docs`" target="_blank" rel="noopener noreferrer">
+                {{ t('settingsExternalApps.openApiExplorer') }}
+                <ExternalLink class="size-3.5" />
+              </a>
+            </Button>
+            <Button as-child size="sm" variant="outline" class="h-10 sm:h-8">
+              <RouterLink to="/settings/security?preset=homepage">
+                {{ t('settingsExternalApps.createScopedKey') }}
+                <ArrowRight class="size-3.5" />
+              </RouterLink>
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent class="space-y-3 p-4 pt-0 sm:p-6 sm:pt-0">
+          <div
+            v-for="ep in nativeEndpoints"
+            :key="ep.id"
+            class="flex items-start justify-between gap-3 rounded-md border bg-muted/20 p-3"
+          >
+            <div class="min-w-0 flex-1 space-y-1">
+              <p class="text-sm font-medium">{{ ep.label }}</p>
+              <p class="text-xs text-muted-foreground">{{ ep.description }}</p>
+              <code class="block break-all font-mono text-xs text-foreground">{{ ep.url }}</code>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-10 shrink-0 sm:h-8"
+              :aria-label="t('settingsExternalApps.copyAria', { label: ep.label })"
+              @click="copyText(ep.id, ep.url)"
+            >
+              <Check v-if="copiedKey === ep.id" class="size-3.5 text-emerald-700 dark:text-emerald-400" />
+              <Copy v-else class="size-3.5" />
+              {{ copiedKey === ep.id ? t('settingsExternalApps.copied') : t('settingsExternalApps.copy') }}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <!-- Homepage Native CustomAPI Widget Snippet -->
+      <Card>
+        <CardHeader
+          class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0"
+        >
+          <div class="min-w-0 space-y-1">
+            <CardTitle class="text-base">{{ t('settingsExternalApps.homepageWidgetTitle') }}</CardTitle>
+            <CardDescription>
+              {{ t('settingsExternalApps.homepageWidgetDescPrefix') }}
+              <code class="font-mono">gethomepage</code>
+              {{ t('settingsExternalApps.homepageWidgetDescMiddle') }}
+              <code class="font-mono">library.view</code>
+              {{ t('settingsExternalApps.homepageWidgetDescSuffix') }}
+            </CardDescription>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-10 sm:h-8"
+              @click="copyText('homepage-yaml', homepageWidgetSnippet)"
+            >
+              <Check
+                v-if="copiedKey === 'homepage-yaml'"
+                class="size-3.5 text-emerald-700 dark:text-emerald-400"
+              />
+              <Copy v-else class="size-3.5" />
+              {{ copiedKey === 'homepage-yaml' ? t('settingsExternalApps.copied') : t('settingsExternalApps.copyYaml') }}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+          <pre
+            class="overflow-x-auto rounded-md border bg-muted/30 p-3 font-mono text-xs text-foreground"
+          >{{ homepageWidgetSnippet }}</pre>
+
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-xs font-medium text-muted-foreground">{{ t('settingsExternalApps.quickCurlTitle') }}</p>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="h-10 sm:h-7"
+                @click="copyText('curl-test', curlQuickTestSnippet)"
+              >
+                <Check
+                  v-if="copiedKey === 'curl-test'"
+                  class="size-3.5 text-emerald-700 dark:text-emerald-400"
+                />
+                <Copy v-else class="size-3.5" />
+                {{ copiedKey === 'curl-test' ? t('settingsExternalApps.copied') : t('settingsExternalApps.copy') }}
+              </Button>
+            </div>
+            <pre
+              class="overflow-x-auto rounded-md border bg-muted/30 p-3 font-mono text-xs text-foreground"
+            >{{ curlQuickTestSnippet }}</pre>
+          </div>
+        </CardContent>
+      </Card>
+    </template>
 
     <!-- Prowlarr Sync Tab -->
-    <template v-if="activeTab === 'prowlarr'">
+    <template v-else-if="activeTab === 'prowlarr'">
       <div
         v-if="error"
         class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive break-words"
@@ -407,30 +591,29 @@ onBeforeUnmount(() => {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <Plug class="size-4" />
-              Prowlarr Pull Sync
+              {{ t('settingsExternalApps.prowlarrCardTitle') }}
               <Badge v-if="savedProwlarrConfigured && prowlarrHasKey" variant="success">
-                Configured
+                {{ t('settingsExternalApps.configuredBadge') }}
               </Badge>
               <Badge
                 v-if="hasUnsavedProwlarrChanges"
                 variant="outline"
                 class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
               >
-                Unsaved changes
+                {{ t('settingsExternalApps.unsavedChanges') }}
               </Badge>
             </CardTitle>
             <CardDescription>
-              Pull configured Newznab/Torznab indexers and supported download clients directly from
-              your Prowlarr instance into Marquee.
+              {{ t('settingsExternalApps.prowlarrCardDesc') }}
             </CardDescription>
           </div>
         </CardHeader>
         <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
-          <p v-if="loading" class="text-sm text-muted-foreground">Loading Prowlarr settings…</p>
+          <p v-if="loading" class="text-sm text-muted-foreground">{{ t('settingsExternalApps.loadingProwlarr') }}</p>
           <template v-else>
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div class="space-y-1.5">
-                <Label for="prowlarr-url">Prowlarr URL</Label>
+                <Label for="prowlarr-url">{{ t('settingsExternalApps.prowlarrUrlLabel') }}</Label>
                 <Input
                   id="prowlarr-url"
                   v-model="prowlarrUrl"
@@ -439,7 +622,7 @@ onBeforeUnmount(() => {
                 />
               </div>
               <div class="space-y-1.5">
-                <Label for="prowlarr-api-key">Prowlarr API Key</Label>
+                <Label for="prowlarr-api-key">{{ t('settingsExternalApps.prowlarrKeyLabel') }}</Label>
                 <div class="flex items-center gap-1.5">
                   <Input
                     id="prowlarr-api-key"
@@ -448,10 +631,10 @@ onBeforeUnmount(() => {
                     class="min-w-0 flex-1 text-base sm:text-sm"
                     :placeholder="
                       clearProwlarrApiKey
-                        ? 'Will be cleared on save'
+                        ? t('settingsExternalApps.keyPlaceholderClear')
                         : prowlarrHasKey
-                          ? 'Saved (leave blank to keep)'
-                          : 'Encrypted at rest'
+                          ? t('settingsExternalApps.keyPlaceholderKeep')
+                          : t('settingsExternalApps.keyPlaceholderEncrypted')
                     "
                     @input="clearProwlarrApiKey = false"
                   />
@@ -460,7 +643,7 @@ onBeforeUnmount(() => {
                     variant="outline"
                     size="sm"
                     class="size-10 shrink-0 p-0 sm:size-9"
-                    :aria-label="showProwlarrKey ? 'Hide API key' : 'Show API key'"
+                    :aria-label="showProwlarrKey ? t('settingsExternalApps.hideKeyAria') : t('settingsExternalApps.showKeyAria')"
                     @click="showProwlarrKey = !showProwlarrKey"
                   >
                     <EyeOff v-if="showProwlarrKey" class="size-4" />
@@ -477,7 +660,7 @@ onBeforeUnmount(() => {
                       if (clearProwlarrApiKey) prowlarrApiKey = ''
                     "
                   >
-                    {{ clearProwlarrApiKey ? 'Undo Clear' : 'Clear' }}
+                    {{ clearProwlarrApiKey ? t('settingsExternalApps.undoClear') : t('settingsExternalApps.clear') }}
                   </Button>
                 </div>
               </div>
@@ -490,7 +673,7 @@ onBeforeUnmount(() => {
                   type="checkbox"
                   class="mt-0.5 size-4 shrink-0 rounded border-input accent-primary"
                 />
-                <span>Sync Indexers</span>
+                <span>{{ t('settingsExternalApps.syncIndexers') }}</span>
               </label>
               <label class="flex min-h-10 cursor-pointer items-start gap-2.5 sm:min-h-8">
                 <input
@@ -499,7 +682,7 @@ onBeforeUnmount(() => {
                   class="mt-0.5 size-4 shrink-0 rounded border-input accent-primary"
                 />
                 <span>
-                  Sync Download Clients
+                  {{ t('settingsExternalApps.syncDownloadClients') }}
                   <span class="block text-xs text-muted-foreground">
                     qBittorrent, Transmission, Deluge, rTorrent, Blackhole, SABnzbd, NZBGet
                   </span>
@@ -512,9 +695,9 @@ onBeforeUnmount(() => {
                   class="mt-0.5 size-4 shrink-0 rounded border-input accent-primary"
                 />
                 <span>
-                  Auto-sync daily
+                  {{ t('settingsExternalApps.autoSyncDaily') }}
                   <span class="block text-xs text-muted-foreground">
-                    Runs via the scheduled <code class="font-mono">prowlarr_sync</code> task.
+                    {{ t('settingsExternalApps.autoSyncHintPrefix') }} <code class="font-mono">prowlarr_sync</code> {{ t('settingsExternalApps.autoSyncHintSuffix') }}
                   </span>
                 </span>
               </label>
@@ -525,9 +708,9 @@ onBeforeUnmount(() => {
                   class="mt-0.5 size-4 shrink-0 rounded border-input accent-primary"
                 />
                 <span>
-                  Prune removed indexers
+                  {{ t('settingsExternalApps.pruneRemoved') }}
                   <span class="block text-xs text-muted-foreground">
-                    Delete Prowlarr-synced indexers that no longer exist in Prowlarr.
+                    {{ t('settingsExternalApps.pruneRemovedHint') }}
                   </span>
                 </span>
               </label>
@@ -538,9 +721,9 @@ onBeforeUnmount(() => {
                   class="mt-0.5 size-4 shrink-0 rounded border-input accent-primary"
                 />
                 <span>
-                  Allow Self-Signed TLS
+                  {{ t('settingsExternalApps.allowSelfSignedTls') }}
                   <span class="block text-xs text-muted-foreground">
-                    Applies to Prowlarr API requests as well as synced indexers and download clients.
+                    {{ t('settingsExternalApps.allowSelfSignedTlsHint') }}
                   </span>
                 </span>
               </label>
@@ -555,7 +738,7 @@ onBeforeUnmount(() => {
                 @click="testProwlarr"
               >
                 <Radio class="size-3.5" />
-                {{ testingProwlarr ? 'Testing…' : 'Test Prowlarr' }}
+                {{ testingProwlarr ? t('settingsExternalApps.testing') : t('settingsExternalApps.testProwlarr') }}
               </Button>
               <Button
                 size="sm"
@@ -564,7 +747,7 @@ onBeforeUnmount(() => {
                 :disabled="prowlarrBusy || !prowlarrUrl.trim()"
                 @click="saveProwlarr"
               >
-                {{ savingProwlarr ? 'Saving…' : 'Save Settings' }}
+                {{ savingProwlarr ? t('common.saving') : t('settingsExternalApps.saveSettings') }}
               </Button>
               <Button
                 size="sm"
@@ -573,7 +756,7 @@ onBeforeUnmount(() => {
                 @click="syncProwlarrNow"
               >
                 <RefreshCw class="size-3.5" :class="{ 'animate-spin': syncingProwlarr }" />
-                {{ syncingProwlarr ? 'Syncing…' : 'Sync Now' }}
+                {{ syncingProwlarr ? t('settingsExternalApps.syncing') : t('settingsExternalApps.syncNow') }}
               </Button>
               <Button
                 v-if="savedProwlarrConfigured && !confirmDeleteProwlarr"
@@ -584,7 +767,7 @@ onBeforeUnmount(() => {
                 @click="confirmDeleteProwlarr = true"
               >
                 <Trash2 class="size-3.5" />
-                Delete Integration
+                {{ t('settingsExternalApps.deleteIntegration') }}
               </Button>
             </div>
 
@@ -597,8 +780,7 @@ onBeforeUnmount(() => {
               class="space-y-3 rounded-md border border-destructive/40 bg-destructive/10 p-3.5 text-xs"
             >
               <p class="text-destructive">
-                Delete Prowlarr integration? This will remove the saved Prowlarr URL and API key.
-                Native Marquee indexers and download clients always remain intact.
+                {{ t('settingsExternalApps.deleteConfirmText') }}
               </p>
               <label class="flex min-h-9 cursor-pointer items-center gap-2 text-foreground">
                 <input
@@ -606,7 +788,7 @@ onBeforeUnmount(() => {
                   type="checkbox"
                   class="size-4 rounded border-input accent-destructive"
                 />
-                <span>Also remove indexers synced from Prowlarr</span>
+                <span>{{ t('settingsExternalApps.alsoRemoveSynced') }}</span>
               </label>
               <div class="flex flex-wrap items-center justify-end gap-2">
                 <Button
@@ -616,7 +798,7 @@ onBeforeUnmount(() => {
                   :disabled="deletingProwlarr"
                   @click="confirmDeleteProwlarr = false"
                 >
-                  Cancel
+                  {{ t('common.cancel') }}
                 </Button>
                 <Button
                   size="sm"
@@ -626,16 +808,16 @@ onBeforeUnmount(() => {
                   @click="deleteProwlarr"
                 >
                   <Trash2 class="size-3.5" />
-                  {{ deletingProwlarr ? 'Deleting…' : 'Confirm Delete' }}
+                  {{ deletingProwlarr ? t('settingsExternalApps.deleting') : t('settingsExternalApps.confirmDelete') }}
                 </Button>
               </div>
             </div>
 
             <div v-if="prowlarrLastSummary" class="text-xs text-muted-foreground">
-              Last sync:
+              {{ t('settingsExternalApps.lastSyncLabel') }}
               <span class="font-medium text-foreground">{{ prowlarrLastSummary }}</span>
               <span v-if="prowlarrLastSyncAt">
-                ({{ new Date(prowlarrLastSyncAt).toLocaleString() }})
+                ({{ formatDateTime(prowlarrLastSyncAt, undefined, locale) }})
               </span>
             </div>
 
@@ -659,21 +841,22 @@ onBeforeUnmount(() => {
         {{ copyError }}
       </div>
 
-      <!-- Pull-Only Prowlarr Clarification Banner -->
+      <!-- Legacy Compatibility Bridge Banner -->
       <div
         class="flex items-start gap-3 rounded-md border border-blue-500/30 bg-blue-500/5 p-3.5 text-xs text-muted-foreground"
       >
-        <Info class="mt-0.5 size-4 shrink-0 text-blue-500" />
+        <Info class="mt-0.5 size-4 shrink-0 text-blue-600 dark:text-blue-400" />
         <div class="min-w-0 space-y-1">
           <p class="font-medium text-foreground">
-            Compatible with Recyclarr, Profilarr, Seerr, Bazarr &amp; Dashboard Widgets
+            {{ t('settingsExternalApps.legacyBridgeTitle') }}
           </p>
           <p>
-            Marquee exposes Radarr &amp; Sonarr v3 endpoints for quality &amp; naming sync
-            (Recyclarr / Profilarr), media requests (Overseerr / Jellyseerr / Seerr), subtitles
-            (Bazarr), and dashboard widgets (Homepage / Homarr). To connect
-            <strong>Prowlarr</strong>, use the <strong>Prowlarr Sync</strong> tab instead of adding
-            Marquee as an app inside Prowlarr.
+            {{ t('settingsExternalApps.legacyBridgeDescPrefix') }}
+            <strong>{{ t('settingsExternalApps.tabNativeApi') }}</strong>
+            {{ t('settingsExternalApps.legacyBridgeDescMiddle') }}
+            <strong>Prowlarr</strong>{{ t('settingsExternalApps.legacyBridgeDescUse') }}
+            <strong>{{ t('settingsExternalApps.tabProwlarr') }}</strong>
+            {{ t('settingsExternalApps.legacyBridgeDescSuffix') }}
           </p>
         </div>
       </div>
@@ -681,15 +864,15 @@ onBeforeUnmount(() => {
       <!-- Supported Companion Apps & Least-Privilege Scopes -->
       <Card>
         <CardHeader class="p-4 sm:p-6">
-          <CardTitle class="text-base">Supported Companion Apps &amp; Scopes</CardTitle>
+          <CardTitle class="text-base">{{ t('settingsExternalApps.companionAppsTitle') }}</CardTitle>
           <CardDescription>
-            Create a least-privilege scoped API key for each app using its preset below.
+            {{ t('settingsExternalApps.companionAppsDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
           <div class="divide-y rounded-md border">
             <div
-              v-for="app in COMPANION_APPS"
+              v-for="app in companionApps"
               :key="app.id"
               class="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between"
             >
@@ -710,7 +893,7 @@ onBeforeUnmount(() => {
               <div class="flex shrink-0 items-center gap-2">
                 <Button as-child size="sm" variant="outline" class="h-10 sm:h-8">
                   <RouterLink :to="`/settings/security?preset=${app.id}`">
-                    Create Scoped Key
+                    {{ t('settingsExternalApps.createScopedKey') }}
                     <ArrowRight class="size-3.5" />
                   </RouterLink>
                 </Button>
@@ -727,19 +910,23 @@ onBeforeUnmount(() => {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <KeyRound class="size-4" />
-              Radarr &amp; Sonarr v3 Endpoints
+              {{ t('settingsExternalApps.arrEndpointsTitle') }}
             </CardTitle>
             <CardDescription>
-              Authenticate with an API key via <code class="font-mono">X-Api-Key</code> or
-              <code class="font-mono">?apikey=</code>. Required scopes:
-              <code class="font-mono">library.view</code> (reads) and
-              <code class="font-mono">system.settings</code> (sync writes).
+              {{ t('settingsExternalApps.arrEndpointsDescPrefix') }}
+              <code class="font-mono">X-Api-Key</code>
+              {{ t('settingsExternalApps.arrEndpointsDescOr') }}
+              <code class="font-mono">?apikey=</code>{{ t('settingsExternalApps.arrEndpointsDescScopes') }}
+              <code class="font-mono">library.view</code>
+              {{ t('settingsExternalApps.arrEndpointsDescReads') }}
+              <code class="font-mono">system.settings</code>
+              {{ t('settingsExternalApps.arrEndpointsDescWrites') }}
             </CardDescription>
           </div>
           <div class="flex flex-wrap items-center gap-2 shrink-0">
             <Button as-child size="sm" variant="outline" class="h-10 sm:h-8">
               <RouterLink to="/settings/security">
-                Manage API Keys
+                {{ t('settingsExternalApps.manageApiKeys') }}
                 <ArrowRight class="size-3.5" />
               </RouterLink>
             </Button>
@@ -760,12 +947,12 @@ onBeforeUnmount(() => {
               size="sm"
               variant="outline"
               class="h-10 shrink-0 sm:h-8"
-              :aria-label="`Copy ${ep.label}`"
+              :aria-label="t('settingsExternalApps.copyAria', { label: ep.label })"
               @click="copyText(ep.id, ep.url)"
             >
-              <Check v-if="copiedKey === ep.id" class="size-3.5 text-emerald-500" />
+              <Check v-if="copiedKey === ep.id" class="size-3.5 text-emerald-700 dark:text-emerald-400" />
               <Copy v-else class="size-3.5" />
-              {{ copiedKey === ep.id ? 'Copied' : 'Copy' }}
+              {{ copiedKey === ep.id ? t('settingsExternalApps.copied') : t('settingsExternalApps.copy') }}
             </Button>
           </div>
         </CardContent>
@@ -777,10 +964,12 @@ onBeforeUnmount(() => {
           class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0"
         >
           <div class="min-w-0 space-y-1">
-            <CardTitle class="text-base">Recyclarr Starter Config</CardTitle>
+            <CardTitle class="text-base">{{ t('settingsExternalApps.recyclarrStarterTitle') }}</CardTitle>
             <CardDescription>
-              Paste into your <code class="font-mono">recyclarr.yml</code> and add a Marquee API key
-              to <code class="font-mono">secrets.yml</code>.
+              {{ t('settingsExternalApps.recyclarrStarterDescPrefix') }}
+              <code class="font-mono">recyclarr.yml</code>
+              {{ t('settingsExternalApps.recyclarrStarterDescMiddle') }}
+              <code class="font-mono">secrets.yml</code>{{ t('settingsExternalApps.recyclarrStarterDescSuffix') }}
             </CardDescription>
           </div>
           <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -790,9 +979,9 @@ onBeforeUnmount(() => {
               class="h-10 sm:h-8"
               @click="copyText('recyclarr-yml', recyclarrSnippet)"
             >
-              <Check v-if="copiedKey === 'recyclarr-yml'" class="size-3.5 text-emerald-500" />
+              <Check v-if="copiedKey === 'recyclarr-yml'" class="size-3.5 text-emerald-700 dark:text-emerald-400" />
               <Copy v-else class="size-3.5" />
-              {{ copiedKey === 'recyclarr-yml' ? 'Copied' : 'Copy YAML' }}
+              {{ copiedKey === 'recyclarr-yml' ? t('settingsExternalApps.copied') : t('settingsExternalApps.copyYaml') }}
             </Button>
           </div>
         </CardHeader>

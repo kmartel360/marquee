@@ -68,6 +68,7 @@ impl TestApp {
             secret_key_env: None,
             frame_ancestors: "'none'".to_string(),
             log_format: LogFormat::Pretty,
+            read_only_mode: false,
         };
 
         let db = db::connect_and_migrate(&config)
@@ -112,6 +113,8 @@ impl TestApp {
             events,
             scan_jobs: ScanJobStore::new(),
             release_tokens,
+            started_at: chrono::Utc::now(),
+            api_key_touch_cache: marquee::routes::new_api_key_touch_cache(),
         });
 
         let router = build_router(state.clone());

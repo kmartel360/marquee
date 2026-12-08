@@ -352,7 +352,7 @@ async function grabRelease(row: ScoredRelease) {
     </div>
     <div
       v-if="notice"
-      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-400"
+      class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400"
     >
       {{ notice }}
     </div>
@@ -399,7 +399,7 @@ async function grabRelease(row: ScoredRelease) {
               <Badge
                 v-if="isProwlarrSynced(idx)"
                 variant="outline"
-                class="gap-1 border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-400"
+                class="gap-1 border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-400"
               >
                 <Plug class="size-2.5" />
                 Prowlarr Synced
@@ -407,7 +407,7 @@ async function grabRelease(row: ScoredRelease) {
               <Badge
                 v-else
                 variant="outline"
-                class="border-sky-500/30 bg-sky-500/10 text-[10px] text-sky-400"
+                class="border-sky-500/30 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-400"
               >
                 Native
               </Badge>
@@ -420,9 +420,9 @@ async function grabRelease(row: ScoredRelease) {
             <div class="font-mono text-xs text-muted-foreground break-all">{{ idx.base_url }}</div>
             <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
               <span>Queries: {{ idx.total_queries }} · Failures: {{ idx.total_failures }} · Avg: {{ idx.avg_response_ms }}ms</span>
-              <span v-if="idx.enable_rss === false" class="text-amber-400">· RSS Off</span>
-              <span v-if="idx.enable_automatic_search === false" class="text-amber-400">· Auto Off</span>
-              <span v-if="idx.enable_interactive_search === false" class="text-amber-400">· Interactive Off</span>
+              <span v-if="idx.enable_rss === false" class="text-amber-700 dark:text-amber-400">· RSS Off</span>
+              <span v-if="idx.enable_automatic_search === false" class="text-amber-700 dark:text-amber-400">· Auto Off</span>
+              <span v-if="idx.enable_interactive_search === false" class="text-amber-700 dark:text-amber-400">· Interactive Off</span>
               <span v-if="idx.seed_ratio_limit != null">· Ratio {{ idx.seed_ratio_limit }}</span>
               <span v-if="idx.seed_time_limit_mins != null">· Seed {{ idx.seed_time_limit_mins }}m</span>
               <span v-if="idx.season_pack_seed_time_mins != null">· Pack {{ idx.season_pack_seed_time_mins }}m</span>

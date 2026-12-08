@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { Check, HardDrive, Save } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { formatApiError } from '@/i18n/errors'
 import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 import {
   type GlobalSizeLimits,
   type TierSizeLimit,
@@ -176,32 +180,32 @@ const TIER_META: TierMeta[] = [
   },
 ]
 
-const RUNTIMES = [
-  { id: 'movie', label: '2h Movie', mins: 120 },
-  { id: 'drama', label: '45m TV', mins: 45 },
-  { id: 'sitcom', label: '22m TV', mins: 22 },
-] as const
+const runtimeOptions = computed(() => [
+  { id: 'movie' as const, label: t('qualitySizeLimits.runtimes.movie'), mins: 120 },
+  { id: 'drama' as const, label: t('qualitySizeLimits.runtimes.drama'), mins: 45 },
+  { id: 'sitcom' as const, label: t('qualitySizeLimits.runtimes.sitcom'), mins: 22 },
+])
 
-const PRESETS = [
+const presetOptions = computed(() => [
   {
     key: 'trash',
-    name: 'TRaSH Recommended',
-    badge: 'TRaSH 1:1',
-    tagline: 'Quality first. Blocks micro-encodes (YTS) and allows full bitrate.',
+    name: t('qualitySizeLimits.presets.trashName'),
+    badge: t('qualitySizeLimits.presets.trashBadge'),
+    tagline: t('qualitySizeLimits.presets.trashTagline'),
   },
   {
     key: 'balanced',
-    name: 'Home Server Balanced',
-    badge: 'Popular',
-    tagline: 'Great quality with sensible size caps so one movie never eats 90 GB.',
+    name: t('qualitySizeLimits.presets.balancedName'),
+    badge: t('qualitySizeLimits.presets.balancedBadge'),
+    tagline: t('qualitySizeLimits.presets.balancedTagline'),
   },
   {
     key: 'compact',
-    name: 'Space Saver',
-    badge: 'Low Disk',
-    tagline: 'Allows efficient x265/AV1 encodes and caps large files tightly.',
+    name: t('qualitySizeLimits.presets.compactName'),
+    badge: t('qualitySizeLimits.presets.compactBadge'),
+    tagline: t('qualitySizeLimits.presets.compactTagline'),
   },
-] as const
+] as const)
 
 function cloneLimits(val: GlobalSizeLimits): GlobalSizeLimits {
   return JSON.parse(JSON.stringify(val)) as GlobalSizeLimits
@@ -224,17 +228,17 @@ watch(
 )
 
 const activeRuntime = computed(
-  () => RUNTIMES.find((r) => r.id === runtimeId.value) ?? RUNTIMES[0],
+  () => runtimeOptions.value.find((r) => r.id === runtimeId.value) ?? runtimeOptions.value[0],
 )
 
 const mainGroups = computed(() => {
-  const groups: { name: string; items: TierMeta[] }[] = [
-    { name: '4K (2160p)', items: [] },
-    { name: 'Full HD (1080p)', items: [] },
-    { name: 'HD (720p)', items: [] },
+  const groups: { key: TierMeta['group']; name: string; items: TierMeta[] }[] = [
+    { key: '4K (2160p)', name: t('qualitySizeLimits.groups.uhd'), items: [] },
+    { key: 'Full HD (1080p)', name: t('qualitySizeLimits.groups.fhd'), items: [] },
+    { key: 'HD (720p)', name: t('qualitySizeLimits.groups.hd'), items: [] },
   ]
   for (const m of TIER_META) {
-    const g = groups.find((x) => x.name === m.group)
+    const g = groups.find((x) => x.key === m.group)
     if (g) g.items.push(m)
   }
   return groups
@@ -243,7 +247,7 @@ const mainGroups = computed(() => {
 const legacyTiers = computed(() => TIER_META.filter((m) => m.group === 'Legacy / SD'))
 
 function getTierLimit(id: string): TierSizeLimit {
-  const found = draft.value.tiers.find((t) => t.name === id)
+  const found = draft.value.tiers.find((tier) => tier.name === id)
   if (found) return found
   return { name: id, min_mb_per_min: 10, max_mb_per_min: 150 }
 }
@@ -277,7 +281,7 @@ function barStyle(meta: TierMeta) {
 }
 
 function updateSelectedMin(val: number) {
-  const tier = draft.value.tiers.find((t) => t.name === selectedTierId.value)
+  const tier = draft.value.tiers.find((item) => item.name === selectedTierId.value)
   if (!tier) return
   tier.min_mb_per_min = val
   if (tier.max_mb_per_min !== null && tier.max_mb_per_min < val + 5) {
@@ -288,7 +292,7 @@ function updateSelectedMin(val: number) {
 }
 
 function updateSelectedMax(val: number) {
-  const tier = draft.value.tiers.find((t) => t.name === selectedTierId.value)
+  const tier = draft.value.tiers.find((item) => item.name === selectedTierId.value)
   if (!tier) return
   tier.max_mb_per_min = Math.max(val, tier.min_mb_per_min + 5)
   draft.value.preset = 'custom'
@@ -296,7 +300,7 @@ function updateSelectedMax(val: number) {
 }
 
 function toggleUnlimited(checked: boolean) {
-  const tier = draft.value.tiers.find((t) => t.name === selectedTierId.value)
+  const tier = draft.value.tiers.find((item) => item.name === selectedTierId.value)
   if (!tier) return
   tier.max_mb_per_min = checked ? null : Math.round(selectedMeta.value.scaleMaxMbMin * 0.75)
   draft.value.preset = 'custom'
@@ -313,17 +317,17 @@ const storageEstimate = computed(() => {
   if (rt.id === 'movie') {
     return {
       singleGb: singleGb.toFixed(1),
-      aLabel: '100 Movies',
+      aLabel: t('qualitySizeLimits.estimate100Movies'),
       aVal: fmt(singleGb * 100),
-      bLabel: '500 Movies',
+      bLabel: t('qualitySizeLimits.estimate500Movies'),
       bVal: fmt(singleGb * 500),
     }
   }
   return {
     singleGb: singleGb.toFixed(1),
-    aLabel: '1 Season (10 eps)',
+    aLabel: t('qualitySizeLimits.estimate1Season'),
     aVal: fmt(singleGb * 10),
-    bLabel: '10 Seasons (100 eps)',
+    bLabel: t('qualitySizeLimits.estimate10Seasons'),
     bVal: fmt(singleGb * 100),
   }
 })
@@ -338,9 +342,9 @@ async function applyPreset(presetKey: string) {
     draft.value = res
     dirty.value = false
     emit('updated', res)
-    emit('notify', `Applied '${presetKey}' file size preset.`)
+    emit('notify', t('qualitySizeLimits.presetApplied', { preset: presetKey }))
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to apply preset')
+    emit('error', formatApiError(err, 'qualitySizeLimits.presetFailed'))
   } finally {
     saving.value = false
   }
@@ -356,9 +360,9 @@ async function saveLimits() {
     draft.value = res
     dirty.value = false
     emit('updated', res)
-    emit('notify', 'File size limits saved.')
+    emit('notify', t('qualitySizeLimits.savedNotice'))
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to save file size limits')
+    emit('error', formatApiError(err, 'qualitySizeLimits.saveFailed'))
   } finally {
     saving.value = false
   }
@@ -373,21 +377,21 @@ async function saveLimits() {
         <CardHeader class="pb-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <CardTitle class="text-base">1. Storage Strategy</CardTitle>
+              <CardTitle class="text-base">{{ t('qualitySizeLimits.strategyTitle') }}</CardTitle>
               <CardDescription>
-                Pick a one-click preset instead of tuning 25 MB/min sliders. Applied globally unless overridden per profile.
+                {{ t('qualitySizeLimits.strategyDescription') }}
               </CardDescription>
             </div>
             <label class="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
               <input v-model="showMbMin" type="checkbox" class="accent-primary" />
-              Show Raw MB/min
+              {{ t('qualitySizeLimits.showRawMbMin') }}
             </label>
           </div>
         </CardHeader>
         <CardContent>
           <div class="grid gap-2.5 sm:grid-cols-3">
             <button
-              v-for="p in PRESETS"
+              v-for="p in presetOptions"
               :key="p.key"
               type="button"
               :disabled="saving"
@@ -413,13 +417,13 @@ async function saveLimits() {
 
       <Card class="lg:col-span-4 flex flex-col justify-between">
         <CardHeader class="pb-2">
-          <CardTitle class="text-base">2. Show Sizes As</CardTitle>
-          <CardDescription>Translate MB/min into real GB for movies or episodes.</CardDescription>
+          <CardTitle class="text-base">{{ t('qualitySizeLimits.showSizesAsTitle') }}</CardTitle>
+          <CardDescription>{{ t('qualitySizeLimits.showSizesAsDescription') }}</CardDescription>
         </CardHeader>
         <CardContent class="space-y-3">
           <div class="grid grid-cols-3 gap-1.5">
             <Button
-              v-for="rt in RUNTIMES"
+              v-for="rt in runtimeOptions"
               :key="rt.id"
               size="sm"
               :variant="runtimeId === rt.id ? 'default' : 'outline'"
@@ -429,7 +433,7 @@ async function saveLimits() {
             </Button>
           </div>
           <p class="text-xs text-muted-foreground">
-            Marquee automatically scales limits by each title's actual runtime.
+            {{ t('qualitySizeLimits.runtimeAutoScaleHint') }}
           </p>
         </CardContent>
       </Card>
@@ -439,7 +443,7 @@ async function saveLimits() {
     <div class="grid gap-5 lg:grid-cols-12 items-start">
       <!-- Left: Grouped Modern Tiers -->
       <div class="lg:col-span-7 space-y-4">
-        <Card v-for="group in mainGroups" :key="group.name">
+        <Card v-for="group in mainGroups" :key="group.key">
           <CardHeader class="py-3">
             <CardTitle class="text-xs uppercase tracking-wider text-muted-foreground">
               {{ group.name }}
@@ -462,7 +466,7 @@ async function saveLimits() {
                 <div class="flex items-center gap-2">
                   <span class="text-xs font-semibold">{{ qualityDisplayLabel(meta.id) }}</span>
                   <Badge v-if="selectedTierId === meta.id" variant="secondary" class="text-[10px]">
-                    Inspecting
+                    {{ t('qualitySizeLimits.inspecting') }}
                   </Badge>
                 </div>
                 <span class="text-xs font-mono">{{ formatRange(getTierLimit(meta.id)) }}</span>
@@ -480,7 +484,7 @@ async function saveLimits() {
         <!-- Collapsed Legacy Formats -->
         <details class="rounded-xl border border-border bg-card p-4">
           <summary class="text-xs font-semibold text-muted-foreground cursor-pointer select-none">
-            Show Legacy &amp; Broadcast Formats (HDTV-1080p, HDTV-720p, SD / DVD)
+            {{ t('qualitySizeLimits.showLegacySummary') }}
           </summary>
           <div class="mt-3 space-y-2">
             <button
@@ -506,16 +510,16 @@ async function saveLimits() {
           <CardHeader class="pb-3">
             <div class="flex items-center justify-between gap-2">
               <CardTitle class="text-sm">
-                Live Check: <span class="text-primary">{{ qualityDisplayLabel(selectedTierId) }}</span>
+                {{ t('qualitySizeLimits.liveCheckPrefix') }} <span class="text-primary">{{ qualityDisplayLabel(selectedTierId) }}</span>
               </CardTitle>
-              <Badge variant="outline" class="text-[11px]">Per {{ activeRuntime.label }}</Badge>
+              <Badge variant="outline" class="text-[11px]">{{ t('qualitySizeLimits.perRuntime', { runtime: activeRuntime.label }) }}</Badge>
             </div>
           </CardHeader>
           <CardContent class="space-y-4">
             <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-3">
               <div class="space-y-1">
                 <div class="flex items-center justify-between text-xs">
-                  <span class="text-muted-foreground">Minimum (blocks fakes &amp; micro-encodes)</span>
+                  <span class="text-muted-foreground">{{ t('qualitySizeLimits.minLabel') }}</span>
                   <span class="font-mono font-semibold">
                     {{ formatSizeFromMbMin(selectedLimit.min_mb_per_min, activeRuntime.mins) }}
                     <span v-if="showMbMin" class="text-muted-foreground">
@@ -536,7 +540,7 @@ async function saveLimits() {
 
               <div class="space-y-1">
                 <div class="flex items-center justify-between text-xs">
-                  <span class="text-muted-foreground">Maximum (prevents bloated files)</span>
+                  <span class="text-muted-foreground">{{ t('qualitySizeLimits.maxLabel') }}</span>
                   <div class="flex items-center gap-2">
                     <label class="flex items-center gap-1 cursor-pointer text-muted-foreground">
                       <input
@@ -545,7 +549,7 @@ async function saveLimits() {
                         class="accent-primary"
                         @change="toggleUnlimited(($event.target as HTMLInputElement).checked)"
                       />
-                      Unlimited
+                      {{ t('qualitySizeLimits.unlimited') }}
                     </label>
                     <span class="font-mono font-semibold">
                       {{ formatSizeFromMbMin(selectedLimit.max_mb_per_min, activeRuntime.mins) }}
@@ -571,7 +575,7 @@ async function saveLimits() {
               <div v-if="dirty" class="pt-1 flex justify-end">
                 <Button size="sm" :disabled="saving" @click="saveLimits">
                   <Save class="mr-1.5 h-3.5 w-3.5" />
-                  Save Custom Limits
+                  {{ t('qualitySizeLimits.saveCustomLimits') }}
                 </Button>
               </div>
             </div>
@@ -579,7 +583,7 @@ async function saveLimits() {
             <!-- Real File Checks -->
             <div class="space-y-2">
               <div class="text-xs font-medium text-muted-foreground">
-                What happens to real files in this tier:
+                {{ t('qualitySizeLimits.realFilesHeading') }}
               </div>
               <div
                 v-for="sample in selectedMeta.samples"
@@ -592,7 +596,7 @@ async function saveLimits() {
                     <strong>{{ formatSizeFromMbMin(sample.mbMin, activeRuntime.mins) }}</strong>
                     ·
                     <span v-if="sample.mbMin < selectedLimit.min_mb_per_min" class="text-destructive">
-                      Too small (below min)
+                      {{ t('qualitySizeLimits.tooSmall') }}
                     </span>
                     <span
                       v-else-if="
@@ -601,9 +605,9 @@ async function saveLimits() {
                       "
                       class="text-amber-500"
                     >
-                      Too large (exceeds max)
+                      {{ t('qualitySizeLimits.tooLarge') }}
                     </span>
-                    <span v-else class="text-emerald-500">Within size window</span>
+                    <span v-else class="text-emerald-500">{{ t('qualitySizeLimits.withinWindow') }}</span>
                   </div>
                 </div>
                 <Badge
@@ -628,8 +632,8 @@ async function saveLimits() {
                     sample.mbMin < selectedLimit.min_mb_per_min ||
                     (selectedLimit.max_mb_per_min !== null &&
                       sample.mbMin > selectedLimit.max_mb_per_min)
-                      ? 'Rejected'
-                      : 'Accepted'
+                      ? t('qualitySizeLimits.rejected')
+                      : t('qualitySizeLimits.accepted')
                   }}
                 </Badge>
               </div>
@@ -641,13 +645,13 @@ async function saveLimits() {
           <CardHeader class="pb-2">
             <CardTitle class="text-xs uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
               <HardDrive class="h-3.5 w-3.5" />
-              Estimated Disk Usage
+              {{ t('qualitySizeLimits.estimatedDiskUsage') }}
             </CardTitle>
           </CardHeader>
           <CardContent class="space-y-2.5">
             <p class="text-xs text-muted-foreground">
-              Based on your <strong>{{ qualityDisplayLabel(selectedTierId) }}</strong> window, a typical
-              {{ activeRuntime.label }} averages around <strong>{{ storageEstimate.singleGb }} GB</strong>:
+              {{ t('qualitySizeLimits.estimateSummaryPrefix') }} <strong>{{ qualityDisplayLabel(selectedTierId) }}</strong>
+              {{ t('qualitySizeLimits.estimateSummaryMiddle', { runtime: activeRuntime.label }) }} <strong>{{ storageEstimate.singleGb }} GB</strong>:
             </p>
             <div class="grid grid-cols-2 gap-2">
               <div class="rounded-lg border border-border bg-muted/20 p-2.5">

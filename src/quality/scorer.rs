@@ -1,9 +1,71 @@
-use regex::RegexBuilder;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 
 use crate::library::parser::{ParsedRelease, parse_release_name};
 
-use super::{CustomFormat, FormatCondition, QualityProfile, resolve_quality_name};
+use super::{
+    CustomFormat, FormatCondition, QualityProfile, effective_quality_rank, effective_tier_rank,
+    resolve_quality_name, seadex::SeaDexMatch,
+};
+
+const MAX_REGEX_CACHE_ENTRIES: usize = 4096;
+
+static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+
+fn regex_is_match_cached(pattern: &str, text: &str) -> bool {
+    let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(entry) = guard.get(pattern) {
+            return match entry {
+                Some(re) => re.is_match(text),
+                None => text
+                    .to_ascii_lowercase()
+                    .contains(&pattern.to_ascii_lowercase()),
+            };
+        }
+        let compiled = RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .build()
+            .ok();
+        let matched = match &compiled {
+            Some(re) => re.is_match(text),
+            None => text
+                .to_ascii_lowercase()
+                .contains(&pattern.to_ascii_lowercase()),
+        };
+        if guard.len() >= MAX_REGEX_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(pattern.to_string(), compiled);
+        return matched;
+    }
+
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+        .map(|re| re.is_match(text))
+        .unwrap_or_else(|_| {
+            text.to_ascii_lowercase()
+                .contains(&pattern.to_ascii_lowercase())
+        })
+}
+
+/// Optional contextual metadata passed into release scoring so `SizeSpecification`,
+/// `IndexerFlagSpecification`, and `LanguageSpecification` (`Original`) evaluate accurately.
+#[derive(Debug, Clone, Default)]
+pub struct ScoreContext<'a> {
+    pub size_bytes: Option<u64>,
+    pub runtime_mins: Option<i32>,
+    pub indexer_flags: &'a [String],
+    pub original_language: Option<&'a str>,
+    pub community_bad_groups: &'a [String],
+    pub seadex_match: Option<&'a SeaDexMatch>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MatchedFormat {
@@ -52,12 +114,30 @@ pub fn score_release_with_bad_groups(
     formats: &[CustomFormat],
     community_bad_groups: &[String],
 ) -> ReleaseEvaluation {
+    let ctx = ScoreContext {
+        size_bytes,
+        runtime_mins,
+        indexer_flags: &[],
+        original_language: None,
+        community_bad_groups,
+        seadex_match: None,
+    };
+    score_release_with_context(raw_title, profile, formats, &ctx)
+}
+
+/// Evaluate a release name against a QualityProfile and CustomFormats using full `ScoreContext`.
+pub fn score_release_with_context(
+    raw_title: &str,
+    profile: &QualityProfile,
+    formats: &[CustomFormat],
+    ctx: &ScoreContext<'_>,
+) -> ReleaseEvaluation {
     let parsed = parse_release_name(raw_title);
     let quality = resolve_quality_name(&parsed);
 
     let mut rejection_reasons = Vec::new();
 
-    // 1. Check quality tier allow-list and rank
+    // 1. Check quality tier allow-list and effective (group-aware) rank
     let tier_pos = profile
         .qualities
         .iter()
@@ -73,7 +153,7 @@ pub fn score_release_with_bad_groups(
                 ));
             }
             // Optional MB/min size limit check
-            if let (Some(bytes), Some(mins)) = (size_bytes, runtime_mins)
+            if let (Some(bytes), Some(mins)) = (ctx.size_bytes, ctx.runtime_mins)
                 && mins > 0
             {
                 let mb_per_min = (bytes as f64 / (1024.0 * 1024.0)) / (mins as f64);
@@ -93,7 +173,7 @@ pub fn score_release_with_bad_groups(
                     ));
                 }
             }
-            (tier.allowed, Some(idx))
+            (tier.allowed, Some(effective_tier_rank(&profile.qualities, idx)))
         }
         None => {
             rejection_reasons.push(format!(
@@ -109,14 +189,20 @@ pub fn score_release_with_bad_groups(
     let mut custom_format_score = 0;
 
     if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
-        let (s_score, s_matched, s_rejections) =
-            super::simple::evaluate_simple_rules(raw_title, &parsed, simple_cfg, community_bad_groups);
+        let (s_score, s_matched, s_rejections) = super::simple::evaluate_simple_rules(
+            raw_title,
+            &parsed,
+            simple_cfg,
+            ctx.community_bad_groups,
+            ctx.original_language,
+            ctx.seadex_match,
+        );
         custom_format_score = s_score;
         matched_formats = s_matched;
         rejection_reasons.extend(s_rejections);
     } else {
         for cf in formats {
-            if matches_custom_format(raw_title, &parsed, cf) {
+            if matches_custom_format_with_context(raw_title, &parsed, cf, ctx) {
                 let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
                 custom_format_score += score;
                 matched_formats.push(MatchedFormat {
@@ -170,10 +256,7 @@ pub fn is_upgrade(
         };
     }
 
-    let cutoff_rank = profile
-        .qualities
-        .iter()
-        .position(|q| q.name.eq_ignore_ascii_case(&profile.cutoff_quality));
+    let cutoff_rank = effective_quality_rank(&profile.qualities, &profile.cutoff_quality);
 
     let cur_rank = current.quality_rank.unwrap_or(usize::MAX);
     let cand_rank = candidate.quality_rank.unwrap_or(usize::MAX);
@@ -201,8 +284,19 @@ pub fn is_upgrade(
         };
     }
 
-    // 2. Same quality tier -> compare Custom Format scores
+    // 2. Same quality tier (or same Quality Group) -> compare Revisions and Custom Format scores
     if cand_rank == cur_rank {
+        // Revision upgrade (PROPER / REPACK / REAL / v2) when CF score is equal or better
+        if candidate.parsed.revision > current.parsed.revision
+            && candidate.custom_format_score >= current.custom_format_score
+        {
+            let label = candidate.parsed.revision.label().unwrap_or("PROPER");
+            return UpgradeDecision {
+                should_upgrade: true,
+                reason: format!("Revision upgrade ({label})"),
+            };
+        }
+
         if current.custom_format_score >= profile.cutoff_format_score {
             return UpgradeDecision {
                 should_upgrade: false,
@@ -247,6 +341,15 @@ pub fn is_upgrade(
 ///   (`condition_type`): within each type group, at least ONE condition must pass
 ///   (OR within a type, AND across different types).
 pub fn matches_custom_format(raw_title: &str, parsed: &ParsedRelease, cf: &CustomFormat) -> bool {
+    matches_custom_format_with_context(raw_title, parsed, cf, &ScoreContext::default())
+}
+
+pub fn matches_custom_format_with_context(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    cf: &CustomFormat,
+    ctx: &ScoreContext<'_>,
+) -> bool {
     if cf.conditions.is_empty() {
         return false;
     }
@@ -255,7 +358,7 @@ pub fn matches_custom_format(raw_title: &str, parsed: &ParsedRelease, cf: &Custo
         std::collections::HashMap::new();
 
     for cond in &cf.conditions {
-        let passed = evaluate_condition(raw_title, parsed, cond);
+        let passed = evaluate_condition(raw_title, parsed, cond, ctx);
         if cond.required {
             if !passed {
                 return false;
@@ -281,21 +384,149 @@ fn normalize_condition_group(cond_type: &str) -> String {
         "quality_modifier" | "qualitymodifierspecification" => "quality_modifier".to_string(),
         "edition" | "editionspecification" => "edition".to_string(),
         "language" | "languagespecification" => "language".to_string(),
+        "size" | "sizespecification" => "size".to_string(),
+        "indexer_flag" | "indexerflagspecification" => "indexer_flag".to_string(),
         other => other.to_string(),
     }
 }
 
-fn evaluate_condition(raw_title: &str, parsed: &ParsedRelease, cond: &FormatCondition) -> bool {
-    let cond_type = cond.condition_type.to_ascii_lowercase();
-    if matches!(cond_type.as_str(), "size" | "sizespecification" | "indexer_flag" | "indexerflagspecification") {
-        // Size and indexer-flag specs are not release-title regexes; avoid false positives.
-        return cond.negate;
+/// Normalize ISO 639-1 / ISO 639-2 language codes or names to canonical language names
+/// used by `parser.rs` (e.g. `"ja"` -> `"Japanese"`, `"en"` -> `"English"`).
+pub fn normalize_language_code_or_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" | "english" => Some("English"),
+        "ja" | "jpn" | "japanese" => Some("Japanese"),
+        "ko" | "kor" | "korean" => Some("Korean"),
+        "fr" | "fre" | "fra" | "french" => Some("French"),
+        "es" | "spa" | "spanish" => Some("Spanish"),
+        "de" | "ger" | "deu" | "german" => Some("German"),
+        "it" | "ita" | "italian" => Some("Italian"),
+        "zh" | "zho" | "chi" | "chinese" | "mandarin" | "cantonese" => Some("Chinese"),
+        "pt" | "por" | "portuguese" => Some("Portuguese"),
+        "ru" | "rus" | "russian" => Some("Russian"),
+        "hi" | "hin" | "hindi" => Some("Hindi"),
+        "nl" | "nld" | "dut" | "dutch" => Some("Dutch"),
+        "sv" | "swe" | "swedish" => Some("Swedish"),
+        "no" | "nor" | "nb" | "nn" | "norwegian" => Some("Norwegian"),
+        "da" | "dan" | "danish" => Some("Danish"),
+        "fi" | "fin" | "finnish" => Some("Finnish"),
+        "pl" | "pol" | "polish" => Some("Polish"),
+        "tr" | "tur" | "turkish" => Some("Turkish"),
+        "ar" | "ara" | "arabic" => Some("Arabic"),
+        "th" | "tha" | "thai" => Some("Thai"),
+        "vi" | "vie" | "vietnamese" => Some("Vietnamese"),
+        "cs" | "ces" | "cze" | "czech" => Some("Czech"),
+        "hu" | "hun" | "hungarian" => Some("Hungarian"),
+        "el" | "ell" | "gre" | "greek" => Some("Greek"),
+        "he" | "heb" | "hebrew" => Some("Hebrew"),
+        "uk" | "ukr" | "ukrainian" => Some("Ukrainian"),
+        _ => None,
     }
+}
+
+fn evaluate_size_condition(pattern: &str, size_bytes: Option<u64>) -> bool {
+    let Some(bytes) = size_bytes else {
+        return false;
+    };
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let trimmed = pattern.trim();
+    if let Some((min_s, max_s)) = trimmed.split_once("..") {
+        let min_gb = min_s.trim().parse::<f64>().unwrap_or(0.0);
+        let max_gb = max_s.trim().parse::<f64>().unwrap_or(0.0);
+        return gb >= min_gb && (max_gb <= 0.0 || gb <= max_gb);
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=")
+        && let Ok(min_gb) = rest.trim().parse::<f64>()
+    {
+        return gb >= min_gb;
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=")
+        && let Ok(max_gb) = rest.trim().parse::<f64>()
+    {
+        return gb <= max_gb;
+    }
+    if let Ok(min_gb) = trimmed.parse::<f64>() {
+        return gb >= min_gb;
+    }
+    false
+}
+
+fn canonicalize_flag_token(raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match clean.as_str() {
+        "1" | "freeleech" | "g_freeleech" => "freeleech".to_string(),
+        "2" | "halfleech" | "g_halfleech" => "halfleech".to_string(),
+        "4" | "doubleupload" | "double_upload" | "g_doubleupload" => "doubleupload".to_string(),
+        "8" | "ptp_golden" => "ptp_golden".to_string(),
+        "16" | "ptp_approved" => "ptp_approved".to_string(),
+        "32" | "internal" | "g_internal" => "internal".to_string(),
+        "64" | "scene" | "g_scene" => "scene".to_string(),
+        "128" | "freeleech75" | "g_freeleech75" => "freeleech75".to_string(),
+        "256" | "freeleech25" | "g_freeleech25" => "freeleech25".to_string(),
+        "512" | "nuked" | "g_nuked" => "nuked".to_string(),
+        other => other.strip_prefix("g_").unwrap_or(other).to_string(),
+    }
+}
+
+fn evaluate_indexer_flag_condition(pattern: &str, indexer_flags: &[String]) -> bool {
+    if indexer_flags.is_empty() {
+        return false;
+    }
+    let expected = canonicalize_flag_token(pattern);
+    if expected.is_empty() {
+        return false;
+    }
+    indexer_flags
+        .iter()
+        .any(|flag| canonicalize_flag_token(flag) == expected)
+}
+
+fn evaluate_condition(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    cond: &FormatCondition,
+    ctx: &ScoreContext<'_>,
+) -> bool {
+    let cond_type = cond.condition_type.to_ascii_lowercase();
+    if matches!(cond_type.as_str(), "size" | "sizespecification") {
+        let matched = evaluate_size_condition(&cond.pattern, ctx.size_bytes);
+        return if cond.negate { !matched } else { matched };
+    }
+    if matches!(
+        cond_type.as_str(),
+        "indexer_flag" | "indexerflagspecification"
+    ) {
+        let matched = evaluate_indexer_flag_condition(&cond.pattern, ctx.indexer_flags);
+        return if cond.negate { !matched } else { matched };
+    }
+    if matches!(cond_type.as_str(), "language" | "languagespecification") {
+        let pat_low = cond.pattern.trim().to_ascii_lowercase();
+        let matched = if pat_low == "any" || pat_low == "-1" {
+            true
+        } else if pat_low == "original" || pat_low == "-2" {
+            let expected_lang = ctx
+                .original_language
+                .and_then(normalize_language_code_or_name)
+                .unwrap_or("English");
+            parsed.languages.iter().any(|l| {
+                l.eq_ignore_ascii_case(expected_lang)
+                    || l.eq_ignore_ascii_case("multi")
+                    || l.eq_ignore_ascii_case("dual")
+                    || l.eq_ignore_ascii_case("dual-audio")
+            })
+        } else if parsed.languages.is_empty() {
+            false
+        } else {
+            let joined = parsed.languages.join(" ");
+            regex_is_match_cached(&cond.pattern, &joined)
+        };
+        return if cond.negate { !matched } else { matched };
+    }
+
     let is_source = matches!(
         cond_type.as_str(),
         "source" | "sourcespecification" | "quality_modifier" | "qualitymodifierspecification"
     );
-    let joined_langs;
     let target = match cond_type.as_str() {
         "release_title" | "releasetitlespecification" => Some(raw_title),
         "release_group" | "releasegroupspecification" => parsed.release_group.as_deref(),
@@ -307,34 +538,15 @@ fn evaluate_condition(raw_title: &str, parsed: &ParsedRelease, cond: &FormatCond
         "audio_codec" => parsed.audio_codec.as_deref(),
         "video_codec" => parsed.video_codec.as_deref(),
         "edition" | "editionspecification" => parsed.edition.as_deref(),
-        "language" | "languagespecification" => {
-            if parsed.languages.is_empty() {
-                None
-            } else {
-                joined_langs = parsed.languages.join(" ");
-                Some(joined_langs.as_str())
-            }
-        }
         _ => Some(raw_title),
-    };
-
-    let matches_text = |text: &str| -> bool {
-        RegexBuilder::new(&cond.pattern)
-            .case_insensitive(true)
-            .build()
-            .map(|re| re.is_match(text))
-            .unwrap_or_else(|_| {
-                text.to_ascii_lowercase()
-                    .contains(&cond.pattern.to_ascii_lowercase())
-            })
     };
 
     let matched = match target {
         Some(text) => {
-            let direct = matches_text(text);
+            let direct = regex_is_match_cached(&cond.pattern, text);
             if !direct && is_source && text.contains('-') {
                 // Allow patterns like "WEBDL" (from TRaSH guides) to match normalized "WEB-DL".
-                matches_text(&text.replace('-', ""))
+                regex_is_match_cached(&cond.pattern, &text.replace('-', ""))
             } else {
                 direct
             }
@@ -552,5 +764,250 @@ mod tests {
         );
         assert!(favorite.accepted);
         assert!(favorite.custom_format_score > 0);
+    }
+
+    #[test]
+    fn quality_groups_share_rank_and_let_score_decide_upgrades() {
+        let mut tiers = crate::quality::default_all_tiers(false);
+        for t in &mut tiers {
+            if t.name == "WEBDL-1080p" || t.name == "WEBRip-1080p" {
+                t.allowed = true;
+                t.group = Some("WEB 1080p".to_string());
+            }
+        }
+        let mut profile = QualityProfile {
+            id: "prof-grp".to_string(),
+            name: "Grouped WEB 1080p".to_string(),
+            media_type: "tv".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEB 1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 500,
+            min_upgrade_increment: 1,
+            qualities: tiers,
+            format_scores: std::collections::BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(crate::quality::simple::SimpleProfileConfig {
+                enabled: true,
+                prefer_hdr: true,
+                prefer_surround: true,
+                prefer_groups: vec!["FLUX".to_string()],
+                ..Default::default()
+            }),
+        };
+
+        let plain_webdl = score_release(
+            "Show.S01E01.1080p.WEB-DL.x264-OTHER",
+            None,
+            None,
+            &profile,
+            &[],
+        );
+        let top_webrip = score_release(
+            "Show.S01E01.1080p.WEBRip.HDR10.DDP5.1.Atmos.x265-FLUX",
+            None,
+            None,
+            &profile,
+            &[],
+        );
+
+        assert_eq!(plain_webdl.quality, "WEBDL-1080p");
+        assert_eq!(top_webrip.quality, "WEBRip-1080p");
+        // Both share the exact same effective rank inside "WEB 1080p"
+        assert_eq!(plain_webdl.quality_rank, top_webrip.quality_rank);
+        assert!(top_webrip.custom_format_score > plain_webdl.custom_format_score);
+
+        // Higher-scoring WEBRip upgrades lower-scoring WEBDL in the same group
+        let upgrade = is_upgrade(&plain_webdl, &top_webrip, &profile);
+        assert!(upgrade.should_upgrade, "expected upgrade: {}", upgrade.reason);
+
+        // Removing the group restores strict WEBDL > WEBRip rank order
+        for t in &mut profile.qualities {
+            t.group = None;
+        }
+        let ungrouped_webdl = score_release(
+            "Show.S01E01.1080p.WEB-DL.x264-OTHER",
+            None,
+            None,
+            &profile,
+            &[],
+        );
+        let ungrouped_webrip = score_release(
+            "Show.S01E01.1080p.WEBRip.HDR10.DDP5.1.Atmos.x265-FLUX",
+            None,
+            None,
+            &profile,
+            &[],
+        );
+        assert!(ungrouped_webdl.quality_rank < ungrouped_webrip.quality_rank);
+        assert!(!is_upgrade(&ungrouped_webdl, &ungrouped_webrip, &profile).should_upgrade);
+    }
+
+    #[test]
+    fn size_indexer_flag_and_original_language_cf_specs_evaluate() {
+        let size_cf = CustomFormat {
+            id: "cf-size".to_string(),
+            name: "Healthy 1080p Size".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "5 to 20 GB".to_string(),
+                condition_type: "size".to_string(),
+                pattern: "5..20".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        };
+        let fl_cf = CustomFormat {
+            id: "cf-fl".to_string(),
+            name: "Freeleech".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Freeleech Flag".to_string(),
+                condition_type: "indexer_flag".to_string(),
+                pattern: "G_Freeleech".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        };
+        let orig_lang_cf = CustomFormat {
+            id: "cf-orig".to_string(),
+            name: "Original Language".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Original".to_string(),
+                condition_type: "language".to_string(),
+                pattern: "Original".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        };
+
+        let mut scores = std::collections::BTreeMap::new();
+        scores.insert("cf-size".to_string(), 100);
+        scores.insert("cf-fl".to_string(), 50);
+        scores.insert("cf-orig".to_string(), 200);
+
+        let profile = QualityProfile {
+            id: "prof-cf".to_string(),
+            name: "CF Test".to_string(),
+            media_type: "movies".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 1000,
+            min_upgrade_increment: 1,
+            qualities: crate::quality::default_all_tiers(true),
+            format_scores: scores,
+            source: "trash".to_string(),
+            external_id: None,
+            simple_config: Some(crate::quality::simple::SimpleProfileConfig {
+                enabled: false,
+                ..Default::default()
+            }),
+        };
+
+        let formats = vec![size_cf, fl_cf, orig_lang_cf];
+        let flags = vec!["G_Freeleech".to_string()];
+        let ctx_match = ScoreContext {
+            size_bytes: Some(10 * 1024 * 1024 * 1024), // 10 GB
+            runtime_mins: Some(120),
+            indexer_flags: &flags,
+            original_language: Some("ja"),
+            community_bad_groups: &[],
+            seadex_match: None,
+        };
+        let eval_match = score_release_with_context(
+            "Spirited.Away.2001.JAPANESE.1080p.BluRay.x264-GROUP",
+            &profile,
+            &formats,
+            &ctx_match,
+        );
+        assert_eq!(eval_match.custom_format_score, 350);
+
+        // Too small (1 GB), no flags, English-only for a Japanese movie -> 0 score
+        let ctx_miss = ScoreContext {
+            size_bytes: Some(1024 * 1024 * 1024),
+            runtime_mins: Some(120),
+            indexer_flags: &[],
+            original_language: Some("ja"),
+            community_bad_groups: &[],
+            seadex_match: None,
+        };
+        let eval_miss = score_release_with_context(
+            "Spirited.Away.2001.1080p.BluRay.x264-GROUP",
+            &profile,
+            &formats,
+            &ctx_miss,
+        );
+        assert_eq!(eval_miss.custom_format_score, 0);
+    }
+
+    #[test]
+    fn sonarr_vs_radarr_trash_source_enums_map_distinctly() {
+        let three = serde_json::Number::from(3);
+        let six = serde_json::Number::from(6);
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &three, true).as_deref(),
+            Some("WEB-?DL")
+        );
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &three, false).as_deref(),
+            Some("TELECINE")
+        );
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &six, true).as_deref(),
+            Some("BluRay")
+        );
+        assert_eq!(
+            map_arr_numeric_field("SourceSpecification", &six, false).as_deref(),
+            Some("HDTV")
+        );
+    }
+
+    #[test]
+    fn proper_and_repack_revisions_upgrade_same_tier_releases() {
+        let profile = QualityProfile {
+            id: "prof-rev".to_string(),
+            name: "1080p".to_string(),
+            media_type: "tv".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 10,
+            qualities: crate::quality::default_all_tiers(true),
+            format_scores: std::collections::BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(crate::quality::simple::SimpleProfileConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+        };
+
+        let initial = score_release("Show.S01E01.1080p.WEB-DL.H.264-NTb", None, None, &profile, &[]);
+        let repack = score_release(
+            "Show.S01E01.REPACK.1080p.WEB-DL.H.264-NTb",
+            None,
+            None,
+            &profile,
+            &[],
+        );
+        let decision = is_upgrade(&initial, &repack, &profile);
+        assert!(decision.should_upgrade, "expected REPACK upgrade: {}", decision.reason);
+        assert!(!is_upgrade(&repack, &initial, &profile).should_upgrade);
     }
 }

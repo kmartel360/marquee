@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import type { ScrubberModel, ScrubberTick } from '@/lib/libraryView'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   model: ScrubberModel
@@ -31,7 +34,7 @@ function handlePointerAt(clientX: number, clientY: number) {
   const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null
   const key = el?.dataset?.scrubberKey
   if (!key || key === lastDraggedKey) return
-  const tick = props.model.ticks.find((t) => t.key === key)
+  const tick = props.model.ticks.find((item) => item.key === key)
   if (tick && tick.active) {
     lastDraggedKey = key
     triggerJump(tick)
@@ -79,14 +82,14 @@ onBeforeUnmount(() => {
 
 <template>
   <aside
-    aria-label="Quick jump index"
+    :aria-label="t('scrubber.ariaLabel')"
     class="sticky top-20 hidden max-h-[calc(100dvh-6.5rem)] w-14 shrink-0 select-none flex-col items-center rounded-xl border bg-card/70 px-1 py-2 backdrop-blur-xs sm:flex"
     style="touch-action: none"
     @pointerdown="onPointerDown"
   >
     <div
       class="mb-1 w-full truncate border-b pb-1 text-center text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
-      :title="`Jump index: ${model.label}`"
+      :title="t('scrubber.jumpIndexTitle', { label: model.label })"
     >
       {{ model.label }}
     </div>

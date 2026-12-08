@@ -80,6 +80,7 @@ anyhow = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

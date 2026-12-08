@@ -251,6 +251,8 @@ pub struct RawRelease {
     pub peers: Option<i32>,
     pub download_volume_factor: Option<f64>,
     pub is_freeleech: bool,
+    #[serde(default)]
+    pub indexer_flags: Vec<String>,
     pub language: Option<String>,
     pub imdb_id: Option<String>,
     pub tmdb_id: Option<i32>,

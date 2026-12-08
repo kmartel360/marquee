@@ -370,23 +370,33 @@ async fn resolve_credentials(
     override_url: Option<&str>,
     override_key: Option<&str>,
 ) -> Result<(String, String)> {
+    let stored_url = get_setting(db, secret_key, KEY_PROWLARR_URL)
+        .await?
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
     let url = match override_url.map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) => u.trim_end_matches('/').to_string(),
-        None => get_setting(db, secret_key, KEY_PROWLARR_URL)
-            .await?
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
+        None => stored_url
+            .clone()
             .context("Prowlarr URL is not configured")?,
     };
     reject_cloud_metadata_url(&url)?;
 
     let api_key = match override_key.map(str::trim).filter(|s| !s.is_empty()) {
         Some(k) => k.to_string(),
-        None => get_setting(db, secret_key, KEY_PROWLARR_API_KEY)
-            .await?
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .context("Prowlarr API key is not configured")?,
+        None => {
+            if let Some(ref saved) = stored_url
+                && !crate::http_client::same_url_origin(&url, saved)
+            {
+                bail!("Provide the Prowlarr API key explicitly when testing a different host");
+            }
+            get_setting(db, secret_key, KEY_PROWLARR_API_KEY)
+                .await?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .context("Prowlarr API key is not configured")?
+        }
     };
 
     Ok((url, api_key))

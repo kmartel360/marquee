@@ -57,6 +57,7 @@ fn trusted_proxy_right_to_left_xff_prevents_spoofing() {
         secret_key_env: None,
         frame_ancestors: "'none'".to_string(),
         log_format: LogFormat::Pretty,
+        read_only_mode: false,
     };
 
     let mut headers = HeaderMap::new();

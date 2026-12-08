@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::{extract::FromRequestParts, http::request::Parts};
+use axum::{
+    extract::FromRequestParts,
+    http::{header, request::Parts},
+};
 use axum_extra::extract::CookieJar;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
@@ -59,8 +62,8 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        // 1. Try X-Api-Key header first (decoupled from browser sessions/CSRF).
-        // If the header is present at all, never fall through to session cookies or forward-auth.
+        // 1. Try X-Api-Key or Authorization: Bearer header first (decoupled from browser sessions/CSRF).
+        // If either header is present, never fall through to session cookies or forward-auth.
         if let Some(val) = parts.headers.get(API_KEY_HEADER_NAME) {
             let raw_key = val
                 .to_str()
@@ -69,6 +72,21 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::Unauthorized("Invalid API key".to_string()))?;
             return authenticate_api_key(state, raw_key).await;
+        }
+        if let Some(val) = parts.headers.get(header::AUTHORIZATION)
+            && let Ok(raw) = val.to_str()
+        {
+            let trimmed = raw.trim();
+            if trimmed
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            {
+                let raw_key = trimmed[7..].trim();
+                if raw_key.is_empty() {
+                    return Err(AppError::Unauthorized("Invalid API key".to_string()));
+                }
+                return authenticate_api_key(state, raw_key).await;
+            }
         }
 
         // 2. Try browser session cookie.
@@ -137,11 +155,16 @@ pub(crate) async fn authenticate_api_key(
     };
 
     let user_id = key_row.user_id.clone();
+    let key_id = key_row.id.clone();
 
-    // Update last_used_at best-effort.
-    let mut active: api_keys::ActiveModel = key_row.into();
-    active.last_used_at = Set(Some(Utc::now().fixed_offset()));
-    let _ = active.update(&state.db).await;
+    // Debounce `last_used_at` DB writes (at most once per 5 minutes per key) to
+    // prevent SQLite write contention under high-frequency API pollers.
+    if state.api_key_touch_cache.get(&key_id).await.is_none() {
+        state.api_key_touch_cache.insert(key_id, ()).await;
+        let mut active: api_keys::ActiveModel = key_row.into();
+        active.last_used_at = Set(Some(Utc::now().fixed_offset()));
+        let _ = active.update(&state.db).await;
+    }
 
     load_auth_user(state, &user_id, AuthMethod::ApiKey, None, scopes).await
 }

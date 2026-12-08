@@ -166,8 +166,12 @@ pub async fn create_pin(
     cfg: &PlexConfig,
     forward_url: Option<&str>,
 ) -> Result<PlexPinResponse, AppError> {
-    let client = http.default_client().map_err(AppError::Internal)?;
     let base = cfg.api_base_url.trim_end_matches('/');
+    crate::http_client::reject_cloud_metadata_url(base)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let client = http
+        .build_no_redirects(false, None)
+        .map_err(AppError::Internal)?;
     let url = format!("{base}/api/v2/pins?strong=true");
 
     let res = client
@@ -238,8 +242,12 @@ pub async fn poll_and_authenticate(
         ));
     }
 
-    let client = http.default_client().map_err(AppError::Internal)?;
     let base = cfg.api_base_url.trim_end_matches('/');
+    crate::http_client::reject_cloud_metadata_url(base)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let client = http
+        .build_no_redirects(false, None)
+        .map_err(AppError::Internal)?;
     let pin_url = format!("{base}/api/v2/pins/{pin_id}");
 
     let pin_res = client

@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     auth::{extractor::AuthUser, plex::PlexPinResponse},
     db::entities::media_servers,
-    error::AppError,
+    error::{AppError, ErrorEnvelope},
     http_client::reject_cloud_metadata_url,
     media_servers::{
         MediaServerEvent, MediaServerRefreshResult, MediaServerTestResult, MediaServerType,
@@ -89,7 +89,12 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_media_servers).post(create_media_server))
         .route("/refresh-all", post(trigger_refresh_all))
-        .route("/{id}", put(update_media_server).delete(delete_media_server))
+        .route(
+            "/{id}",
+            get(get_media_server)
+                .put(update_media_server)
+                .delete(delete_media_server),
+        )
         .route("/{id}/refresh", post(trigger_refresh))
         .route("/test", post(test_media_server))
         .route("/plex/pin", post(create_plex_discovery_pin))
@@ -153,7 +158,18 @@ async fn resolve_incoming_token(
     Ok(None)
 }
 
-async fn list_media_servers(
+/// List configured media server connections (Plex, Jellyfin, Emby).
+#[utoipa::path(
+    get,
+    path = "/api/v1/media-servers",
+    tag = "Media Servers",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Media server connections", body = serde_json::Value),
+        (status = 403, description = "Requires system.settings", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_media_servers(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<MediaServerView>>, AppError> {
@@ -166,6 +182,32 @@ async fn list_media_servers(
     Ok(Json(
         rows.into_iter().map(MediaServerView::from_model).collect(),
     ))
+}
+
+/// Get a single media server connection by ID.
+#[utoipa::path(
+    get,
+    path = "/api/v1/media-servers/{id}",
+    tag = "Media Servers",
+    params(("id" = String, Path, description = "Media server UUID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Media server details", body = serde_json::Value),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_media_server(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<MediaServerView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let row = media_servers::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(MediaServerView::from_model(row)))
 }
 
 async fn create_media_server(

@@ -13,6 +13,7 @@ use crate::{
 };
 
 use super::scorer::MatchedFormat;
+use super::seadex::SeaDexMatch;
 
 pub const SETTING_SIMPLE_PROFILES: &str = "quality.simple_profiles";
 pub const SETTING_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
@@ -59,6 +60,12 @@ pub struct SimpleProfileConfig {
     pub avoid_groups: Vec<String>,
     #[serde(default)]
     pub prefer_groups: Vec<String>,
+    /// Optional curated anime preset: `"subbed_fast"` | `"dual_audio"` | `"archival_bd"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anime_preset: Option<String>,
+    /// Boost SeaDex-verified Best (+3000) / Alt (+1500) releases when AniList ID is linked.
+    #[serde(default)]
+    pub prefer_seadex: bool,
 }
 
 fn default_true() -> bool {
@@ -86,8 +93,106 @@ impl Default for SimpleProfileConfig {
             block_known_bad_groups: true,
             avoid_groups: Vec::new(),
             prefer_groups: Vec::new(),
+            anime_preset: None,
+            prefer_seadex: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnimeSimplePreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub recommended_cutoff: &'static str,
+    pub config: SimpleProfileConfig,
+}
+
+const TRUSTED_ANIME_WEB_GROUPS: &[&str] = &[
+    "SubsPlease", "Erai-raws", "ASW", "EMBER", "VARYG", "Judas", "DKB", "Tsundere-Raws",
+];
+
+impl SimpleProfileConfig {
+    /// Curated zero-config Simple Lifecycle Mode preset for anime libraries.
+    pub fn for_anime_preset(preset: &str) -> Option<Self> {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "subbed_fast" => Some(Self {
+                enabled: true,
+                codec: "any".to_string(),
+                language: "any".to_string(),
+                prefer_hdr: false,
+                avoid_incompatible: true,
+                prefer_surround: false,
+                block_junk: true,
+                block_known_bad_groups: true,
+                avoid_groups: Vec::new(),
+                prefer_groups: TRUSTED_ANIME_WEB_GROUPS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                anime_preset: Some("subbed_fast".to_string()),
+                prefer_seadex: false,
+            }),
+            "dual_audio" => Some(Self {
+                enabled: true,
+                codec: "any".to_string(),
+                language: "any".to_string(),
+                prefer_hdr: false,
+                avoid_incompatible: true,
+                prefer_surround: false,
+                block_junk: true,
+                block_known_bad_groups: true,
+                avoid_groups: Vec::new(),
+                prefer_groups: TRUSTED_ANIME_WEB_GROUPS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                anime_preset: Some("dual_audio".to_string()),
+                prefer_seadex: true,
+            }),
+            "archival_bd" => Some(Self {
+                enabled: true,
+                codec: "any".to_string(),
+                language: "any".to_string(),
+                prefer_hdr: false,
+                avoid_incompatible: true,
+                prefer_surround: false,
+                block_junk: true,
+                block_known_bad_groups: true,
+                avoid_groups: Vec::new(),
+                prefer_groups: Vec::new(),
+                anime_preset: Some("archival_bd".to_string()),
+                prefer_seadex: true,
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub fn anime_simple_presets() -> Vec<AnimeSimplePreset> {
+    vec![
+        AnimeSimplePreset {
+            id: "subbed_fast",
+            name: "Anime — Subbed Fast (Weekly)",
+            description: "Grabs trusted weekly simulcast groups (SubsPlease, Erai-raws, EMBER, Judas) immediately on air and blocks raw/low-quality uploads.",
+            recommended_cutoff: "WEBDL-1080p",
+            config: SimpleProfileConfig::for_anime_preset("subbed_fast").unwrap(),
+        },
+        AnimeSimplePreset {
+            id: "dual_audio",
+            name: "Anime — Subbed → Dual Audio Upgrade",
+            description: "Grabs weekly subbed releases on air day, then automatically upgrades when a Dual Audio or Blu-ray release drops (+2000 Dual Audio boost).",
+            recommended_cutoff: "Bluray-1080p",
+            config: SimpleProfileConfig::for_anime_preset("dual_audio").unwrap(),
+        },
+        AnimeSimplePreset {
+            id: "archival_bd",
+            name: "Anime — Archival / SeaDex Best",
+            description: "Prioritizes SeaDex-verified Best Blu-ray releases (+3000), 10-bit encodes, FLAC audio, and Uncensored cuts.",
+            recommended_cutoff: "Bluray-1080p",
+            config: SimpleProfileConfig::for_anime_preset("archival_bd").unwrap(),
+        },
+    ]
 }
 
 impl SimpleProfileConfig {
@@ -359,6 +464,8 @@ pub fn evaluate_simple_rules(
     parsed: &ParsedRelease,
     cfg: &SimpleProfileConfig,
     community_bad_groups: &[String],
+    original_language: Option<&str>,
+    seadex_match: Option<&SeaDexMatch>,
 ) -> (i32, Vec<MatchedFormat>, Vec<String>) {
     let mut score = 0i32;
     let mut matched = Vec::new();
@@ -495,13 +602,28 @@ pub fn evaluate_simple_rules(
                 score += 100;
             }
         }
-        "original" if has_dual_or_multi => {
-            score += 150;
-            matched.push(MatchedFormat {
-                id: "simple:dual".to_string(),
-                name: "Dual / Multi Audio".to_string(),
-                score: 150,
-            });
+        "original" => {
+            if has_dual_or_multi {
+                score += 150;
+                matched.push(MatchedFormat {
+                    id: "simple:dual".to_string(),
+                    name: "Dual / Multi Audio".to_string(),
+                    score: 150,
+                });
+            } else if let Some(orig) = original_language
+                .and_then(super::scorer::normalize_language_code_or_name)
+                && parsed
+                    .languages
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(orig))
+            {
+                score += 150;
+                matched.push(MatchedFormat {
+                    id: "simple:original_lang".to_string(),
+                    name: format!("Original Language ({orig})"),
+                    score: 150,
+                });
+            }
         }
         _ => {}
     }
@@ -540,6 +662,121 @@ pub fn evaluate_simple_rules(
             rejections.push(format!(
                 "Blocked low-quality release group ({group})"
             ));
+        }
+    }
+
+    // 8. Anime Simple Lifecycle Presets & Native SeaDex Scoring
+    if let Some(preset) = cfg.anime_preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let has_raw_token = upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "RAW" || tok == "NOSUB");
+        let is_raw_only = (has_raw_token || upper.contains("NO SUB"))
+            && !upper.contains("ERAI-RAWS")
+            && !upper.contains("TSUNDERE-RAWS")
+            && !upper.contains("OHYS-RAWS");
+        if is_raw_only {
+            rejections.push("Blocked: Raw anime release without subtitles".to_string());
+        }
+
+        match preset.to_ascii_lowercase().as_str() {
+            "subbed_fast" => {
+                if parsed.bit_depth == Some(10) {
+                    score += 100;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_10bit".to_string(),
+                        name: "10-bit".to_string(),
+                        score: 100,
+                    });
+                }
+            }
+            "dual_audio" => {
+                if parsed.dual_audio {
+                    score += 2000;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_dual_audio".to_string(),
+                        name: "Anime Dual Audio".to_string(),
+                        score: 2000,
+                    });
+                }
+                if parsed.uncensored {
+                    score += 150;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_uncensored".to_string(),
+                        name: "Uncensored".to_string(),
+                        score: 150,
+                    });
+                }
+                if parsed.bit_depth == Some(10) {
+                    score += 100;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_10bit".to_string(),
+                        name: "10-bit".to_string(),
+                        score: 100,
+                    });
+                }
+            }
+            "archival_bd" => {
+                if parsed.bit_depth == Some(10) {
+                    score += 250;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_10bit".to_string(),
+                        name: "10-bit".to_string(),
+                        score: 250,
+                    });
+                }
+                if parsed.uncensored {
+                    score += 200;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_uncensored".to_string(),
+                        name: "Uncensored".to_string(),
+                        score: 200,
+                    });
+                }
+                if parsed.dual_audio {
+                    score += 200;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_dual_audio".to_string(),
+                        name: "Anime Dual Audio".to_string(),
+                        score: 200,
+                    });
+                }
+                if parsed
+                    .audio_codec
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("FLAC"))
+                {
+                    score += 150;
+                    matched.push(MatchedFormat {
+                        id: "simple:anime_flac".to_string(),
+                        name: "FLAC Audio".to_string(),
+                        score: 150,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let boost_seadex = cfg.prefer_seadex
+        || cfg
+            .anime_preset
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"));
+    if boost_seadex && let Some(sd) = seadex_match {
+        if sd.is_best {
+            score += 3000;
+            matched.push(MatchedFormat {
+                id: "simple:seadex_best".to_string(),
+                name: "SeaDex Best".to_string(),
+                score: 3000,
+            });
+        } else {
+            score += 1500;
+            matched.push(MatchedFormat {
+                id: "simple:seadex_alt".to_string(),
+                name: "SeaDex Alt".to_string(),
+                score: 1500,
+            });
         }
     }
 

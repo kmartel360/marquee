@@ -11,6 +11,7 @@ use axum::{
 use chrono::{Duration, NaiveDate, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
 
 use crate::{
     auth::extractor::{AuthUser, authenticate_api_key},
@@ -18,7 +19,7 @@ use crate::{
         episodes, media_files, media_items, tracked_downloads, version_target_episodes,
         version_targets,
     },
-    error::AppError,
+    error::{AppError, ErrorEnvelope},
 };
 
 use super::AppState;
@@ -29,7 +30,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/feed.ics", get(calendar_ical_feed))
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, IntoParams)]
 pub struct CalendarQuery {
     #[serde(default)]
     pub start: Option<String>,
@@ -43,7 +44,7 @@ pub struct CalendarQuery {
     pub include_unmonitored: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CalendarEvent {
     pub id: String,
     /// `episode` | `movie`
@@ -74,7 +75,7 @@ pub struct CalendarEvent {
     pub status: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct CalendarResponse {
     pub start: String,
     pub end: String,
@@ -402,7 +403,19 @@ async fn query_calendar_events(
     Ok((start_str, end_str, events))
 }
 
-async fn list_calendar_events(
+/// Unified movie release & episode air-date calendar (JSON).
+#[utoipa::path(
+    get,
+    path = "/api/v1/calendar",
+    tag = "Calendar",
+    params(CalendarQuery),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Unified calendar events", body = CalendarResponse),
+        (status = 403, description = "Requires calendar.view", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_calendar_events(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Query(query): Query<CalendarQuery>,
@@ -448,7 +461,7 @@ fn push_ical_line(buf: &mut String, line: &str) {
 /// Extractor for `/api/v1/calendar/feed.ics` that accepts `?apikey=` query auth
 /// (for external calendar apps like Apple Calendar, Google Calendar, Outlook, Home Assistant)
 /// in addition to standard `AuthUser` auth (session cookie, `X-Api-Key` header, forward-auth).
-struct CalendarFeedAuth(AuthUser);
+pub(crate) struct CalendarFeedAuth(AuthUser);
 
 impl FromRequestParts<Arc<AppState>> for CalendarFeedAuth {
     type Rejection = AppError;
@@ -474,7 +487,19 @@ impl FromRequestParts<Arc<AppState>> for CalendarFeedAuth {
     }
 }
 
-async fn calendar_ical_feed(
+/// iCal (`.ics`) subscription feed for external calendar clients (also accepts `?apikey=`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/calendar/feed.ics",
+    tag = "Calendar",
+    params(CalendarQuery),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "RFC 5545 iCalendar feed", content_type = "text/calendar"),
+        (status = 403, description = "Requires calendar.view", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn calendar_ical_feed(
     State(state): State<Arc<AppState>>,
     CalendarFeedAuth(auth): CalendarFeedAuth,
     Query(query): Query<CalendarQuery>,

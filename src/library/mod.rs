@@ -1,3 +1,4 @@
+pub mod anime;
 pub mod fs;
 pub mod importer;
 pub mod lifecycle;
@@ -7,6 +8,7 @@ pub mod naming;
 pub mod parser;
 pub mod scanner;
 pub mod tmdb;
+pub mod tvdb;
 pub mod tvmaze;
 
 use serde::{Deserialize, Serialize};

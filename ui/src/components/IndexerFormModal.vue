@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, Radio, RefreshCw, X } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 
 export interface IndexerModalItem {
   id: string
@@ -55,6 +59,8 @@ interface IndexerPreset {
   group: 'usenet' | 'torrent'
   baseUrl: string
   categories: string
+  apiPath?: string
+  defaultApiKey?: string
 }
 
 const INDEXER_PRESETS: IndexerPreset[] = [
@@ -64,7 +70,10 @@ const INDEXER_PRESETS: IndexerPreset[] = [
   { id: 'nzbfinder', label: 'NZBfinder', protocol: 'newznab', group: 'usenet', baseUrl: 'https://nzbfinder.ws', categories: '2000,5000' },
   { id: 'nzbplanet', label: 'NZBPlanet', protocol: 'newznab', group: 'usenet', baseUrl: 'https://api.nzbplanet.net', categories: '2000,5000' },
   { id: 'althub', label: 'AltHUB', protocol: 'newznab', group: 'usenet', baseUrl: 'https://api.althub.co.za', categories: '2000,5000' },
+  { id: 'animetosho_newznab', label: 'AnimeTosho (Anime NZB)', protocol: 'newznab', group: 'usenet', baseUrl: 'https://feed.animetosho.org', categories: '5070', apiPath: '/api', defaultApiKey: '0' },
   { id: 'torznab', label: 'Torznab (Prowlarr / Jackett)', protocol: 'torznab', group: 'torrent', baseUrl: 'http://prowlarr:9696/1/api', categories: '2000,5000' },
+  { id: 'animetosho_torznab', label: 'AnimeTosho (Anime Torrent)', protocol: 'torznab', group: 'torrent', baseUrl: 'https://feed.animetosho.org', categories: '5070', apiPath: '/api', defaultApiKey: '0' },
+  { id: 'nyaa_prowlarr', label: 'Nyaa.si (Anime via Prowlarr)', protocol: 'torznab', group: 'torrent', baseUrl: 'http://prowlarr:9696', categories: '5070', apiPath: '/1/api' },
   { id: 'torrent_rss', label: 'Torrent RSS Feed', protocol: 'torrent_rss', group: 'torrent', baseUrl: '', categories: '' },
 ]
 
@@ -140,34 +149,34 @@ const compatibleDownloadClients = computed(() => {
 const selectedCategoryIds = computed(() => parseCategories(categoriesText.value))
 const modesSummary = computed(() => {
   const parts: string[] = []
-  if (enableRss.value) parts.push('RSS')
-  if (!isRssOnlyProtocol.value && enableAutomaticSearch.value) parts.push('Auto')
-  if (!isRssOnlyProtocol.value && enableInteractiveSearch.value) parts.push('Interactive')
-  return parts.length > 0 ? parts.join(' · ') : 'Disabled'
+  if (enableRss.value) parts.push(t('indexerModal.modeRss'))
+  if (!isRssOnlyProtocol.value && enableAutomaticSearch.value) parts.push(t('indexerModal.modeAuto'))
+  if (!isRssOnlyProtocol.value && enableInteractiveSearch.value) parts.push(t('indexerModal.modeInteractive'))
+  return parts.length > 0 ? parts.join(' · ') : t('indexerModal.modeDisabled')
 })
 const rulesSummary = computed(() => {
   if (!isTorrentProtocol.value) {
     return retentionDays.value.trim()
-      ? `Max ${retentionDays.value.trim()} days`
-      : 'Unlimited retention'
+      ? t('indexerModal.summaryMaxRetention', { days: retentionDays.value.trim() })
+      : t('indexerModal.summaryUnlimitedRetention')
   }
-  const parts = [`Min ${minSeeders.value || 0} seeders`]
-  if (freeleechMode.value === 'only') parts.push('Freeleech Only')
-  else if (freeleechMode.value === 'prefer') parts.push('Prefer Freeleech')
-  if (seedRatioLimit.value.trim()) parts.push(`Ratio ${seedRatioLimit.value.trim()}`)
+  const parts = [t('indexerModal.summaryMinSeeders', { count: minSeeders.value || 0 })]
+  if (freeleechMode.value === 'only') parts.push(t('indexerModal.summaryFreeleechOnly'))
+  else if (freeleechMode.value === 'prefer') parts.push(t('indexerModal.summaryPreferFreeleech'))
+  if (seedRatioLimit.value.trim()) parts.push(t('indexerModal.summaryRatio', { ratio: seedRatioLimit.value.trim() }))
   return parts.join(' · ')
 })
 const advancedSummary = computed(() => {
   const parts: string[] = []
   const overrideClient = props.downloadClients.find((c) => c.id === downloadClientId.value)
-  parts.push(overrideClient ? overrideClient.name : 'Default client')
-  parts.push(`${rateLimitPerMin.value || 30} req/min`)
+  parts.push(overrideClient ? overrideClient.name : t('indexerModal.summaryDefaultClient'))
+  parts.push(t('indexerModal.summaryRateLimit', { count: rateLimitPerMin.value || 30 }))
   const tagCount = tagsText.value
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean).length
-  if (tagCount > 0) parts.push(`${tagCount} ${tagCount === 1 ? 'tag' : 'tags'}`)
-  if (allowInsecureTls.value) parts.push('Self-signed TLS')
+  if (tagCount > 0) parts.push(t('indexerModal.summaryTagCount', { count: tagCount }, tagCount))
+  if (allowInsecureTls.value) parts.push(t('indexerModal.summarySelfSignedTls'))
   return parts.join(' · ')
 })
 
@@ -190,7 +199,10 @@ function selectPreset(preset: IndexerPreset) {
   name.value = preset.id === 'newznab' || preset.id === 'torznab' ? '' : preset.label
   baseUrl.value = preset.baseUrl
   categoriesText.value = preset.categories
-  apiPath.value = '/api'
+  apiPath.value = preset.apiPath || '/api'
+  if (preset.defaultApiKey !== undefined) {
+    apiKey.value = preset.defaultApiKey
+  }
   discoveredCategories.value = []
   if (preset.protocol === 'torrent_rss') {
     enableAutomaticSearch.value = false
@@ -310,13 +322,12 @@ async function fetchCategoriesFromIndexer() {
     })
     discoveredCategories.value = caps.categories ?? []
     if (discoveredCategories.value.length > 0) {
-      modalNotice.value = `Fetched ${discoveredCategories.value.length} categories from indexer.`
+      modalNotice.value = t('indexerModal.fetchedCategoriesNotice', { count: discoveredCategories.value.length })
     } else {
-      modalNotice.value = 'Connected, but indexer reported no categories.'
+      modalNotice.value = t('indexerModal.noCategoriesNotice')
     }
   } catch (err) {
-    modalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to fetch categories from indexer'
+    modalError.value = formatApiError(err, 'indexerModal.fetchCategoriesFailed')
   } finally {
     fetchingCaps.value = false
   }
@@ -346,11 +357,10 @@ async function testFormConnection() {
     }
     modalNotice.value =
       protocol.value === 'torrent_rss'
-        ? `Connection OK — ${caps.server_title || 'RSS feed reachable'}.`
-        : `Connection OK — discovered ${caps.categories.length} categories.`
+        ? t('indexerModal.testRssOk', { detail: caps.server_title || t('indexerModal.rssFeedReachable') })
+        : t('indexerModal.testCapsOk', { count: caps.categories.length })
   } catch (err) {
-    modalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Indexer connection test failed'
+    modalError.value = formatApiError(err, 'indexerModal.testFailed')
   } finally {
     testing.value = false
   }
@@ -411,17 +421,17 @@ async function saveIndexer() {
         method: 'PUT',
         body: JSON.stringify(payload),
       })
-      emit('saved', `Updated indexer "${payload.name}".`)
+      emit('saved', t('indexerModal.updatedNotice', { name: payload.name }))
     } else {
       await apiFetch('/api/v1/indexers', {
         method: 'POST',
         body: JSON.stringify(payload),
       })
-      emit('saved', `Added indexer "${payload.name}".`)
+      emit('saved', t('indexerModal.addedNotice', { name: payload.name }))
     }
     emit('close')
   } catch (err) {
-    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save indexer'
+    modalError.value = formatApiError(err, 'indexerModal.saveFailed')
   } finally {
     saving.value = false
   }
@@ -433,7 +443,7 @@ async function saveIndexer() {
     v-if="open"
     role="dialog"
     aria-modal="true"
-    :aria-label="editingId ? 'Edit Indexer' : 'Add Indexer'"
+    :aria-label="editingId ? t('indexerModal.editTitle') : t('indexerModal.addTitle')"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
   >
     <div class="flex max-h-[90dvh] w-full max-w-2xl flex-col rounded-lg border bg-card shadow-lg">
@@ -441,13 +451,13 @@ async function saveIndexer() {
       <div class="flex items-center justify-between gap-2 border-b px-4 py-3 shrink-0">
         <div class="min-w-0">
           <h3 class="font-semibold truncate">
-            {{ editingId ? `Edit Indexer — ${name || 'Indexer'}` : 'Add Indexer' }}
+            {{ editingId ? t('indexerModal.editTitleNamed', { name: name || t('indexerModal.fallbackName') }) : t('indexerModal.addTitle') }}
           </h3>
           <p class="text-xs text-muted-foreground">
-            Configure Newznab or Torznab endpoint credentials, search modes, and tracker seeding rules.
+            {{ t('indexerModal.description') }}
           </p>
         </div>
-        <Button size="icon" variant="ghost" aria-label="Close modal" @click="closeModal">
+        <Button size="icon" variant="ghost" :aria-label="t('indexerModal.closeAria')" @click="closeModal">
           <X class="size-4" />
         </Button>
       </div>
@@ -462,7 +472,7 @@ async function saveIndexer() {
         </div>
         <div
           v-if="modalNotice"
-          class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+          class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
         >
           {{ modalNotice }}
         </div>
@@ -471,7 +481,7 @@ async function saveIndexer() {
         <div v-if="!editingId" class="space-y-3 rounded-lg border bg-muted/20 p-3">
           <div class="space-y-1.5">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Usenet (Newznab)
+              {{ t('indexerModal.usenetGroup') }}
             </div>
             <div class="flex flex-wrap gap-1.5">
               <Button
@@ -488,7 +498,7 @@ async function saveIndexer() {
           </div>
           <div class="space-y-1.5 border-t pt-2.5">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Torrents (Torznab / RSS)
+              {{ t('indexerModal.torrentsGroup') }}
             </div>
             <div class="flex flex-wrap gap-1.5">
               <Button
@@ -505,25 +515,25 @@ async function saveIndexer() {
           </div>
         </div>
         <div v-else class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span>Protocol:</span>
+          <span>{{ t('indexerModal.protocolLabel') }}</span>
           <Badge variant="secondary" class="text-xs uppercase">{{ protocol.replace('_', ' ') }}</Badge>
-          <span class="text-[11px]">(locked after creation)</span>
+          <span class="text-[11px]">{{ t('indexerModal.lockedAfterCreation') }}</span>
         </div>
 
         <!-- ALWAYS VISIBLE: Core Connection & Priority -->
         <div class="space-y-4">
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="idx-name">Name</Label>
+              <Label for="idx-name">{{ t('indexerModal.name') }}</Label>
               <Input
                 id="idx-name"
                 v-model="name"
                 class="text-base sm:text-sm"
-                placeholder="e.g. NZBgeek or Prowlarr 1337x"
+                :placeholder="t('indexerModal.namePlaceholder')"
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="idx-url">{{ isRssOnlyProtocol ? 'RSS Feed URL' : 'Base URL' }}</Label>
+              <Label for="idx-url">{{ isRssOnlyProtocol ? t('indexerModal.rssFeedUrl') : t('indexerModal.baseUrl') }}</Label>
               <Input
                 id="idx-url"
                 v-model="baseUrl"
@@ -540,7 +550,7 @@ async function saveIndexer() {
           </div>
 
           <div v-if="!isRssOnlyProtocol" class="space-y-1.5">
-            <Label for="idx-key">API Key</Label>
+            <Label for="idx-key">{{ t('indexerModal.apiKey') }}</Label>
             <div class="flex items-center gap-2">
               <Input
                 id="idx-key"
@@ -549,10 +559,10 @@ async function saveIndexer() {
                 class="text-base sm:text-sm"
                 :placeholder="
                   clearApiKey
-                    ? 'Will be cleared on save'
+                    ? t('indexerModal.apiKeyPlaceholderClear')
                     : editingHasApiKey
-                      ? 'Saved (leave blank to keep)'
-                      : 'Encrypted at rest'
+                      ? t('indexerModal.apiKeyPlaceholderKeep')
+                      : t('indexerModal.apiKeyPlaceholderEncrypted')
                 "
                 @input="clearApiKey = false"
               />
@@ -567,14 +577,14 @@ async function saveIndexer() {
                   if (clearApiKey) apiKey = ''
                 "
               >
-                {{ clearApiKey ? 'Undo Clear' : 'Clear' }}
+                {{ clearApiKey ? t('indexerModal.undoClear') : t('indexerModal.clear') }}
               </Button>
             </div>
           </div>
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 items-end">
             <div class="space-y-1.5">
-              <Label for="idx-priority">Priority (1–50, lower = preferred)</Label>
+              <Label for="idx-priority">{{ t('indexerModal.priority') }}</Label>
               <Input
                 id="idx-priority"
                 v-model.number="priority"
@@ -585,7 +595,7 @@ async function saveIndexer() {
               />
             </div>
             <label class="flex cursor-pointer items-center justify-between gap-2.5 rounded-md border px-3 py-2 text-sm">
-              <span class="text-xs font-medium">Indexer Enabled</span>
+              <span class="text-xs font-medium">{{ t('indexerModal.indexerEnabled') }}</span>
               <input v-model="enabled" type="checkbox" class="size-4 accent-primary" />
             </label>
           </div>
@@ -600,16 +610,16 @@ async function saveIndexer() {
           >
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-semibold">Categories &amp; Search Modes</span>
+                <span class="text-xs font-semibold">{{ t('indexerModal.categoriesAndModes') }}</span>
                 <Badge variant="outline" class="font-mono text-[10px] font-normal">
-                  {{ isRssOnlyProtocol ? 'Direct RSS' : categoriesText.trim() || 'All categories' }}
+                  {{ isRssOnlyProtocol ? t('indexerModal.directRss') : categoriesText.trim() || t('indexerModal.allCategories') }}
                 </Badge>
                 <Badge variant="secondary" class="text-[10px]">
                   {{ modesSummary }}
                 </Badge>
               </div>
               <p class="mt-0.5 text-[11px] text-muted-foreground">
-                Auto-discover categories via ?t=caps and choose RSS / search modes.
+                {{ t('indexerModal.categoriesDescription') }}
               </p>
             </div>
             <ChevronDown v-if="catsExpanded" class="size-4 shrink-0 text-muted-foreground" />
@@ -619,7 +629,7 @@ async function saveIndexer() {
           <div v-if="catsExpanded" class="space-y-4 border-t p-3.5">
             <div v-if="!isRssOnlyProtocol" class="space-y-2">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <Label for="idx-cats" class="text-xs">Categories (comma-separated)</Label>
+                <Label for="idx-cats" class="text-xs">{{ t('indexerModal.categoriesLabel') }}</Label>
                 <Button
                   type="button"
                   size="sm"
@@ -629,7 +639,7 @@ async function saveIndexer() {
                   @click="fetchCategoriesFromIndexer"
                 >
                   <RefreshCw class="mr-1.5 size-3" :class="{ 'animate-spin': fetchingCaps }" />
-                  {{ fetchingCaps ? 'Fetching…' : 'Fetch Categories (?t=caps)' }}
+                  {{ fetchingCaps ? t('indexerModal.fetching') : t('indexerModal.fetchCategories') }}
                 </Button>
               </div>
               <Input
@@ -659,21 +669,21 @@ async function saveIndexer() {
             <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 border-t pt-3">
               <label class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2 text-xs">
                 <input v-model="enableRss" type="checkbox" class="size-4 accent-primary" />
-                <span>Enable RSS Sync</span>
+                <span>{{ t('indexerModal.enableRssSync') }}</span>
               </label>
               <label
                 v-if="!isRssOnlyProtocol"
                 class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2 text-xs"
               >
                 <input v-model="enableAutomaticSearch" type="checkbox" class="size-4 accent-primary" />
-                <span>Enable Automatic Search</span>
+                <span>{{ t('indexerModal.enableAutomaticSearch') }}</span>
               </label>
               <label
                 v-if="!isRssOnlyProtocol"
                 class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2 text-xs"
               >
                 <input v-model="enableInteractiveSearch" type="checkbox" class="size-4 accent-primary" />
-                <span>Enable Interactive Search</span>
+                <span>{{ t('indexerModal.enableInteractiveSearch') }}</span>
               </label>
             </div>
           </div>
@@ -689,7 +699,7 @@ async function saveIndexer() {
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-xs font-semibold">
-                  {{ isTorrentProtocol ? 'Torrent & Private Tracker Rules' : 'Usenet Retention' }}
+                  {{ isTorrentProtocol ? t('indexerModal.torrentRulesTitle') : t('indexerModal.usenetRetentionTitle') }}
                 </span>
                 <Badge variant="outline" class="text-[10px] font-normal">
                   {{ rulesSummary }}
@@ -698,8 +708,8 @@ async function saveIndexer() {
               <p class="mt-0.5 text-[11px] text-muted-foreground">
                 {{
                   isTorrentProtocol
-                    ? 'Seeding goals, minimum seeders, freeleech mode, and hit-and-run protection.'
-                    : 'Skip old NZB releases beyond your Usenet provider retention.'
+                    ? t('indexerModal.torrentRulesDescription')
+                    : t('indexerModal.usenetRetentionDescription')
                 }}
               </p>
             </div>
@@ -711,7 +721,7 @@ async function saveIndexer() {
             <template v-if="isTorrentProtocol">
               <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div class="space-y-1.5">
-                  <Label for="idx-seeders">Min Seeders</Label>
+                  <Label for="idx-seeders">{{ t('indexerModal.minSeeders') }}</Label>
                   <Input
                     id="idx-seeders"
                     v-model.number="minSeeders"
@@ -721,19 +731,19 @@ async function saveIndexer() {
                   />
                 </div>
                 <div class="space-y-1.5">
-                  <Label for="idx-fl">Freeleech Mode</Label>
+                  <Label for="idx-fl">{{ t('indexerModal.freeleechMode') }}</Label>
                   <select
                     id="idx-fl"
                     v-model="freeleechMode"
                     class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                   >
-                    <option value="none">None (all releases)</option>
-                    <option value="prefer">Prefer Freeleech</option>
-                    <option value="only">Freeleech Only</option>
+                    <option value="none">{{ t('indexerModal.freeleechNone') }}</option>
+                    <option value="prefer">{{ t('indexerModal.freeleechPrefer') }}</option>
+                    <option value="only">{{ t('indexerModal.freeleechOnly') }}</option>
                   </select>
                 </div>
                 <div class="space-y-1.5">
-                  <Label for="idx-ratio">Seed Ratio Limit (Optional)</Label>
+                  <Label for="idx-ratio">{{ t('indexerModal.seedRatioLimit') }}</Label>
                   <Input
                     id="idx-ratio"
                     v-model="seedRatioLimit"
@@ -741,53 +751,53 @@ async function saveIndexer() {
                     step="0.1"
                     min="0"
                     class="text-base sm:text-sm"
-                    placeholder="e.g. 2.0"
+                    :placeholder="t('indexerModal.seedRatioPlaceholder')"
                   />
                 </div>
                 <div class="space-y-1.5">
-                  <Label for="idx-seed-time">Seed Time Limit in Minutes (Optional)</Label>
+                  <Label for="idx-seed-time">{{ t('indexerModal.seedTimeLimit') }}</Label>
                   <Input
                     id="idx-seed-time"
                     v-model="seedTimeLimitMins"
                     type="number"
                     min="0"
                     class="text-base sm:text-sm"
-                    placeholder="e.g. 10080 (7 days)"
+                    :placeholder="t('indexerModal.seedTimePlaceholder')"
                   />
                 </div>
                 <div class="space-y-1.5 sm:col-span-2">
-                  <Label for="idx-pack-time">Season Pack Seed Time in Minutes (Optional)</Label>
+                  <Label for="idx-pack-time">{{ t('indexerModal.seasonPackSeedTime') }}</Label>
                   <Input
                     id="idx-pack-time"
                     v-model="seasonPackSeedTimeMins"
                     type="number"
                     min="0"
                     class="text-base sm:text-sm"
-                    placeholder="e.g. 20160 (14 days)"
+                    :placeholder="t('indexerModal.seasonPackSeedTimePlaceholder')"
                   />
                 </div>
               </div>
               <label class="flex cursor-pointer items-start gap-2.5 rounded-md border bg-background px-3 py-2.5 text-xs">
                 <input v-model="skipStalledStrikes" type="checkbox" class="mt-0.5 size-4 accent-primary shrink-0" />
                 <span>
-                  Protect private tracker from stalled strikes (never auto-kill slow seeders from this indexer)
+                  {{ t('indexerModal.skipStalledStrikes') }}
                 </span>
               </label>
             </template>
             <template v-else>
               <div class="space-y-1.5 sm:max-w-xs">
-                <Label for="idx-retention">Maximum Retention (Days, Optional)</Label>
+                <Label for="idx-retention">{{ t('indexerModal.maxRetentionLabel') }}</Label>
                 <Input
                   id="idx-retention"
                   v-model="retentionDays"
                   type="number"
                   min="0"
                   class="text-base sm:text-sm"
-                  placeholder="e.g. 1500 (blank = unlimited)"
+                  :placeholder="t('indexerModal.maxRetentionPlaceholder')"
                 />
               </div>
               <p class="text-xs text-muted-foreground">
-                Releases older than this many days are automatically filtered out to avoid dead or DMCA'd NZBs.
+                {{ t('indexerModal.maxRetentionHint') }}
               </p>
             </template>
           </div>
@@ -802,13 +812,13 @@ async function saveIndexer() {
           >
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-semibold">Routing &amp; Advanced</span>
+                <span class="text-xs font-semibold">{{ t('indexerModal.routingAndAdvanced') }}</span>
                 <Badge variant="outline" class="text-[10px] font-normal">
                   {{ advancedSummary }}
                 </Badge>
               </div>
               <p class="mt-0.5 text-[11px] text-muted-foreground">
-                Download client override, tags, rate limit, custom API path, extra params, and TLS.
+                {{ t('indexerModal.routingDescription') }}
               </p>
             </div>
             <ChevronDown v-if="advancedExpanded" class="size-4 shrink-0 text-muted-foreground" />
@@ -818,20 +828,20 @@ async function saveIndexer() {
           <div v-if="advancedExpanded" class="space-y-4 border-t p-3.5">
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div class="space-y-1.5">
-                <Label for="idx-dlclient">Download Client Override</Label>
+                <Label for="idx-dlclient">{{ t('indexerModal.downloadClientOverride') }}</Label>
                 <select
                   id="idx-dlclient"
                   v-model="downloadClientId"
                   class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                 >
-                  <option value="">Any enabled client (by priority)</option>
+                  <option value="">{{ t('indexerModal.anyEnabledClient') }}</option>
                   <option v-for="c in compatibleDownloadClients" :key="c.id" :value="c.id">
-                    {{ c.name }}{{ c.enabled ? '' : ' (Disabled)' }}
+                    {{ c.name }}{{ c.enabled ? '' : ` ${t('indexerModal.disabledSuffix')}` }}
                   </option>
                 </select>
               </div>
               <div class="space-y-1.5">
-                <Label for="idx-ratelimit">Rate Limit (queries / min)</Label>
+                <Label for="idx-ratelimit">{{ t('indexerModal.rateLimitLabel') }}</Label>
                 <Input
                   id="idx-ratelimit"
                   v-model.number="rateLimitPerMin"
@@ -842,16 +852,16 @@ async function saveIndexer() {
                 />
               </div>
               <div class="space-y-1.5 sm:col-span-2">
-                <Label for="idx-tags">Tags (Optional, comma-separated)</Label>
+                <Label for="idx-tags">{{ t('indexerModal.tagsLabel') }}</Label>
                 <Input
                   id="idx-tags"
                   v-model="tagsText"
                   class="text-base sm:text-sm"
-                  placeholder="e.g. private, anime, 4k"
+                  :placeholder="t('indexerModal.tagsPlaceholder')"
                 />
               </div>
               <div v-if="!isRssOnlyProtocol" class="space-y-1.5">
-                <Label for="idx-apipath">API Path</Label>
+                <Label for="idx-apipath">{{ t('indexerModal.apiPath') }}</Label>
                 <Input
                   id="idx-apipath"
                   v-model="apiPath"
@@ -860,18 +870,18 @@ async function saveIndexer() {
                 />
               </div>
               <div v-if="!isRssOnlyProtocol" class="space-y-1.5">
-                <Label for="idx-params">Additional Parameters (Optional)</Label>
+                <Label for="idx-params">{{ t('indexerModal.additionalParams') }}</Label>
                 <Input
                   id="idx-params"
                   v-model="additionalParams"
                   class="font-mono text-base sm:text-sm"
-                  placeholder="e.g. extended=1&attrs=imdbid"
+                  :placeholder="t('indexerModal.additionalParamsPlaceholder')"
                 />
               </div>
             </div>
             <label class="flex cursor-pointer items-center gap-2.5 rounded-md border bg-background px-3 py-2 text-xs">
               <input v-model="allowInsecureTls" type="checkbox" class="size-4 accent-primary" />
-              <span>Allow self-signed HTTPS certificate</span>
+              <span>{{ t('indexerModal.allowSelfSignedTls') }}</span>
             </label>
           </div>
         </div>
@@ -887,11 +897,11 @@ async function saveIndexer() {
           @click="testFormConnection"
         >
           <Radio class="mr-1.5 size-3.5" />
-          {{ testing ? 'Testing…' : 'Test Connection' }}
+          {{ testing ? t('indexerModal.testing') : t('indexerModal.testConnection') }}
         </Button>
         <div class="flex items-center gap-2">
           <Button size="sm" variant="outline" class="min-h-10 sm:min-h-9" @click="closeModal">
-            Cancel
+            {{ t('common.cancel') }}
           </Button>
           <Button
             size="sm"
@@ -899,7 +909,7 @@ async function saveIndexer() {
             :disabled="saving || !name.trim() || !baseUrl.trim()"
             @click="saveIndexer"
           >
-            {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Save Indexer' }}
+            {{ saving ? t('common.saving') : editingId ? t('common.saveChanges') : t('indexerModal.saveIndexer') }}
           </Button>
         </div>
       </div>

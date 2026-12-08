@@ -14,12 +14,15 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { formatApiError } from '@/i18n/errors'
 import { apiFetch } from '@/lib/api'
+import { formatDateTime } from '@/lib/format'
 import {
   type BadGroupsFeed,
   CATEGORY_LABELS,
@@ -50,6 +53,8 @@ const emit = defineEmits<{
   notify: [message: string]
   error: [message: string]
 }>()
+
+const { t, locale } = useI18n()
 
 const selectedId = ref<string>('')
 const draft = ref<QualityProfile | null>(null)
@@ -372,7 +377,7 @@ function ensureSimpleConfig(p: QualityProfile): SimpleProfileConfig {
 
 function stageIndexForTier(stages: LifecycleStage[], tierName: string): number {
   const lower = tierName.toLowerCase()
-  const idx = stages.findIndex((s) => s.tiers.some((t) => t.toLowerCase() === lower))
+  const idx = stages.findIndex((s) => s.tiers.some((tier) => tier.toLowerCase() === lower))
   return idx >= 0 ? idx : Math.min(3, stages.length - 1)
 }
 
@@ -385,7 +390,7 @@ const currentStartStageId = computed(() => {
   let lowestIdx = activeStages.value.length - 1
   for (const q of allowed) {
     const idx = activeStages.value.findIndex((s) =>
-      s.tiers.some((t) => t.toLowerCase() === q.name.toLowerCase()),
+      s.tiers.some((tier) => tier.toLowerCase() === q.name.toLowerCase()),
     )
     if (idx >= 0 && idx < lowestIdx) lowestIdx = idx
   }
@@ -415,8 +420,8 @@ function applyLifecycleRangeToQualities(
 
   const allowedSet = new Set<string>()
   for (let i = startIdx; i <= targetIdx; i++) {
-    for (const t of stages[i].tiers) {
-      allowedSet.add(t.toLowerCase())
+    for (const tier of stages[i].tiers) {
+      allowedSet.add(tier.toLowerCase())
     }
   }
 
@@ -569,13 +574,13 @@ async function saveAndRefreshBadGroups() {
     })
     badGroupsFeed.value = feed
     if (feed.last_error) {
-      emit('error', `Blocklist sync warning: ${feed.last_error}`)
+      emit('error', t('qualityProfiles.blocklistSyncWarning', { error: feed.last_error }))
     } else {
-      emit('notify', `Synced ${feed.groups.length} community bad groups.`)
+      emit('notify', t('qualityProfiles.syncedBadGroups', { count: feed.groups.length }))
     }
     void runSimulation()
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to update bad-groups feed')
+    emit('error', formatApiError(err, 'qualityProfiles.updateBadGroupsFailed'))
   } finally {
     refreshingBadGroups.value = false
   }
@@ -589,13 +594,13 @@ async function refreshBadGroupsNow() {
     })
     badGroupsFeed.value = feed
     if (feed.last_error) {
-      emit('error', `Blocklist sync warning: ${feed.last_error}`)
+      emit('error', t('qualityProfiles.blocklistSyncWarning', { error: feed.last_error }))
     } else {
-      emit('notify', `Refreshed ${feed.groups.length} community bad groups.`)
+      emit('notify', t('qualityProfiles.refreshedBadGroups', { count: feed.groups.length }))
     }
     void runSimulation()
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to refresh bad-groups feed')
+    emit('error', formatApiError(err, 'qualityProfiles.refreshBadGroupsFailed'))
   } finally {
     refreshingBadGroups.value = false
   }
@@ -701,13 +706,13 @@ function discardChanges() {
 function formatMediaType(mt: string): string {
   switch (mt.toLowerCase()) {
     case 'tv':
-      return 'TV'
+      return t('common.mediaTypes.tv')
     case 'movies':
-      return 'Movies'
+      return t('common.movies')
     case 'anime':
-      return 'Anime'
+      return t('common.anime')
     default:
-      return 'Movies & TV'
+      return t('qualitySaved.mediaMoviesAndTv')
   }
 }
 
@@ -745,7 +750,7 @@ async function runSimulation() {
       }),
     })
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Simulation failed')
+    emit('error', formatApiError(err, 'qualityProfiles.simulationFailed'))
   } finally {
     simulating.value = false
   }
@@ -757,7 +762,7 @@ function toggleTierAllowed(idx: number) {
   if (tier.allowed) {
     const otherAllowed = draft.value.qualities.filter((q, i) => i !== idx && q.allowed)
     if (otherAllowed.length === 0) {
-      emit('error', 'At least one quality tier must remain allowed.')
+      emit('error', t('qualityProfiles.minOneTierError'))
       return
     }
     tier.allowed = false
@@ -801,7 +806,7 @@ function tierSizeHint(tier: QualityProfile['qualities'][number]): {
   label: string
   isOverride: boolean
 } {
-  const globalLim = props.sizeLimits.tiers.find((t) => t.name === tier.name)
+  const globalLim = props.sizeLimits.tiers.find((lim) => lim.name === tier.name)
   const hasOverride = tier.min_mb_per_min !== null || tier.max_mb_per_min !== null
   const effMin = tier.min_mb_per_min ?? globalLim?.min_mb_per_min ?? 0
   const effMax = tier.max_mb_per_min !== null ? tier.max_mb_per_min : (globalLim?.max_mb_per_min ?? null)
@@ -825,6 +830,14 @@ function updateTierLimit(idx: number, field: 'min_mb_per_min' | 'max_mb_per_min'
       draft.value.qualities[idx][field] = parsed
     }
   }
+  dirty.value = true
+  scheduleSimulation()
+}
+
+function updateTierGroup(idx: number, raw: string) {
+  if (!draft.value) return
+  const trimmed = raw.trim()
+  draft.value.qualities[idx].group = trimmed ? trimmed : null
   dirty.value = true
   scheduleSimulation()
 }
@@ -925,7 +938,7 @@ function toggleAllGroups() {
 
 function profileCardTargetLabel(p: QualityProfile): string {
   const allowed = p.qualities.filter((q) => q.allowed)
-  if (!allowed.length) return 'No qualities'
+  if (!allowed.length) return t('qualityProfiles.noQualities')
   const highest = qualityDisplayLabel(allowed[0].name)
   const lowest = allowed[allowed.length - 1].name
   if (
@@ -933,9 +946,9 @@ function profileCardTargetLabel(p: QualityProfile): string {
     p.cutoff_quality.toLowerCase() === lowest.toLowerCase() &&
     p.cutoff_format_score > 0
   ) {
-    return `Up to ${highest}`
+    return t('qualityProfiles.upToTier', { tier: highest })
   }
-  return `Target: ${qualityDisplayLabel(p.cutoff_quality)}`
+  return t('qualityProfiles.targetTier', { tier: qualityDisplayLabel(p.cutoff_quality) })
 }
 
 async function saveProfile() {
@@ -958,10 +971,10 @@ async function saveProfile() {
       }),
     })
     dirty.value = false
-    emit('notify', `Saved changes to '${draft.value.name}'.`)
+    emit('notify', t('qualityProfiles.savedProfileNotice', { name: draft.value.name }))
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to save profile')
+    emit('error', formatApiError(err, 'qualityProfiles.saveProfileFailed'))
   } finally {
     saving.value = false
   }
@@ -1011,10 +1024,10 @@ async function createNewProfile() {
     selectedId.value = created.id
     draft.value = cloneProfile(created)
     dirty.value = false
-    emit('notify', `Created profile '${created.name}'.`)
+    emit('notify', t('qualityProfiles.createdProfileNotice', { name: created.name }))
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to create profile')
+    emit('error', formatApiError(err, 'qualityProfiles.createProfileFailed'))
   } finally {
     saving.value = false
   }
@@ -1039,10 +1052,10 @@ async function deleteActiveProfile() {
     await apiFetch(`/api/v1/quality/profiles/${target.id}`, { method: 'DELETE' })
     dirty.value = false
     selectedId.value = ''
-    emit('notify', `Deleted profile '${target.name}'.`)
+    emit('notify', t('qualityProfiles.deletedProfileNotice', { name: target.name }))
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to delete profile')
+    emit('error', formatApiError(err, 'qualityProfiles.deleteProfileFailed'))
   } finally {
     saving.value = false
   }
@@ -1075,10 +1088,10 @@ async function createCustomFormat() {
     newFormatNegate.value = false
     newFormatIncludeWhenRenaming.value = false
     showNewFormat.value = false
-    emit('notify', 'Created custom format.')
+    emit('notify', t('qualityProfiles.createdFormatNotice'))
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to create custom format')
+    emit('error', formatApiError(err, 'qualityProfiles.createFormatFailed'))
   } finally {
     saving.value = false
   }
@@ -1097,10 +1110,15 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormat) {
         conditions: cf.conditions,
       }),
     })
-    emit('notify', `${next ? 'Enabled' : 'Disabled'} renaming tag for '${cf.name}'.`)
+    emit(
+      'notify',
+      next
+        ? t('qualityProfiles.enabledRenameTag', { name: cf.name })
+        : t('qualityProfiles.disabledRenameTag', { name: cf.name }),
+    )
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to update custom format')
+    emit('error', formatApiError(err, 'qualityProfiles.updateFormatFailed'))
   } finally {
     togglingFormatId.value = null
   }
@@ -1109,9 +1127,9 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormat) {
 function sourceBadgeLabel(src: string): string {
   if (src === 'trash') return 'TRaSH'
   if (src === 'profilarr') return 'Profilarr'
-  if (src === 'builtin') return 'Built-in'
-  if (src === 'simple') return 'Built-in'
-  return 'Custom'
+  if (src === 'builtin') return t('qualitySaved.sourceBuiltin')
+  if (src === 'simple') return t('qualitySaved.sourceBuiltin')
+  return t('qualitySaved.sourceCustom')
 }
 </script>
 
@@ -1122,12 +1140,12 @@ function sourceBadgeLabel(src: string): string {
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            {{ mode === 'simple' ? 'Simple Profiles' : 'TRaSH / Profilarr' }} ({{ modeProfiles.length }})
+            {{ mode === 'simple' ? t('qualityProfiles.simpleProfilesHeading') : t('qualityProfiles.advancedProfilesHeading') }} ({{ modeProfiles.length }})
           </span>
           <select
             v-if="modeProfiles.length > 1 && !profilesExpanded"
             :value="selectedId"
-            aria-label="Select profile"
+            :aria-label="t('qualityProfiles.selectProfileAria')"
             class="flex h-10 sm:h-8 w-full sm:w-auto sm:min-w-[200px] sm:max-w-[300px] rounded-md border border-input bg-background px-2.5 py-1 text-base sm:text-xs font-medium"
             @change="selectProfileById(($event.target as HTMLSelectElement).value)"
           >
@@ -1145,13 +1163,13 @@ function sourceBadgeLabel(src: string): string {
           >
             <ChevronDown v-if="profilesExpanded" class="mr-1 size-3.5" />
             <ChevronRight v-else class="mr-1 size-3.5" />
-            {{ profilesExpanded ? 'Collapse List' : `Browse All (${modeProfiles.length})` }}
+            {{ profilesExpanded ? t('qualityProfiles.collapseList') : t('qualityProfiles.browseAll', { count: modeProfiles.length }) }}
           </Button>
           <div v-if="profilesExpanded && modeProfiles.length > 6" class="relative w-full sm:w-48">
             <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2 h-3.5 w-3.5 text-muted-foreground" />
             <Input
               v-model="profileSearch"
-              placeholder="Filter profiles..."
+              :placeholder="t('qualityProfiles.filterProfilesPlaceholder')"
               class="h-10 sm:h-8 pl-8 text-base sm:text-xs w-full"
             />
           </div>
@@ -1162,15 +1180,15 @@ function sourceBadgeLabel(src: string): string {
             class="flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-md border border-border bg-card cursor-pointer select-none"
           >
             <input v-model="showRawScores" type="checkbox" class="accent-primary" />
-            <span>Show Raw Scores</span>
+            <span>{{ t('qualityProfiles.showRawScores') }}</span>
           </label>
           <Button v-if="mode === 'advanced'" size="sm" variant="outline" @click="emit('openCatalog')">
             <Sparkles class="mr-1.5 h-3.5 w-3.5" />
-            Sync from TRaSH / Profilarr
+            {{ t('qualityProfiles.syncFromCommunity') }}
           </Button>
           <Button size="sm" @click="showNewProfile = !showNewProfile">
             <Plus class="mr-1.5 h-3.5 w-3.5" />
-            {{ mode === 'simple' ? 'New Simple Profile' : 'New Advanced Profile' }}
+            {{ mode === 'simple' ? t('qualityProfiles.newSimpleProfile') : t('qualityProfiles.newAdvancedProfile') }}
           </Button>
         </div>
       </div>
@@ -1180,7 +1198,7 @@ function sourceBadgeLabel(src: string): string {
         <CardContent class="p-4 sm:p-5 space-y-3">
           <div v-if="mode === 'simple'" class="space-y-1.5">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Quick-Fill from Template
+              {{ t('qualityProfiles.quickFillTemplate') }}
             </div>
             <div class="flex flex-wrap gap-1.5">
               <button
@@ -1203,28 +1221,28 @@ function sourceBadgeLabel(src: string): string {
           </div>
           <div class="grid gap-3 sm:grid-cols-3 items-end">
             <div class="space-y-1">
-              <Label class="text-xs">Profile Name</Label>
+              <Label class="text-xs">{{ t('qualityProfiles.profileName') }}</Label>
               <Input
                 v-model="newProfileName"
-                placeholder="e.g. 1080p Movies, 4K Movies, TV Air-Night"
+                :placeholder="t('qualityProfiles.profileNamePlaceholder')"
                 class="h-10 sm:h-9 text-base sm:text-sm"
                 @keyup.enter="createNewProfile"
               />
             </div>
             <div class="space-y-1">
-              <Label class="text-xs">Media Type</Label>
+              <Label class="text-xs">{{ t('qualityProfiles.mediaType') }}</Label>
               <select
                 v-model="newProfileMediaType"
                 class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
               >
-                <option value="movies">Movies</option>
-                <option value="tv">TV Shows</option>
-                <option value="anime">Anime</option>
-                <option value="any">Movies &amp; TV</option>
+                <option value="movies">{{ t('common.movies') }}</option>
+                <option value="tv">{{ t('common.tvShows') }}</option>
+                <option value="anime">{{ t('common.anime') }}</option>
+                <option value="any">{{ t('qualitySaved.mediaMoviesAndTv') }}</option>
               </select>
             </div>
             <div class="space-y-1">
-              <Label class="text-xs">Starting Preset</Label>
+              <Label class="text-xs">{{ t('qualityProfiles.startingPreset') }}</Label>
               <select
                 v-model="newProfilePreset"
                 class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
@@ -1237,14 +1255,14 @@ function sourceBadgeLabel(src: string): string {
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/60">
             <p class="text-xs text-muted-foreground">
-              Tip: Create separate profiles like <strong>1080p Movies</strong> and <strong>4K Movies</strong> — you can assign either one, or keep <strong>both versions</strong> on any movie or show.
+              {{ t('qualityProfiles.tipPrefix') }} <strong>1080p Movies</strong> {{ t('qualityProfiles.tipAnd') }} <strong>4K Movies</strong> {{ t('qualityProfiles.tipMiddle') }} <strong>{{ t('qualityProfiles.tipBothVersions') }}</strong> {{ t('qualityProfiles.tipSuffix') }}
             </p>
             <div class="flex items-center gap-2 shrink-0">
               <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showNewProfile = false">
-                Cancel
+                {{ t('common.cancel') }}
               </Button>
               <Button size="sm" class="h-10 sm:h-8" :disabled="saving || !newProfileName.trim()" @click="createNewProfile">
-                Create Profile
+                {{ t('qualityProfiles.createProfile') }}
               </Button>
             </div>
           </div>
@@ -1255,9 +1273,9 @@ function sourceBadgeLabel(src: string): string {
       <Card v-if="!modeProfiles.length && mode === 'simple'" class="border-dashed">
         <CardContent class="p-4 sm:p-6 space-y-4">
           <div class="space-y-1">
-            <h3 class="text-sm font-semibold">Start with a 1-Click Simple Profile</h3>
+            <h3 class="text-sm font-semibold">{{ t('qualityProfiles.emptySimpleTitle') }}</h3>
             <p class="text-xs text-muted-foreground">
-              No regexes or point math — pick any starter below to create it immediately, or click <strong>New Simple Profile</strong> above.
+              {{ t('qualityProfiles.emptySimpleDescPrefix') }} <strong>{{ t('qualityProfiles.newSimpleProfile') }}</strong> {{ t('qualityProfiles.emptySimpleDescSuffix') }}
             </p>
           </div>
           <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
@@ -1305,14 +1323,14 @@ function sourceBadgeLabel(src: string): string {
       <Card v-else-if="!modeProfiles.length && mode === 'advanced'" class="border-dashed">
         <CardContent class="p-4 sm:p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div class="space-y-1">
-            <h3 class="text-sm font-semibold">No TRaSH / Profilarr Profiles Yet</h3>
+            <h3 class="text-sm font-semibold">{{ t('qualityProfiles.emptyAdvancedTitle') }}</h3>
             <p class="text-xs text-muted-foreground">
-              This tab is optional — sync community profiles from TRaSH Guides or Profilarr whenever you want granular Custom Format scoring.
+              {{ t('qualityProfiles.emptyAdvancedDesc') }}
             </p>
           </div>
           <Button size="sm" class="shrink-0" @click="emit('openCatalog')">
             <Sparkles class="mr-1.5 h-3.5 w-3.5" />
-            Go to Sync
+            {{ t('qualityProfiles.goToSync') }}
           </Button>
         </CardContent>
       </Card>
@@ -1339,7 +1357,7 @@ function sourceBadgeLabel(src: string): string {
                 variant="outline"
                 class="text-[10px] border-emerald-500/40 text-emerald-700 dark:text-emerald-400"
               >
-                Simple
+                {{ t('qualitySaved.modeSimple') }}
               </Badge>
               <Badge
                 :variant="p.source === 'trash' || p.source === 'profilarr' ? 'default' : 'secondary'"
@@ -1370,7 +1388,7 @@ function sourceBadgeLabel(src: string): string {
                 <Badge variant="secondary" class="text-xs">{{ sourceBadgeLabel(draft.source) }}</Badge>
               </div>
               <CardDescription class="text-sm">
-                {{ simulation?.summary.narrative ?? 'Evaluating profile...' }}
+                {{ simulation?.summary.narrative ?? t('qualityProfiles.evaluatingProfile') }}
               </CardDescription>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
@@ -1382,18 +1400,18 @@ function sourceBadgeLabel(src: string): string {
                 :disabled="saving"
                 @click="discardChanges"
               >
-                Discard
+                {{ t('qualityProfiles.discard') }}
               </Button>
               <Button v-if="dirty" size="sm" class="h-10 sm:h-8" :disabled="saving" @click="saveProfile">
                 <Save class="mr-1.5 h-3.5 w-3.5" />
-                Save Changes
+                {{ t('common.saveChanges') }}
               </Button>
               <Button
                 size="icon"
                 variant="ghost"
                 class="size-10 sm:size-8 text-destructive hover:text-destructive"
-                :aria-label="`Delete ${draft.name}`"
-                title="Delete profile"
+                :aria-label="t('qualityProfiles.deleteProfileAria', { name: draft.name })"
+                :title="t('qualityProfiles.deleteProfileTitle')"
                 :disabled="saving"
                 @click="deleteActiveProfile"
               >
@@ -1405,7 +1423,7 @@ function sourceBadgeLabel(src: string): string {
         <CardContent v-if="simulation" class="p-4 pt-0 sm:p-6 sm:pt-0">
           <div class="grid gap-3 md:grid-cols-3 pt-3 border-t border-border">
             <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-2">
-              <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-400">✓ Will Download</div>
+              <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-400">{{ t('qualityProfiles.willDownload') }}</div>
               <div class="flex flex-wrap gap-1.5">
                 <Badge
                   v-for="q in simulation.summary.will_download"
@@ -1416,13 +1434,13 @@ function sourceBadgeLabel(src: string): string {
                   {{ q }}
                 </Badge>
                 <span v-if="!simulation.summary.will_download.length" class="text-xs text-muted-foreground">
-                  Nothing allowed
+                  {{ t('qualityProfiles.nothingAllowed') }}
                 </span>
               </div>
             </div>
 
             <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-2">
-              <div class="text-xs font-semibold text-destructive">✕ Always Ignored / Blocked</div>
+              <div class="text-xs font-semibold text-destructive">{{ t('qualityProfiles.alwaysBlocked') }}</div>
               <div class="flex flex-wrap gap-1.5">
                 <Badge
                   v-for="b in simulation.summary.will_block"
@@ -1436,7 +1454,7 @@ function sourceBadgeLabel(src: string): string {
             </div>
 
             <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-1.5">
-              <div class="text-xs font-semibold text-primary">↑ Upgrade Story</div>
+              <div class="text-xs font-semibold text-primary">{{ t('qualityProfiles.upgradeStory') }}</div>
               <p class="text-xs text-muted-foreground leading-relaxed">
                 {{ simulation.summary.upgrade_story }}
               </p>
@@ -1455,9 +1473,9 @@ function sourceBadgeLabel(src: string): string {
               <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex items-center gap-2">
-                    <Badge variant="secondary">Step 1</Badge>
+                    <Badge variant="secondary">{{ t('qualityProfiles.step1') }}</Badge>
                     <CardTitle class="text-sm">
-                      {{ isTvProfile ? 'TV Episode Upgrade Lifecycle' : 'Movie Upgrade Lifecycle' }}
+                      {{ isTvProfile ? t('qualityProfiles.tvLifecycleTitle') : t('qualityProfiles.movieLifecycleTitle') }}
                     </CardTitle>
                   </div>
                   <label class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
@@ -1467,11 +1485,11 @@ function sourceBadgeLabel(src: string): string {
                       class="accent-primary"
                       @change="dirty = true; scheduleSimulation()"
                     />
-                    Auto-upgrade over time
+                    {{ t('qualityProfiles.autoUpgradeOverTime') }}
                   </label>
                 </div>
                 <CardDescription class="text-xs">
-                  Pick a quick preset or choose where Marquee should <strong>start grabbing</strong> and where it should <strong>stop upgrading</strong>.
+                  {{ t('qualityProfiles.lifecycleDescPrefix') }} <strong>{{ t('qualityProfiles.lifecycleDescStart') }}</strong> {{ t('qualityProfiles.lifecycleDescAnd') }} <strong>{{ t('qualityProfiles.lifecycleDescStop') }}</strong>.
                 </CardDescription>
               </CardHeader>
               <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
@@ -1524,14 +1542,14 @@ function sourceBadgeLabel(src: string): string {
                       >
                         {{
                           stageState(stage.id) === 'single'
-                            ? '★ Only'
+                            ? t('qualityProfiles.stageSingle')
                             : stageState(stage.id) === 'target'
-                              ? '★ Finish'
+                              ? t('qualityProfiles.stageTarget')
                               : stageState(stage.id) === 'start'
-                                ? 'Start'
+                                ? t('qualityProfiles.stageStart')
                                 : stageState(stage.id) === 'upgrade'
-                                  ? '↑ Step'
-                                  : 'Skip'
+                                  ? t('qualityProfiles.stageUpgrade')
+                                  : t('qualityProfiles.stageSkip')
                         }}
                       </span>
                     </div>
@@ -1544,7 +1562,7 @@ function sourceBadgeLabel(src: string): string {
                 <!-- Start & Finish Line Dropdowns -->
                 <div class="grid gap-3 sm:grid-cols-2 pt-1">
                   <div class="space-y-1">
-                    <Label class="text-xs font-medium">Start grabbing as soon as available</Label>
+                    <Label class="text-xs font-medium">{{ t('qualityProfiles.startGrabbingLabel') }}</Label>
                     <select
                       :value="currentStartStageId"
                       class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
@@ -1556,7 +1574,7 @@ function sourceBadgeLabel(src: string): string {
                     </select>
                   </div>
                   <div class="space-y-1">
-                    <Label class="text-xs font-medium">Upgrade up to (Finish line)</Label>
+                    <Label class="text-xs font-medium">{{ t('qualityProfiles.upgradeUpToLabel') }}</Label>
                     <select
                       :value="currentTargetStageId"
                       class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
@@ -1575,39 +1593,39 @@ function sourceBadgeLabel(src: string): string {
             <Card class="overflow-hidden">
               <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
                 <div class="flex items-center gap-2">
-                  <Badge variant="secondary">Step 2</Badge>
-                  <CardTitle class="text-sm">Video Format, Language &amp; Compatibility</CardTitle>
+                  <Badge variant="secondary">{{ t('qualityProfiles.step2') }}</Badge>
+                  <CardTitle class="text-sm">{{ t('qualityProfiles.videoFormatTitle') }}</CardTitle>
                 </div>
                 <CardDescription class="text-xs">
-                  Keep playback smooth on every TV and streaming box without touching regexes.
+                  {{ t('qualityProfiles.videoFormatDesc') }}
                 </CardDescription>
               </CardHeader>
               <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
                 <div class="grid gap-3 sm:grid-cols-2">
                   <div class="min-w-0 space-y-1">
-                    <Label class="text-xs font-medium">Video Encoding</Label>
+                    <Label class="text-xs font-medium">{{ t('qualityProfiles.videoEncoding') }}</Label>
                     <select
                       v-model="draft.simple_config.codec"
                       class="flex h-10 sm:h-9 w-full min-w-0 max-w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                       @change="dirty = true; scheduleSimulation()"
                     >
-                      <option value="any">Any (H.264 or H.265 / HEVC)</option>
-                      <option value="h264">Prefer H.264 (Best compatibility)</option>
-                      <option value="h265">Prefer H.265 / HEVC (Smaller files)</option>
-                      <option value="h264_only">H.264 Only (Block H.265 / HEVC)</option>
+                      <option value="any">{{ t('qualityProfiles.codecAny') }}</option>
+                      <option value="h264">{{ t('qualityProfiles.codecH264') }}</option>
+                      <option value="h265">{{ t('qualityProfiles.codecH265') }}</option>
+                      <option value="h264_only">{{ t('qualityProfiles.codecH264Only') }}</option>
                     </select>
                   </div>
                   <div class="min-w-0 space-y-1">
-                    <Label class="text-xs font-medium">Audio Language</Label>
+                    <Label class="text-xs font-medium">{{ t('qualityProfiles.audioLanguage') }}</Label>
                     <select
                       v-model="draft.simple_config.language"
                       class="flex h-10 sm:h-9 w-full min-w-0 max-w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                       @change="dirty = true; scheduleSimulation()"
                     >
-                      <option value="english_prefer">Prefer English</option>
-                      <option value="english_only">English Only (Block foreign-only)</option>
-                      <option value="original">Original / Dual Audio</option>
-                      <option value="any">Any language</option>
+                      <option value="english_prefer">{{ t('qualityProfiles.langEnglishPrefer') }}</option>
+                      <option value="english_only">{{ t('qualityProfiles.langEnglishOnly') }}</option>
+                      <option value="original">{{ t('qualityProfiles.langOriginal') }}</option>
+                      <option value="any">{{ t('qualityProfiles.langAny') }}</option>
                     </select>
                   </div>
                 </div>
@@ -1621,8 +1639,8 @@ function sourceBadgeLabel(src: string): string {
                       @change="dirty = true; scheduleSimulation()"
                     />
                     <div class="min-w-0">
-                      <div class="text-xs font-semibold">Prefer HDR</div>
-                      <div class="text-[11px] text-muted-foreground">Boost HDR10 &amp; Dolby Vision releases when available.</div>
+                      <div class="text-xs font-semibold">{{ t('qualityProfiles.preferHdr') }}</div>
+                      <div class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.preferHdrDesc') }}</div>
                     </div>
                   </label>
 
@@ -1634,8 +1652,8 @@ function sourceBadgeLabel(src: string): string {
                       @change="dirty = true; scheduleSimulation()"
                     />
                     <div class="min-w-0">
-                      <div class="text-xs font-semibold">Avoid AV1 &amp; DV-Only</div>
-                      <div class="text-[11px] text-muted-foreground">Blocks AV1 and Dolby Vision without HDR10 fallback (prevents purple tint).</div>
+                      <div class="text-xs font-semibold">{{ t('qualityProfiles.avoidIncompatible') }}</div>
+                      <div class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.avoidIncompatibleDesc') }}</div>
                     </div>
                   </label>
 
@@ -1647,8 +1665,8 @@ function sourceBadgeLabel(src: string): string {
                       @change="dirty = true; scheduleSimulation()"
                     />
                     <div class="min-w-0">
-                      <div class="text-xs font-semibold">Prefer Surround / Atmos</div>
-                      <div class="text-[11px] text-muted-foreground">Boost TrueHD Atmos, DTS-HD MA, and Dolby Digital Plus 5.1.</div>
+                      <div class="text-xs font-semibold">{{ t('qualityProfiles.preferSurround') }}</div>
+                      <div class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.preferSurroundDesc') }}</div>
                     </div>
                   </label>
 
@@ -1660,8 +1678,8 @@ function sourceBadgeLabel(src: string): string {
                       @change="dirty = true; scheduleSimulation()"
                     />
                     <div class="min-w-0">
-                      <div class="text-xs font-semibold">Block Hardcoded Subs, 3D &amp; Disc ISOs</div>
-                      <div class="text-[11px] text-muted-foreground">Automatically skips HC, KORSUB, 3D, and raw BR-DISK / ISO images.</div>
+                      <div class="text-xs font-semibold">{{ t('qualityProfiles.blockJunk') }}</div>
+                      <div class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.blockJunkDesc') }}</div>
                     </div>
                   </label>
                 </div>
@@ -1672,11 +1690,11 @@ function sourceBadgeLabel(src: string): string {
             <Card class="overflow-hidden">
               <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
                 <div class="flex items-center gap-2">
-                  <Badge variant="secondary">Step 3</Badge>
-                  <CardTitle class="text-sm">Release Groups &amp; Bad-Group Protection</CardTitle>
+                  <Badge variant="secondary">{{ t('qualityProfiles.step3') }}</Badge>
+                  <CardTitle class="text-sm">{{ t('qualityProfiles.releaseGroupsTitle') }}</CardTitle>
                 </div>
                 <CardDescription class="text-xs">
-                  Automatically skip known low-quality or broken re-encodes using an auto-updating community feed, plus your own custom overrides.
+                  {{ t('qualityProfiles.releaseGroupsDesc') }}
                 </CardDescription>
               </CardHeader>
               <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-4">
@@ -1691,14 +1709,14 @@ function sourceBadgeLabel(src: string): string {
                     />
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-2">
-                        <span class="text-xs font-semibold">Auto-block known low-quality release groups</span>
+                        <span class="text-xs font-semibold">{{ t('qualityProfiles.autoBlockBadGroups') }}</span>
                         <Badge variant="outline" class="text-[10px]">
                           <ShieldAlert class="mr-1 size-3" />
-                          {{ badGroupsFeed.groups.length }} groups active
+                          {{ t('qualityProfiles.groupsActive', { count: badGroupsFeed.groups.length }) }}
                         </Badge>
                       </div>
                       <p class="text-[11px] text-muted-foreground mt-0.5">
-                        Applies to retail tiers (SD–4K) so opt-in CAM / Telesync / Screener rips aren't blocked. Manual avoided groups below still apply everywhere.
+                        {{ t('qualityProfiles.autoBlockBadGroupsHint') }}
                       </p>
                     </div>
                   </label>
@@ -1710,10 +1728,10 @@ function sourceBadgeLabel(src: string): string {
                       :disabled="refreshingBadGroups"
                       @change="onBadGroupsSourceChange"
                     >
-                      <option value="trash">TRaSH Guides (Recommended)</option>
-                      <option value="dictionarry">Dictionarry / Profilarr (Stricter)</option>
-                      <option value="both">Both Combined (Strictest)</option>
-                      <option value="custom">Custom URL (JSON / YAML / txt)</option>
+                      <option value="trash">{{ t('qualityProfiles.badGroupsSourceTrash') }}</option>
+                      <option value="dictionarry">{{ t('qualityProfiles.badGroupsSourceDictionarry') }}</option>
+                      <option value="both">{{ t('qualityProfiles.badGroupsSourceBoth') }}</option>
+                      <option value="custom">{{ t('qualityProfiles.badGroupsSourceCustom') }}</option>
                     </select>
                     <Button
                       type="button"
@@ -1724,7 +1742,7 @@ function sourceBadgeLabel(src: string): string {
                       @click="refreshBadGroupsNow"
                     >
                       <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': refreshingBadGroups }" />
-                      Refresh Now
+                      {{ t('qualityProfiles.refreshNow') }}
                     </Button>
                   </div>
 
@@ -1741,7 +1759,7 @@ function sourceBadgeLabel(src: string): string {
                       :disabled="refreshingBadGroups || !badGroupsCustomUrl.trim()"
                       @click="saveAndRefreshBadGroups"
                     >
-                      Save &amp; Sync
+                      {{ t('qualityProfiles.saveAndSync') }}
                     </Button>
                   </div>
 
@@ -1749,8 +1767,8 @@ function sourceBadgeLabel(src: string): string {
                     <span>
                       {{
                         badGroupsFeed.last_synced_at
-                          ? `Last synced: ${new Date(badGroupsFeed.last_synced_at).toLocaleString()}`
-                          : 'Using built-in seed until first sync — click Refresh Now to pull live.'
+                          ? t('qualityProfiles.lastSynced', { time: formatDateTime(badGroupsFeed.last_synced_at, undefined, locale) })
+                          : t('qualityProfiles.usingBuiltinSeed')
                       }}
                     </span>
                     <span v-if="badGroupsFeed.last_error" class="text-destructive">
@@ -1762,11 +1780,11 @@ function sourceBadgeLabel(src: string): string {
                 <!-- Custom Avoid & Prefer Group Chips -->
                 <div class="grid gap-4 sm:grid-cols-2">
                   <div class="min-w-0 space-y-2">
-                    <Label class="text-xs font-medium">Extra Groups to Always Avoid</Label>
+                    <Label class="text-xs font-medium">{{ t('qualityProfiles.extraAvoidGroups') }}</Label>
                     <div class="flex gap-1.5">
                       <Input
                         v-model="avoidGroupInput"
-                        placeholder="e.g. YTS, MeGusta"
+                        :placeholder="t('qualityProfiles.avoidGroupsPlaceholder')"
                         class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
                         @keyup.enter="addGroupChip('avoid_groups')"
                       />
@@ -1777,7 +1795,7 @@ function sourceBadgeLabel(src: string): string {
                         class="h-10 sm:h-8 shrink-0 text-xs"
                         @click="addGroupChip('avoid_groups')"
                       >
-                        Add
+                        {{ t('qualityProfiles.add') }}
                       </Button>
                     </div>
                     <div class="flex flex-wrap gap-1.5">
@@ -1791,24 +1809,24 @@ function sourceBadgeLabel(src: string): string {
                         <button
                           type="button"
                           class="cursor-pointer hover:opacity-75"
-                          :aria-label="`Remove ${grp}`"
+                          :aria-label="t('qualityProfiles.removeGroupAria', { group: grp })"
                           @click="removeGroupChip('avoid_groups', grp)"
                         >
                           <X class="size-3" />
                         </button>
                       </Badge>
                       <span v-if="!draft.simple_config.avoid_groups.length" class="text-[11px] text-muted-foreground">
-                        None added
+                        {{ t('qualityProfiles.noneAdded') }}
                       </span>
                     </div>
                   </div>
 
                   <div class="min-w-0 space-y-2">
-                    <Label class="text-xs font-medium">Favorite Groups to Prefer</Label>
+                    <Label class="text-xs font-medium">{{ t('qualityProfiles.favoritePreferGroups') }}</Label>
                     <div class="flex gap-1.5">
                       <Input
                         v-model="preferGroupInput"
-                        placeholder="e.g. FLUX, NTb, FraMeSToR"
+                        :placeholder="t('qualityProfiles.preferGroupsPlaceholder')"
                         class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
                         @keyup.enter="addGroupChip('prefer_groups')"
                       />
@@ -1819,7 +1837,7 @@ function sourceBadgeLabel(src: string): string {
                         class="h-10 sm:h-8 shrink-0 text-xs"
                         @click="addGroupChip('prefer_groups')"
                       >
-                        Add
+                        {{ t('qualityProfiles.add') }}
                       </Button>
                     </div>
                     <div class="flex flex-wrap gap-1.5">
@@ -1833,14 +1851,14 @@ function sourceBadgeLabel(src: string): string {
                         <button
                           type="button"
                           class="cursor-pointer hover:opacity-75"
-                          :aria-label="`Remove ${grp}`"
+                          :aria-label="t('qualityProfiles.removeGroupAria', { group: grp })"
                           @click="removeGroupChip('prefer_groups', grp)"
                         >
                           <X class="size-3" />
                         </button>
                       </Badge>
                       <span v-if="!draft.simple_config.prefer_groups.length" class="text-[11px] text-muted-foreground">
-                        Overrides community blocklist if needed
+                        {{ t('qualityProfiles.overridesBlocklistHint') }}
                       </span>
                     </div>
                   </div>
@@ -1856,8 +1874,8 @@ function sourceBadgeLabel(src: string): string {
             <CardHeader class="pb-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
-                  <Badge variant="secondary">Step 1</Badge>
-                  <CardTitle class="text-sm">Allowed Qualities &amp; Upgrade Target</CardTitle>
+                  <Badge variant="secondary">{{ t('qualityProfiles.step1') }}</Badge>
+                  <CardTitle class="text-sm">{{ t('qualityProfiles.allowedQualitiesTitle') }}</CardTitle>
                 </div>
                 <label class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
                   <input
@@ -1866,11 +1884,11 @@ function sourceBadgeLabel(src: string): string {
                     class="accent-primary"
                     @change="dirty = true; scheduleSimulation()"
                   />
-                  Allow automatic upgrades
+                  {{ t('qualityProfiles.allowAutomaticUpgrades') }}
                 </label>
               </div>
               <CardDescription class="text-xs">
-                Ordered highest to lowest priority. Check qualities to allow, and click <strong>Set Target</strong> to move the upgrade finish line.
+                {{ t('qualityProfiles.allowedQualitiesDescPrefix') }} <strong>{{ t('qualityProfiles.setTarget') }}</strong> {{ t('qualityProfiles.allowedQualitiesDescSuffix') }}
               </CardDescription>
             </CardHeader>
             <CardContent class="space-y-1.5">
@@ -1900,14 +1918,21 @@ function sourceBadgeLabel(src: string): string {
                       v-if="tier.allowed && tier.name === draft.cutoff_quality"
                       class="text-[10px]"
                     >
-                      ★ Upgrade Target
+                      {{ t('qualityProfiles.upgradeTargetBadge') }}
+                    </Badge>
+                    <Badge
+                      v-if="tier.group"
+                      variant="outline"
+                      class="text-[10px] border-sky-500/40 text-sky-700 dark:text-sky-300"
+                    >
+                      {{ t('qualityProfiles.groupBadge', { group: tier.group }) }}
                     </Badge>
                     <Badge
                       v-if="tierSizeHint(tier).isOverride"
                       variant="outline"
-                      class="text-[10px] border-amber-500/40 text-amber-400"
+                      class="text-[10px] border-amber-500/40 text-amber-700 dark:text-amber-400"
                     >
-                      Custom Limits
+                      {{ t('qualityProfiles.customLimitsBadge') }}
                     </Badge>
                   </div>
                   <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -1915,13 +1940,13 @@ function sourceBadgeLabel(src: string): string {
                       {{ tierSizeHint(tier).label }}
                     </span>
                     <Button
-                      v-if="tier.allowed && (showRawScores || tierSizeHint(tier).isOverride)"
+                      v-if="tier.allowed"
                       size="sm"
                       variant="ghost"
                       class="h-6 px-2 text-[11px]"
                       @click="editingLimitsTier = editingLimitsTier === tier.name ? null : tier.name"
                     >
-                      {{ editingLimitsTier === tier.name ? 'Hide Limits' : 'Limits' }}
+                      {{ editingLimitsTier === tier.name ? t('qualityProfiles.hide') : t('qualityProfiles.limitsAndGroup') }}
                     </Button>
                     <Button
                       v-if="tier.allowed && tier.name !== draft.cutoff_quality"
@@ -1930,35 +1955,45 @@ function sourceBadgeLabel(src: string): string {
                       class="h-6 px-2 text-[11px]"
                       @click="setCutoff(tier.name)"
                     >
-                      Set Target
+                      {{ t('qualityProfiles.setTarget') }}
                     </Button>
                   </div>
                 </div>
 
                 <div
                   v-if="editingLimitsTier === tier.name"
-                  class="grid grid-cols-1 gap-2 border-t border-border/60 pt-2 sm:grid-cols-3"
+                  class="grid grid-cols-1 gap-2 border-t border-border/60 pt-2 sm:grid-cols-2 lg:grid-cols-4"
                 >
                   <div class="space-y-1">
-                    <Label class="text-[11px] text-muted-foreground">Min MB/min (blank = global)</Label>
+                    <Label class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.qualityGroupLabel') }}</Label>
+                    <Input
+                      type="text"
+                      :model-value="tier.group ?? ''"
+                      :placeholder="t('qualityProfiles.qualityGroupPlaceholder')"
+                      class="h-9 sm:h-7 text-base sm:text-xs"
+                      @update:model-value="updateTierGroup(idx, String($event ?? ''))"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.minMbMinLabel') }}</Label>
                     <Input
                       type="number"
                       min="0"
                       step="1"
                       :model-value="tier.min_mb_per_min ?? ''"
-                      placeholder="Global default"
+                      :placeholder="t('qualityProfiles.globalDefaultPlaceholder')"
                       class="h-9 sm:h-7 text-base sm:text-xs font-mono"
                       @update:model-value="updateTierLimit(idx, 'min_mb_per_min', String($event ?? ''))"
                     />
                   </div>
                   <div class="space-y-1">
-                    <Label class="text-[11px] text-muted-foreground">Max MB/min (blank = global)</Label>
+                    <Label class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.maxMbMinLabel') }}</Label>
                     <Input
                       type="number"
                       min="0"
                       step="1"
                       :model-value="tier.max_mb_per_min ?? ''"
-                      placeholder="Global default"
+                      :placeholder="t('qualityProfiles.globalDefaultPlaceholder')"
                       class="h-9 sm:h-7 text-base sm:text-xs font-mono"
                       @update:model-value="updateTierLimit(idx, 'max_mb_per_min', String($event ?? ''))"
                     />
@@ -1972,7 +2007,7 @@ function sourceBadgeLabel(src: string): string {
                       :disabled="!tierSizeHint(tier).isOverride"
                       @click="resetTierLimits(idx)"
                     >
-                      Reset to Global
+                      {{ t('qualityProfiles.resetToGlobal') }}
                     </Button>
                   </div>
                 </div>
@@ -1985,8 +2020,8 @@ function sourceBadgeLabel(src: string): string {
             <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
-                  <Badge variant="secondary">Step 2</Badge>
-                  <CardTitle class="text-sm">Preferences &amp; Rules</CardTitle>
+                  <Badge variant="secondary">{{ t('qualityProfiles.step2') }}</Badge>
+                  <CardTitle class="text-sm">{{ t('qualityProfiles.preferencesAndRulesTitle') }}</CardTitle>
                 </div>
                 <Button
                   v-if="showRawScores"
@@ -1996,11 +2031,11 @@ function sourceBadgeLabel(src: string): string {
                   @click="showNewFormat = !showNewFormat"
                 >
                   <Plus class="mr-1 h-3 w-3" />
-                  New Regex Format
+                  {{ t('qualityProfiles.newRegexFormat') }}
                 </Button>
               </div>
               <CardDescription class="text-xs">
-                Plain-English preferences for audio, HDR, release groups, and blocked formats. Only rules active on this profile are shown by default — toggle <strong>All</strong> to enable more.
+                {{ t('qualityProfiles.preferencesDescPrefix') }} <strong>{{ t('common.all') }}</strong> {{ t('qualityProfiles.preferencesDescSuffix') }}
               </CardDescription>
             </CardHeader>
             <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -2010,34 +2045,34 @@ function sourceBadgeLabel(src: string): string {
                 class="grid gap-3 sm:grid-cols-3 rounded-lg border border-border bg-muted/20 p-3"
               >
                 <div class="space-y-1">
-                  <Label class="text-xs font-medium">Minimum Score to Grab</Label>
+                  <Label class="text-xs font-medium">{{ t('qualityProfiles.minScoreToGrab') }}</Label>
                   <Input
                     v-model.number="draft.min_format_score"
                     type="number"
                     class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
-                  <p class="text-[11px] text-muted-foreground">Rejects releases below this score.</p>
+                  <p class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.minScoreHint') }}</p>
                 </div>
                 <div class="space-y-1">
-                  <Label class="text-xs font-medium">Upgrade Until Score</Label>
+                  <Label class="text-xs font-medium">{{ t('qualityProfiles.upgradeUntilScore') }}</Label>
                   <Input
                     v-model.number="draft.cutoff_format_score"
                     type="number"
                     class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
-                  <p class="text-[11px] text-muted-foreground">Stops upgrading once reached.</p>
+                  <p class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.upgradeUntilHint') }}</p>
                 </div>
                 <div class="space-y-1">
-                  <Label class="text-xs font-medium">Min Upgrade Score Gain</Label>
+                  <Label class="text-xs font-medium">{{ t('qualityProfiles.minUpgradeGain') }}</Label>
                   <Input
                     v-model.number="draft.min_upgrade_increment"
                     type="number"
                     class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                     @input="dirty = true; scheduleSimulation()"
                   />
-                  <p class="text-[11px] text-muted-foreground">Smallest score jump to upgrade.</p>
+                  <p class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.minUpgradeGainHint') }}</p>
                 </div>
               </div>
 
@@ -2046,43 +2081,43 @@ function sourceBadgeLabel(src: string): string {
                 v-if="showRawScores && showNewFormat"
                 class="rounded-lg border border-primary/40 bg-muted/20 p-3 space-y-2.5"
               >
-                <div class="text-xs font-semibold">Create Custom Format</div>
+                <div class="text-xs font-semibold">{{ t('qualityProfiles.createCustomFormatTitle') }}</div>
                 <div class="grid gap-2 sm:grid-cols-2">
                   <Input
                     v-model="newFormatName"
-                    placeholder="Format name (e.g. IMAX Enhanced)"
+                    :placeholder="t('qualityProfiles.formatNamePlaceholder')"
                     class="h-10 sm:h-8 text-base sm:text-xs"
                   />
                   <select
                     v-model="newFormatType"
                     class="flex h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   >
-                    <option value="release_title">Release Title Regex</option>
-                    <option value="release_group">Release Group</option>
-                    <option value="hdr">HDR / DV</option>
-                    <option value="audio_codec">Audio Codec</option>
-                    <option value="video_codec">Video Codec</option>
-                    <option value="edition">Edition</option>
+                    <option value="release_title">{{ t('qualityProfiles.condReleaseTitle') }}</option>
+                    <option value="release_group">{{ t('qualityProfiles.condReleaseGroup') }}</option>
+                    <option value="hdr">{{ t('qualityProfiles.condHdr') }}</option>
+                    <option value="audio_codec">{{ t('qualityProfiles.condAudioCodec') }}</option>
+                    <option value="video_codec">{{ t('qualityProfiles.condVideoCodec') }}</option>
+                    <option value="edition">{{ t('qualityProfiles.condEdition') }}</option>
                   </select>
                 </div>
                 <Input
                   v-model="newFormatPattern"
-                  placeholder="Regex or token (e.g. \bIMAX\b)"
+                  :placeholder="t('qualityProfiles.formatPatternPlaceholder')"
                   class="h-10 sm:h-8 text-base sm:text-xs font-mono"
                 />
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex flex-wrap items-center gap-3">
                     <label class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
                       <input v-model="newFormatNegate" type="checkbox" class="accent-primary" />
-                      Negate (match when NOT present)
+                      {{ t('qualityProfiles.negateCondition') }}
                     </label>
                     <label class="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
                       <input v-model="newFormatIncludeWhenRenaming" type="checkbox" class="accent-primary" />
-                      Include when renaming
+                      {{ t('qualityProfiles.includeWhenRenaming') }}
                     </label>
                   </div>
                   <Button size="sm" class="h-10 sm:h-7 text-xs" :disabled="saving" @click="createCustomFormat">
-                    Add Format
+                    {{ t('qualityProfiles.addFormat') }}
                   </Button>
                 </div>
               </div>
@@ -2094,7 +2129,7 @@ function sourceBadgeLabel(src: string): string {
                     <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2 size-3.5 text-muted-foreground" />
                     <Input
                       v-model="formatSearch"
-                      placeholder="Search rules (e.g. HDR, Atmos, AV1, Remux)..."
+                      :placeholder="t('qualityProfiles.searchRulesPlaceholder')"
                       class="h-10 sm:h-8 pl-8 text-base sm:text-sm"
                     />
                   </div>
@@ -2106,17 +2141,17 @@ function sourceBadgeLabel(src: string): string {
                     class="h-10 sm:h-8 shrink-0 text-xs"
                     @click="toggleAllGroups"
                   >
-                    {{ allGroupsExpanded ? 'Collapse all' : 'Expand all' }}
+                    {{ allGroupsExpanded ? t('qualityProfiles.collapseAll') : t('qualityProfiles.expandAll') }}
                   </Button>
                 </div>
 
                 <div class="scrollbar-none flex items-center gap-1.5 overflow-x-auto pb-0.5">
                   <button
                     v-for="pill in ([
-                      { key: 'active', label: `Active (${activeFormatCount})` },
-                      { key: 'preferred', label: `Preferred (${preferredFormatCount})` },
-                      { key: 'blocked', label: `Blocked / Avoid (${blockedFormatCount})` },
-                      { key: 'all', label: `All (${formats.length})` },
+                      { key: 'active', label: t('qualityProfiles.filterActive', { count: activeFormatCount }) },
+                      { key: 'preferred', label: t('qualityProfiles.filterPreferred', { count: preferredFormatCount }) },
+                      { key: 'blocked', label: t('qualityProfiles.filterBlocked', { count: blockedFormatCount }) },
+                      { key: 'all', label: t('qualityProfiles.filterAll', { count: formats.length }) },
                     ] as const)"
                     :key="pill.key"
                     type="button"
@@ -2138,8 +2173,8 @@ function sourceBadgeLabel(src: string): string {
                 v-if="groupedFormats.length === 0"
                 class="rounded-lg border border-dashed bg-muted/20 p-6 text-center text-xs text-muted-foreground"
               >
-                <p v-if="formatSearch.trim()">No rules match “{{ formatSearch }}”.</p>
-                <p v-else>No rules in this filter. Switch to <strong>All</strong> to enable rules on this profile.</p>
+                <p v-if="formatSearch.trim()">{{ t('qualityProfiles.noRulesMatchQuery', { query: formatSearch }) }}</p>
+                <p v-else>{{ t('qualityProfiles.noRulesInFilterPrefix') }} <strong>{{ t('common.all') }}</strong> {{ t('qualityProfiles.noRulesInFilterSuffix') }}</p>
               </div>
 
               <!-- Collapsible Grouped Custom Formats -->
@@ -2164,11 +2199,11 @@ function sourceBadgeLabel(src: string): string {
                   </div>
                   <div class="flex shrink-0 items-center gap-1.5 text-[11px]">
                     <span v-if="group.preferredCount > 0" class="text-emerald-700 dark:text-emerald-400 font-medium">
-                      {{ group.preferredCount }} preferred
+                      {{ t('qualityProfiles.preferredCount', { count: group.preferredCount }) }}
                     </span>
                     <span v-if="group.preferredCount > 0 && group.blockedCount > 0" class="text-muted-foreground">·</span>
                     <span v-if="group.blockedCount > 0" class="text-destructive font-medium">
-                      {{ group.blockedCount }} blocked
+                      {{ t('qualityProfiles.blockedCount', { count: group.blockedCount }) }}
                     </span>
                   </div>
                 </button>
@@ -2187,7 +2222,7 @@ function sourceBadgeLabel(src: string): string {
                           variant="outline"
                           class="text-[10px] text-muted-foreground"
                         >
-                          Rename
+                          {{ t('qualityProfiles.renameBadge') }}
                         </Badge>
                       </div>
                       <div
@@ -2197,7 +2232,7 @@ function sourceBadgeLabel(src: string): string {
                         {{ cf.description }}
                       </div>
                       <div v-if="showRawScores" class="flex flex-wrap items-center gap-3 text-[11px] font-mono text-muted-foreground mt-0.5">
-                        <span>{{ cf.source }} · {{ cf.conditions.length }} condition(s)</span>
+                        <span>{{ t('qualityProfiles.conditionsCount', { source: cf.source, count: cf.conditions.length }, cf.conditions.length) }}</span>
                         <label class="inline-flex cursor-pointer items-center gap-1 font-sans">
                           <input
                             type="checkbox"
@@ -2206,7 +2241,7 @@ function sourceBadgeLabel(src: string): string {
                             :disabled="togglingFormatId === cf.id"
                             @change="toggleFormatIncludeWhenRenaming(cf)"
                           />
-                          <span>Include when renaming</span>
+                          <span>{{ t('qualityProfiles.includeWhenRenaming') }}</span>
                         </label>
                       </div>
                     </div>
@@ -2258,13 +2293,13 @@ function sourceBadgeLabel(src: string): string {
             <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
-                  <Badge variant="secondary">Live Preview</Badge>
-                  <CardTitle class="text-sm">What Happens to Real Releases?</CardTitle>
+                  <Badge variant="secondary">{{ t('qualityProfiles.livePreviewBadge') }}</Badge>
+                  <CardTitle class="text-sm">{{ t('qualityProfiles.livePreviewTitle') }}</CardTitle>
                 </div>
-                <span v-if="simulating" class="text-[11px] text-muted-foreground">Updating...</span>
+                <span v-if="simulating" class="text-[11px] text-muted-foreground">{{ t('qualityProfiles.updating') }}</span>
               </div>
               <CardDescription class="text-xs">
-                Evaluated live by Marquee's real scorer against sample indexer releases (plus any release you paste below).
+                {{ t('qualityProfiles.livePreviewDesc') }}
               </CardDescription>
             </CardHeader>
             <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0 space-y-3">
@@ -2272,7 +2307,7 @@ function sourceBadgeLabel(src: string): string {
               <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-1.5">
                 <Input
                   v-model="customReleaseTitle"
-                  placeholder="Test any release name..."
+                  :placeholder="t('qualityProfiles.testReleasePlaceholder')"
                   class="h-10 sm:h-8 w-full sm:flex-1 min-w-0 text-base sm:text-xs font-mono"
                   @keyup.enter="runSimulation"
                 />
@@ -2283,7 +2318,7 @@ function sourceBadgeLabel(src: string): string {
                       type="number"
                       step="0.5"
                       class="h-10 sm:h-8 w-full sm:w-20 pr-7 text-base sm:text-xs font-mono"
-                      title="Size in GB"
+                      :title="t('qualityProfiles.sizeGbTitle')"
                     />
                     <span class="pointer-events-none absolute right-2 top-3 sm:top-2 text-[10px] text-muted-foreground">
                       GB
@@ -2291,7 +2326,7 @@ function sourceBadgeLabel(src: string): string {
                   </div>
                   <Button size="sm" variant="outline" class="h-10 sm:h-8 px-3 sm:px-2.5 shrink-0 text-xs" @click="runSimulation">
                     <FlaskConical class="mr-1 h-3.5 w-3.5" />
-                    Test
+                    {{ t('qualityProfiles.test') }}
                   </Button>
                 </div>
               </div>
@@ -2303,7 +2338,7 @@ function sourceBadgeLabel(src: string): string {
               >
                 <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
                   <Check class="h-3.5 w-3.5" />
-                  Marquee Would Grab First: {{ simulation.best_pick.quality_label }} ({{ simulation.best_pick.size_gb }} GB)
+                  {{ t('qualityProfiles.wouldGrabFirst', { quality: simulation.best_pick.quality_label, size: simulation.best_pick.size_gb }) }}
                 </div>
                 <div class="text-[11px] font-mono text-muted-foreground truncate">
                   {{ simulation.best_pick.raw_title }}
@@ -2313,7 +2348,7 @@ function sourceBadgeLabel(src: string): string {
                 v-else-if="simulation"
                 class="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
               >
-                No sample release would be grabbed with your current rules.
+                {{ t('qualityProfiles.noSampleGrabbed') }}
               </div>
 
               <!-- Ranked Release List -->
@@ -2336,7 +2371,7 @@ function sourceBadgeLabel(src: string): string {
                         <span class="font-semibold">{{ rel.quality_label }}</span>
                         <span class="text-muted-foreground">· {{ rel.size_gb }} GB</span>
                         <span v-if="showRawScores" class="font-mono text-muted-foreground">
-                          · Score {{ rel.custom_format_score > 0 ? '+' : '' }}{{ rel.custom_format_score }}
+                          · {{ t('qualityProfiles.scoreLabel', { score: `${rel.custom_format_score > 0 ? '+' : ''}${rel.custom_format_score}` }) }}
                         </span>
                       </div>
                       <div class="text-[11px] font-mono text-muted-foreground truncate" :title="rel.raw_title">
@@ -2347,7 +2382,13 @@ function sourceBadgeLabel(src: string): string {
                       :variant="rel.is_best_pick ? 'default' : rel.accepted ? 'secondary' : 'destructive'"
                       class="text-[10px] shrink-0"
                     >
-                      {{ rel.is_best_pick ? '#1 Best Pick' : rel.accepted ? `Accepted (#${rel.rank})` : 'Blocked' }}
+                      {{
+                        rel.is_best_pick
+                          ? t('qualityProfiles.bestPickBadge')
+                          : rel.accepted
+                            ? t('qualityProfiles.acceptedRankBadge', { rank: rel.rank })
+                            : t('qualityProfiles.blockedBadge')
+                      }}
                     </Badge>
                   </div>
                   <div class="text-[11px] pt-1 border-t border-border/60">
@@ -2355,7 +2396,7 @@ function sourceBadgeLabel(src: string): string {
                       {{ rel.rejection_reasons[0] }}
                     </span>
                     <span v-else-if="rel.matched_formats.length" class="text-muted-foreground">
-                      Matches:
+                      {{ t('qualityProfiles.matchesLabel') }}
                       <span
                         v-for="(mf, i) in rel.matched_formats"
                         :key="mf.id"
@@ -2364,7 +2405,7 @@ function sourceBadgeLabel(src: string): string {
                         {{ mf.name }}<template v-if="showRawScores"> ({{ mf.score > 0 ? '+' : '' }}{{ mf.score }})</template><template v-if="i < rel.matched_formats.length - 1"> · </template>
                       </span>
                     </span>
-                    <span v-else class="text-muted-foreground">Clean baseline release</span>
+                    <span v-else class="text-muted-foreground">{{ t('qualityProfiles.cleanBaselineRelease') }}</span>
                   </div>
                 </div>
               </div>
@@ -2376,13 +2417,13 @@ function sourceBadgeLabel(src: string): string {
       <div
         v-if="dirty"
         role="region"
-        aria-label="Unsaved profile changes"
+        :aria-label="t('qualityProfiles.unsavedRegionAria')"
         class="sticky bottom-3 z-30 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-xl border border-primary/50 bg-card/95 backdrop-blur px-4 py-3 shadow-lg"
       >
         <div class="min-w-0">
-          <div class="text-xs font-semibold">Unsaved changes to “{{ draft.name }}”</div>
+          <div class="text-xs font-semibold">{{ t('qualityProfiles.unsavedTitle', { name: draft.name }) }}</div>
           <div class="text-[11px] text-muted-foreground">
-            Click Save Changes to apply these rules to automatic searches and upgrades.
+            {{ t('qualityProfiles.unsavedHint') }}
           </div>
         </div>
         <div class="flex items-center gap-2 shrink-0">
@@ -2394,7 +2435,7 @@ function sourceBadgeLabel(src: string): string {
             :disabled="saving"
             @click="discardChanges"
           >
-            Discard
+            {{ t('qualityProfiles.discard') }}
           </Button>
           <Button
             type="button"
@@ -2404,7 +2445,7 @@ function sourceBadgeLabel(src: string): string {
             @click="saveProfile"
           >
             <Save class="mr-1.5 h-3.5 w-3.5" />
-            Save Changes
+            {{ t('common.saveChanges') }}
           </Button>
         </div>
       </div>

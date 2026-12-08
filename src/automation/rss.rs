@@ -22,9 +22,9 @@ use crate::{
     indexers::{RawRelease, SearchQueryParams, client, record_failure, record_success},
     library::{lifecycle::release_matches_edition, parser::parse_release_name},
     quality::{
-        CustomFormat, QualityProfile, load_global_size_limits, preset_size_limits,
-        resolve_quality_name,
-        scorer::{is_upgrade, score_release_with_bad_groups},
+        CustomFormat, QualityProfile, effective_quality_rank, load_global_size_limits,
+        preset_size_limits, resolve_quality_name,
+        scorer::{ScoreContext, is_upgrade, score_release_with_context},
     },
     tasks::TaskDeps,
 };
@@ -32,6 +32,7 @@ use crate::{
 #[derive(Debug, Default, Clone)]
 pub struct RssSyncSummary {
     pub disabled: bool,
+    pub read_only: bool,
     pub indexers_polled: usize,
     pub releases_seen: usize,
     pub matched: usize,
@@ -42,6 +43,9 @@ pub struct RssSyncSummary {
 
 impl RssSyncSummary {
     pub fn to_message(&self) -> String {
+        if self.read_only {
+            return "RSS Sync skipped (Read-Only Safe Mode is active).".to_string();
+        }
         if self.disabled {
             return "RSS Sync is disabled in settings.".to_string();
         }
@@ -62,7 +66,7 @@ struct CandidateGrab {
     media_item_id: String,
     media_type: String,
     version_target_id: String,
-    episode_id: Option<String>,
+    episode_ids: Vec<String>,
     quality: String,
     quality_rank: usize,
     meets_cutoff: bool,
@@ -84,6 +88,20 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
     if !cfg.rss_enabled {
         return Ok(RssSyncSummary {
             disabled: true,
+            ..Default::default()
+        });
+    }
+
+    if crate::library::media_management::is_read_only_effective(
+        &deps.db,
+        &deps.secret_key,
+        deps.config.read_only_mode,
+    )
+    .await
+    {
+        tracing::info!("skipping RSS sync because Read-Only Safe Mode is active");
+        return Ok(RssSyncSummary {
+            read_only: true,
             ..Default::default()
         });
     }
@@ -317,12 +335,9 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .map(CustomFormat::from_model)
         .collect();
 
-    let blocklisted_titles: HashSet<String> = download_blocklist::Entity::find()
-        .all(&deps.db)
-        .await?
-        .into_iter()
-        .map(|b| b.release_title.trim().to_ascii_lowercase())
-        .collect();
+    let blocklist = super::BlocklistIndex::from_models(
+        download_blocklist::Entity::find().all(&deps.db).await?,
+    );
 
     let active_tracked = tracked_downloads::Entity::find()
         .filter(tracked_downloads::Column::State.is_in([
@@ -335,16 +350,23 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
         .await?;
 
     let mut active_count = active_tracked.len();
-    let mut active_slots: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut active_by_slot: HashMap<(String, Option<String>), Vec<tracked_downloads::Model>> =
+        HashMap::new();
     for t in &active_tracked {
         if let Some(vt_id) = &t.version_target_id {
             let ep_ids: Vec<String> =
                 serde_json::from_str(&t.episode_ids_json).unwrap_or_default();
             if ep_ids.is_empty() {
-                active_slots.insert((vt_id.clone(), None));
+                active_by_slot
+                    .entry((vt_id.clone(), None))
+                    .or_default()
+                    .push(t.clone());
             } else {
                 for eid in ep_ids {
-                    active_slots.insert((vt_id.clone(), Some(eid)));
+                    active_by_slot
+                        .entry((vt_id.clone(), Some(eid)))
+                        .or_default()
+                        .push(t.clone());
                 }
             }
         }
@@ -361,15 +383,15 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
     let today_str = now.format("%Y-%m-%d").to_string();
 
-    // Group best candidate per (version_target_id, episode_id)
-    let mut best_by_slot: HashMap<(String, Option<String>), CandidateGrab> = HashMap::new();
+    // Group best candidate per (version_target_id, canonical_slot_key)
+    let mut best_by_slot: HashMap<(String, String), CandidateGrab> = HashMap::new();
 
     // Check availability / air date
     for (rel, indexer_priority, min_seeders, freeleech_mode, idx_tags) in new_releases {
         if !has_client_for(&rel.protocol) {
             continue;
         }
-        if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
+        if blocklist.is_blocked(&rel.title, Some(&rel.guid), Some(&rel.download_url)) {
             continue;
         }
         let is_torrent = matches!(rel.protocol.as_str(), "torznab" | "torrent_rss");
@@ -388,24 +410,101 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             continue;
         };
 
-        // Check availability / air date
-        let (matched_episode_id, matched_episode_air_ts, matched_episode_runtime): (
-            Option<String>,
+        // Check availability / air date (supports Movies, Single Episode, Multi-Episode, and Season Packs)
+        let (matched_episodes, is_season_pack, matched_episode_air_ts, matched_episode_runtime): (
+            Vec<&episodes::Model>,
+            bool,
             Option<DateTime<Utc>>,
             Option<i32>,
         ) = if item.media_type == "movies" {
             // Movie availability is checked per version_target below so per-target overrides work.
-            (None, None, None)
+            (Vec::new(), false, None, None)
         } else {
-                let Some(item_eps) = episodes_by_item.get(&item.id) else {
+            let Some(item_eps) = episodes_by_item.get(&item.id) else {
+                continue;
+            };
+            if let Some(s) = parsed.season
+                && parsed.episode.is_none()
+                && parsed.episodes.is_empty()
+                && parsed.absolute_episode.is_none()
+            {
+                let season_eps: Vec<&episodes::Model> = item_eps
+                    .iter()
+                    .filter(|ep| ep.season_number == s)
+                    .collect();
+                // FullSeasonSpecification: only grab season packs once every episode in the season has aired.
+                if !super::full_season_is_aired(
+                    item,
+                    &season_eps,
+                    cfg.broadcast_pre_air_guard_enabled,
+                    now,
+                    &today_str,
+                ) {
                     continue;
-                };
+                }
+                let latest_air = season_eps
+                    .iter()
+                    .filter_map(|ep| ep.air_timestamp.map(|d| d.with_timezone(&Utc)))
+                    .max();
+                let total_rt: i32 = season_eps
+                    .iter()
+                    .filter_map(|ep| ep.runtime_mins.or(item.runtime_mins))
+                    .sum();
+                let runtime_opt = (total_rt > 0).then_some(total_rt);
+                (season_eps, true, latest_air, runtime_opt)
+            } else if parsed.episodes.len() > 1
+                && let Some(s) = parsed.season
+            {
+                let multi_eps: Vec<&episodes::Model> = parsed
+                    .episodes
+                    .iter()
+                    .filter_map(|&e_num| {
+                        item_eps
+                            .iter()
+                            .find(|ep| ep.season_number == s && ep.episode_number == e_num)
+                    })
+                    .collect();
+                if multi_eps.is_empty() {
+                    continue;
+                }
+                let all_aired = multi_eps.iter().all(|ep| {
+                    if !cfg.broadcast_pre_air_guard_enabled
+                        || item.broadcast_type.as_deref() == Some("streaming")
+                    {
+                        return true;
+                    }
+                    if let Some(ts) = ep.air_timestamp.map(|d| d.with_timezone(&Utc)) {
+                        ts <= now
+                    } else if let Some(air) = ep.air_date.as_deref().filter(|s| !s.is_empty()) {
+                        air <= today_str.as_str()
+                    } else {
+                        true
+                    }
+                });
+                if !all_aired {
+                    continue;
+                }
+                let latest_air = multi_eps
+                    .iter()
+                    .filter_map(|ep| ep.air_timestamp.map(|d| d.with_timezone(&Utc)))
+                    .max();
+                let total_rt: i32 = multi_eps
+                    .iter()
+                    .filter_map(|ep| ep.runtime_mins.or(item.runtime_mins))
+                    .sum();
+                let runtime_opt = (total_rt > 0).then_some(total_rt);
+                (multi_eps, false, latest_air, runtime_opt)
+            } else {
                 let ep = if let (Some(s), Some(e)) = (parsed.season, parsed.episode) {
                     item_eps
                         .iter()
                         .find(|ep| ep.season_number == s && ep.episode_number == e)
                 } else if let Some(abs) = parsed.absolute_episode {
                     item_eps.iter().find(|ep| ep.absolute_number == Some(abs))
+                } else if let Some(ref ad) = parsed.air_date {
+                    item_eps
+                        .iter()
+                        .find(|ep| ep.air_date.as_deref() == Some(ad.as_str()))
                 } else {
                     None
                 };
@@ -427,8 +526,9 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                         continue;
                     }
                 }
-                (Some(ep.id.clone()), air_ts, ep.runtime_mins)
-            };
+                (vec![ep], false, air_ts, ep.runtime_mins)
+            }
+        };
 
         let item_tags: Vec<String> = serde_json::from_str(&item.tags_json).unwrap_or_default();
         let published_at = rel
@@ -455,18 +555,38 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
             {
                 continue;
             }
-            if let Some(ref ep_id) = matched_episode_id
-                && episode_monitored_overrides
-                    .get(&(target.id.clone(), ep_id.clone()))
-                    .copied()
-                    == Some(false)
-            {
-                continue;
-            }
-            let slot_key = (target.id.clone(), matched_episode_id.clone());
-            if active_slots.contains(&slot_key) {
-                continue;
-            }
+
+            // Monitoring check for TV episodes / season packs
+            let target_episode_ids: Vec<String> = if item.media_type == "movies" {
+                Vec::new()
+            } else if is_season_pack {
+                let monitored_eps: Vec<String> = matched_episodes
+                    .iter()
+                    .filter(|ep| {
+                        let default_mon = ep.season_number > 0;
+                        episode_monitored_overrides
+                            .get(&(target.id.clone(), ep.id.clone()))
+                            .copied()
+                            .unwrap_or(default_mon)
+                    })
+                    .map(|ep| ep.id.clone())
+                    .collect();
+                if monitored_eps.is_empty() {
+                    continue;
+                }
+                monitored_eps
+            } else {
+                let all_monitored = matched_episodes.iter().all(|ep| {
+                    episode_monitored_overrides
+                        .get(&(target.id.clone(), ep.id.clone()))
+                        .copied()
+                        != Some(false)
+                });
+                if !all_monitored {
+                    continue;
+                }
+                matched_episodes.iter().map(|ep| ep.id.clone()).collect()
+            };
 
             if let Some(ed) = target.edition.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && !release_matches_edition(&rel.title, ed)
@@ -479,44 +599,121 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 .as_deref()
                 .and_then(|pid| profiles.get(pid));
 
+            // Collect any active queued downloads overlapping this target/episode set
+            let mut overlapping_queued: Vec<&tracked_downloads::Model> = Vec::new();
+            if target_episode_ids.is_empty() {
+                if let Some(list) = active_by_slot.get(&(target.id.clone(), None)) {
+                    overlapping_queued.extend(list.iter());
+                }
+            } else {
+                for ep_id in &target_episode_ids {
+                    if let Some(list) = active_by_slot.get(&(target.id.clone(), Some(ep_id.clone())))
+                    {
+                        for td in list {
+                            if !overlapping_queued.iter().any(|existing| existing.id == td.id) {
+                                overlapping_queued.push(td);
+                            }
+                        }
+                    }
+                }
+            }
+
             let (quality, quality_rank, cf_score, meets_cutoff, cutoff_quality_name) =
                 if let Some(prof) = profile {
                     let effective_runtime = matched_episode_runtime.or(item.runtime_mins);
-                    let cand_eval = score_release_with_bad_groups(
-                        &rel.title,
-                        rel.size_bytes,
-                        effective_runtime,
-                        prof,
-                        &formats,
-                        &bad_groups.groups,
-                    );
+                    let cand_ctx = ScoreContext {
+                        size_bytes: rel.size_bytes,
+                        runtime_mins: effective_runtime,
+                        indexer_flags: &rel.indexer_flags,
+                        original_language: item.original_language.as_deref(),
+                        community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                    };
+                    let cand_eval =
+                        score_release_with_context(&rel.title, prof, &formats, &cand_ctx);
                     if !cand_eval.accepted {
                         continue;
                     }
 
-                    if let Some(existing_file) = files_by_slot.get(&slot_key) {
-                        let existing_name = existing_file
-                            .original_filename
-                            .as_deref()
-                            .unwrap_or(&existing_file.relative_path);
-                        let cur_eval = score_release_with_bad_groups(
-                            existing_name,
-                            Some(existing_file.size_bytes.max(0) as u64),
-                            effective_runtime,
+                    // QueueSpecification: only allow grabbing over an active queued download
+                    // if this candidate is a strict upgrade over every overlapping queued item.
+                    let blocked_by_queue = overlapping_queued.iter().any(|queued| {
+                        let q_ctx = ScoreContext {
+                            size_bytes: queued.size_bytes.map(|s| s.max(0) as u64),
+                            runtime_mins: effective_runtime,
+                            indexer_flags: &[],
+                            original_language: item.original_language.as_deref(),
+                            community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                        };
+                        let q_eval = score_release_with_context(
+                            &queued.release_title,
                             prof,
                             &formats,
-                            &bad_groups.groups,
+                            &q_ctx,
                         );
-                        let decision = is_upgrade(&cur_eval, &cand_eval, prof);
-                        if !decision.should_upgrade {
+                        !is_upgrade(&q_eval, &cand_eval, prof).should_upgrade
+                    });
+                    if blocked_by_queue {
+                        continue;
+                    }
+
+                    // On-disk upgrade check (movie, single ep, multi-ep, or season pack)
+                    if target_episode_ids.is_empty() {
+                        if let Some(existing_file) = files_by_slot.get(&(target.id.clone(), None)) {
+                            let existing_name = existing_file
+                                .original_filename
+                                .as_deref()
+                                .unwrap_or(&existing_file.relative_path);
+                            let cur_ctx = ScoreContext {
+                                size_bytes: Some(existing_file.size_bytes.max(0) as u64),
+                                runtime_mins: effective_runtime,
+                                indexer_flags: &[],
+                                original_language: item.original_language.as_deref(),
+                                community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                            };
+                            let cur_eval =
+                                score_release_with_context(existing_name, prof, &formats, &cur_ctx);
+                            if !is_upgrade(&cur_eval, &cand_eval, prof).should_upgrade {
+                                continue;
+                            }
+                        }
+                    } else {
+                        let per_ep_runtime = item.runtime_mins;
+                        let needs_any_ep = target_episode_ids.iter().any(|ep_id| {
+                            match files_by_slot.get(&(target.id.clone(), Some(ep_id.clone()))) {
+                                None => true,
+                                Some(existing_file) => {
+                                    let existing_name = existing_file
+                                        .original_filename
+                                        .as_deref()
+                                        .unwrap_or(&existing_file.relative_path);
+                                    let cur_ctx = ScoreContext {
+                                        size_bytes: Some(existing_file.size_bytes.max(0) as u64),
+                                        runtime_mins: per_ep_runtime,
+                                        indexer_flags: &[],
+                                        original_language: item.original_language.as_deref(),
+                                        community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                                    };
+                                    let cur_eval = score_release_with_context(
+                                        existing_name,
+                                        prof,
+                                        &formats,
+                                        &cur_ctx,
+                                    );
+                                    is_upgrade(&cur_eval, &cand_eval, prof).should_upgrade
+                                }
+                            }
+                        });
+                        if !needs_any_ep {
                             continue;
                         }
                     }
 
-                    let cutoff_rank = prof
-                        .qualities
-                        .iter()
-                        .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
+                    let cutoff_rank =
+                        effective_quality_rank(&prof.qualities, &prof.cutoff_quality);
                     let cand_rank = cand_eval.quality_rank.unwrap_or(usize::MAX);
                     let meets_q = cutoff_rank.is_some_and(|c| cand_rank <= c);
                     let meets_cf = cand_eval.custom_format_score >= prof.cutoff_format_score;
@@ -529,8 +726,18 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                         Some(prof.cutoff_quality.clone()),
                     )
                 } else {
+                    if !overlapping_queued.is_empty() {
+                        continue;
+                    }
                     // Without a quality profile, only grab if missing (don't blindly upgrade)
-                    if files_by_slot.contains_key(&slot_key) {
+                    let any_missing = if target_episode_ids.is_empty() {
+                        !files_by_slot.contains_key(&(target.id.clone(), None))
+                    } else {
+                        target_episode_ids
+                            .iter()
+                            .any(|ep_id| !files_by_slot.contains_key(&(target.id.clone(), Some(ep_id.clone()))))
+                    };
+                    if !any_missing {
                         continue;
                     }
                     (resolve_quality_name(&parsed), usize::MAX, 0, true, None)
@@ -538,12 +745,16 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
 
             summary.matched += 1;
 
+            let mut sorted_ep_ids = target_episode_ids.clone();
+            sorted_ep_ids.sort();
+            let slot_dedup_key = (target.id.clone(), sorted_ep_ids.join(","));
+
             let cand = CandidateGrab {
                 release: rel.clone(),
                 media_item_id: item.id.clone(),
                 media_type: item.media_type.clone(),
                 version_target_id: target.id.clone(),
-                episode_id: matched_episode_id.clone(),
+                episode_ids: target_episode_ids,
                 quality,
                 quality_rank,
                 meets_cutoff,
@@ -569,19 +780,19 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 cfg.protocol_preference.as_str()
             };
 
-            let replace = match best_by_slot.get(&slot_key) {
+            let replace = match best_by_slot.get(&slot_dedup_key) {
                 None => true,
                 Some(prev) => is_better_candidate(&cand, prev, effective_proto_pref),
             };
             if replace {
-                best_by_slot.insert(slot_key, cand);
+                best_by_slot.insert(slot_dedup_key, cand);
             }
         }
     }
 
     // Evaluate delay profiles and grab (or hold) the best eligible candidate per slot
-    for (slot_key, cand) in best_by_slot {
-        let episode_ids: Vec<String> = cand.episode_id.clone().into_iter().collect();
+    for (_slot_key, cand) in best_by_slot {
+        let episode_ids = cand.episode_ids.clone();
         let episode_ids_json =
             serde_json::to_string(&episode_ids).unwrap_or_else(|_| "[]".to_string());
 
@@ -697,7 +908,6 @@ pub async fn run_rss_sync(deps: &TaskDeps) -> Result<RssSyncSummary> {
                 summary.grabbed += 1;
                 active_count += 1;
                 recent_grabs += 1;
-                active_slots.insert(slot_key);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "RSS sync grab failed");

@@ -1,31 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
 import { getBasePath } from '@/lib/api'
+import { recordLastSettingsPath, resolveSettingsEntryPath } from '@/lib/settingsNav'
 import { useAuthStore } from '@/stores/auth'
-import AccountView from '@/views/AccountView.vue'
-import CalendarView from '@/views/CalendarView.vue'
-import DashboardView from '@/views/DashboardView.vue'
-import HomeView from '@/views/HomeView.vue'
-import LoginView from '@/views/LoginView.vue'
-import MediaDetailView from '@/views/MediaDetailView.vue'
-import QueueView from '@/views/QueueView.vue'
-import SearchView from '@/views/SearchView.vue'
-import SetupView from '@/views/SetupView.vue'
-import AuthSettings from '@/views/settings/AuthSettings.vue'
-import DownloadClientsSettings from '@/views/settings/DownloadClientsSettings.vue'
-import ExternalAppsSettings from '@/views/settings/ExternalAppsSettings.vue'
-import GeneralSettings from '@/views/settings/GeneralSettings.vue'
-import IamSettings from '@/views/settings/IamSettings.vue'
-import IndexersSettings from '@/views/settings/IndexersSettings.vue'
-import LibrariesSettings from '@/views/settings/LibrariesSettings.vue'
-import MediaManagementSettings from '@/views/settings/MediaManagementSettings.vue'
-import MediaServersSettings from '@/views/settings/MediaServersSettings.vue'
-import MetadataProvidersSettings from '@/views/settings/MetadataProvidersSettings.vue'
-import NotificationsSettings from '@/views/settings/NotificationsSettings.vue'
-import QualitySettings from '@/views/settings/QualitySettings.vue'
-import SecuritySettings from '@/views/settings/SecuritySettings.vue'
-import SettingsLayout from '@/views/settings/SettingsLayout.vue'
-import SystemSettings from '@/views/settings/SystemSettings.vue'
 
 const router = createRouter({
   history: createWebHistory(getBasePath() || '/'),
@@ -38,43 +15,43 @@ const router = createRouter({
         {
           path: '',
           name: 'home',
-          component: DashboardView,
+          component: () => import('@/views/DashboardView.vue'),
           meta: { title: 'Dashboard' },
         },
         {
           path: 'queue',
           name: 'queue',
-          component: QueueView,
+          component: () => import('@/views/QueueView.vue'),
           meta: { title: 'Downloads & Queue', requiredPermission: 'queue.view' },
         },
         {
           path: 'calendar',
           name: 'calendar',
-          component: CalendarView,
+          component: () => import('@/views/CalendarView.vue'),
           meta: { title: 'Calendar', requiredPermission: 'calendar.view' },
         },
         {
           path: 'library/:libraryId',
           name: 'library',
-          component: HomeView,
+          component: () => import('@/views/HomeView.vue'),
           meta: { title: 'Library' },
         },
         {
           path: 'virtual-library/:virtualLibraryId',
           name: 'virtual-library',
-          component: HomeView,
+          component: () => import('@/views/HomeView.vue'),
           meta: { title: 'Library' },
         },
         {
           path: 'media/:id',
           name: 'media-detail',
-          component: MediaDetailView,
+          component: () => import('@/views/MediaDetailView.vue'),
           meta: { title: 'Media Details' },
         },
         {
           path: 'search',
           name: 'search',
-          component: SearchView,
+          component: () => import('@/views/SearchView.vue'),
           meta: { title: 'Search' },
         },
         {
@@ -84,40 +61,107 @@ const router = createRouter({
         {
           path: 'account/profile',
           name: 'account-profile',
-          component: AccountView,
+          component: () => import('@/views/AccountView.vue'),
           meta: { title: 'Account · Profile' },
         },
         {
           path: 'account/appearance',
           name: 'account-appearance',
-          component: AccountView,
+          component: () => import('@/views/AccountView.vue'),
           meta: { title: 'Account · Appearance' },
         },
         {
           path: 'settings',
-          component: SettingsLayout,
+          component: () => import('@/views/settings/SettingsLayout.vue'),
           redirect: () => {
             const auth = useAuthStore()
-            if (auth.hasPermission('system.settings')) return '/settings/general'
-            if (auth.hasPermission('system.users')) return '/settings/iam'
-            return '/settings/security'
+            return resolveSettingsEntryPath((p) => auth.hasPermission(p))
           },
           children: [
             { path: 'appearance', redirect: '/account/appearance' },
-            { path: 'general', name: 'settings-general', component: GeneralSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'libraries', name: 'settings-libraries', component: LibrariesSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'media-management', name: 'settings-media-management', component: MediaManagementSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'media-servers', name: 'settings-media-servers', component: MediaServersSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'integrations', name: 'settings-integrations', component: ExternalAppsSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'metadata', name: 'settings-metadata', component: MetadataProvidersSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'notifications', name: 'settings-notifications', component: NotificationsSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'quality', name: 'settings-quality', component: QualitySettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'indexers', name: 'settings-indexers', component: IndexersSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'downloads', name: 'settings-downloads', component: DownloadClientsSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'auth', name: 'settings-auth', component: AuthSettings, meta: { requiredPermission: 'system.settings' } },
-            { path: 'iam', name: 'settings-iam', component: IamSettings, meta: { requiredPermission: 'system.users' } },
-            { path: 'security', name: 'settings-security', component: SecuritySettings },
-            { path: 'system', name: 'settings-system', component: SystemSettings, meta: { requiredPermission: 'system.settings' } },
+            {
+              path: 'general',
+              name: 'settings-general',
+              component: () => import('@/views/settings/GeneralSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'libraries',
+              name: 'settings-libraries',
+              component: () => import('@/views/settings/LibrariesSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'media-management',
+              name: 'settings-media-management',
+              component: () => import('@/views/settings/MediaManagementSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'media-servers',
+              name: 'settings-media-servers',
+              component: () => import('@/views/settings/MediaServersSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'integrations',
+              name: 'settings-integrations',
+              component: () => import('@/views/settings/ExternalAppsSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'metadata',
+              name: 'settings-metadata',
+              component: () => import('@/views/settings/MetadataProvidersSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'notifications',
+              name: 'settings-notifications',
+              component: () => import('@/views/settings/NotificationsSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'quality',
+              name: 'settings-quality',
+              component: () => import('@/views/settings/QualitySettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'indexers',
+              name: 'settings-indexers',
+              component: () => import('@/views/settings/IndexersSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'downloads',
+              name: 'settings-downloads',
+              component: () => import('@/views/settings/DownloadClientsSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'auth',
+              name: 'settings-auth',
+              component: () => import('@/views/settings/AuthSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
+            {
+              path: 'iam',
+              name: 'settings-iam',
+              component: () => import('@/views/settings/IamSettings.vue'),
+              meta: { requiredPermission: 'system.users' },
+            },
+            {
+              path: 'security',
+              name: 'settings-security',
+              component: () => import('@/views/settings/SecuritySettings.vue'),
+            },
+            {
+              path: 'system',
+              name: 'settings-system',
+              component: () => import('@/views/settings/SystemSettings.vue'),
+              meta: { requiredPermission: 'system.settings' },
+            },
           ],
         },
       ],
@@ -125,12 +169,12 @@ const router = createRouter({
     {
       path: '/setup',
       name: 'setup',
-      component: SetupView,
+      component: () => import('@/views/SetupView.vue'),
     },
     {
       path: '/login',
       name: 'login',
-      component: LoginView,
+      component: () => import('@/views/LoginView.vue'),
       meta: { guestOnly: true },
     },
     {
@@ -190,6 +234,12 @@ router.beforeEach(async (to) => {
   }
 
   return true
+})
+
+router.afterEach((to) => {
+  if (to.path.startsWith('/settings/')) {
+    recordLastSettingsPath(to.path)
+  }
 })
 
 export default router

@@ -18,8 +18,8 @@ import type { Component } from 'vue'
 
 export interface SettingsNavItem {
   to: string
-  label: string
-  description: string
+  labelKey: string
+  descriptionKey: string
   icon: Component
   keywords?: string[]
   /** RBAC permission required to view this settings page; omitted if available to all authenticated users. */
@@ -28,35 +28,35 @@ export interface SettingsNavItem {
 
 export interface SettingsNavGroup {
   id: string
-  label: string
+  labelKey: string
   items: SettingsNavItem[]
 }
 
 export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   {
     id: 'media',
-    label: 'Media & Libraries',
+    labelKey: 'nav.settingsGroups.media',
     items: [
       {
         to: '/settings/libraries',
-        label: 'Libraries & Folders',
-        description: 'Root folders, virtual libraries, media types, and default quality tiers.',
+        labelKey: 'nav.settingsItems.libraries.label',
+        descriptionKey: 'nav.settingsItems.libraries.description',
         icon: FolderKanban,
         keywords: ['root', 'folders', 'movies', 'tv', 'anime', 'scan', 'virtual'],
         permission: 'system.settings',
       },
       {
         to: '/settings/media-management',
-        label: 'Media Management',
-        description: 'Naming templates, hardlinks, and file import behavior.',
+        labelKey: 'nav.settingsItems.mediaManagement.label',
+        descriptionKey: 'nav.settingsItems.mediaManagement.description',
         icon: FileCodeCorner,
         keywords: ['naming', 'rename', 'hardlink', 'import', 'files'],
         permission: 'system.settings',
       },
       {
         to: '/settings/quality',
-        label: 'Quality & Formats',
-        description: 'Quality profiles, custom formats, and TRaSH scoring.',
+        labelKey: 'nav.settingsItems.quality.label',
+        descriptionKey: 'nav.settingsItems.quality.description',
         icon: SlidersHorizontal,
         keywords: ['trash', 'profiles', 'custom formats', '4k', '1080p', 'hdr', 'remux'],
         permission: 'system.settings',
@@ -65,20 +65,20 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   },
   {
     id: 'acquisition',
-    label: 'Acquisition',
+    labelKey: 'nav.settingsGroups.acquisition',
     items: [
       {
         to: '/settings/indexers',
-        label: 'Indexers',
-        description: 'Torznab, Newznab, tracker rules, and interactive test search.',
+        labelKey: 'nav.settingsItems.indexers.label',
+        descriptionKey: 'nav.settingsItems.indexers.description',
         icon: Radio,
         keywords: ['torznab', 'newznab', 'jackett', 'rss', 'torrent', 'usenet', 'tracker'],
         permission: 'system.settings',
       },
       {
         to: '/settings/downloads',
-        label: 'Download Clients',
-        description: 'qBittorrent, Transmission, Deluge, SABnzbd, NZBGet, live queue, and remote path mappings.',
+        labelKey: 'nav.settingsItems.downloads.label',
+        descriptionKey: 'nav.settingsItems.downloads.description',
         icon: Download,
         keywords: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget', 'queue', 'blocklist', 'mappings'],
         permission: 'system.settings',
@@ -87,36 +87,36 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   },
   {
     id: 'integrations',
-    label: 'Integrations',
+    labelKey: 'nav.settingsGroups.integrations',
     items: [
       {
         to: '/settings/media-servers',
-        label: 'Media Servers',
-        description: 'Connect Plex, Jellyfin, and Emby for automatic library refreshes on import and upgrade.',
+        labelKey: 'nav.settingsItems.mediaServers.label',
+        descriptionKey: 'nav.settingsItems.mediaServers.description',
         icon: Tv,
         keywords: ['plex', 'jellyfin', 'emby', 'refresh', 'sync', 'connections', 'library'],
         permission: 'system.settings',
       },
       {
         to: '/settings/integrations',
-        label: 'Prowlarr & External Apps',
-        description: 'Prowlarr indexer/client sync and Radarr/Sonarr v3 quality sync compatibility for Recyclarr and Profilarr.',
+        labelKey: 'nav.settingsItems.integrations.label',
+        descriptionKey: 'nav.settingsItems.integrations.description',
         icon: Plug,
         keywords: ['prowlarr', 'recyclarr', 'profilarr', 'radarr', 'sonarr', 'sync', 'apps'],
         permission: 'system.settings',
       },
       {
         to: '/settings/metadata',
-        label: 'Metadata Providers',
-        description: 'Configure TMDB API keys and external metadata enrichment providers.',
+        labelKey: 'nav.settingsItems.metadata.label',
+        descriptionKey: 'nav.settingsItems.metadata.description',
         icon: Database,
         keywords: ['tmdb', 'metadata', 'posters', 'artwork', 'enrichment', 'providers'],
         permission: 'system.settings',
       },
       {
         to: '/settings/notifications',
-        label: 'Notifications & Webhooks',
-        description: 'Discord, ntfy, Gotify, Pushover, Telegram, and signed outbound webhooks.',
+        labelKey: 'nav.settingsItems.notifications.label',
+        descriptionKey: 'nav.settingsItems.notifications.description',
         icon: Bell,
         keywords: ['discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts', 'hmac'],
         permission: 'system.settings',
@@ -125,35 +125,35 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   },
   {
     id: 'access',
-    label: 'Access & Identity',
+    labelKey: 'nav.settingsGroups.access',
     items: [
       {
         to: '/settings/auth',
-        label: 'Authentication',
-        description: 'Local password login, OIDC, Plex PIN OAuth, Jellyfin/Emby, and Forward-Auth.',
+        labelKey: 'nav.settingsItems.auth.label',
+        descriptionKey: 'nav.settingsItems.auth.description',
         icon: KeyRound,
         keywords: ['login', 'oidc', 'sso', 'plex', 'jellyfin', 'emby', 'forward', 'authelia', 'authentik'],
         permission: 'system.settings',
       },
       {
         to: '/settings/iam',
-        label: 'Users & Roles',
-        description: 'User accounts, built-in and custom roles, and permission overrides.',
+        labelKey: 'nav.settingsItems.iam.label',
+        descriptionKey: 'nav.settingsItems.iam.description',
         icon: Users,
         keywords: ['permissions', 'rbac', 'admin', 'roles', 'accounts'],
         permission: 'system.users',
       },
       {
         to: '/settings/security',
-        label: 'Security & Audit',
-        description: 'Active sessions, scoped API keys, and audit logs.',
+        labelKey: 'nav.settingsItems.security.label',
+        descriptionKey: 'nav.settingsItems.security.description',
         icon: Lock,
         keywords: ['sessions', 'api keys', 'audit', 'tokens'],
       },
       {
         to: '/settings/general',
-        label: 'Network & URLs',
-        description: 'Public URL, base path, reverse proxy / tunnel trust, iframe embedding, and CA certs.',
+        labelKey: 'nav.settingsItems.general.label',
+        descriptionKey: 'nav.settingsItems.general.description',
         icon: Globe,
         keywords: ['general', 'network', 'proxy', 'url', 'domain', 'tunnel', 'tailscale', 'cloudflare', 'trusted', 'tls', 'ca', 'headers'],
         permission: 'system.settings',
@@ -162,12 +162,12 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   },
   {
     id: 'system',
-    label: 'System',
+    labelKey: 'nav.settingsGroups.system',
     items: [
       {
         to: '/settings/system',
-        label: 'System & Diagnostics',
-        description: 'Background tasks, backups, live logs, and server health.',
+        labelKey: 'nav.settingsItems.system.label',
+        descriptionKey: 'nav.settingsItems.system.description',
         icon: Activity,
         keywords: ['logs', 'backups', 'tasks', 'health', 'diagnostics'],
         permission: 'system.settings',
@@ -175,6 +175,8 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
     ],
   },
 ]
+
+export const LAST_SETTINGS_PATH_KEY = 'marquee.settings.lastPath.v1'
 
 export function findSettingsItem(path: string): {
   group: SettingsNavGroup
@@ -185,4 +187,35 @@ export function findSettingsItem(path: string): {
     if (item) return { group, item }
   }
   return null
+}
+
+export function recordLastSettingsPath(path: string): void {
+  if (!findSettingsItem(path)) return
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LAST_SETTINGS_PATH_KEY, path)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function resolveSettingsEntryPath(hasPermission: (permission: string) => boolean): string {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(LAST_SETTINGS_PATH_KEY)
+      if (saved) {
+        const match = findSettingsItem(saved)
+        if (match && (!match.item.permission || hasPermission(match.item.permission))) {
+          return match.item.to
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  if (hasPermission('system.settings')) return '/settings/libraries'
+  if (hasPermission('system.users')) return '/settings/iam'
+  return '/settings/security'
 }

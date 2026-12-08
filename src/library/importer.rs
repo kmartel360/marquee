@@ -170,41 +170,56 @@ pub async fn import_downloaded_file(
         .unwrap_or("mkv");
 
     let parsed_file = parse_release_name(filename);
-    let fallback_release_name = req
+    let parent_dir_name = source
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let explicit_release = req
         .release_title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            source
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
+        .map(str::to_string);
 
-    let (parsed, effective_original_filename) = if let Some(fb) = fallback_release_name.as_deref() {
-        let parsed_fb = parse_release_name(fb);
-        let fb_is_richer = parsed_metadata_richness(&parsed_fb) > parsed_metadata_richness(&parsed_file)
-            && (req.episode_id.is_none() || parsed_file.episode.is_none() || parsed_fb.episode.is_some());
-        let orig = if fb_is_richer {
-            ensure_filename_extension(fb, ext)
-        } else {
-            filename.to_string()
-        };
-        (merge_parsed_release(parsed_file, parsed_fb), orig)
-    } else {
-        (parsed_file, filename.to_string())
-    };
+    // 3-source import aggregation (filename -> parent folder -> tracked release_title)
+    // so obfuscated Usenet filenames like `8a9f2c1b0e.mkv` inherit full release metadata.
+    let mut parsed = parsed_file.clone();
+    let mut best_orig_name = filename.to_string();
+    let mut best_richness = parsed_metadata_richness(&parsed_file);
+
+    for fb_opt in [&parent_dir_name, &explicit_release] {
+        if let Some(fb) = fb_opt.as_deref() {
+            let parsed_fb = parse_release_name(fb);
+            let fb_richness = parsed_metadata_richness(&parsed_fb);
+            if fb_richness > best_richness
+                && (req.episode_id.is_none()
+                    || parsed_file.episode.is_none()
+                    || parsed_fb.episode.is_some())
+            {
+                best_richness = fb_richness;
+                best_orig_name = ensure_filename_extension(fb, ext);
+            }
+            parsed = merge_parsed_release(parsed, parsed_fb);
+        }
+    }
+    let fallback_release_name = explicit_release.or(parent_dir_name);
+    let effective_original_filename = best_orig_name;
 
     let probed = if config.use_ffprobe {
         mediainfo::probe_file(&source).await
     } else {
         None
     };
+
+    if let Some(ref p) = probed {
+        let expected_runtime_mins = ep.as_ref().and_then(|e| e.runtime_mins).or(item.runtime_mins);
+        if let Err(reason) = validate_probed_media(p, &item.media_type, expected_runtime_mins) {
+            anyhow::bail!("{reason}");
+        }
+    }
 
     let resolution = probed
         .as_ref()
@@ -274,9 +289,14 @@ pub async fn import_downloaded_file(
         quality_source: parsed.quality_source.clone(),
         resolution: resolution.clone(),
         video_codec: video_codec.clone(),
+        video_bit_depth: probed.as_ref().and_then(|p| p.video_bit_depth),
         hdr_format: hdr_format.clone(),
         audio_codec: audio_codec.clone(),
         audio_channels: audio_channels.clone(),
+        audio_languages: probed
+            .as_ref()
+            .map(|p| p.audio_languages.clone())
+            .unwrap_or_default(),
         release_group: parsed.release_group.clone(),
         custom_formats: rename_cfs,
         original_filename: Some(effective_original_filename.clone()),
@@ -769,9 +789,20 @@ pub async fn preview_organize(
             quality_source: file.quality_source.clone().or(parsed.quality_source),
             resolution: file.resolution.clone().or(parsed.resolution),
             video_codec: file.video_codec.clone().or(parsed.video_codec),
+            video_bit_depth: file
+                .media_info_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<mediainfo::ProbedMediaInfo>(raw).ok())
+                .and_then(|m| m.video_bit_depth),
             hdr_format: file.hdr_format.clone().or(parsed.hdr_format),
             audio_codec: file.audio_codec.clone().or(parsed.audio_codec),
             audio_channels: file.audio_channels.clone().or(parsed.audio_channels),
+            audio_languages: file
+                .media_info_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<mediainfo::ProbedMediaInfo>(raw).ok())
+                .map(|m| m.audio_languages)
+                .unwrap_or_default(),
             release_group: file.release_group.clone().or(parsed.release_group),
             custom_formats: rename_cfs,
             original_filename: Some(effective_orig_filename.to_string()),
@@ -1261,6 +1292,10 @@ fn merge_parsed_release(primary: ParsedRelease, fallback: ParsedRelease) -> Pars
             fallback.episodes
         },
         absolute_episode: primary.absolute_episode.or(fallback.absolute_episode),
+        absolute_episode_end: primary
+            .absolute_episode_end
+            .or(fallback.absolute_episode_end),
+        air_date: primary.air_date.or(fallback.air_date),
         resolution: primary.resolution.or(fallback.resolution),
         quality_source: primary.quality_source.or(fallback.quality_source),
         video_codec: primary.video_codec.or(fallback.video_codec),
@@ -1274,6 +1309,13 @@ fn merge_parsed_release(primary: ParsedRelease, fallback: ParsedRelease) -> Pars
         } else {
             fallback.languages
         },
+        revision: primary.revision.max(fallback.revision),
+        is_batch: primary.is_batch || fallback.is_batch,
+        dual_audio: primary.dual_audio || fallback.dual_audio,
+        bit_depth: primary.bit_depth.or(fallback.bit_depth),
+        uncensored: primary.uncensored || fallback.uncensored,
+        crc32: primary.crc32.or(fallback.crc32),
+        is_extra: primary.is_extra || fallback.is_extra,
     }
 }
 
@@ -1398,7 +1440,20 @@ fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
 }
 
 pub fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<()> {
-    if !path.exists() {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_dir() {
+        anyhow::bail!(
+            "Refusing to recycle or remove directory: {}",
+            path.display()
+        );
+    }
+    if meta.file_type().is_symlink() {
+        // Unlink the symlink itself rather than following or moving its target.
+        std::fs::remove_file(path)?;
         return Ok(());
     }
     if let Some(bin) = config.recycle_bin_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1418,7 +1473,38 @@ pub fn recycle_or_remove(path: &Path, config: &MediaManagementConfig) -> Result<
     Ok(())
 }
 
-/// Purge files older than `config.recycle_bin_cleanup_days` from `config.recycle_bin_path`.
+/// Parse the UTC timestamp from a filename created by `recycle_or_remove`:
+/// `YYYYMMDDHHMMSS_<8-hex-chars>_<original_filename>`.
+///
+/// Returns `None` for any file that does not strictly match Marquee's recycled naming convention,
+/// ensuring `cleanup_recycle_bin` can never delete pre-existing non-Marquee files even if the
+/// recycle bin path is misconfigured to a shared directory.
+fn parse_marquee_recycled_timestamp(name: &str) -> Option<std::time::SystemTime> {
+    // Minimum length: 14 (timestamp) + 1 ('_') + 8 (hex uuid prefix) + 1 ('_') + 1 (filename char) = 25
+    if name.len() < 25 {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    if bytes.get(14) != Some(&b'_') || bytes.get(23) != Some(&b'_') {
+        return None;
+    }
+    let prefix = name.get(..14)?;
+    let uniq = name.get(15..23)?;
+    if !uniq.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(prefix, "%Y%m%d%H%M%S").ok()?;
+    let ts = naive.and_utc().timestamp();
+    if ts >= 0 {
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts as u64))
+    } else {
+        None
+    }
+}
+
+/// Purge Marquee-recycled files older than `config.recycle_bin_cleanup_days` from
+/// `config.recycle_bin_path`. Non-Marquee files (those without the `YYYYMMDDHHMMSS_<8hex>_`
+/// prefix) are never touched.
 pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
     if config.recycle_bin_cleanup_days == 0 {
         return Ok(0);
@@ -1441,10 +1527,11 @@ pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
         now: std::time::SystemTime,
         max_age: std::time::Duration,
         removed: &mut usize,
-    ) {
+    ) -> usize {
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return 0;
         };
+        let mut removed_here = 0usize;
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else {
                 continue;
@@ -1455,8 +1542,11 @@ pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
             }
             let p = entry.path();
             if ft.is_dir() {
-                sweep_dir(&p, root, now, max_age, removed);
-                if p != root
+                let child_removed = sweep_dir(&p, root, now, max_age, removed);
+                removed_here += child_removed;
+                // Only remove an empty subdirectory if we actually purged Marquee-recycled files from it.
+                if child_removed > 0
+                    && p != root
                     && std::fs::read_dir(&p)
                         .map(|mut it| it.next().is_none())
                         .unwrap_or(false)
@@ -1464,43 +1554,59 @@ pub fn cleanup_recycle_bin(config: &MediaManagementConfig) -> Result<usize> {
                     let _ = std::fs::remove_dir(&p);
                 }
             } else if ft.is_file() {
-                // Prefer the `YYYYMMDDHHMMSS_` recycle timestamp prefix over file mtime, because
-                // same-filesystem renames preserve the library file's original mtime.
+                // Strictly require Marquee's `YYYYMMDDHHMMSS_<8hex>_` recycled prefix — never
+                // fall back to file mtime so pre-existing unrelated files can never be wiped.
                 let recycled_at = p
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .and_then(|name| {
-                        let prefix = name.get(..14)?;
-                        if name.as_bytes().get(14) != Some(&b'_') {
-                            return None;
-                        }
-                        let naive =
-                            chrono::NaiveDateTime::parse_from_str(prefix, "%Y%m%d%H%M%S").ok()?;
-                        let ts = naive.and_utc().timestamp();
-                        if ts >= 0 {
-                            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts as u64))
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| entry.metadata().ok().and_then(|m| m.modified().ok()));
+                    .and_then(parse_marquee_recycled_timestamp);
                 if let Some(ts) = recycled_at
                     && let Ok(age) = now.duration_since(ts)
                     && age >= max_age
                     && std::fs::remove_file(&p).is_ok()
                 {
                     *removed += 1;
+                    removed_here += 1;
                 }
             }
         }
+        removed_here
     }
 
     sweep_dir(&bin_dir, &bin_dir, now, max_age, &mut removed);
     Ok(removed)
 }
 
-/// Find sidecar files in the same directory matching the video stem (e.g. `Movie.eng.srt`, `Movie.nfo`).
-/// Returns pairs of `(sidecar_path, suffix_after_stem)` such as `".eng.srt"` or `".nfo"`.
+/// Sonarr/Radarr-style `NotSampleSpecification` + `HasVideoTrackSpecification`:
+/// rejects corrupt files without a valid video stream and short sample clips.
+pub fn validate_probed_media(
+    probed: &mediainfo::ProbedMediaInfo,
+    media_type: &str,
+    expected_runtime_mins: Option<i32>,
+) -> std::result::Result<(), String> {
+    if probed.video_codec.is_none() && probed.resolution.is_none() {
+        return Err("Refusing to import file with no valid video stream".to_string());
+    }
+    if let Some(secs) = probed.runtime_secs {
+        let is_movie = media_type.eq_ignore_ascii_case("movies");
+        let min_secs = if is_movie { 120u64 } else { 45u64 };
+        let expected_long_enough = match expected_runtime_mins {
+            Some(m) if is_movie => m >= 30,
+            Some(m) => m >= 10,
+            None => true,
+        };
+        if expected_long_enough && secs > 0 && secs < min_secs {
+            return Err(format!(
+                "Refusing to import likely sample clip ({secs}s < {min_secs}s minimum)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Find sidecar files in the same directory matching the video stem (e.g. `Movie.eng.srt`, `Movie.nfo`)
+/// AND subtitles inside standard `Subs/` or `Subtitles/` subdirectories (including `Subs/<video_stem>/`).
+/// Returns pairs of `(sidecar_path, suffix_after_stem)` such as `".en.srt"` or `".en.forced.srt"`.
 pub fn find_matching_sidecars(video_path: &Path, allowed_exts: &[String]) -> Vec<(PathBuf, String)> {
     let Some(parent) = video_path.parent() else {
         return Vec::new();
@@ -1514,15 +1620,32 @@ pub fn find_matching_sidecars(video_path: &Path, allowed_exts: &[String]) -> Vec
 
     let stem_lower = stem.to_ascii_lowercase();
     let mut found = Vec::new();
+    let mut used_suffixes: HashSet<String> = HashSet::new();
+    let mut sibling_video_count = 0usize;
+    let mut sub_dirs: Vec<PathBuf> = Vec::new();
 
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() || !ft.is_file() {
+        if ft.is_symlink() {
             continue;
         }
         let p = entry.path();
+        if ft.is_dir() {
+            if let Some(dname) = p.file_name().and_then(|n| n.to_str())
+                && matches!(dname.to_ascii_lowercase().as_str(), "subs" | "subtitles")
+            {
+                sub_dirs.push(p);
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        if crate::library::parser::is_video_file(&p) {
+            sibling_video_count += 1;
+        }
         if p == video_path {
             continue;
         }
@@ -1541,12 +1664,141 @@ pub fn find_matching_sidecars(video_path: &Path, allowed_exts: &[String]) -> Vec
         {
             // Preserve original casing of suffix (e.g. `.en.forced.srt`)
             let suffix = name[stem.len()..].to_string();
+            used_suffixes.insert(suffix.to_ascii_lowercase());
             found.push((p, suffix));
+        }
+    }
+
+    // Scan `Subs/` and `Subtitles/` subdirectories (standard in modern torrent releases)
+    const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt"];
+    for sub_dir in sub_dirs {
+        let mut scan_targets: Vec<(PathBuf, bool)> = Vec::new();
+        // Per-episode subfolder `Subs/<video_stem>/`
+        let per_video_dir = sub_dir.join(stem);
+        if per_video_dir.is_dir() {
+            scan_targets.push((per_video_dir, true));
+        }
+        // Direct `Subs/` folder (all subs apply if this is the only video in parent, else stem-matched)
+        scan_targets.push((sub_dir, sibling_video_count <= 1));
+
+        for (dir, accept_all_in_dir) in scan_targets {
+            let Ok(sub_entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut sub_files: Vec<PathBuf> = sub_entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file() && !ft.is_symlink()))
+                .map(|e| e.path())
+                .collect();
+            sub_files.sort();
+
+            for sp in sub_files {
+                let Some(ext) = sp.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !SUB_EXTS.iter().any(|s| s.eq_ignore_ascii_case(ext))
+                    || !allowed_exts.iter().any(|a| a.eq_ignore_ascii_case(ext))
+                {
+                    continue;
+                }
+                let Some(sname) = sp.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let sname_lower = sname.to_ascii_lowercase();
+                let raw_suffix = if let Some(rest) = sname_lower.strip_prefix(&stem_lower)
+                    && rest.starts_with('.')
+                {
+                    sname[stem.len()..].to_string()
+                } else if accept_all_in_dir {
+                    build_subdir_subtitle_suffix(sname, ext)
+                } else {
+                    continue;
+                };
+
+                // Deduplicate colliding suffixes (e.g. two English subs -> `.en.srt`, `.2.en.srt`)
+                let mut final_suffix = raw_suffix.clone();
+                let mut counter = 2u32;
+                while !used_suffixes.insert(final_suffix.to_ascii_lowercase()) {
+                    let ext_dot = format!(".{ext}");
+                    let base = raw_suffix
+                        .strip_suffix(&ext_dot)
+                        .unwrap_or(&raw_suffix);
+                    final_suffix = format!("{base}.{counter}.{ext}");
+                    counter += 1;
+                }
+                found.push((sp, final_suffix));
+            }
         }
     }
 
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found
+}
+
+/// Convert a torrent `Subs/` filename such as `2_English.srt`, `3_English_Forced.srt`,
+/// or `4_Spanish_SDH.srt` into a clean Plex/Jellyfin sidecar suffix (`.en.srt`, `.en.forced.srt`, `.es.sdh.srt`).
+fn build_subdir_subtitle_suffix(filename: &str, ext: &str) -> String {
+    let sub_stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = sub_stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut lang_code: Option<&'static str> = None;
+    let mut is_forced = false;
+    let mut is_sdh = false;
+
+    for tok in &tokens {
+        match *tok {
+            "forced" => is_forced = true,
+            "sdh" | "hi" | "cc" => is_sdh = true,
+            "en" | "eng" | "english" => lang_code = Some("en"),
+            "es" | "spa" | "spanish" => lang_code = Some("es"),
+            "fr" | "fre" | "fra" | "french" => lang_code = Some("fr"),
+            "de" | "ger" | "deu" | "german" => lang_code = Some("de"),
+            "it" | "ita" | "italian" => lang_code = Some("it"),
+            "pt" | "por" | "portuguese" => lang_code = Some("pt"),
+            "ja" | "jpn" | "japanese" => lang_code = Some("ja"),
+            "ko" | "kor" | "korean" => lang_code = Some("ko"),
+            "zh" | "chi" | "zho" | "chinese" => lang_code = Some("zh"),
+            "ru" | "rus" | "russian" => lang_code = Some("ru"),
+            "nl" | "nld" | "dut" | "dutch" => lang_code = Some("nl"),
+            "sv" | "swe" | "swedish" => lang_code = Some("sv"),
+            "pl" | "pol" | "polish" => lang_code = Some("pl"),
+            "ar" | "ara" | "arabic" => lang_code = Some("ar"),
+            _ => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(code) = lang_code {
+        parts.push(code.to_string());
+    } else if !sub_stem.is_empty() {
+        let safe: String = sub_stem
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(24)
+            .collect();
+        if !safe.is_empty() {
+            parts.push(safe);
+        }
+    }
+    if is_sdh {
+        parts.push("sdh".to_string());
+    }
+    if is_forced {
+        parts.push("forced".to_string());
+    }
+
+    if parts.is_empty() {
+        format!(".{ext}")
+    } else {
+        format!(".{}.{ext}", parts.join("."))
+    }
 }
 
 pub fn cleanup_empty_parents(start: &Path, stop_at: &Path) {
@@ -1750,3 +2002,65 @@ pub fn apply_permissions(path: &Path, config: &MediaManagementConfig, is_dir: bo
 
 #[cfg(not(unix))]
 fn apply_permissions(_path: &Path, _config: &MediaManagementConfig, _is_dir: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_probed_media_rejects_samples_and_corrupt_streams() {
+        let corrupt = mediainfo::ProbedMediaInfo {
+            runtime_secs: Some(3600),
+            ..Default::default()
+        };
+        assert!(validate_probed_media(&corrupt, "movies", Some(120)).is_err());
+
+        let movie_sample = mediainfo::ProbedMediaInfo {
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            runtime_secs: Some(55),
+            ..Default::default()
+        };
+        assert!(validate_probed_media(&movie_sample, "movies", Some(120)).is_err());
+        assert!(validate_probed_media(&movie_sample, "tv", Some(45)).is_ok());
+
+        let tv_sample = mediainfo::ProbedMediaInfo {
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("H.264".to_string()),
+            runtime_secs: Some(25),
+            ..Default::default()
+        };
+        assert!(validate_probed_media(&tv_sample, "tv", Some(45)).is_err());
+        // Short episodes (e.g. 5 min shorts) should not be flagged as samples
+        assert!(validate_probed_media(&tv_sample, "tv", Some(5)).is_ok());
+    }
+
+    #[test]
+    fn find_matching_sidecars_scans_subs_subdirectory_and_normalizes_languages() {
+        let tmp = std::env::temp_dir().join(format!("marquee_subs_test_{}", Uuid::new_v4()));
+        let subs = tmp.join("Subs");
+        std::fs::create_dir_all(&subs).unwrap();
+
+        let video = tmp.join("Movie.2024.1080p.BluRay.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(subs.join("2_English.srt"), b"en").unwrap();
+        std::fs::write(subs.join("3_English_Forced.srt"), b"en-forced").unwrap();
+        std::fs::write(subs.join("4_Spanish_SDH.srt"), b"es-sdh").unwrap();
+
+        let allowed = vec!["srt".to_string(), "nfo".to_string()];
+        let found = find_matching_sidecars(&video, &allowed);
+        let suffixes: Vec<String> = found.into_iter().map(|(_, s)| s).collect();
+
+        assert!(suffixes.contains(&".en.srt".to_string()), "got {suffixes:?}");
+        assert!(
+            suffixes.contains(&".en.forced.srt".to_string()),
+            "got {suffixes:?}"
+        );
+        assert!(
+            suffixes.contains(&".es.sdh.srt".to_string()),
+            "got {suffixes:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

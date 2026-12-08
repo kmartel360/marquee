@@ -19,6 +19,7 @@ import {
   PanelLeftOpen,
   Search,
   Settings,
+  ShieldAlert,
   Sparkles,
   Sun,
   Tv,
@@ -26,6 +27,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import { Badge } from '@/components/ui/badge'
@@ -60,6 +62,7 @@ const props = defineProps<{
   title?: string
 }>()
 
+const { t } = useI18n()
 const appearance = useAppearanceStore()
 const auth = useAuthStore()
 const shell = useShellStore()
@@ -69,6 +72,9 @@ const router = useRouter()
 const activeQueueCount = ref(0)
 const isActivelyDownloading = ref(false)
 const hasFailedQueueItem = ref(false)
+const healthErrorCount = ref(0)
+const healthWarningCount = ref(0)
+const healthTotalCount = computed(() => healthErrorCount.value + healthWarningCount.value)
 const mobileNavOpen = ref(false)
 const userMenuOpen = ref(false)
 const userMenuRef = ref<HTMLElement | null>(null)
@@ -83,18 +89,23 @@ const resolvedTitle = computed(() => {
   if (props.title) return props.title
   if (shell.pageTitle) return shell.pageTitle
   if (typeof route.meta.title === 'string') return route.meta.title
-  return 'Marquee'
+  return t('common.appName')
 })
 
 const filteredSettingsGroups = computed(() => {
   const q = settingsFilterQuery.value.trim().toLowerCase()
 
   return SETTINGS_NAV_GROUPS.map((group) => {
-    const allowedItems = group.items.filter(
-      (item) => !item.permission || !auth.user || auth.hasPermission(item.permission),
-    )
-    if (!q) return { ...group, items: allowedItems }
-    const groupMatches = group.label.toLowerCase().includes(q)
+    const groupLabel = t(group.labelKey)
+    const allowedItems = group.items
+      .filter((item) => !item.permission || !auth.user || auth.hasPermission(item.permission))
+      .map((item) => ({
+        ...item,
+        label: t(item.labelKey),
+        description: t(item.descriptionKey),
+      }))
+    if (!q) return { ...group, label: groupLabel, items: allowedItems }
+    const groupMatches = groupLabel.toLowerCase().includes(q)
     const items = groupMatches
       ? allowedItems
       : allowedItems.filter(
@@ -103,12 +114,27 @@ const filteredSettingsGroups = computed(() => {
             item.description.toLowerCase().includes(q) ||
             (item.keywords?.some((kw) => kw.includes(q)) ?? false),
         )
-    return { ...group, items }
+    return { ...group, label: groupLabel, items }
   }).filter((group) => group.items.length > 0)
 })
 
 const canViewQueue = computed(() => !auth.user || auth.hasPermission('queue.view'))
 const canViewCalendar = computed(() => !auth.user || auth.hasPermission('calendar.view'))
+
+async function refreshHealthBadge() {
+  if (auth.user && !auth.hasPermission('library.view')) {
+    healthErrorCount.value = 0
+    healthWarningCount.value = 0
+    return
+  }
+  try {
+    const res = await apiFetch<{ error_count: number; warning_count: number }>('/api/v1/system/health')
+    healthErrorCount.value = res?.error_count ?? 0
+    healthWarningCount.value = res?.warning_count ?? 0
+  } catch {
+    // Gracefully degrade if endpoint is unavailable
+  }
+}
 
 async function refreshQueueBadge() {
   if (!auth.hasPermission('queue.view')) {
@@ -173,6 +199,7 @@ onMounted(async () => {
   document.addEventListener('click', onDocumentClick)
   void shell.refreshLibraries()
   void refreshQueueBadge()
+  void refreshHealthBadge()
   if (typeof EventSource !== 'undefined') {
     queueEventSource = new EventSource(`${getBasePath()}/api/v1/events`)
     const onQueueChange = () => {
@@ -185,6 +212,7 @@ onMounted(async () => {
   queuePollTimer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void refreshQueueBadge()
+      void refreshHealthBadge()
     }
   }, 15_000)
 })
@@ -202,8 +230,8 @@ onBeforeUnmount(() => {
   }
 })
 
-function iconForType(t: string) {
-  switch (t) {
+function iconForType(mediaType: string) {
+  switch (mediaType) {
     case 'movies':
       return Film
     case 'tv':
@@ -256,21 +284,21 @@ async function handleLogout() {
             <RouterLink
               v-if="isSettingsRoute"
               to="/"
-              title="Back to Marquee"
-              aria-label="Back to Marquee"
+              :title="t('nav.backToMarquee')"
+              :aria-label="t('nav.backToMarquee')"
               class="inline-flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               :class="shell.sidebarCollapsed ? 'md:w-10 md:justify-center md:px-0' : ''"
             >
               <ArrowLeft class="size-4 shrink-0" />
               <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
-                Back to Marquee
+                {{ t('nav.backToMarquee') }}
               </span>
             </RouterLink>
             <RouterLink
               v-else
               to="/"
-              title="Marquee"
-              aria-label="Marquee Home"
+              :title="t('common.appName')"
+              :aria-label="t('nav.homeAria')"
               class="flex min-w-0 items-center gap-2.5"
             >
               <div class="flex size-8 shrink-0 items-center justify-center rounded-md border bg-card">
@@ -280,7 +308,7 @@ async function handleLogout() {
                 class="truncate font-semibold tracking-tight"
                 :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
               >
-                Marquee
+                {{ t('common.appName') }}
               </span>
             </RouterLink>
           </slot>
@@ -289,7 +317,7 @@ async function handleLogout() {
           variant="ghost"
           size="icon"
           class="size-8 shrink-0 md:hidden"
-          aria-label="Close navigation menu"
+          :aria-label="t('nav.closeNavMenu')"
           @click="mobileNavOpen = false"
         >
           <X class="size-4" />
@@ -305,19 +333,19 @@ async function handleLogout() {
           <div v-if="isSettingsRoute" class="space-y-4">
             <!-- Quick Filter (expanded only on desktop) -->
             <div class="relative" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
-              <Search class="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+              <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2.5 size-3.5 text-muted-foreground" />
               <input
                 v-model="settingsFilterQuery"
                 type="search"
-                aria-label="Filter settings"
-                placeholder="Filter settings…"
-                class="h-8 w-full rounded-md border border-input bg-background/80 pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+                :aria-label="t('nav.filterSettingsAria')"
+                :placeholder="t('nav.filterSettingsPlaceholder')"
+                class="h-10 sm:h-8 w-full rounded-md border border-input bg-background/80 pl-8 pr-8 text-base sm:text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
               />
               <button
                 v-if="settingsFilterQuery.length > 0"
                 type="button"
-                aria-label="Clear settings filter"
-                class="absolute right-2 top-2 cursor-pointer text-muted-foreground hover:text-foreground"
+                :aria-label="t('nav.clearSettingsFilterAria')"
+                class="absolute right-1.5 top-1.5 sm:top-1 flex size-7 sm:size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground"
                 @click="settingsFilterQuery = ''"
               >
                 <X class="size-3.5" />
@@ -368,7 +396,7 @@ async function handleLogout() {
               class="px-2.5 py-4 text-center text-xs text-muted-foreground"
               :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
             >
-              No settings match “{{ settingsFilterQuery }}”
+              {{ t('nav.noSettingsMatch', { query: settingsFilterQuery }) }}
             </p>
           </div>
 
@@ -376,8 +404,8 @@ async function handleLogout() {
           <template v-else>
             <RouterLink
               to="/"
-              title="Dashboard"
-              aria-label="Dashboard"
+              :title="t('nav.dashboard')"
+              :aria-label="t('nav.dashboard')"
               class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
               :class="[
                 route.path === '/'
@@ -388,7 +416,7 @@ async function handleLogout() {
             >
               <LayoutDashboard class="size-4 shrink-0" />
               <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
-                Dashboard
+                {{ t('nav.dashboard') }}
               </span>
             </RouterLink>
 
@@ -401,7 +429,7 @@ async function handleLogout() {
                 class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
                 :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
               >
-                Libraries
+                {{ t('nav.libraries') }}
               </p>
               <div class="space-y-0.5">
                 <RouterLink
@@ -439,7 +467,7 @@ async function handleLogout() {
                 class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
                 :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
               >
-                Virtual Libraries
+                {{ t('nav.virtualLibraries') }}
               </p>
               <div class="space-y-0.5">
                 <RouterLink
@@ -477,13 +505,13 @@ async function handleLogout() {
                 class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
                 :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
               >
-                Activity
+                {{ t('nav.activity') }}
               </p>
               <RouterLink
                 v-if="canViewCalendar"
                 to="/calendar"
-                title="Calendar"
-                aria-label="Calendar"
+                :title="t('nav.calendar')"
+                :aria-label="t('nav.calendar')"
                 class="relative flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
                 :class="[
                   route.path === '/calendar'
@@ -495,15 +523,15 @@ async function handleLogout() {
                 <span class="flex min-w-0 items-center gap-2.5">
                   <Calendar class="size-4 shrink-0" />
                   <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
-                    Calendar
+                    {{ t('nav.calendar') }}
                   </span>
                 </span>
               </RouterLink>
               <RouterLink
                 v-if="canViewQueue"
                 to="/queue"
-                title="Downloads & Queue"
-                aria-label="Downloads & Queue"
+                :title="t('nav.queue')"
+                :aria-label="t('nav.queue')"
                 class="relative flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
                 :class="[
                   route.path === '/queue'
@@ -515,7 +543,7 @@ async function handleLogout() {
                 <span class="flex min-w-0 items-center gap-2.5">
                   <Download class="size-4 shrink-0" />
                   <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
-                    Downloads &amp; Queue
+                    {{ t('nav.queue') }}
                   </span>
                 </span>
                 <span
@@ -523,13 +551,13 @@ async function handleLogout() {
                   class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
                   :class="[
                     isActivelyDownloading
-                      ? 'bg-emerald-500/20 text-emerald-400'
+                      ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                       : hasFailedQueueItem
                         ? 'bg-destructive/20 text-destructive'
                         : 'bg-primary/15 text-primary',
                     shell.sidebarCollapsed ? 'md:hidden' : '',
                   ]"
-                  :aria-label="`${activeQueueCount} active download${activeQueueCount === 1 ? '' : 's'}`"
+                  :aria-label="t('nav.activeDownloadsAria', activeQueueCount)"
                 >
                   <span
                     v-if="isActivelyDownloading"
@@ -561,10 +589,10 @@ async function handleLogout() {
                 class="mx-2 mb-2 hidden h-px bg-border md:block"
               />
               <RouterLink
-                to="/settings/general"
-                title="Settings"
-                aria-label="Settings"
-                class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
+                to="/settings"
+                :title="t('nav.settings')"
+                :aria-label="t('nav.settings')"
+                class="relative flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
                 :class="[
                   route.path.startsWith('/settings')
                     ? 'bg-accent text-accent-foreground'
@@ -574,8 +602,26 @@ async function handleLogout() {
               >
                 <Settings class="size-4 shrink-0" />
                 <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
-                  Settings
+                  {{ t('nav.settings') }}
                 </span>
+                <span
+                  v-if="healthTotalCount > 0"
+                  class="ml-auto inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                  :class="[
+                    healthErrorCount > 0
+                      ? 'bg-destructive/15 text-destructive'
+                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+                    shell.sidebarCollapsed ? 'md:hidden' : '',
+                  ]"
+                  :aria-label="`${healthTotalCount} system health issue(s)`"
+                >
+                  {{ healthTotalCount }}
+                </span>
+                <span
+                  v-if="healthTotalCount > 0 && shell.sidebarCollapsed"
+                  class="absolute right-1.5 top-1.5 hidden size-2 rounded-full md:block"
+                  :class="healthErrorCount > 0 ? 'bg-destructive' : 'bg-amber-500'"
+                />
               </RouterLink>
             </div>
           </template>
@@ -592,7 +638,7 @@ async function handleLogout() {
             variant="ghost"
             size="icon"
             class="relative size-9 md:hidden"
-            aria-label="Open navigation menu"
+            :aria-label="t('nav.openNavMenu')"
             @click="mobileNavOpen = true"
           >
             <Menu class="size-4" />
@@ -614,8 +660,8 @@ async function handleLogout() {
             variant="ghost"
             size="icon"
             class="hidden size-8 md:inline-flex"
-            :title="shell.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-            :aria-label="shell.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+            :title="shell.sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')"
+            :aria-label="shell.sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')"
             :aria-expanded="!shell.sidebarCollapsed"
             @click="shell.toggleSidebar()"
           >
@@ -635,8 +681,8 @@ async function handleLogout() {
             variant="ghost"
             size="icon"
             class="size-8"
-            :title="appearance.resolvedDark ? 'Switch to light mode' : 'Switch to dark mode'"
-            :aria-label="appearance.resolvedDark ? 'Switch to light mode' : 'Switch to dark mode'"
+            :title="appearance.resolvedDark ? t('nav.switchToLight') : t('nav.switchToDark')"
+            :aria-label="appearance.resolvedDark ? t('nav.switchToLight') : t('nav.switchToDark')"
             @click="appearance.toggleColorMode()"
           >
             <Sun v-if="appearance.resolvedDark" class="size-4" />
@@ -650,7 +696,7 @@ async function handleLogout() {
               class="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card/60 px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
               :aria-expanded="userMenuOpen"
               aria-haspopup="menu"
-              aria-label="User menu"
+              :aria-label="t('nav.userMenu')"
               @click="userMenuOpen = !userMenuOpen"
             >
               <span
@@ -695,7 +741,7 @@ async function handleLogout() {
                   @click="userMenuOpen = false"
                 >
                   <User class="size-3.5 text-muted-foreground" />
-                  Profile &amp; Account
+                  {{ t('nav.profileAndAccount') }}
                 </RouterLink>
                 <RouterLink
                   to="/account/appearance"
@@ -704,7 +750,7 @@ async function handleLogout() {
                   @click="userMenuOpen = false"
                 >
                   <Palette class="size-3.5 text-muted-foreground" />
-                  Appearance &amp; Theme
+                  {{ t('nav.appearanceAndTheme') }}
                 </RouterLink>
               </div>
 
@@ -716,13 +762,38 @@ async function handleLogout() {
                   @click="handleLogout"
                 >
                   <LogOut class="size-3.5" />
-                  Sign Out
+                  {{ t('nav.signOut') }}
                 </button>
               </div>
             </div>
           </div>
         </div>
       </header>
+
+      <!-- Global Read-Only Safe Mode Banner -->
+      <div
+        v-if="auth.readOnlyMode"
+        role="status"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-800 dark:text-amber-300 md:px-6"
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <ShieldAlert class="size-4 shrink-0" />
+          <span class="font-medium">
+            {{ t('nav.readOnlyBannerPrefix') }}
+            <template v-if="auth.readOnlyEnvLocked">
+              {{ t('nav.readOnlyBannerEnvLocked', { envVar: 'MARQUEE_READ_ONLY' }) }}
+            </template>
+            {{ t('nav.readOnlyBannerSuffix') }}
+          </span>
+        </div>
+        <RouterLink
+          v-if="!auth.readOnlyEnvLocked && auth.hasPermission('system.settings')"
+          to="/settings/media-management"
+          class="shrink-0 font-medium underline underline-offset-2 hover:opacity-80"
+        >
+          {{ t('nav.manageSafeMode') }}
+        </RouterLink>
+      </div>
 
       <main class="flex-1 p-4 md:p-6">
         <slot>

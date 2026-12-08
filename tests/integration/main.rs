@@ -1,5 +1,6 @@
 mod common;
 
+mod anime_foundation;
 mod autonomous_loop;
 mod calendar;
 mod media_lifecycle;
@@ -8,6 +9,7 @@ mod media_servers;
 mod milestone2_auth_proxy;
 mod milestone3_providers;
 mod milestone4_settings_ops;
+mod native_api_foundation;
 mod notifications;
 mod option_a_scanner_seasons;
 mod option_b_quality_profiles;

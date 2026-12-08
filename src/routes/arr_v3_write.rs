@@ -15,19 +15,20 @@ use uuid::Uuid;
 use crate::{
     db::{
         entities::{
-            download_clients, episodes, indexers, libraries, media_items, quality_profiles,
-            root_folders, version_target_episodes, version_targets,
+            download_clients, episodes, import_exclusions, indexers, libraries, media_files,
+            media_items, quality_profiles, root_folders, version_target_episodes, version_targets,
         },
         settings_store::{get_setting, set_setting},
     },
     error::AppError,
+    events::AppEvent,
     indexers::search::{InteractiveSearchRequest, run_automatic_search},
     library::{
         media_management::{
-            ColonReplacement, MultiEpisodeStyle, load_config as load_mm_config,
-            save_config as save_mm_config,
+            ColonReplacement, MultiEpisodeStyle, is_read_only_effective,
+            load_config as load_mm_config, save_config as save_mm_config,
         },
-        tmdb,
+        scanner, tmdb,
     },
     routes::{
         AppState,
@@ -440,6 +441,14 @@ pub async fn update_media_management_config(
     }
     if let Some(v) = body.recycle_bin {
         let trimmed = v.trim().to_string();
+        if !trimmed.is_empty() {
+            crate::routes::media_management::validate_recycle_bin_path(
+                &state.db,
+                &trimmed,
+                &state.config.config_dir,
+            )
+            .await?;
+        }
         cfg.recycle_bin_path = if trimmed.is_empty() {
             None
         } else {
@@ -509,6 +518,86 @@ pub async fn lookup_movies(
     auth.require_permission("library.view")?;
     let term = query.term.trim();
     if term.is_empty() {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+
+    // Handle `imdb:<id>` lookup (used by Seerr / Overseerr / Radarr integrations)
+    if let Some(raw_imdb) = term.strip_prefix("imdb:").or_else(|| term.strip_prefix("imdbId:")) {
+        let clean = raw_imdb.trim();
+        let imdb_id = if clean.starts_with("tt") || clean.starts_with("TT") {
+            format!("tt{}", &clean[2..])
+        } else {
+            format!("tt{clean}")
+        };
+        if let Some(existing) = media_items::Entity::find()
+            .filter(media_items::Column::MediaType.eq("movies"))
+            .filter(media_items::Column::ImdbId.eq(&imdb_id))
+            .one(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        {
+            return Ok(Json(Value::Array(vec![json!({
+                "title": existing.title,
+                "year": existing.year.unwrap_or(0),
+                "tmdbId": existing.tmdb_id.unwrap_or(0),
+                "imdbId": imdb_id,
+                "overview": existing.overview.unwrap_or_default(),
+                "status": existing.status,
+                "remotePoster": existing.poster_url,
+            })])));
+        }
+        if let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+        {
+            let base = tmdb::load_base_url(&state.db, &state.secret_key).await;
+            let find_url = format!("{}/find/{imdb_id}?external_source=imdb_id", base.trim_end_matches('/'));
+            if let Ok(client) = state.http_client.default_client() {
+                let mut req = client.get(&find_url);
+                if api_key.len() > 64 {
+                    req = req.bearer_auth(&api_key);
+                } else {
+                    req = req.query(&[("api_key", api_key.as_str())]);
+                }
+                if let Ok(resp) = req.send().await
+                    && resp.status().is_success()
+                    && let Ok(val) = resp.json::<Value>().await
+                    && let Some(first) = val
+                        .get("movie_results")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                {
+                    let tmdb_id = first.get("id").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    let title = first
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let year = first
+                        .get("release_date")
+                        .and_then(Value::as_str)
+                        .and_then(|d| d.get(..4))
+                        .and_then(|y| y.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let overview = first
+                        .get("overview")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let poster = first
+                        .get("poster_path")
+                        .and_then(Value::as_str)
+                        .map(|p| format!("https://image.tmdb.org/t/p/w500{p}"));
+                    return Ok(Json(Value::Array(vec![json!({
+                        "title": title,
+                        "year": year,
+                        "tmdbId": tmdb_id,
+                        "imdbId": imdb_id,
+                        "overview": overview,
+                        "status": "released",
+                        "remotePoster": poster,
+                    })])));
+                }
+            }
+        }
         return Ok(Json(Value::Array(Vec::new())));
     }
 
@@ -745,6 +834,8 @@ pub struct ArrAddSeriesRequest {
     #[serde(default)]
     pub tags: Vec<i32>,
     #[serde(default)]
+    pub seasons: Vec<ArrSeasonUpdate>,
+    #[serde(default)]
     pub add_options: AddSeriesOptions,
 }
 
@@ -905,6 +996,12 @@ pub async fn add_movie(
             broadcast_type: Set(None),
             network_name: Set(None),
             tvmaze_id: Set(None),
+            anilist_id: Set(None),
+            anidb_id: Set(None),
+            mal_id: Set(None),
+            episode_ordering: Set(crate::library::anime::ORDERING_TMDB_AIRED.to_string()),
+            tmdb_episode_group_id: Set(None),
+            aliases_json: Set("[]".to_string()),
             tags_json: Set(tags_json.clone()),
             last_metadata_sync_at: Set(None),
             created_at: Set(now),
@@ -1092,6 +1189,12 @@ pub async fn add_series(
             broadcast_type: Set(None),
             network_name: Set(None),
             tvmaze_id: Set(None),
+            anilist_id: Set(None),
+            anidb_id: Set(None),
+            mal_id: Set(None),
+            episode_ordering: Set(crate::library::anime::ORDERING_TMDB_AIRED.to_string()),
+            tmdb_episode_group_id: Set(None),
+            aliases_json: Set("[]".to_string()),
             tags_json: Set(tags_json.clone()),
             last_metadata_sync_at: Set(None),
             created_at: Set(now),
@@ -1146,6 +1249,42 @@ pub async fn add_series(
         .map_err(|e| AppError::Internal(e.into()))?;
         (inserted, StatusCode::CREATED)
     };
+
+    if !body.seasons.is_empty() {
+        let ep_rows = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(&item.id))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let season_map: HashMap<i32, bool> = body
+            .seasons
+            .iter()
+            .map(|s| (s.season_number, s.monitored))
+            .collect();
+        for ep in ep_rows {
+            if let Some(&mon) = season_map.get(&ep.season_number) {
+                if let Some(existing_vte) = version_target_episodes::Entity::find()
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(&vt.id))
+                    .filter(version_target_episodes::Column::EpisodeId.eq(&ep.id))
+                    .one(&state.db)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?
+                {
+                    let mut active: version_target_episodes::ActiveModel = existing_vte.into();
+                    active.monitored = Set(mon);
+                    let _ = active.update(&state.db).await;
+                } else {
+                    let _ = version_target_episodes::ActiveModel {
+                        version_target_id: Set(vt.id.clone()),
+                        episode_id: Set(ep.id.clone()),
+                        monitored: Set(mon),
+                    }
+                    .insert(&state.db)
+                    .await;
+                }
+            }
+        }
+    }
 
     let should_search =
         body.add_options.search_for_missing_episodes && auth.has_permission("queue.manage");
@@ -1208,6 +1347,8 @@ pub async fn add_series(
 #[serde(rename_all = "camelCase")]
 pub struct ArrCommandRequest {
     pub name: String,
+    #[serde(default)]
+    pub movie_id: Option<i32>,
     #[serde(default)]
     pub movie_ids: Vec<i32>,
     #[serde(default)]
@@ -1357,10 +1498,22 @@ pub async fn run_command(
     _flavor: ArrFlavor,
     Json(body): Json<ArrCommandRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    auth.require_permission("queue.manage")?;
     let cmd_name = body.name.trim();
     if cmd_name.is_empty() {
         return Err(AppError::BadRequest("Command name is required".to_string()));
+    }
+
+    let cmd_lower = cmd_name.to_ascii_lowercase();
+    let is_rescan_or_refresh = matches!(
+        cmd_lower.as_str(),
+        "rescanmovie" | "refreshmovie" | "rescanseries" | "refreshseries"
+    );
+    if cmd_lower == "rsssync" {
+        auth.require_permission("system.settings")?;
+    } else if is_rescan_or_refresh {
+        auth.require_permission("library.manage")?;
+    } else {
+        auth.require_permission("queue.manage")?;
     }
 
     let targets = version_targets::Entity::find()
@@ -1368,10 +1521,11 @@ pub async fn run_command(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    match cmd_name.to_ascii_lowercase().as_str() {
+    match cmd_lower.as_str() {
         "moviessearch" => {
-            for mid in &body.movie_ids {
-                if let Some(vt) = targets.iter().find(|t| uuid_to_arr_id(&t.id) == *mid) {
+            let mut seen = BTreeSet::new();
+            for mid in body.movie_ids.iter().copied().filter(|id| seen.insert(*id)).take(50) {
+                if let Some(vt) = targets.iter().find(|t| uuid_to_arr_id(&t.id) == mid) {
                     spawn_auto_search(
                         &state,
                         vt.media_item_id.clone(),
@@ -1402,13 +1556,14 @@ pub async fn run_command(
             }
         }
         "episodesearch" if !body.episode_ids.is_empty() => {
+            let capped_ep_ids: BTreeSet<i32> = body.episode_ids.iter().copied().take(50).collect();
             let all_eps = episodes::Entity::find()
                 .all(&state.db)
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
             let matched_eps: Vec<episodes::Model> = all_eps
                 .into_iter()
-                .filter(|e| body.episode_ids.contains(&uuid_to_arr_id(&e.id)))
+                .filter(|e| capped_ep_ids.contains(&uuid_to_arr_id(&e.id)))
                 .collect();
             for ep in matched_eps {
                 if let Some(vt) = targets.iter().find(|t| t.media_item_id == ep.media_item_id) {
@@ -1424,6 +1579,79 @@ pub async fn run_command(
                     );
                 }
             }
+        }
+        "rescanmovie" | "refreshmovie" => {
+            let mut ids: Vec<i32> = body.movie_ids.clone();
+            if let Some(mid) = body.movie_id {
+                ids.push(mid);
+            }
+            let mut seen = BTreeSet::new();
+            for mid in ids {
+                if let Some(vt) = targets.iter().find(|t| uuid_to_arr_id(&t.id) == mid)
+                    && seen.insert(vt.media_item_id.clone())
+                {
+                    let db = state.db.clone();
+                    let secret_key = state.secret_key.clone();
+                    let events = state.events.clone();
+                    let item_id = vt.media_item_id.clone();
+                    tokio::spawn(async move {
+                        match scanner::rescan_media_item(&db, &secret_key, &item_id).await {
+                            Ok(_) => events.publish(AppEvent::MediaUpdated {
+                                media_item_id: item_id,
+                                reason: "rescanned".to_string(),
+                            }),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Arr v3 movie rescan failed");
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        "rescanseries" | "refreshseries" => {
+            if let Some(sid) = body.series_id
+                && let Some(vt) = targets.iter().find(|t| uuid_to_arr_id(&t.id) == sid)
+            {
+                let db = state.db.clone();
+                let secret_key = state.secret_key.clone();
+                let events = state.events.clone();
+                let item_id = vt.media_item_id.clone();
+                tokio::spawn(async move {
+                    match scanner::rescan_media_item(&db, &secret_key, &item_id).await {
+                        Ok(_) => events.publish(AppEvent::MediaUpdated {
+                            media_item_id: item_id,
+                            reason: "rescanned".to_string(),
+                        }),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Arr v3 series rescan failed");
+                        }
+                    }
+                });
+            }
+        }
+        "rsssync" => {
+            let tasks = state.tasks.clone();
+            tokio::spawn(async move {
+                let _ = tasks.run_now("rss_sync").await;
+            });
+        }
+        "cutoffunmetmoviessearch" | "cutoffunmetepisodesearch" | "missingepisodesearch" => {
+            let tasks = state.tasks.clone();
+            tokio::spawn(async move {
+                let _ = tasks.run_now("missing_upgrade_sweep").await;
+            });
+        }
+        "backup" => {
+            let tasks = state.tasks.clone();
+            tokio::spawn(async move {
+                let _ = tasks.run_now("config_backup").await;
+            });
+        }
+        "refreshmonitored" => {
+            let tasks = state.tasks.clone();
+            tokio::spawn(async move {
+                let _ = tasks.run_now("metadata_refresh").await;
+            });
         }
         _ => {}
     }
@@ -1611,6 +1839,8 @@ pub async fn lookup_movie_by_imdb(
 #[serde(rename_all = "camelCase")]
 pub struct ArrUpdateMovieRequest {
     #[serde(default)]
+    pub id: Option<i32>,
+    #[serde(default)]
     pub monitored: Option<bool>,
     #[serde(default)]
     pub quality_profile_id: Option<i32>,
@@ -1618,6 +1848,18 @@ pub struct ArrUpdateMovieRequest {
     pub minimum_availability: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<i32>>,
+}
+
+pub async fn update_movie_from_body(
+    state: State<Arc<AppState>>,
+    auth: ArrAuth,
+    Json(body): Json<ArrUpdateMovieRequest>,
+) -> Result<Json<Value>, AppError> {
+    let id = body
+        .id
+        .filter(|&id| id > 0)
+        .ok_or_else(|| AppError::BadRequest("Movie id is required in request body".to_string()))?;
+    update_movie(state, auth, Path(id), Json(body)).await
 }
 
 async fn find_quality_profile_uuid_by_arr_id(
@@ -1648,6 +1890,14 @@ pub async fn update_movie(
     let Some(vt) = targets.into_iter().find(|t| uuid_to_arr_id(&t.id) == id) else {
         return Err(AppError::NotFound);
     };
+    let item = media_items::Entity::find_by_id(&vt.media_item_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    if !item.media_type.eq_ignore_ascii_case("movies") {
+        return Err(AppError::NotFound);
+    }
 
     let mut active: version_targets::ActiveModel = vt.clone().into();
     if let Some(m) = body.monitored {
@@ -1660,7 +1910,9 @@ pub async fn update_movie(
         active.quality_profile_id = Set(Some(qp_uuid));
     }
     if let Some(min_avail) = body.minimum_availability.filter(|s| !s.trim().is_empty()) {
-        active.minimum_availability = Set(Some(min_avail));
+        let normalized =
+            crate::library::lifecycle::normalize_min_availability(Some(&min_avail), "released");
+        active.minimum_availability = Set(Some(normalized));
     }
     if let Some(tag_ids) = body.tags {
         let tag_map = resolve_tag_id_map(&state).await?;
@@ -1680,12 +1932,23 @@ pub async fn update_movie(
     super::arr_v3_read::get_movie(State(state), ArrAuth(auth), Path(id)).await
 }
 
-pub async fn delete_movie(
-    State(state): State<Arc<AppState>>,
-    ArrAuth(auth): ArrAuth,
-    Path(id): Path<i32>,
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrDeleteMediaQuery {
+    #[serde(default)]
+    pub delete_files: bool,
+    #[serde(default)]
+    pub add_import_exclusion: bool,
+}
+
+async fn delete_arr_version_target(
+    state: &AppState,
+    auth: &crate::auth::extractor::AuthUser,
+    id: i32,
+    expect_movie: bool,
+    query: ArrDeleteMediaQuery,
 ) -> Result<StatusCode, AppError> {
-    auth.require_permission("library.manage")?;
+    auth.require_permission("library.delete")?;
     let targets = version_targets::Entity::find()
         .all(&state.db)
         .await
@@ -1693,11 +1956,80 @@ pub async fn delete_movie(
     let Some(vt) = targets.into_iter().find(|t| uuid_to_arr_id(&t.id) == id) else {
         return Err(AppError::NotFound);
     };
+    let item = media_items::Entity::find_by_id(&vt.media_item_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    let is_movie = item.media_type.eq_ignore_ascii_case("movies");
+    if is_movie != expect_movie {
+        return Err(AppError::NotFound);
+    }
+
+    if query.delete_files {
+        if is_read_only_effective(&state.db, &state.secret_key, state.config.read_only_mode).await {
+            return Err(AppError::Forbidden(
+                "Read-Only Safe Mode is enabled: deleting files on disk is blocked.".to_string(),
+            ));
+        }
+        super::libraries::delete_target_files_on_disk(
+            &state.db,
+            &state.secret_key,
+            &vt,
+            std::slice::from_ref(&vt.id),
+        )
+        .await;
+    }
+
+    let media_item_id = vt.media_item_id.clone();
     version_targets::Entity::delete_by_id(vt.id)
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    let remaining = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&media_item_id))
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if remaining.is_empty() {
+        if query.add_import_exclusion
+            && let Some(tmdb_id) = item.tmdb_id
+        {
+            let exists = import_exclusions::Entity::find()
+                .filter(import_exclusions::Column::MediaType.eq(&item.media_type))
+                .filter(import_exclusions::Column::TmdbId.eq(tmdb_id))
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            if exists.is_none() {
+                let _ = import_exclusions::ActiveModel {
+                    id: Set(Uuid::new_v4().to_string()),
+                    media_type: Set(item.media_type),
+                    tmdb_id: Set(tmdb_id),
+                    title: Set(item.title),
+                    year: Set(item.year),
+                    created_at: Set(Utc::now().fixed_offset()),
+                }
+                .insert(&state.db)
+                .await;
+            }
+        }
+        let _ = media_items::Entity::delete_by_id(&media_item_id)
+            .exec(&state.db)
+            .await;
+    }
+
     Ok(StatusCode::OK)
+}
+
+pub async fn delete_movie(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Query(query): Query<ArrDeleteMediaQuery>,
+) -> Result<StatusCode, AppError> {
+    delete_arr_version_target(&state, &auth, id, true, query).await
 }
 
 #[derive(Deserialize, Default)]
@@ -1712,6 +2044,8 @@ pub struct ArrSeasonUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct ArrUpdateSeriesRequest {
     #[serde(default)]
+    pub id: Option<i32>,
+    #[serde(default)]
     pub monitored: Option<bool>,
     #[serde(default)]
     pub quality_profile_id: Option<i32>,
@@ -1719,6 +2053,18 @@ pub struct ArrUpdateSeriesRequest {
     pub tags: Option<Vec<i32>>,
     #[serde(default)]
     pub seasons: Option<Vec<ArrSeasonUpdate>>,
+}
+
+pub async fn update_series_from_body(
+    state: State<Arc<AppState>>,
+    auth: ArrAuth,
+    Json(body): Json<ArrUpdateSeriesRequest>,
+) -> Result<Json<Value>, AppError> {
+    let id = body
+        .id
+        .filter(|&id| id > 0)
+        .ok_or_else(|| AppError::BadRequest("Series id is required in request body".to_string()))?;
+    update_series(state, auth, Path(id), Json(body)).await
 }
 
 pub async fn update_series(
@@ -1816,20 +2162,9 @@ pub async fn delete_series(
     State(state): State<Arc<AppState>>,
     ArrAuth(auth): ArrAuth,
     Path(id): Path<i32>,
+    Query(query): Query<ArrDeleteMediaQuery>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_permission("library.manage")?;
-    let targets = version_targets::Entity::find()
-        .all(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-    let Some(vt) = targets.into_iter().find(|t| uuid_to_arr_id(&t.id) == id) else {
-        return Err(AppError::NotFound);
-    };
-    version_targets::Entity::delete_by_id(vt.id)
-        .exec(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-    Ok(StatusCode::OK)
+    delete_arr_version_target(&state, &auth, id, false, query).await
 }
 
 #[derive(Deserialize)]
@@ -1898,4 +2233,203 @@ pub async fn monitor_episodes(
     }
 
     Ok(Json(Value::Array(Vec::new())))
+}
+
+async fn delete_arr_media_file(
+    state: &AppState,
+    auth: &crate::auth::extractor::AuthUser,
+    id: i32,
+    expect_episode: bool,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("library.delete")?;
+    if is_read_only_effective(&state.db, &state.secret_key, state.config.read_only_mode).await {
+        return Err(AppError::Forbidden(
+            "Read-Only Safe Mode is enabled: deleting files on disk is blocked.".to_string(),
+        ));
+    }
+
+    let files = media_files::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let Some(file) = files.into_iter().find(|f| uuid_to_arr_id(&f.id) == id) else {
+        return Err(AppError::NotFound);
+    };
+    if file.episode_id.is_some() != expect_episode {
+        return Err(AppError::NotFound);
+    }
+
+    if let Ok(Some(target)) = version_targets::Entity::find_by_id(&file.version_target_id)
+        .one(&state.db)
+        .await
+        && let Ok(Some(rf)) = root_folders::Entity::find_by_id(&target.root_folder_id)
+            .one(&state.db)
+            .await
+    {
+        let mm_cfg = load_mm_config(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+        let rf_path = rf.path.clone();
+        let rel_str = file.relative_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let rel_path = std::path::Path::new(&rel_str);
+            if rel_path.is_absolute()
+                || !rel_path.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err(AppError::BadRequest(
+                    "Invalid relative media file path".to_string(),
+                ));
+            }
+            let root_canon =
+                std::fs::canonicalize(&rf_path).map_err(|e| AppError::Internal(e.into()))?;
+            let full_owned = root_canon.join(rel_path);
+            let Ok(meta) = std::fs::symlink_metadata(&full_owned) else {
+                return Ok(());
+            };
+            if meta.file_type().is_symlink() {
+                if let Some(parent) = full_owned.parent()
+                    && let Ok(parent_canon) = std::fs::canonicalize(parent)
+                    && parent_canon.starts_with(&root_canon)
+                {
+                    let _ = std::fs::remove_file(&full_owned);
+                    if mm_cfg.delete_empty_folders {
+                        crate::library::importer::cleanup_empty_parents(&parent_canon, &root_canon);
+                    }
+                }
+                return Ok(());
+            }
+            let target_canon =
+                std::fs::canonicalize(&full_owned).map_err(|e| AppError::Internal(e.into()))?;
+            if !target_canon.starts_with(&root_canon) {
+                return Err(AppError::BadRequest(
+                    "File path escapes library root folder".to_string(),
+                ));
+            }
+            if !mm_cfg.extra_file_extensions.is_empty() {
+                for (sidecar, _) in crate::library::importer::find_matching_sidecars(
+                    &target_canon,
+                    &mm_cfg.extra_file_extensions,
+                ) {
+                    if let Ok(sc_meta) = std::fs::symlink_metadata(&sidecar)
+                        && sc_meta.file_type().is_symlink()
+                    {
+                        let _ = std::fs::remove_file(&sidecar);
+                    } else if let Ok(sc_canon) = std::fs::canonicalize(&sidecar)
+                        && sc_canon.starts_with(&root_canon)
+                    {
+                        let _ = crate::library::importer::recycle_or_remove(&sc_canon, &mm_cfg);
+                    }
+                }
+            }
+            crate::library::importer::recycle_or_remove(&target_canon, &mm_cfg)
+                .map_err(AppError::Internal)?;
+            if mm_cfg.delete_empty_folders
+                && let Some(parent) = target_canon.parent()
+            {
+                crate::library::importer::cleanup_empty_parents(parent, &root_canon);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))??;
+    }
+
+    media_files::Entity::delete_by_id(&file.id)
+        .exec(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(StatusCode::OK)
+}
+
+pub async fn delete_movie_file(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    delete_arr_media_file(&state, &auth, id, false).await
+}
+
+pub async fn delete_episode_file(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, AppError> {
+    delete_arr_media_file(&state, &auth, id, true).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrDeleteQueueQuery {
+    #[serde(default = "default_true")]
+    pub remove_from_client: bool,
+    #[serde(default)]
+    pub blocklist: bool,
+}
+
+pub async fn delete_queue_item(
+    State(state): State<Arc<AppState>>,
+    ArrAuth(auth): ArrAuth,
+    Path(id): Path<i32>,
+    Query(query): Query<ArrDeleteQueueQuery>,
+) -> Result<StatusCode, AppError> {
+    auth.require_permission("queue.manage")?;
+    let rows = crate::db::entities::tracked_downloads::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let Some(td) = rows.into_iter().find(|r| uuid_to_arr_id(&r.id) == id) else {
+        return Err(AppError::NotFound);
+    };
+
+    if query.remove_from_client
+        && let Some(ext_id) = td.external_id.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        if is_read_only_effective(&state.db, &state.secret_key, state.config.read_only_mode).await {
+            return Err(AppError::Forbidden(
+                "Read-Only Safe Mode is enabled: removing download files from client is blocked."
+                    .to_string(),
+            ));
+        }
+        let _ = crate::downloads::manager::remove_queue_item(
+            &state.db,
+            &state.secret_key,
+            &state.http_client,
+            &td.client_id,
+            ext_id,
+            true,
+            query.blocklist,
+            Some(td.release_title.clone()),
+            Some("Removed via Arr v3 queue API".to_string()),
+        )
+        .await;
+    } else {
+        if query.blocklist {
+            let now = Utc::now().fixed_offset();
+            let _ = crate::db::entities::download_blocklist::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                media_item_id: Set(td.media_item_id.clone()),
+                indexer_name: Set(td.indexer_name.clone()),
+                protocol: Set(td.protocol.clone()),
+                release_title: Set(td.release_title.clone()),
+                download_id: Set(td.external_id.clone()),
+                reason: Set("Blocklisted via Arr v3 queue API".to_string()),
+                created_at: Set(now),
+            }
+            .insert(&state.db)
+            .await;
+        }
+        let mut active: crate::db::entities::tracked_downloads::ActiveModel = td.into();
+        active.state = Set("removed".to_string());
+        active.updated_at = Set(Utc::now().fixed_offset());
+        let _ = active.update(&state.db).await;
+    }
+
+    state.events.publish(AppEvent::QueueUpdated);
+    Ok(StatusCode::OK)
 }

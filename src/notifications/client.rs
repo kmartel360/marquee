@@ -47,9 +47,11 @@ async fn send_discord(
     reject_cloud_metadata_url(url)?;
 
     let detail_fields = extract_detail_fields(payload.details.as_ref());
+    let discord_title: String = payload.title.chars().take(256).collect();
+    let discord_desc: String = payload.message.chars().take(4096).collect();
     let mut embed = json!({
-        "title": payload.title,
-        "description": payload.message,
+        "title": discord_title,
+        "description": discord_desc,
         "color": payload.event.discord_color(),
         "footer": { "text": format!("Marquee · {}", payload.event.as_str()) },
         "timestamp": payload.timestamp.to_rfc3339(),

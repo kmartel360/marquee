@@ -169,6 +169,31 @@ pub async fn scan_library(
             )
             .await;
             continue;
+        } else if root_has_indexed_files(db, &rf.id).await?
+            && is_root_dir_empty(root_path.to_path_buf()).await == Some(true)
+        {
+            tracing::warn!(
+                path = %rf.path,
+                library = %library.name,
+                "root folder is completely empty despite having indexed files (possible unmounted share); skipping prune and scan"
+            );
+            crate::notifications::dispatch_health_issue(
+                db,
+                secret_key,
+                http,
+                &folder_issue_key,
+                format!("Library folder appears unmounted: {}", library.name),
+                format!(
+                    "Root folder '{}' is completely empty despite having indexed media. Scan and missing-file pruning were skipped to protect your library.",
+                    rf.path
+                ),
+                vec![
+                    ("Library", library.name.clone()),
+                    ("Path", rf.path.clone()),
+                ],
+            )
+            .await;
+            continue;
         } else if !folder_health.writable {
             tracing::warn!(path = %rf.path, "root folder is not writable during scan");
             crate::notifications::dispatch_health_issue(
@@ -342,6 +367,15 @@ pub async fn rescan_media_item(
         let rf_health = crate::library::fs::inspect_path_async(rf.path.clone()).await;
         if !rf_health.is_dir || !rf_health.readable {
             tracing::warn!(path = %rf.path, "root folder missing or unreadable during item rescan");
+            continue;
+        }
+        if is_root_dir_empty(root_path.to_path_buf()).await == Some(true)
+            && root_has_indexed_files(db, &rf.id).await.unwrap_or(false)
+        {
+            tracing::warn!(
+                path = %rf.path,
+                "root folder is completely empty during item rescan (possible unmounted share); skipping prune"
+            );
             continue;
         }
         let existing_files = media_files::Entity::find()
@@ -1261,6 +1295,27 @@ pub async fn enrich_tv_episodes_for_seasons_with_prefs(
             }
         }
     }
+    // Auto-populate sequential `absolute_number` for anime series so anime absolute-number
+    // RSS/Search matching works automatically after TMDB metadata sync.
+    if let Ok(Some(item)) = media_items::Entity::find_by_id(media_item_id).one(db).await
+        && (item.media_type.eq_ignore_ascii_case("anime")
+            || item.series_type.eq_ignore_ascii_case("anime"))
+        && let Ok(mut all_eps) = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(media_item_id))
+            .filter(episodes::Column::SeasonNumber.gt(0))
+            .all(db)
+            .await
+    {
+        all_eps.sort_by_key(|e| (e.season_number, e.episode_number));
+        for (idx, ep) in all_eps.into_iter().enumerate() {
+            let expected_abs = (idx + 1) as i32;
+            if ep.absolute_number.is_none() {
+                let mut active: episodes::ActiveModel = ep.into();
+                active.absolute_number = Set(Some(expected_abs));
+                let _ = active.update(db).await;
+            }
+        }
+    }
     crate::library::tvmaze::enrich_tv_item_best_effort(db, http, media_item_id, tmdb_base, None)
         .await;
     Ok(())
@@ -1386,6 +1441,9 @@ async fn upsert_episode(
         season_number: Set(ep.season_number),
         episode_number: Set(ep.episode_number),
         absolute_number: Set(None),
+        scene_season_number: Set(None),
+        scene_episode_number: Set(None),
+        scene_absolute_number: Set(None),
         title: Set(ep.title.clone()),
         overview: Set(ep.overview.clone()),
         air_date: Set(ep.air_date.clone()),
@@ -1450,6 +1508,9 @@ async fn ensure_season_and_episode(
         season_number: Set(season_number),
         episode_number: Set(episode_number),
         absolute_number: Set(absolute_number),
+        scene_season_number: Set(None),
+        scene_episode_number: Set(None),
+        scene_absolute_number: Set(None),
         title: Set(Some(format!("Episode {episode_number}"))),
         overview: Set(None),
         air_date: Set(None),
@@ -1572,6 +1633,12 @@ async fn upsert_media_item(
         broadcast_type: Set(None),
         network_name: Set(None),
         tvmaze_id: Set(None),
+        anilist_id: Set(None),
+        anidb_id: Set(None),
+        mal_id: Set(None),
+        episode_ordering: Set(crate::library::anime::ORDERING_TMDB_AIRED.to_string()),
+        tmdb_episode_group_id: Set(None),
+        aliases_json: Set("[]".to_string()),
         tags_json: Set(library.default_tags_json.clone()),
         last_metadata_sync_at: Set(None),
         created_at: Set(now),
@@ -1697,6 +1764,38 @@ struct PrunedRootInfo {
     pruned_count: usize,
     pruned_movie_targets: HashSet<String>,
     pruned_episode_targets: HashSet<(String, String)>,
+}
+
+/// Returns `Some(true)` if `path` is a readable directory with zero entries, `Some(false)` if it
+/// contains at least one entry, or `None` if it could not be read.
+async fn is_root_dir_empty(path: PathBuf) -> Option<bool> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::read_dir(&path)
+            .ok()
+            .map(|mut iter| iter.next().is_none())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Returns `true` if at least one `media_files` row is currently indexed under `root_folder_id`.
+async fn root_has_indexed_files(db: &DatabaseConnection, root_folder_id: &str) -> Result<bool> {
+    let target_ids: Vec<String> = version_targets::Entity::find()
+        .filter(version_targets::Column::RootFolderId.eq(root_folder_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    if target_ids.is_empty() {
+        return Ok(false);
+    }
+    let existing = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+        .one(db)
+        .await?;
+    Ok(existing.is_some())
 }
 
 /// Remove `media_files` rows under a root folder whose paths no longer exist on disk.

@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     auth::extractor::AuthUser,
     db::entities::notification_channels,
-    error::AppError,
+    error::{AppError, ErrorEnvelope},
     http_client::reject_cloud_metadata_url,
     notifications::{
         ChannelPublicConfig, ChannelSecretConfig, ChannelType, NotificationChannelView,
@@ -73,11 +73,25 @@ struct TestNotificationRequest {
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_channels).post(create_channel))
-        .route("/{id}", put(update_channel).delete(delete_channel))
+        .route(
+            "/{id}",
+            get(get_channel).put(update_channel).delete(delete_channel),
+        )
         .route("/test", post(test_channel))
 }
 
-async fn list_channels(
+/// List configured notification and outbound webhook channels.
+#[utoipa::path(
+    get,
+    path = "/api/v1/notifications",
+    tag = "Notifications",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Notification channels", body = serde_json::Value),
+        (status = 403, description = "Requires system.settings", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_channels(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<NotificationChannelView>>, AppError> {
@@ -92,6 +106,32 @@ async fn list_channels(
             .map(NotificationChannelView::from_model)
             .collect(),
     ))
+}
+
+/// Get a single notification or webhook channel by ID.
+#[utoipa::path(
+    get,
+    path = "/api/v1/notifications/{id}",
+    tag = "Notifications",
+    params(("id" = String, Path, description = "Notification channel UUID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Notification channel details", body = serde_json::Value),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_channel(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<NotificationChannelView>, AppError> {
+    auth.require_permission("system.settings")?;
+    let row = notification_channels::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(NotificationChannelView::from_model(row)))
 }
 
 async fn create_channel(

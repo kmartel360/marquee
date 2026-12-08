@@ -25,6 +25,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import DownloadClientFormModal, {
   type DownloadClientKind,
@@ -43,7 +44,9 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+import { formatDateTime } from '@/lib/format'
 import type { QualityProfileOption } from '@/lib/search'
 import { useAuthStore } from '@/stores/auth'
 
@@ -138,6 +141,7 @@ interface MediaServerItem {
   enabled: boolean
 }
 
+const { t, locale } = useI18n()
 const auth = useAuthStore()
 const router = useRouter()
 
@@ -186,10 +190,10 @@ const dlInitialKind = ref<DownloadClientKind>('qbittorrent')
 // Indexers state (Full mode — Prowlarr Sync + shared IndexerFormModal)
 const indexers = ref<IndexerItem[]>([])
 const indexerTab = ref<'prowlarr' | 'manual'>('prowlarr')
-const indexerModeTabs: readonly PageTabItem<'prowlarr' | 'manual'>[] = [
-  { id: 'prowlarr', label: 'Prowlarr Sync (Fastest)' },
-  { id: 'manual', label: 'Manual Newznab / Torznab' },
-]
+const indexerModeTabs = computed<readonly PageTabItem<'prowlarr' | 'manual'>[]>(() => [
+  { id: 'prowlarr', label: t('setup.tabProwlarr') },
+  { id: 'manual', label: t('setup.tabManual') },
+])
 const prowlarrUrl = ref('')
 const prowlarrApiKey = ref('')
 const showProwlarrKey = ref(false)
@@ -211,18 +215,18 @@ const finishing = ref(false)
 const activeSteps = computed<{ id: WizardStep; label: string; shortLabel: string }[]>(() => {
   if (mode.value === 'full') {
     return [
-      { id: 'metadata', label: 'Metadata', shortLabel: 'TMDB' },
-      { id: 'libraries', label: 'Libraries', shortLabel: 'Libraries' },
-      { id: 'downloads', label: 'Downloads', shortLabel: 'Downloads' },
-      { id: 'indexers', label: 'Indexers', shortLabel: 'Indexers' },
-      { id: 'media_servers', label: 'Media Server', shortLabel: 'Media' },
-      { id: 'finish', label: 'Launch', shortLabel: 'Launch' },
+      { id: 'metadata', label: t('setup.steps.metadata'), shortLabel: t('setup.steps.metadataShort') },
+      { id: 'libraries', label: t('setup.steps.libraries'), shortLabel: t('setup.steps.librariesShort') },
+      { id: 'downloads', label: t('setup.steps.downloads'), shortLabel: t('setup.steps.downloadsShort') },
+      { id: 'indexers', label: t('setup.steps.indexers'), shortLabel: t('setup.steps.indexersShort') },
+      { id: 'media_servers', label: t('setup.steps.mediaServers'), shortLabel: t('setup.steps.mediaServersShort') },
+      { id: 'finish', label: t('setup.steps.finish'), shortLabel: t('setup.steps.finishShort') },
     ]
   }
   return [
-    { id: 'metadata', label: 'Metadata', shortLabel: 'TMDB' },
-    { id: 'libraries', label: 'Libraries', shortLabel: 'Libraries' },
-    { id: 'finish', label: 'Launch', shortLabel: 'Launch' },
+    { id: 'metadata', label: t('setup.steps.metadata'), shortLabel: t('setup.steps.metadataShort') },
+    { id: 'libraries', label: t('setup.steps.libraries'), shortLabel: t('setup.steps.librariesShort') },
+    { id: 'finish', label: t('setup.steps.finish'), shortLabel: t('setup.steps.finishShort') },
   ]
 })
 
@@ -350,7 +354,7 @@ async function restoreFromUpload() {
     restoreResult.value = res
     await auth.refreshStatus()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to restore backup file'
+    error.value = formatApiError(err, 'setup.restoreUploadFailed')
   } finally {
     restoring.value = false
   }
@@ -367,7 +371,7 @@ async function restoreFromServerFile(filename: string) {
     restoreResult.value = res
     await auth.refreshStatus()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to restore server backup'
+    error.value = formatApiError(err, 'setup.restoreServerFailed')
   } finally {
     restoring.value = false
   }
@@ -378,7 +382,7 @@ async function continueAfterRestore() {
     await auth.refreshStatus()
     await router.replace({ name: 'login' })
   } else {
-    notice.value = 'Settings restored! Create your local administrator account to finish.'
+    notice.value = t('setup.restoreCreateAdminNotice')
     restoreResult.value = null
     preAuthPhase.value = 'admin'
   }
@@ -394,11 +398,11 @@ function formatBytes(bytes: number): string {
 async function submitAdmin() {
   clearMessages()
   if (new TextEncoder().encode(password.value).length > MAX_PASSWORD_BYTES) {
-    error.value = `Password must be at most ${MAX_PASSWORD_BYTES} bytes.`
+    error.value = t('setup.passwordMaxBytesError', { max: MAX_PASSWORD_BYTES })
     return
   }
   if (password.value !== confirmPassword.value) {
-    error.value = 'Passwords do not match'
+    error.value = t('setup.passwordsMismatchError')
     return
   }
   submittingAdmin.value = true
@@ -407,7 +411,7 @@ async function submitAdmin() {
     await loadAuthenticatedWizardState()
     currentStep.value = 'metadata'
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to create admin account'
+    error.value = formatApiError(err, 'setup.createAdminFailed')
   } finally {
     submittingAdmin.value = false
   }
@@ -422,9 +426,9 @@ async function testTmdb() {
       method: 'POST',
       body: JSON.stringify({ api_key: tmdbKey.value.trim() }),
     })
-    notice.value = 'TMDB API key verified!'
+    notice.value = t('setup.tmdbVerifiedNotice')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'TMDB test failed'
+    error.value = formatApiError(err, 'setup.tmdbTestFailed')
   } finally {
     testingTmdb.value = false
   }
@@ -442,7 +446,7 @@ async function saveTmdbAndContinue() {
       tmdbAlreadyConfigured.value = true
       tmdbKey.value = ''
     } catch (err) {
-      error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save TMDB key'
+      error.value = formatApiError(err, 'setup.tmdbSaveFailed')
       return
     } finally {
       savingTmdb.value = false
@@ -478,7 +482,7 @@ async function removeLibrary(id: string) {
     await apiFetch(`/api/v1/libraries/${id}`, { method: 'DELETE' })
     libraries.value = libraries.value.filter((l) => l.id !== id)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove library'
+    error.value = formatApiError(err, 'setup.removeLibraryFailed')
   }
 }
 
@@ -502,7 +506,7 @@ async function removeDownloadClient(id: string) {
     await apiFetch(`/api/v1/downloads/clients/${id}`, { method: 'DELETE' })
     downloadClients.value = downloadClients.value.filter((c) => c.id !== id)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove download client'
+    error.value = formatApiError(err, 'setup.removeClientFailed')
   }
 }
 
@@ -533,12 +537,12 @@ async function testProwlarr() {
       },
     )
     if (res.ok) {
-      notice.value = res.message || `Connected to Prowlarr (${res.indexers_count} indexers found).`
+      notice.value = res.message || t('setup.prowlarrConnected', { count: res.indexers_count })
     } else {
-      error.value = res.message || 'Prowlarr test failed'
+      error.value = res.message || t('setup.prowlarrTestFailed')
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr test failed'
+    error.value = formatApiError(err, 'setup.prowlarrTestFailed')
   } finally {
     testingProwlarr.value = false
   }
@@ -575,9 +579,11 @@ async function saveAndSyncProwlarr() {
         () => downloadClients.value,
       )
     }
-    notice.value = `Synced ${syncRes.indexers_created + syncRes.indexers_updated} indexer(s) from Prowlarr.`
+    notice.value = t('setup.prowlarrSynced', {
+      count: syncRes.indexers_created + syncRes.indexers_updated,
+    })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Prowlarr sync failed'
+    error.value = formatApiError(err, 'setup.prowlarrSyncFailed')
   } finally {
     syncingProwlarr.value = false
   }
@@ -589,7 +595,7 @@ async function removeIndexer(id: string) {
     await apiFetch(`/api/v1/indexers/${id}`, { method: 'DELETE' })
     indexers.value = indexers.value.filter((i) => i.id !== id)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove indexer'
+    error.value = formatApiError(err, 'setup.removeIndexerFailed')
   }
 }
 
@@ -613,7 +619,7 @@ async function removeMediaServer(id: string) {
     await apiFetch(`/api/v1/media-servers/${id}`, { method: 'DELETE' })
     mediaServers.value = mediaServers.value.filter((m) => m.id !== id)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove media server'
+    error.value = formatApiError(err, 'setup.removeMediaServerFailed')
   }
 }
 
@@ -637,7 +643,7 @@ async function completeWizard(triggerScan: boolean) {
     }
     await router.replace({ name: 'home' })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to complete setup'
+    error.value = formatApiError(err, 'setup.completeFailed')
   } finally {
     finishing.value = false
   }
@@ -654,19 +660,24 @@ async function completeWizard(triggerScan: boolean) {
             <Clapperboard class="size-5 text-foreground" />
           </div>
           <div class="min-w-0">
-            <h1 class="text-xl font-semibold tracking-tight">Marquee Setup</h1>
+            <h1 class="text-xl font-semibold tracking-tight">{{ t('setup.title') }}</h1>
             <p v-if="auth.setupRequired" class="text-xs text-muted-foreground">
               {{
                 preAuthPhase === 'welcome'
-                  ? 'Choose how you want to get started'
+                  ? t('setup.subtitleWelcome')
                   : preAuthPhase === 'restore'
-                    ? 'Restore from an existing backup'
-                    : 'Create your administrator account'
+                    ? t('setup.subtitleRestore')
+                    : t('setup.subtitleAdmin')
               }}
             </p>
             <p v-else class="text-xs text-muted-foreground">
-              {{ mode === 'full' ? 'Full Setup' : 'Quick Setup' }} · Step
-              {{ currentStepIndex + 1 }} of {{ activeSteps.length }}
+              {{
+                t('setup.stepCounter', {
+                  mode: mode === 'full' ? t('setup.modeFull') : t('setup.modeQuick'),
+                  current: currentStepIndex + 1,
+                  total: activeSteps.length,
+                })
+              }}
             </p>
           </div>
         </div>
@@ -678,7 +689,11 @@ async function completeWizard(triggerScan: boolean) {
             class="h-10 text-xs sm:h-8"
             @click="toggleMode(mode === 'quick' ? 'full' : 'quick')"
           >
-            Switch to {{ mode === 'quick' ? 'Full Setup' : 'Quick Setup' }}
+            {{
+              t('setup.switchToMode', {
+                mode: mode === 'quick' ? t('setup.modeFull') : t('setup.modeQuick'),
+              })
+            }}
           </Button>
           <Button
             variant="outline"
@@ -687,7 +702,7 @@ async function completeWizard(triggerScan: boolean) {
             :disabled="finishing"
             @click="completeWizard(false)"
           >
-            {{ isReRun ? 'Back to Dashboard' : 'Skip Setup' }}
+            {{ isReRun ? t('setup.backToDashboard') : t('setup.skipSetup') }}
           </Button>
         </div>
       </div>
@@ -696,7 +711,7 @@ async function completeWizard(triggerScan: boolean) {
       <div
         v-if="!auth.setupRequired"
         class="scrollbar-none flex items-center gap-1.5 overflow-x-auto pb-1"
-        aria-label="Setup steps"
+        :aria-label="t('setup.stepsAria')"
       >
         <button
           v-for="(s, idx) in activeSteps"
@@ -757,12 +772,12 @@ async function completeWizard(triggerScan: boolean) {
           <div class="mb-4 flex size-11 items-center justify-center rounded-lg border bg-primary/10 text-primary">
             <Sparkles class="size-5" />
           </div>
-          <h2 class="text-base font-semibold">New Installation</h2>
+          <h2 class="text-base font-semibold">{{ t('setup.newInstallTitle') }}</h2>
           <p class="mt-1.5 text-sm text-muted-foreground">
-            Create your administrator account and set up Marquee fresh with Quick or Full setup.
+            {{ t('setup.newInstallDesc') }}
           </p>
           <span class="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-primary">
-            Get started
+            {{ t('setup.getStarted') }}
             <ArrowRight class="size-3.5 transition-transform group-hover:translate-x-0.5" />
           </span>
         </button>
@@ -775,13 +790,12 @@ async function completeWizard(triggerScan: boolean) {
           <div class="mb-4 flex size-11 items-center justify-center rounded-lg border bg-muted text-foreground">
             <ArchiveRestore class="size-5" />
           </div>
-          <h2 class="text-base font-semibold">Restore from Backup</h2>
+          <h2 class="text-base font-semibold">{{ t('setup.restoreTitle') }}</h2>
           <p class="mt-1.5 text-sm text-muted-foreground">
-            Restore settings, users, libraries, download clients, indexers, and media servers from a
-            Marquee backup file.
+            {{ t('setup.restoreDesc') }}
           </p>
           <span class="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-            Restore backup
+            {{ t('setup.restoreAction') }}
             <ArrowRight class="size-3.5 transition-transform group-hover:translate-x-0.5" />
           </span>
         </button>
@@ -793,11 +807,11 @@ async function completeWizard(triggerScan: boolean) {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2">
               <ArchiveRestore class="size-4" />
-              Restore from Backup
+              {{ t('setup.restoreTitle') }}
             </CardTitle>
             <CardDescription>
-              Upload a <code class="font-mono text-xs">marquee-backup-*.json</code> bundle or select
-              one from <code class="font-mono text-xs">$CONFIG_DIR/backups/</code>.
+              {{ t('setup.restoreCardDescPrefix') }} <code class="font-mono text-xs">marquee-backup-*.json</code>
+              {{ t('setup.restoreCardDescMiddle') }} <code class="font-mono text-xs">$CONFIG_DIR/backups/</code>.
             </CardDescription>
           </div>
           <Button
@@ -808,7 +822,7 @@ async function completeWizard(triggerScan: boolean) {
             @click="preAuthPhase = 'welcome'; clearMessages()"
           >
             <ArrowLeft class="size-3.5" />
-            Back
+            {{ t('common.back') }}
           </Button>
         </CardHeader>
         <CardContent class="space-y-5 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -817,23 +831,23 @@ async function completeWizard(triggerScan: boolean) {
             <div class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-700 dark:text-emerald-300">
               <div class="flex items-center gap-2 font-medium">
                 <CircleCheck class="size-4 shrink-0" />
-                Backup restored successfully ({{ restoreResult.summary.total_records }} records)
+                {{ t('setup.restoreSuccessTitle', { count: restoreResult.summary.total_records }) }}
               </div>
               <div class="mt-3 grid grid-cols-2 gap-2 text-xs text-foreground/90 sm:grid-cols-3">
-                <div>Settings: <strong>{{ restoreResult.summary.restored_settings }}</strong></div>
-                <div>Users: <strong>{{ restoreResult.summary.restored_users }}</strong></div>
-                <div>Libraries: <strong>{{ restoreResult.summary.restored_libraries }}</strong></div>
-                <div>Download Clients: <strong>{{ restoreResult.summary.restored_download_clients }}</strong></div>
-                <div>Indexers: <strong>{{ restoreResult.summary.restored_indexers }}</strong></div>
-                <div>Media Servers: <strong>{{ restoreResult.summary.restored_media_servers }}</strong></div>
+                <div>{{ t('setup.restoreCountSettings') }} <strong>{{ restoreResult.summary.restored_settings }}</strong></div>
+                <div>{{ t('setup.restoreCountUsers') }} <strong>{{ restoreResult.summary.restored_users }}</strong></div>
+                <div>{{ t('setup.restoreCountLibraries') }} <strong>{{ restoreResult.summary.restored_libraries }}</strong></div>
+                <div>{{ t('setup.restoreCountClients') }} <strong>{{ restoreResult.summary.restored_download_clients }}</strong></div>
+                <div>{{ t('setup.restoreCountIndexers') }} <strong>{{ restoreResult.summary.restored_indexers }}</strong></div>
+                <div>{{ t('setup.restoreCountServers') }} <strong>{{ restoreResult.summary.restored_media_servers }}</strong></div>
               </div>
             </div>
 
             <Button class="h-10 w-full sm:h-9" @click="continueAfterRestore">
               {{
                 restoreResult.users_restored
-                  ? 'Continue to Sign In'
-                  : 'Create Administrator Account'
+                  ? t('setup.continueToSignIn')
+                  : t('setup.createAdminAccount')
               }}
               <ArrowRight class="size-4" />
             </Button>
@@ -842,7 +856,7 @@ async function completeWizard(triggerScan: boolean) {
           <!-- Upload & Server Backup Picker -->
           <template v-else>
             <div class="space-y-2">
-              <Label for="backup-upload">Upload Backup File (.json)</Label>
+              <Label for="backup-upload">{{ t('setup.uploadBackupLabel') }}</Label>
               <div class="flex flex-col gap-2 sm:flex-row">
                 <input
                   id="backup-upload"
@@ -857,18 +871,18 @@ async function completeWizard(triggerScan: boolean) {
                   @click="restoreFromUpload"
                 >
                   <Upload class="size-4" />
-                  {{ restoring ? 'Restoring…' : 'Restore File' }}
+                  {{ restoring ? t('setup.restoring') : t('setup.restoreFile') }}
                 </Button>
               </div>
               <p class="text-xs text-muted-foreground">
-                Encrypted secrets in the backup require the same
-                <code class="font-mono">MARQUEE_SECRET_KEY</code> (or
-                <code class="font-mono">$CONFIG_DIR/secret.key</code>) as the original instance.
+                {{ t('setup.restoreSecretHintPrefix') }}
+                <code class="font-mono">MARQUEE_SECRET_KEY</code> {{ t('setup.restoreSecretHintOr') }}
+                <code class="font-mono">$CONFIG_DIR/secret.key</code>{{ t('setup.restoreSecretHintSuffix') }}
               </p>
             </div>
 
             <div v-if="serverBackups.length > 0" class="space-y-2 border-t pt-4">
-              <Label>Backups Found in <code class="font-mono text-xs">$CONFIG_DIR/backups/</code></Label>
+              <Label>{{ t('setup.serverBackupsLabel') }} <code class="font-mono text-xs">$CONFIG_DIR/backups/</code></Label>
               <div class="divide-y rounded-md border">
                 <div
                   v-for="b in serverBackups"
@@ -878,7 +892,7 @@ async function completeWizard(triggerScan: boolean) {
                   <div class="min-w-0 flex-1">
                     <div class="break-all font-mono text-xs font-medium">{{ b.filename }}</div>
                     <div class="text-xs text-muted-foreground">
-                      {{ formatBytes(b.size_bytes) }} · {{ new Date(b.created_at).toLocaleString() }}
+                      {{ formatBytes(b.size_bytes) }} · {{ formatDateTime(b.created_at, undefined, locale) }}
                     </div>
                   </div>
                   <Button
@@ -888,7 +902,7 @@ async function completeWizard(triggerScan: boolean) {
                     :disabled="restoring"
                     @click="restoreFromServerFile(b.filename)"
                   >
-                    Restore
+                    {{ t('setup.restoreButton') }}
                   </Button>
                 </div>
               </div>
@@ -903,11 +917,10 @@ async function completeWizard(triggerScan: boolean) {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2">
               <ShieldPlus class="size-4" />
-              Create Administrator Account
+              {{ t('setup.createAdminAccount') }}
             </CardTitle>
             <CardDescription>
-              Create your local admin account to secure Marquee. You can configure OIDC, Plex,
-              Jellyfin, or Forward-Auth afterwards in Settings.
+              {{ t('setup.adminCardDesc') }}
             </CardDescription>
           </div>
           <Button
@@ -917,14 +930,14 @@ async function completeWizard(triggerScan: boolean) {
             @click="preAuthPhase = 'welcome'; clearMessages()"
           >
             <ArrowLeft class="size-3.5" />
-            Back
+            {{ t('common.back') }}
           </Button>
         </CardHeader>
         <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
           <form class="space-y-4" @submit.prevent="submitAdmin">
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div class="space-y-1.5">
-                <Label for="setup-username">Username</Label>
+                <Label for="setup-username">{{ t('setup.username') }}</Label>
                 <Input
                   id="setup-username"
                   v-model="username"
@@ -936,7 +949,7 @@ async function completeWizard(triggerScan: boolean) {
               </div>
               <div class="space-y-1.5">
                 <Label for="setup-email">
-                  Email <span class="text-muted-foreground">(optional)</span>
+                  {{ t('setup.email') }} <span class="text-muted-foreground">{{ t('setup.optionalTag') }}</span>
                 </Label>
                 <Input
                   id="setup-email"
@@ -951,7 +964,7 @@ async function completeWizard(triggerScan: boolean) {
 
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div class="space-y-1.5">
-                <Label for="setup-password">Password</Label>
+                <Label for="setup-password">{{ t('setup.password') }}</Label>
                 <div class="relative">
                   <Input
                     id="setup-password"
@@ -959,24 +972,24 @@ async function completeWizard(triggerScan: boolean) {
                     :type="showPassword ? 'text' : 'password'"
                     autocomplete="new-password"
                     class="pr-10 text-base sm:text-sm"
-                    placeholder="Min 8 characters"
+                    :placeholder="t('setup.passwordPlaceholder')"
                     minlength="8"
                     required
                   />
                   <button
                     type="button"
                     class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
-                    :aria-label="showPassword ? 'Hide password' : 'Show password'"
+                    :aria-label="showPassword ? t('setup.hidePasswordAria') : t('setup.showPasswordAria')"
                     @click="showPassword = !showPassword"
                   >
                     <EyeOff v-if="showPassword" class="size-4" />
                     <Eye v-else class="size-4" />
                   </button>
                 </div>
-                <p class="text-[11px] text-muted-foreground">8–256 bytes (UTF-8).</p>
+                <p class="text-[11px] text-muted-foreground">{{ t('setup.passwordBytesHint') }}</p>
               </div>
               <div class="space-y-1.5">
-                <Label for="setup-confirm">Confirm Password</Label>
+                <Label for="setup-confirm">{{ t('setup.confirmPassword') }}</Label>
                 <div class="relative">
                   <Input
                     id="setup-confirm"
@@ -990,7 +1003,7 @@ async function completeWizard(triggerScan: boolean) {
                   <button
                     type="button"
                     class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
-                    :aria-label="showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'"
+                    :aria-label="showConfirmPassword ? t('setup.hideConfirmPasswordAria') : t('setup.showConfirmPasswordAria')"
                     @click="showConfirmPassword = !showConfirmPassword"
                   >
                     <EyeOff v-if="showConfirmPassword" class="size-4" />
@@ -1002,7 +1015,7 @@ async function completeWizard(triggerScan: boolean) {
 
             <!-- Quick vs Full Setup Mode Picker -->
             <div class="space-y-2 border-t pt-4">
-              <Label>Setup Experience</Label>
+              <Label>{{ t('setup.setupExperience') }}</Label>
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <button
                   type="button"
@@ -1017,11 +1030,11 @@ async function completeWizard(triggerScan: boolean) {
                   <Zap class="mt-0.5 size-4 shrink-0 text-primary" />
                   <div class="min-w-0">
                     <div class="flex flex-wrap items-center gap-1.5 text-sm font-medium">
-                      Quick Setup
-                      <Badge variant="secondary" class="text-[10px]">Recommended</Badge>
+                      {{ t('setup.modeQuick') }}
+                      <Badge variant="secondary" class="text-[10px]">{{ t('setup.recommended') }}</Badge>
                     </div>
                     <p class="mt-0.5 text-xs text-muted-foreground">
-                      TMDB + Libraries (~1 min). Configure downloads &amp; indexers later.
+                      {{ t('setup.quickSetupDesc') }}
                     </p>
                   </div>
                 </button>
@@ -1038,9 +1051,9 @@ async function completeWizard(triggerScan: boolean) {
                 >
                   <Layers class="mt-0.5 size-4 shrink-0 text-primary" />
                   <div class="min-w-0">
-                    <div class="text-sm font-medium">Full Setup</div>
+                    <div class="text-sm font-medium">{{ t('setup.modeFull') }}</div>
                     <p class="mt-0.5 text-xs text-muted-foreground">
-                      Also connect Download Client, Indexers (Prowlarr), and Media Server.
+                      {{ t('setup.fullSetupDesc') }}
                     </p>
                   </div>
                 </button>
@@ -1048,7 +1061,7 @@ async function completeWizard(triggerScan: boolean) {
             </div>
 
             <Button type="submit" class="h-10 w-full sm:h-9" :disabled="submittingAdmin">
-              {{ submittingAdmin ? 'Creating Admin…' : 'Create Admin & Continue' }}
+              {{ submittingAdmin ? t('setup.creatingAdmin') : t('setup.createAdminAndContinue') }}
               <ArrowRight class="size-4" />
             </Button>
           </form>
@@ -1059,7 +1072,7 @@ async function completeWizard(triggerScan: boolean) {
       <Card v-else-if="loadingExisting">
         <CardContent class="flex items-center justify-center gap-2 p-8 text-sm text-muted-foreground">
           <LoaderCircle class="size-4 animate-spin" />
-          Loading setup status…
+          {{ t('setup.loadingStatus') }}
         </CardContent>
       </Card>
 
@@ -1069,24 +1082,22 @@ async function completeWizard(triggerScan: boolean) {
           <CardHeader class="p-4 sm:p-6">
             <CardTitle class="flex flex-wrap items-center gap-2">
               <KeyRound class="size-4" />
-              Metadata Provider (TMDB)
+              {{ t('setup.metadataTitle') }}
               <Badge
                 v-if="tmdbAlreadyConfigured"
                 variant="outline"
                 class="border-emerald-500/40 bg-emerald-500/10 text-xs text-emerald-700 dark:text-emerald-300"
               >
-                Configured
+                {{ t('setup.configuredBadge') }}
               </Badge>
             </CardTitle>
             <CardDescription>
-              Optional: add a free TMDB API key (v3 key or v4 Read Access Token) to fetch posters,
-              overviews, and unify 1080p/4K versions automatically. TVMaze episode airtimes work out
-              of the box with no key.
+              {{ t('setup.metadataDesc') }}
             </CardDescription>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div class="space-y-1.5">
-              <Label for="tmdb-key">TMDB API Key / Read Access Token</Label>
+              <Label for="tmdb-key">{{ t('setup.tmdbKeyLabel') }}</Label>
               <div class="relative">
                 <Input
                   id="tmdb-key"
@@ -1096,14 +1107,14 @@ async function completeWizard(triggerScan: boolean) {
                   class="pr-10 text-base sm:text-sm"
                   :placeholder="
                     tmdbAlreadyConfigured
-                      ? 'Already configured — leave blank to keep current key'
-                      : 'Paste your TMDB key or skip for now'
+                      ? t('setup.tmdbPlaceholderConfigured')
+                      : t('setup.tmdbPlaceholderNew')
                   "
                 />
                 <button
                   type="button"
                   class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
-                  :aria-label="showTmdbKey ? 'Hide TMDB API key' : 'Show TMDB API key'"
+                  :aria-label="showTmdbKey ? t('setup.hideTmdbKeyAria') : t('setup.showTmdbKeyAria')"
                   @click="showTmdbKey = !showTmdbKey"
                 >
                   <EyeOff v-if="showTmdbKey" class="size-4" />
@@ -1111,7 +1122,7 @@ async function completeWizard(triggerScan: boolean) {
                 </button>
               </div>
               <p class="text-xs text-muted-foreground">
-                Stored encrypted at rest. Need one? Grab a free key from
+                {{ t('setup.tmdbKeyHint') }}
                 <a
                   href="https://www.themoviedb.org/settings/api"
                   target="_blank"
@@ -1125,7 +1136,7 @@ async function completeWizard(triggerScan: boolean) {
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
-              <Button variant="ghost" class="h-10 sm:h-9" @click="goNext">Skip for now</Button>
+              <Button variant="ghost" class="h-10 sm:h-9" @click="goNext">{{ t('setup.skipForNow') }}</Button>
               <div class="flex flex-wrap gap-2">
                 <Button
                   variant="outline"
@@ -1133,10 +1144,10 @@ async function completeWizard(triggerScan: boolean) {
                   :disabled="(!tmdbKey.trim() && !tmdbAlreadyConfigured) || testingTmdb"
                   @click="testTmdb"
                 >
-                  {{ testingTmdb ? 'Testing…' : 'Test Key' }}
+                  {{ testingTmdb ? t('setup.testing') : t('setup.testKey') }}
                 </Button>
                 <Button class="h-10 sm:h-9" :disabled="savingTmdb" @click="saveTmdbAndContinue">
-                  {{ savingTmdb ? 'Saving…' : 'Continue' }}
+                  {{ savingTmdb ? t('common.saving') : t('setup.continue') }}
                   <ArrowRight class="size-4" />
                 </Button>
               </div>
@@ -1150,11 +1161,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <FolderPlus class="size-4" />
-                Libraries &amp; Root Folders
+                {{ t('setup.librariesTitle') }}
               </CardTitle>
               <CardDescription>
-                Define your media libraries and attach one or more mounted folders. Initial scanning
-                is strictly read-only.
+                {{ t('setup.librariesDesc') }}
               </CardDescription>
             </div>
             <Button
@@ -1164,7 +1174,7 @@ async function completeWizard(triggerScan: boolean) {
               @click="openAddLibraryModal()"
             >
               <Plus class="size-4" />
-              Add Library
+              {{ t('setup.addLibrary') }}
             </Button>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -1191,14 +1201,14 @@ async function completeWizard(triggerScan: boolean) {
                     </Badge>
                   </div>
                   <div class="mt-0.5 break-all font-mono text-xs text-muted-foreground">
-                    {{ lib.root_folders.map((r) => r.path).join(', ') || 'No folder attached yet' }}
+                    {{ lib.root_folders.map((r) => r.path).join(', ') || t('setup.noFolderAttached') }}
                   </div>
                 </div>
                 <Button
                   size="icon"
                   variant="ghost"
                   class="size-10 shrink-0 sm:size-9"
-                  :aria-label="`Remove ${lib.name}`"
+                  :aria-label="t('setup.removeItemAria', { name: lib.name })"
                   @click="removeLibrary(lib.id)"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -1210,12 +1220,12 @@ async function completeWizard(triggerScan: boolean) {
               v-else
               class="rounded-lg border border-dashed bg-muted/20 p-5 text-center text-sm text-muted-foreground"
             >
-              No libraries configured yet. Use a quick preset below or click <strong>Add Library</strong>.
+              {{ t('setup.noLibrariesPrefix') }} <strong>{{ t('setup.addLibrary') }}</strong>.
             </div>
 
             <!-- Quick preset buttons that open the full Add Library modal prefilled -->
             <div class="space-y-1.5">
-              <div class="text-xs font-medium text-muted-foreground">Quick Add Presets</div>
+              <div class="text-xs font-medium text-muted-foreground">{{ t('setup.quickAddPresets') }}</div>
               <div class="flex flex-wrap gap-2">
                 <Button
                   v-for="preset in [
@@ -1240,10 +1250,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
               <Button variant="ghost" class="h-10 sm:h-9" @click="goBack">
                 <ArrowLeft class="size-4" />
-                Back
+                {{ t('common.back') }}
               </Button>
               <Button class="h-10 sm:h-9" @click="goNext">
-                Continue
+                {{ t('setup.continue') }}
                 <ArrowRight class="size-4" />
               </Button>
             </div>
@@ -1256,11 +1266,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <Download class="size-4" />
-                Download Clients
+                {{ t('setup.downloadsTitle') }}
               </CardTitle>
               <CardDescription>
-                Connect your torrent or Usenet download client(s) so Marquee can send grabs and
-                import completed downloads automatically.
+                {{ t('setup.downloadsDesc') }}
               </CardDescription>
             </div>
             <Button
@@ -1270,7 +1279,7 @@ async function completeWizard(triggerScan: boolean) {
               @click="openAddDownloadClientModal()"
             >
               <Plus class="size-4" />
-              Add Download Client
+              {{ t('setup.addDownloadClient') }}
             </Button>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -1291,7 +1300,7 @@ async function completeWizard(triggerScan: boolean) {
                   size="icon"
                   variant="ghost"
                   class="size-10 shrink-0 sm:size-9"
-                  :aria-label="`Remove ${c.name}`"
+                  :aria-label="t('setup.removeItemAria', { name: c.name })"
                   @click="removeDownloadClient(c.id)"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -1303,12 +1312,12 @@ async function completeWizard(triggerScan: boolean) {
               v-else
               class="rounded-lg border border-dashed bg-muted/20 p-5 text-center text-sm text-muted-foreground"
             >
-              No download clients configured yet. Pick a client below or click
-              <strong>Add Download Client</strong>.
+              {{ t('setup.noDownloadsPrefix') }}
+              <strong>{{ t('setup.addDownloadClient') }}</strong>.
             </div>
 
             <div class="space-y-1.5">
-              <div class="text-xs font-medium text-muted-foreground">Quick Add Client</div>
+              <div class="text-xs font-medium text-muted-foreground">{{ t('setup.quickAddClient') }}</div>
               <div class="flex flex-wrap gap-2">
                 <Button
                   v-for="preset in [
@@ -1334,10 +1343,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-4">
               <Button variant="ghost" class="h-10 sm:h-9" @click="goBack">
                 <ArrowLeft class="size-4" />
-                Back
+                {{ t('common.back') }}
               </Button>
               <Button class="h-10 sm:h-9" @click="goNext">
-                {{ downloadClients.length > 0 ? 'Continue' : 'Skip for now' }}
+                {{ downloadClients.length > 0 ? t('setup.continue') : t('setup.skipForNow') }}
                 <ArrowRight class="size-4" />
               </Button>
             </div>
@@ -1350,11 +1359,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <Radio class="size-4" />
-                Indexers
+                {{ t('setup.indexersTitle') }}
               </CardTitle>
               <CardDescription>
-                Sync all your indexers in one click from Prowlarr, or add a Newznab, Torznab, or
-                Torrent RSS indexer manually.
+                {{ t('setup.indexersDesc') }}
               </CardDescription>
             </div>
             <Button
@@ -1365,7 +1373,7 @@ async function completeWizard(triggerScan: boolean) {
               @click="openAddIndexerModal()"
             >
               <Plus class="size-4" />
-              Add Indexer
+              {{ t('setup.addIndexer') }}
             </Button>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -1386,7 +1394,7 @@ async function completeWizard(triggerScan: boolean) {
                   size="icon"
                   variant="ghost"
                   class="size-10 shrink-0 sm:size-9"
-                  :aria-label="`Remove ${idx.name}`"
+                  :aria-label="t('setup.removeItemAria', { name: idx.name })"
                   @click="removeIndexer(idx.id)"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -1398,7 +1406,7 @@ async function completeWizard(triggerScan: boolean) {
             <PageTabs
               v-model="indexerTab"
               :tabs="indexerModeTabs"
-              aria-label="Indexer setup mode"
+              :aria-label="t('setup.indexerModeAria')"
               @update:model-value="clearMessages"
             />
 
@@ -1406,7 +1414,7 @@ async function completeWizard(triggerScan: boolean) {
             <div v-if="indexerTab === 'prowlarr'" class="space-y-3">
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div class="space-y-1">
-                  <Label for="prowlarr-url">Prowlarr URL</Label>
+                  <Label for="prowlarr-url">{{ t('setup.prowlarrUrlLabel') }}</Label>
                   <Input
                     id="prowlarr-url"
                     v-model="prowlarrUrl"
@@ -1415,7 +1423,7 @@ async function completeWizard(triggerScan: boolean) {
                   />
                 </div>
                 <div class="space-y-1">
-                  <Label for="prowlarr-key">Prowlarr API Key</Label>
+                  <Label for="prowlarr-key">{{ t('setup.prowlarrKeyLabel') }}</Label>
                   <div class="relative">
                     <Input
                       id="prowlarr-key"
@@ -1423,12 +1431,12 @@ async function completeWizard(triggerScan: boolean) {
                       :type="showProwlarrKey ? 'text' : 'password'"
                       autocomplete="off"
                       class="pr-10 text-base sm:text-sm"
-                      placeholder="Paste Prowlarr API key"
+                      :placeholder="t('setup.prowlarrKeyPlaceholder')"
                     />
                     <button
                       type="button"
                       class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground"
-                      :aria-label="showProwlarrKey ? 'Hide Prowlarr API key' : 'Show Prowlarr API key'"
+                      :aria-label="showProwlarrKey ? t('setup.hideProwlarrKeyAria') : t('setup.showProwlarrKeyAria')"
                       @click="showProwlarrKey = !showProwlarrKey"
                     >
                       <EyeOff v-if="showProwlarrKey" class="size-4" />
@@ -1444,7 +1452,7 @@ async function completeWizard(triggerScan: boolean) {
                   type="checkbox"
                   class="size-4 rounded border-input accent-primary"
                 />
-                <span>Also import download clients from Prowlarr</span>
+                <span>{{ t('setup.prowlarrSyncClients') }}</span>
               </label>
 
               <div class="flex flex-wrap gap-2">
@@ -1454,7 +1462,7 @@ async function completeWizard(triggerScan: boolean) {
                   :disabled="!prowlarrUrl.trim() || !prowlarrApiKey.trim() || testingProwlarr"
                   @click="testProwlarr"
                 >
-                  {{ testingProwlarr ? 'Testing…' : 'Test Prowlarr' }}
+                  {{ testingProwlarr ? t('setup.testing') : t('setup.testProwlarr') }}
                 </Button>
                 <Button
                   variant="secondary"
@@ -1462,7 +1470,7 @@ async function completeWizard(triggerScan: boolean) {
                   :disabled="!prowlarrUrl.trim() || !prowlarrApiKey.trim() || syncingProwlarr"
                   @click="saveAndSyncProwlarr"
                 >
-                  {{ syncingProwlarr ? 'Syncing…' : 'Save & Sync Indexers' }}
+                  {{ syncingProwlarr ? t('setup.syncing') : t('setup.saveAndSyncIndexers') }}
                 </Button>
               </div>
             </div>
@@ -1470,8 +1478,7 @@ async function completeWizard(triggerScan: boolean) {
             <!-- Manual Tab (uses shared IndexerFormModal) -->
             <div v-else class="space-y-3">
               <p class="text-xs text-muted-foreground">
-                Pick a preset below to open the full Add Indexer dialog with category discovery,
-                seeding rules, retention, and client overrides.
+                {{ t('setup.manualIndexerHint') }}
               </p>
               <div class="flex flex-wrap gap-2">
                 <Button
@@ -1497,10 +1504,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-4">
               <Button variant="ghost" class="h-10 sm:h-9" @click="goBack">
                 <ArrowLeft class="size-4" />
-                Back
+                {{ t('common.back') }}
               </Button>
               <Button class="h-10 sm:h-9" @click="goNext">
-                {{ indexers.length > 0 ? 'Continue' : 'Skip for now' }}
+                {{ indexers.length > 0 ? t('setup.continue') : t('setup.skipForNow') }}
                 <ArrowRight class="size-4" />
               </Button>
             </div>
@@ -1513,11 +1520,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2">
                 <Server class="size-4" />
-                Media Servers
+                {{ t('setup.mediaServersTitle') }}
               </CardTitle>
               <CardDescription>
-                Connect Plex, Jellyfin, or Emby so Marquee automatically triggers targeted library
-                refreshes on import, upgrade, rename, or delete.
+                {{ t('setup.mediaServersDesc') }}
               </CardDescription>
             </div>
             <Button
@@ -1527,7 +1533,7 @@ async function completeWizard(triggerScan: boolean) {
               @click="openAddMediaServerModal()"
             >
               <Plus class="size-4" />
-              Add Media Server
+              {{ t('setup.addMediaServer') }}
             </Button>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -1548,7 +1554,7 @@ async function completeWizard(triggerScan: boolean) {
                   size="icon"
                   variant="ghost"
                   class="size-10 shrink-0 sm:size-9"
-                  :aria-label="`Remove ${srv.name}`"
+                  :aria-label="t('setup.removeItemAria', { name: srv.name })"
                   @click="removeMediaServer(srv.id)"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -1560,16 +1566,16 @@ async function completeWizard(triggerScan: boolean) {
               v-else
               class="rounded-lg border border-dashed bg-muted/20 p-5 text-center text-sm text-muted-foreground"
             >
-              No media servers connected yet. Pick a server type below or click
-              <strong>Add Media Server</strong>.
+              {{ t('setup.noMediaServersPrefix') }}
+              <strong>{{ t('setup.addMediaServer') }}</strong>.
             </div>
 
             <div class="space-y-1.5">
-              <div class="text-xs font-medium text-muted-foreground">Quick Connect</div>
+              <div class="text-xs font-medium text-muted-foreground">{{ t('setup.quickConnect') }}</div>
               <div class="flex flex-wrap gap-2">
                 <Button
                   v-for="preset in [
-                    { type: 'plex' as const, label: 'Plex (OAuth PIN)' },
+                    { type: 'plex' as const, label: t('setup.plexOauthPreset') },
                     { type: 'jellyfin' as const, label: 'Jellyfin' },
                     { type: 'emby' as const, label: 'Emby' },
                   ]"
@@ -1589,10 +1595,10 @@ async function completeWizard(triggerScan: boolean) {
             <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-4">
               <Button variant="ghost" class="h-10 sm:h-9" @click="goBack">
                 <ArrowLeft class="size-4" />
-                Back
+                {{ t('common.back') }}
               </Button>
               <Button class="h-10 sm:h-9" @click="goNext">
-                {{ mediaServers.length > 0 ? 'Continue' : 'Skip for now' }}
+                {{ mediaServers.length > 0 ? t('setup.continue') : t('setup.skipForNow') }}
                 <ArrowRight class="size-4" />
               </Button>
             </div>
@@ -1604,43 +1610,42 @@ async function completeWizard(triggerScan: boolean) {
           <CardHeader class="p-4 sm:p-6">
             <CardTitle class="flex items-center gap-2">
               <Rocket class="size-4" />
-              You're Ready to Launch
+              {{ t('setup.readyTitle') }}
             </CardTitle>
             <CardDescription>
-              Here's what's configured so far. Anything skipped can be finished anytime from your
-              Dashboard checklist or Settings.
+              {{ t('setup.readyDesc') }}
             </CardDescription>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
-                <span>TMDB Metadata</span>
+                <span>{{ t('setup.summaryTmdb') }}</span>
                 <Badge :variant="tmdbAlreadyConfigured ? 'default' : 'outline'">
-                  {{ tmdbAlreadyConfigured ? 'Configured' : 'Skipped' }}
+                  {{ tmdbAlreadyConfigured ? t('setup.configuredBadge') : t('setup.skippedBadge') }}
                 </Badge>
               </div>
               <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
-                <span>Libraries</span>
+                <span>{{ t('setup.steps.libraries') }}</span>
                 <Badge :variant="libraries.length > 0 ? 'default' : 'outline'">
-                  {{ libraries.length }} configured
+                  {{ t('setup.summaryConfiguredCount', { count: libraries.length }) }}
                 </Badge>
               </div>
               <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
-                <span>Download Clients</span>
+                <span>{{ t('setup.downloadsTitle') }}</span>
                 <Badge :variant="downloadClients.length > 0 ? 'default' : 'outline'">
-                  {{ downloadClients.length }} configured
+                  {{ t('setup.summaryConfiguredCount', { count: downloadClients.length }) }}
                 </Badge>
               </div>
               <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
-                <span>Indexers</span>
+                <span>{{ t('setup.indexersTitle') }}</span>
                 <Badge :variant="indexers.length > 0 ? 'default' : 'outline'">
-                  {{ indexers.length }} configured
+                  {{ t('setup.summaryConfiguredCount', { count: indexers.length }) }}
                 </Badge>
               </div>
               <div class="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm sm:col-span-2">
-                <span>Media Servers</span>
+                <span>{{ t('setup.mediaServersTitle') }}</span>
                 <Badge :variant="mediaServers.length > 0 ? 'default' : 'outline'">
-                  {{ mediaServers.length }} configured
+                  {{ t('setup.summaryConfiguredCount', { count: mediaServers.length }) }}
                 </Badge>
               </div>
             </div>
@@ -1655,15 +1660,14 @@ async function completeWizard(triggerScan: boolean) {
                 class="size-4 rounded border-input accent-primary"
               />
               <span>
-                Start a read-only library scan in the background (progress will appear live on the
-                Dashboard)
+                {{ t('setup.startBackgroundScan') }}
               </span>
             </label>
 
             <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
               <Button variant="ghost" class="h-10 sm:h-9" @click="goBack">
                 <ArrowLeft class="size-4" />
-                Back
+                {{ t('common.back') }}
               </Button>
               <Button
                 class="h-10 sm:h-9"
@@ -1671,7 +1675,7 @@ async function completeWizard(triggerScan: boolean) {
                 @click="completeWizard(startBackgroundScan)"
               >
                 <Rocket class="size-4" />
-                {{ finishing ? 'Launching…' : 'Enter Marquee' }}
+                {{ finishing ? t('setup.launching') : t('setup.enterMarquee') }}
               </Button>
             </div>
           </CardContent>

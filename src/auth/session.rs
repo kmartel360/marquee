@@ -33,6 +33,10 @@ impl SessionStore {
         Self { cache }
     }
 
+    pub fn invalidate_cache(&self) {
+        self.cache.invalidate_all();
+    }
+
     /// Creates a new session in DB and returns `(raw_token, session_id)`.
     pub async fn create(
         &self,

@@ -16,12 +16,15 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
+import { formatDate } from '@/lib/format'
 
 export interface CalendarEvent {
   id: string
@@ -61,7 +64,14 @@ interface LibraryOption {
 
 type CalendarViewMode = 'month' | 'week' | 'agenda'
 
-const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const { t, locale } = useI18n()
+
+// Sunday (2026-01-04) through Saturday (2026-01-10) formatted in the active locale.
+const weekdays = computed(() =>
+  Array.from({ length: 7 }, (_, i) =>
+    formatDate(new Date(2026, 0, 4 + i), { weekday: 'short' }, locale.value),
+  ),
+)
 
 const viewMode = ref<CalendarViewMode>('month')
 const anchorDate = ref<Date>(startOfDay(new Date()))
@@ -122,12 +132,12 @@ const dateRange = computed<{ start: Date; end: Date; startStr: string; endStr: s
 const rangeTitle = computed(() => {
   const a = anchorDate.value
   if (viewMode.value === 'month') {
-    return a.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+    return formatDate(a, { month: 'long', year: 'numeric' }, locale.value)
   }
   const { start, end } = dateRange.value
   const opts: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }
   const endOpts: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric', year: 'numeric' }
-  return `${start.toLocaleDateString(undefined, opts)} – ${end.toLocaleDateString(undefined, endOpts)}`
+  return `${formatDate(start, opts, locale.value)} – ${formatDate(end, endOpts, locale.value)}`
 })
 
 const gridDays = computed(() => {
@@ -174,12 +184,16 @@ const agendaGroups = computed(() => {
   return entries.map(([ymd, list]) => {
     const [y, m, d] = ymd.split('-').map(Number)
     const dt = new Date(y, (m || 1) - 1, d || 1)
-    const label = dt.toLocaleDateString(undefined, {
-      weekday: 'long',
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    })
+    const label = formatDate(
+      dt,
+      {
+        weekday: 'long',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      },
+      locale.value,
+    )
     return { ymd, label, isToday: ymd === todayYmd.value, items: list }
   })
 })
@@ -200,28 +214,28 @@ function pad2(n: number | null): string {
 function releaseKindLabel(kind: string): string {
   switch (kind) {
     case 'in_cinemas':
-      return 'In Cinemas'
+      return t('calendar.releaseKinds.inCinemas')
     case 'digital':
-      return 'Digital'
+      return t('calendar.releaseKinds.digital')
     case 'physical':
-      return 'Physical'
+      return t('calendar.releaseKinds.physical')
     default:
-      return 'Airs'
+      return t('calendar.releaseKinds.airs')
   }
 }
 
 function statusLabel(status: string): string {
   switch (status) {
     case 'downloaded':
-      return 'On Disk'
+      return t('calendar.statuses.downloaded')
     case 'downloading':
-      return 'Downloading'
+      return t('calendar.statuses.downloading')
     case 'missing':
-      return 'Missing'
+      return t('calendar.statuses.missing')
     case 'upcoming':
-      return 'Upcoming'
+      return t('calendar.statuses.upcoming')
     default:
-      return 'Unmonitored'
+      return t('calendar.statuses.unmonitored')
   }
 }
 
@@ -242,9 +256,8 @@ function statusPillClass(status: string): string {
 
 function formatAirTime(iso: string | null): string | null {
   if (!iso) return null
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return null
-  return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  const formatted = formatDate(iso, { hour: 'numeric', minute: '2-digit' }, locale.value)
+  return formatted || null
 }
 
 function shiftPeriod(dir: -1 | 1) {
@@ -275,7 +288,7 @@ async function copyIcalUrl() {
       copiedIcal.value = false
     }, 2000)
   } else {
-    error.value = 'Could not copy iCal URL to clipboard — please copy it from the .ics link.'
+    error.value = t('calendar.copyIcalError')
   }
 }
 
@@ -308,7 +321,7 @@ async function loadEvents() {
     events.value = res.events
   } catch (err) {
     if (seq !== loadSeq) return
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load calendar'
+    error.value = err instanceof ApiError ? formatApiError(err, 'calendar.loadFailed') : t('calendar.loadFailed')
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -349,26 +362,26 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="w-full space-y-5">
+  <div class="w-full space-y-6">
     <!-- Header -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex flex-col gap-3 border-b pb-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2">
-          <h1 class="text-lg font-semibold tracking-tight">Calendar</h1>
-          <Badge variant="secondary" class="font-mono text-xs">
-            {{ filteredEvents.length }} {{ filteredEvents.length === 1 ? 'release' : 'releases' }}
+          <h1 class="text-xl font-semibold tracking-tight">{{ t('calendar.title') }}</h1>
+          <Badge variant="secondary" class="font-mono text-xs tabular-nums">
+            {{ t('calendar.releaseCount', filteredEvents.length) }}
           </Badge>
         </div>
-        <p class="text-xs text-muted-foreground">
-          Upcoming episodes and movie release dates across your libraries.
+        <p class="mt-0.5 text-sm text-muted-foreground">
+          {{ t('calendar.subtitle') }}
         </p>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" @click="copyIcalUrl">
           <Check v-if="copiedIcal" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
           <Copy v-else class="size-3.5" />
-          {{ copiedIcal ? 'Copied iCal URL' : 'Copy iCal URL' }}
+          {{ copiedIcal ? t('calendar.copiedIcalUrl') : t('calendar.copyIcalUrl') }}
         </Button>
         <Button as-child size="sm" variant="outline" class="h-10 sm:h-8 text-xs">
           <a :href="icalFeedPath" download="marquee-calendar.ics">
@@ -378,7 +391,7 @@ onBeforeUnmount(() => {
         </Button>
         <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="loading" @click="loadEvents">
           <RefreshCw class="size-3.5" :class="{ 'animate-spin': loading }" />
-          Refresh
+          {{ t('common.refresh') }}
         </Button>
       </div>
     </div>
@@ -391,19 +404,19 @@ onBeforeUnmount(() => {
             size="icon"
             variant="outline"
             class="size-10 sm:size-8"
-            aria-label="Previous period"
+            :aria-label="t('calendar.previousPeriod')"
             @click="shiftPeriod(-1)"
           >
             <ChevronLeft class="size-4" />
           </Button>
           <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" @click="goToday">
-            Today
+            {{ t('calendar.today') }}
           </Button>
           <Button
             size="icon"
             variant="outline"
             class="size-10 sm:size-8"
-            aria-label="Next period"
+            :aria-label="t('calendar.nextPeriod')"
             @click="shiftPeriod(1)"
           >
             <ChevronRight class="size-4" />
@@ -411,35 +424,45 @@ onBeforeUnmount(() => {
           <h2 class="ml-1.5 text-sm font-semibold sm:text-base">{{ rangeTitle }}</h2>
         </div>
 
-        <div class="flex items-center gap-1 rounded-md border bg-background p-0.5 text-xs">
+        <div
+          role="tablist"
+          :aria-label="t('calendar.viewModeAria')"
+          class="flex items-center gap-1 rounded-md border bg-background p-0.5 text-xs"
+        >
           <button
             type="button"
+            role="tab"
+            :aria-selected="viewMode === 'month'"
             class="min-h-10 sm:min-h-7 cursor-pointer rounded px-2.5 py-1 transition-colors"
             :class="viewMode === 'month' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
             @click="viewMode = 'month'"
           >
             <span class="inline-flex items-center gap-1">
               <CalendarIcon class="size-3.5" />
-              Month
+              {{ t('calendar.viewMonth') }}
             </span>
           </button>
           <button
             type="button"
+            role="tab"
+            :aria-selected="viewMode === 'week'"
             class="min-h-10 sm:min-h-7 cursor-pointer rounded px-2.5 py-1 transition-colors"
             :class="viewMode === 'week' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
             @click="viewMode = 'week'"
           >
-            Week
+            {{ t('calendar.viewWeek') }}
           </button>
           <button
             type="button"
+            role="tab"
+            :aria-selected="viewMode === 'agenda'"
             class="min-h-10 sm:min-h-7 cursor-pointer rounded px-2.5 py-1 transition-colors"
             :class="viewMode === 'agenda' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
             @click="viewMode = 'agenda'"
           >
             <span class="inline-flex items-center gap-1">
               <List class="size-3.5" />
-              Agenda
+              {{ t('calendar.viewAgenda') }}
             </span>
           </button>
         </div>
@@ -450,30 +473,30 @@ onBeforeUnmount(() => {
           <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2.5 size-3.5 text-muted-foreground" />
           <Input
             v-model="searchQuery"
-            aria-label="Filter calendar releases"
-            placeholder="Filter title or episode…"
+            :aria-label="t('calendar.filterReleasesAria')"
+            :placeholder="t('calendar.filterReleasesPlaceholder')"
             class="h-10 sm:h-8 pl-8 text-base sm:text-sm"
           />
         </div>
 
         <select
           v-model="mediaTypeFilter"
-          aria-label="Filter by media type"
+          :aria-label="t('calendar.filterMediaTypeAria')"
           class="h-10 sm:h-8 max-w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
         >
-          <option value="all">All Media Types</option>
-          <option value="movies">Movies</option>
-          <option value="tv">TV Shows</option>
-          <option value="anime">Anime</option>
+          <option value="all">{{ t('calendar.allMediaTypes') }}</option>
+          <option value="movies">{{ t('common.movies') }}</option>
+          <option value="tv">{{ t('common.tvShows') }}</option>
+          <option value="anime">{{ t('common.anime') }}</option>
         </select>
 
         <select
           v-if="libraries.length > 0"
           v-model="libraryFilter"
-          aria-label="Filter by library"
+          :aria-label="t('calendar.filterLibraryAria')"
           class="h-10 sm:h-8 max-w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-base sm:text-sm"
         >
-          <option value="">All Libraries</option>
+          <option value="">{{ t('calendar.allLibraries') }}</option>
           <option v-for="lib in libraries" :key="lib.id" :value="lib.id">
             {{ lib.name }}
           </option>
@@ -481,15 +504,15 @@ onBeforeUnmount(() => {
 
         <label class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-1.5 rounded-md border bg-background px-2.5 text-xs">
           <input v-model="includeUnmonitored" type="checkbox" class="size-4 accent-primary" />
-          <span>Show Unmonitored</span>
+          <span>{{ t('calendar.showUnmonitored') }}</span>
         </label>
 
         <!-- Compact Legend -->
-        <div class="ml-auto hidden md:flex items-center gap-2 text-[11px] text-muted-foreground">
-          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-emerald-400" />On Disk</span>
-          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-sky-400" />Downloading</span>
-          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-destructive" />Missing</span>
-          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-primary" />Upcoming</span>
+        <div class="flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground md:ml-auto md:w-auto">
+          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-emerald-400" />{{ t('calendar.statuses.downloaded') }}</span>
+          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-sky-400" />{{ t('calendar.statuses.downloading') }}</span>
+          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-destructive" />{{ t('calendar.statuses.missing') }}</span>
+          <span class="inline-flex items-center gap-1"><span class="size-2 rounded-full bg-primary" />{{ t('calendar.statuses.upcoming') }}</span>
         </div>
       </div>
     </div>
@@ -497,15 +520,23 @@ onBeforeUnmount(() => {
     <div
       v-if="error"
       role="alert"
-      class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+      class="flex items-start justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
     >
-      {{ error }}
+      <span class="min-w-0 break-words">{{ error }}</span>
+      <button
+        type="button"
+        class="shrink-0 cursor-pointer rounded p-1 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
+        :aria-label="t('common.dismissError')"
+        @click="error = null"
+      >
+        <X class="size-4" />
+      </button>
     </div>
 
     <!-- Desktop Month / Week 7-Column Grid -->
     <div v-if="viewMode !== 'agenda'" class="hidden md:block overflow-hidden rounded-lg border bg-card">
       <div class="grid grid-cols-7 border-b bg-muted/40 text-center text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-        <div v-for="dayName in WEEKDAYS" :key="dayName" class="py-2">
+        <div v-for="dayName in weekdays" :key="dayName" class="py-2">
           {{ dayName }}
         </div>
       </div>
@@ -550,7 +581,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="truncate text-[10px] opacity-80">
                 <template v-if="ev.kind === 'episode'">
-                  {{ ev.episode_title || `Episode ${ev.episode_number}` }}
+                  {{ ev.episode_title || t('calendar.episodeFallback', { number: ev.episode_number }) }}
                 </template>
                 <template v-else>
                   {{ releaseKindLabel(ev.release_kind) }}
@@ -566,10 +597,19 @@ onBeforeUnmount(() => {
     <div :class="viewMode === 'agenda' ? 'space-y-4' : 'space-y-4 md:hidden'">
       <div
         v-if="loading && agendaGroups.length === 0"
-        class="flex items-center justify-center gap-2 rounded-lg border border-dashed py-14 text-sm text-muted-foreground"
+        aria-busy="true"
+        class="space-y-4"
       >
-        <RefreshCw class="size-4 animate-spin" />
-        Loading calendar…
+        <span class="sr-only">{{ t('calendar.loadingCalendar') }}</span>
+        <Card v-for="n in 3" :key="n">
+          <CardHeader class="py-3">
+            <div class="h-4 w-40 animate-pulse rounded bg-muted" />
+          </CardHeader>
+          <CardContent class="space-y-2.5">
+            <div class="h-12 w-full animate-pulse rounded-md bg-muted" />
+            <div class="h-12 w-full animate-pulse rounded-md bg-muted" />
+          </CardContent>
+        </Card>
       </div>
 
       <div
@@ -577,9 +617,11 @@ onBeforeUnmount(() => {
         class="flex flex-col items-center justify-center rounded-lg border border-dashed py-14 text-center"
       >
         <CalendarIcon class="size-8 text-muted-foreground/50" />
-        <p class="mt-2.5 text-sm font-medium">No releases in this window</p>
+        <p class="mt-2.5 text-sm font-medium">{{ t('calendar.emptyTitle') }}</p>
         <p class="mt-1 max-w-sm text-xs text-muted-foreground">
-          Try switching the date range or enabling <span class="font-medium text-foreground">Show Unmonitored</span> to see unmonitored titles.
+          {{ t('calendar.emptyDescriptionPrefix') }}
+          <span class="font-medium text-foreground">{{ t('calendar.showUnmonitored') }}</span>
+          {{ t('calendar.emptyDescriptionSuffix') }}
         </p>
       </div>
 
@@ -588,7 +630,7 @@ onBeforeUnmount(() => {
           <div class="flex items-center justify-between gap-2">
             <CardTitle class="text-sm flex items-center gap-2">
               <span>{{ group.label }}</span>
-              <Badge v-if="group.isToday" variant="default" class="text-[10px]">Today</Badge>
+              <Badge v-if="group.isToday" variant="default" class="text-[10px]">{{ t('calendar.today') }}</Badge>
             </CardTitle>
             <Badge variant="secondary" class="font-mono text-[10px]">
               {{ group.items.length }}
@@ -647,9 +689,9 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <Button as-child size="sm" variant="ghost" class="h-10 sm:h-8 shrink-0 text-xs">
-              <RouterLink :to="`/media/${ev.media_item_id}`" :aria-label="`Open ${ev.media_title}`">
+              <RouterLink :to="`/media/${ev.media_item_id}`" :aria-label="t('calendar.openMediaAria', { title: ev.media_title })">
                 <ExternalLink class="size-3.5" />
-                <span class="hidden sm:inline">View</span>
+                <span class="hidden sm:inline">{{ t('common.view') }}</span>
               </RouterLink>
             </Button>
           </div>
@@ -666,7 +708,7 @@ onBeforeUnmount(() => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
     >
       <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
-        <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
+        <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
           <div class="min-w-0 space-y-1">
             <CardTitle class="text-base break-words">{{ selectedEvent.media_title }}</CardTitle>
             <CardDescription class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -684,13 +726,13 @@ onBeforeUnmount(() => {
             size="icon"
             variant="ghost"
             class="size-10 sm:size-8 shrink-0"
-            aria-label="Close event details"
+            :aria-label="t('calendar.closeEventDetails')"
             @click="selectedEvent = null"
           >
             <X class="size-4" />
           </Button>
         </CardHeader>
-        <CardContent class="flex-1 min-h-0 space-y-3 overflow-y-auto p-4 sm:p-6 text-xs">
+        <CardContent class="flex-1 min-h-0 space-y-3 overflow-y-auto pt-4 sm:pt-6 text-xs">
           <div class="flex flex-wrap items-center gap-1.5">
             <Badge variant="outline" :class="statusPillClass(selectedEvent.status)">
               {{ statusLabel(selectedEvent.status) }}
@@ -711,12 +753,12 @@ onBeforeUnmount(() => {
         </CardContent>
         <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
           <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" @click="selectedEvent = null">
-            Close
+            {{ t('common.close') }}
           </Button>
           <Button as-child size="sm" class="min-h-10 sm:min-h-9">
             <RouterLink :to="`/media/${selectedEvent.media_item_id}`">
               <ExternalLink class="size-3.5" />
-              Open Media Details
+              {{ t('calendar.openMediaDetails') }}
             </RouterLink>
           </Button>
         </div>

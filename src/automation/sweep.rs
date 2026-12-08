@@ -15,8 +15,9 @@ use crate::{
     },
     indexers::search::{InteractiveSearchRequest, run_automatic_search},
     quality::{
-        CustomFormat, QualityProfile, load_global_size_limits, preset_size_limits,
-        scorer::score_release_with_bad_groups,
+        CustomFormat, QualityProfile, effective_quality_rank, load_global_size_limits,
+        preset_size_limits,
+        scorer::{ScoreContext, score_release_with_context},
     },
     tasks::TaskDeps,
 };
@@ -55,6 +56,20 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
     if !cfg.sweep_enabled && !cfg.upgrade_sweep_enabled {
         return Ok(SweepSummary {
             disabled: true,
+            ..Default::default()
+        });
+    }
+
+    if crate::library::media_management::is_read_only_effective(
+        &deps.db,
+        &deps.secret_key,
+        deps.config.read_only_mode,
+    )
+    .await
+    {
+        tracing::info!("skipping missing/upgrade sweep because Read-Only Safe Mode is active");
+        return Ok(SweepSummary {
+            backpressure_reason: Some("Read-Only Safe Mode is active".to_string()),
             ..Default::default()
         });
     }
@@ -279,20 +294,19 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                 if !prof.upgrade_allowed {
                     false
                 } else {
-                    let cutoff_rank = prof
-                        .qualities
-                        .iter()
-                        .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
+                    let cutoff_rank =
+                        effective_quality_rank(&prof.qualities, &prof.cutoff_quality);
                     existing.iter().any(|f| {
                         let fname = f.original_filename.as_deref().unwrap_or(&f.relative_path);
-                        let eval = score_release_with_bad_groups(
-                            fname,
-                            Some(f.size_bytes.max(0) as u64),
-                            item.runtime_mins,
-                            prof,
-                            &formats,
-                            &bad_groups.groups,
-                        );
+                        let ctx = ScoreContext {
+                            size_bytes: Some(f.size_bytes.max(0) as u64),
+                            runtime_mins: item.runtime_mins,
+                            indexer_flags: &[],
+                            original_language: item.original_language.as_deref(),
+                            community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                        };
+                        let eval = score_release_with_context(fname, prof, &formats, &ctx);
                         let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
                         let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);
                         let below_cf_cutoff = eval.custom_format_score < prof.cutoff_format_score;
@@ -378,10 +392,8 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                     .and_then(|pid| profiles.get(pid))
                 && prof.upgrade_allowed
             {
-                let cutoff_rank = prof
-                    .qualities
-                    .iter()
-                    .position(|q| q.name.eq_ignore_ascii_case(&prof.cutoff_quality));
+                let cutoff_rank =
+                    effective_quality_rank(&prof.qualities, &prof.cutoff_quality);
                 for ep in item_eps {
                     if ep.season_number < 0
                         || active_slots.contains(&(target.id.clone(), Some(ep.id.clone())))
@@ -403,14 +415,15 @@ pub async fn run_missing_upgrade_sweep(deps: &TaskDeps) -> Result<SweepSummary> 
                         .original_filename
                         .as_deref()
                         .unwrap_or(&existing_file.relative_path);
-                    let eval = score_release_with_bad_groups(
-                        fname,
-                        Some(existing_file.size_bytes.max(0) as u64),
-                        ep.runtime_mins.or(item.runtime_mins),
-                        prof,
-                        &formats,
-                        &bad_groups.groups,
-                    );
+                    let ctx = ScoreContext {
+                        size_bytes: Some(existing_file.size_bytes.max(0) as u64),
+                        runtime_mins: ep.runtime_mins.or(item.runtime_mins),
+                        indexer_flags: &[],
+                        original_language: item.original_language.as_deref(),
+                        community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                    };
+                    let eval = score_release_with_context(fname, prof, &formats, &ctx);
                     let cur_rank = eval.quality_rank.unwrap_or(usize::MAX);
                     let below_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank > c);
                     let below_cf_cutoff = eval.custom_format_score < prof.cutoff_format_score;

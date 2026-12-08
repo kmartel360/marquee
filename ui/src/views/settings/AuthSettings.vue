@@ -18,16 +18,19 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch, getBasePath } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const authStore = useAuthStore()
 
 type AuthTabId = 'local' | 'oidc' | 'plex' | 'jellyfin' | 'forward_auth'
@@ -132,33 +135,33 @@ const oidcCallbackUrl = computed(() => {
 const tabs = computed<PageTabItem<AuthTabId>[]>(() => [
   {
     id: 'local',
-    label: 'Local & General',
+    label: t('settingsAuth.tabLocal'),
     icon: Lock,
-    count: settings.value?.local_login_enabled ? 'On' : undefined,
+    count: settings.value?.local_login_enabled ? t('settingsAuth.tabOn') : undefined,
   },
   {
     id: 'oidc',
-    label: 'OIDC',
+    label: t('settingsAuth.tabOidc'),
     icon: KeyRound,
-    count: savedEnabled.value.oidc ? 'On' : undefined,
+    count: savedEnabled.value.oidc ? t('settingsAuth.tabOn') : undefined,
   },
   {
     id: 'plex',
-    label: 'Plex',
+    label: t('settingsAuth.tabPlex'),
     icon: Play,
-    count: savedEnabled.value.plex ? 'On' : undefined,
+    count: savedEnabled.value.plex ? t('settingsAuth.tabOn') : undefined,
   },
   {
     id: 'jellyfin',
-    label: 'Jellyfin / Emby',
+    label: t('settingsAuth.tabJellyfin'),
     icon: Tv,
-    count: savedEnabled.value.jellyfin ? 'On' : undefined,
+    count: savedEnabled.value.jellyfin ? t('settingsAuth.tabOn') : undefined,
   },
   {
     id: 'forward_auth',
-    label: 'Forward-Auth',
+    label: t('settingsAuth.tabForwardAuth'),
     icon: ShieldAlert,
-    count: savedEnabled.value.forward_auth ? 'On' : undefined,
+    count: savedEnabled.value.forward_auth ? t('settingsAuth.tabOn') : undefined,
   },
 ])
 
@@ -232,7 +235,7 @@ async function copyOidcCallback() {
       copiedCallback.value = false
     }, 2000)
   } else {
-    error.value = 'Could not copy to clipboard — please select and copy the URL manually.'
+    error.value = t('settingsAuth.copyCallbackFailed')
   }
 }
 
@@ -263,7 +266,7 @@ async function load() {
     }
     pendingLocalDisable.value = false
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load auth settings'
+    error.value = formatApiError(err, t('settingsAuth.loadFailed'))
   } finally {
     loading.value = false
   }
@@ -304,10 +307,10 @@ async function toggleLocal(next: boolean) {
     if (savedSnapshot.value) {
       savedSnapshot.value.local_login_enabled = next
     }
-    flash(next ? 'Local password login enabled' : 'Local password login disabled')
+    flash(next ? t('settingsAuth.localEnabledNotice') : t('settingsAuth.localDisabledNotice'))
     void authStore.refreshStatus().catch(() => null)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update local auth'
+    error.value = formatApiError(err, t('settingsAuth.localUpdateFailed'))
     await load()
   } finally {
     savingLocal.value = false
@@ -330,11 +333,11 @@ async function saveOidc() {
     oidcSecretInput.value = ''
     clearOidcSecret.value = false
     showOidcSecret.value = false
-    flash('OIDC settings saved')
+    flash(t('settingsAuth.oidcSavedNotice'))
     await load()
     void authStore.refreshStatus().catch(() => null)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save OIDC settings'
+    error.value = formatApiError(err, t('settingsAuth.oidcSaveFailed'))
   } finally {
     savingOidc.value = false
   }
@@ -356,9 +359,12 @@ async function testOidcDiscovery() {
         }),
       },
     )
-    discoveryResult.value = `Connected to ${doc.issuer} (${doc.authorization_endpoint})`
+    discoveryResult.value = t('settingsAuth.oidcDiscoveryConnected', {
+      issuer: doc.issuer,
+      endpoint: doc.authorization_endpoint,
+    })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'OIDC discovery test failed'
+    error.value = formatApiError(err, t('settingsAuth.oidcDiscoveryFailed'))
   } finally {
     testingOidc.value = false
   }
@@ -373,11 +379,11 @@ async function savePlex() {
       method: 'PUT',
       body: JSON.stringify(settings.value.plex),
     })
-    flash('Plex settings saved')
+    flash(t('settingsAuth.plexSavedNotice'))
     await load()
     void authStore.refreshStatus().catch(() => null)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Plex settings'
+    error.value = formatApiError(err, t('settingsAuth.plexSaveFailed'))
   } finally {
     savingPlex.value = false
   }
@@ -392,11 +398,11 @@ async function saveJellyfin() {
       method: 'PUT',
       body: JSON.stringify(settings.value.jellyfin),
     })
-    flash('Jellyfin/Emby settings saved')
+    flash(t('settingsAuth.jellyfinSavedNotice'))
     await load()
     void authStore.refreshStatus().catch(() => null)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Jellyfin settings'
+    error.value = formatApiError(err, t('settingsAuth.jellyfinSaveFailed'))
   } finally {
     savingJellyfin.value = false
   }
@@ -418,9 +424,12 @@ async function testJellyfin() {
         }),
       },
     )
-    jellyfinResult.value = `Connected to ${info.ServerName ?? 'Server'} (v${info.Version ?? '?'})`
+    jellyfinResult.value = t('settingsAuth.jellyfinConnected', {
+      name: info.ServerName ?? t('settingsAuth.jellyfinDefaultServer'),
+      version: info.Version ?? '?',
+    })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Media server test failed'
+    error.value = formatApiError(err, t('settingsAuth.jellyfinTestFailed'))
   } finally {
     testingJellyfin.value = false
   }
@@ -435,11 +444,11 @@ async function saveForwardAuth() {
       method: 'PUT',
       body: JSON.stringify(settings.value.forward_auth),
     })
-    flash('Forward-Auth settings saved')
+    flash(t('settingsAuth.forwardAuthSavedNotice'))
     await load()
     void authStore.refreshStatus().catch(() => null)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save Forward-Auth'
+    error.value = formatApiError(err, t('settingsAuth.forwardAuthSaveFailed'))
   } finally {
     savingForwardAuth.value = false
   }
@@ -454,7 +463,7 @@ async function saveForwardAuth() {
       class="flex items-center gap-2 rounded-lg border bg-card p-6 text-sm text-muted-foreground"
     >
       <RefreshCw class="size-4 animate-spin" />
-      Loading authentication settings…
+      {{ t('settingsAuth.loading') }}
     </div>
 
     <div
@@ -464,12 +473,12 @@ async function saveForwardAuth() {
       <span>{{ error }}</span>
       <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0" @click="load">
         <RefreshCw class="size-3.5" />
-        Retry
+        {{ t('settingsAuth.retry') }}
       </Button>
     </div>
 
     <template v-if="settings">
-      <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Authentication providers" />
+      <PageTabs v-model="activeTab" :tabs="tabs" :aria-label="t('settingsAuth.tabsAria')" />
 
       <div
         v-if="statusMessage"
@@ -492,7 +501,7 @@ async function saveForwardAuth() {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex flex-wrap items-center gap-2 text-base">
                 <Lock class="size-4 shrink-0 text-muted-foreground" />
-                Local Password Login
+                {{ t('settingsAuth.localTitle') }}
                 <Badge
                   :variant="settings.local_login_enabled ? 'secondary' : 'outline'"
                   class="text-[10px]"
@@ -502,11 +511,11 @@ async function saveForwardAuth() {
                       : 'text-muted-foreground'
                   "
                 >
-                  {{ settings.local_login_enabled ? 'Enabled' : 'Disabled' }}
+                  {{ settings.local_login_enabled ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
                 </Badge>
               </CardTitle>
               <CardDescription>
-                Built-in username or email + password login. Cannot be disabled until at least one external provider is enabled.
+                {{ t('settingsAuth.localDesc') }}
               </CardDescription>
             </div>
 
@@ -514,12 +523,12 @@ async function saveForwardAuth() {
               <input
                 :checked="settings.local_login_enabled && !pendingLocalDisable"
                 type="checkbox"
-                aria-label="Enable local password login"
+                :aria-label="t('settingsAuth.enableLocalAria')"
                 class="size-4 cursor-pointer rounded accent-primary"
                 :disabled="savingLocal"
                 @change="onLocalCheckboxChange(($event.target as HTMLInputElement).checked)"
               />
-              <span class="text-xs text-muted-foreground sm:hidden">Enabled</span>
+              <span class="text-xs text-muted-foreground sm:hidden">{{ t('settingsAuth.enabledBadge') }}</span>
             </label>
           </CardHeader>
 
@@ -528,13 +537,13 @@ async function saveForwardAuth() {
             class="flex flex-col gap-3 border-t p-4 text-xs sm:flex-row sm:items-center sm:justify-between sm:p-6"
           >
             <div class="space-y-1 text-muted-foreground">
-              <p class="font-medium text-foreground">Confirm disabling local password login?</p>
+              <p class="font-medium text-foreground">{{ t('settingsAuth.confirmDisableLocalTitle') }}</p>
               <p v-if="!anyExternalProviderSaved" class="text-amber-800 dark:text-amber-300">
-                Enable and save at least one external provider (OIDC, Plex, Jellyfin/Emby, or Forward-Auth) first so you are not locked out.
+                {{ t('settingsAuth.confirmDisableLocalBlocked') }}
               </p>
               <p v-else>
-                Existing users will only be able to sign in through your enabled external provider(s). You can always recover with
-                <code class="rounded bg-muted px-1 py-0.5 font-mono text-foreground">marquee reset-auth</code>.
+                {{ t('settingsAuth.confirmDisableLocalHintPrefix') }}
+                <code class="rounded bg-muted px-1 py-0.5 font-mono text-foreground">marquee reset-auth</code>{{ t('settingsAuth.confirmDisableLocalHintSuffix') }}
               </p>
             </div>
             <div class="flex flex-wrap gap-2 shrink-0">
@@ -545,7 +554,7 @@ async function saveForwardAuth() {
                 :disabled="savingLocal"
                 @click="pendingLocalDisable = false"
               >
-                Cancel
+                {{ t('common.cancel') }}
               </Button>
               <Button
                 size="sm"
@@ -554,7 +563,7 @@ async function saveForwardAuth() {
                 :disabled="savingLocal || !anyExternalProviderSaved"
                 @click="toggleLocal(false)"
               >
-                {{ savingLocal ? 'Disabling…' : 'Disable Local Login' }}
+                {{ savingLocal ? t('settingsAuth.disabling') : t('settingsAuth.disableLocalLogin') }}
               </Button>
             </div>
           </CardContent>
@@ -565,13 +574,13 @@ async function saveForwardAuth() {
           <Info class="mt-0.5 size-4 shrink-0 text-foreground/70" />
           <div class="space-y-1">
             <p>
-              <strong class="font-medium text-foreground">Account linking policy:</strong>
-              Signing in with OIDC (when the IdP asserts <code class="rounded bg-muted px-1 py-0.5">email_verified</code>)
-              or Forward-Auth using an email that matches an existing non-Admin Marquee account automatically links to that account.
+              <strong class="font-medium text-foreground">{{ t('settingsAuth.accountLinkingTitle') }}</strong>
+              {{ t('settingsAuth.accountLinkingPart1') }}
+              <code class="rounded bg-muted px-1 py-0.5">email_verified</code>{{ t('settingsAuth.accountLinkingPart2') }}
             </p>
             <p>
-              For security, <strong class="font-medium text-foreground">Admin accounts are never auto-linked by email</strong>,
-              and Plex accounts link strictly by their Plex account ID.
+              {{ t('settingsAuth.accountLinkingPart3Prefix') }}
+              <strong class="font-medium text-foreground">{{ t('settingsAuth.accountLinkingPart3Strong') }}</strong>{{ t('settingsAuth.accountLinkingPart3Suffix') }}
             </p>
           </div>
         </div>
@@ -579,9 +588,9 @@ async function saveForwardAuth() {
         <!-- External Providers Overview -->
         <Card>
           <CardHeader class="p-4 sm:p-6">
-            <CardTitle class="text-base">External Sign-In Providers</CardTitle>
+            <CardTitle class="text-base">{{ t('settingsAuth.externalOverviewTitle') }}</CardTitle>
             <CardDescription>
-              Quick status overview of external authentication methods. Select a provider to configure it.
+              {{ t('settingsAuth.externalOverviewDesc') }}
             </CardDescription>
           </CardHeader>
           <CardContent class="grid grid-cols-1 gap-3 p-4 pt-0 sm:grid-cols-2 sm:p-6 sm:pt-0">
@@ -593,8 +602,8 @@ async function saveForwardAuth() {
               <div class="flex min-w-0 items-center gap-2.5">
                 <KeyRound class="size-4 shrink-0 text-muted-foreground" />
                 <div class="min-w-0">
-                  <div class="text-sm font-medium">OpenID Connect (OIDC)</div>
-                  <div class="truncate text-xs text-muted-foreground">Authentik, Authelia, Pocket ID, Keycloak</div>
+                  <div class="text-sm font-medium">{{ t('settingsAuth.oidcOverviewTitle') }}</div>
+                  <div class="truncate text-xs text-muted-foreground">{{ t('settingsAuth.oidcOverviewDesc') }}</div>
                 </div>
               </div>
               <Badge
@@ -602,7 +611,7 @@ async function saveForwardAuth() {
                 class="shrink-0 text-[10px]"
                 :class="savedEnabled.oidc ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.oidc ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.oidc ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
             </button>
 
@@ -614,8 +623,8 @@ async function saveForwardAuth() {
               <div class="flex min-w-0 items-center gap-2.5">
                 <Play class="size-4 shrink-0 text-muted-foreground" />
                 <div class="min-w-0">
-                  <div class="text-sm font-medium">Plex (PIN OAuth)</div>
-                  <div class="truncate text-xs text-muted-foreground">Plex.tv with PMS ownership checks</div>
+                  <div class="text-sm font-medium">{{ t('settingsAuth.plexOverviewTitle') }}</div>
+                  <div class="truncate text-xs text-muted-foreground">{{ t('settingsAuth.plexOverviewDesc') }}</div>
                 </div>
               </div>
               <Badge
@@ -623,7 +632,7 @@ async function saveForwardAuth() {
                 class="shrink-0 text-[10px]"
                 :class="savedEnabled.plex ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.plex ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.plex ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
             </button>
 
@@ -635,8 +644,8 @@ async function saveForwardAuth() {
               <div class="flex min-w-0 items-center gap-2.5">
                 <Tv class="size-4 shrink-0 text-muted-foreground" />
                 <div class="min-w-0">
-                  <div class="text-sm font-medium">Jellyfin / Emby</div>
-                  <div class="truncate text-xs text-muted-foreground">Direct media server authentication</div>
+                  <div class="text-sm font-medium">{{ t('settingsAuth.jellyfinOverviewTitle') }}</div>
+                  <div class="truncate text-xs text-muted-foreground">{{ t('settingsAuth.jellyfinOverviewDesc') }}</div>
                 </div>
               </div>
               <Badge
@@ -644,7 +653,7 @@ async function saveForwardAuth() {
                 class="shrink-0 text-[10px]"
                 :class="savedEnabled.jellyfin ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.jellyfin ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.jellyfin ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
             </button>
 
@@ -656,8 +665,8 @@ async function saveForwardAuth() {
               <div class="flex min-w-0 items-center gap-2.5">
                 <ShieldAlert class="size-4 shrink-0 text-muted-foreground" />
                 <div class="min-w-0">
-                  <div class="text-sm font-medium">Forward-Auth</div>
-                  <div class="truncate text-xs text-muted-foreground">Reverse proxy headers &amp; Cloudflare Access</div>
+                  <div class="text-sm font-medium">{{ t('settingsAuth.forwardAuthOverviewTitle') }}</div>
+                  <div class="truncate text-xs text-muted-foreground">{{ t('settingsAuth.forwardAuthOverviewDesc') }}</div>
                 </div>
               </div>
               <Badge
@@ -665,7 +674,7 @@ async function saveForwardAuth() {
                 class="shrink-0 text-[10px]"
                 :class="savedEnabled.forward_auth ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.forward_auth ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.forward_auth ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
             </button>
           </CardContent>
@@ -678,20 +687,20 @@ async function saveForwardAuth() {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <KeyRound class="size-4 shrink-0 text-muted-foreground" />
-              OpenID Connect (OIDC / PKCE)
+              {{ t('settingsAuth.oidcCardTitle') }}
               <Badge
                 :variant="savedEnabled.oidc ? 'secondary' : 'outline'"
                 class="text-[10px]"
                 :class="savedEnabled.oidc ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.oidc ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.oidc ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
               <Badge v-if="oidcDirty" variant="outline" class="border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300">
-                Unsaved changes
+                {{ t('settingsAuth.unsavedChanges') }}
               </Badge>
             </CardTitle>
             <CardDescription>
-              Authentik, Authelia, Pocket ID, Keycloak, Zitadel, Google, or Entra ID.
+              {{ t('settingsAuth.oidcCardDesc') }}
             </CardDescription>
           </div>
 
@@ -699,17 +708,17 @@ async function saveForwardAuth() {
             <input
               v-model="settings.oidc.enabled"
               type="checkbox"
-              aria-label="Enable OIDC login"
+              :aria-label="t('settingsAuth.enableOidcAria')"
               class="size-4 cursor-pointer rounded accent-primary"
             />
-            <span class="text-xs text-muted-foreground sm:hidden">Enabled</span>
+            <span class="text-xs text-muted-foreground sm:hidden">{{ t('settingsAuth.enabledBadge') }}</span>
           </label>
         </CardHeader>
 
         <CardContent v-if="settings.oidc.enabled" class="space-y-4 border-t p-4 sm:p-6">
           <!-- Redirect / Callback URI helper -->
           <div class="rounded-md border bg-muted/40 p-3">
-            <div class="mb-1 text-xs font-medium text-foreground">Redirect / Callback URI</div>
+            <div class="mb-1 text-xs font-medium text-foreground">{{ t('settingsAuth.redirectUriLabel') }}</div>
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0 flex-1">
                 <code class="block break-all font-mono text-xs text-muted-foreground">{{ oidcCallbackUrl }}</code>
@@ -723,14 +732,14 @@ async function saveForwardAuth() {
               >
                 <Check v-if="copiedCallback" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
                 <Copy v-else class="size-3.5" />
-                {{ copiedCallback ? 'Copied' : 'Copy' }}
+                {{ copiedCallback ? t('settingsAuth.copied') : t('settingsAuth.copy') }}
               </Button>
             </div>
           </div>
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="oidc-issuer">Issuer URL</Label>
+              <Label for="oidc-issuer">{{ t('settingsAuth.issuerUrlLabel') }}</Label>
               <Input
                 id="oidc-issuer"
                 v-model="settings.oidc.issuer_url"
@@ -739,16 +748,16 @@ async function saveForwardAuth() {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="oidc-button-label">Button Label</Label>
+              <Label for="oidc-button-label">{{ t('settingsAuth.buttonLabelLabel') }}</Label>
               <Input
                 id="oidc-button-label"
                 v-model="settings.oidc.button_label"
                 class="text-base sm:text-sm"
-                placeholder="Sign in with Authentik"
+                :placeholder="t('settingsAuth.buttonLabelPlaceholder')"
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="oidc-client-id">Client ID</Label>
+              <Label for="oidc-client-id">{{ t('settingsAuth.clientIdLabel') }}</Label>
               <Input
                 id="oidc-client-id"
                 v-model="settings.oidc.client_id"
@@ -757,12 +766,12 @@ async function saveForwardAuth() {
             </div>
             <div class="space-y-1.5">
               <Label for="oidc-client-secret">
-                Client Secret
+                {{ t('settingsAuth.clientSecretLabel') }}
                 <Badge v-if="settings.oidc.has_client_secret && !clearOidcSecret" variant="secondary" class="ml-1 text-[10px]">
-                  Saved (Encrypted)
+                  {{ t('settingsAuth.savedEncryptedBadge') }}
                 </Badge>
                 <Badge v-else-if="clearOidcSecret" variant="outline" class="ml-1 border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300">
-                  Will clear on save
+                  {{ t('settingsAuth.willClearOnSaveBadge') }}
                 </Badge>
               </Label>
               <div class="flex items-center gap-2">
@@ -774,15 +783,15 @@ async function saveForwardAuth() {
                     class="pr-10 text-base sm:text-sm"
                     :placeholder="
                       clearOidcSecret
-                        ? 'Will be cleared on save (public PKCE client)'
-                        : 'Leave blank to keep existing secret'
+                        ? t('settingsAuth.secretPlaceholderClear')
+                        : t('settingsAuth.secretPlaceholderKeep')
                     "
                     @input="clearOidcSecret = false"
                   />
                   <button
                     type="button"
                     class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer"
-                    :aria-label="showOidcSecret ? 'Hide client secret' : 'Show client secret'"
+                    :aria-label="showOidcSecret ? t('settingsAuth.hideSecretAria') : t('settingsAuth.showSecretAria')"
                     @click="showOidcSecret = !showOidcSecret"
                   >
                     <EyeOff v-if="showOidcSecret" class="size-4" />
@@ -797,7 +806,7 @@ async function saveForwardAuth() {
                   class="h-10 sm:h-9 shrink-0"
                   @click="clearOidcSecret = true; oidcSecretInput = ''"
                 >
-                  Clear
+                  {{ t('settingsAuth.clear') }}
                 </Button>
                 <Button
                   v-else-if="clearOidcSecret"
@@ -808,12 +817,12 @@ async function saveForwardAuth() {
                   @click="clearOidcSecret = false"
                 >
                   <Undo2 class="size-3.5" />
-                  Undo
+                  {{ t('settingsAuth.undo') }}
                 </Button>
               </div>
             </div>
             <div class="space-y-1.5">
-              <Label for="oidc-default-role">Default Role</Label>
+              <Label for="oidc-default-role">{{ t('settingsAuth.defaultRoleLabel') }}</Label>
               <select
                 id="oidc-default-role"
                 v-model="settings.oidc.default_role"
@@ -825,7 +834,7 @@ async function saveForwardAuth() {
             <div class="flex items-end pb-1">
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
                 <input v-model="settings.oidc.auto_provision" type="checkbox" class="size-4 rounded accent-primary" />
-                Auto-provision new users on first login
+                {{ t('settingsAuth.autoProvisionLabel') }}
               </label>
             </div>
           </div>
@@ -841,15 +850,15 @@ async function saveForwardAuth() {
                 class="size-3.5 transition-transform"
                 :class="{ 'rotate-180': showOidcAdvanced }"
               />
-              Advanced OIDC options
+              {{ t('settingsAuth.advancedOidcOptions') }}
             </button>
             <div v-if="showOidcAdvanced" class="mt-3 grid grid-cols-1 gap-4 rounded-md border bg-background/50 p-3 sm:grid-cols-2">
               <div class="space-y-1.5">
-                <Label for="oidc-scopes">Scopes</Label>
+                <Label for="oidc-scopes">{{ t('settingsAuth.scopesLabel') }}</Label>
                 <Input id="oidc-scopes" v-model="settings.oidc.scopes" class="text-base sm:text-sm" />
               </div>
               <div class="space-y-1.5">
-                <Label for="oidc-group-claim">Group Claim</Label>
+                <Label for="oidc-group-claim">{{ t('settingsAuth.groupClaimLabel') }}</Label>
                 <Input
                   id="oidc-group-claim"
                   v-model="settings.oidc.group_claim"
@@ -859,9 +868,9 @@ async function saveForwardAuth() {
               </div>
               <div class="space-y-2 border-t pt-3 sm:col-span-2">
                 <div>
-                  <Label class="text-xs">Group → Role Mapping</Label>
+                  <Label class="text-xs">{{ t('settingsAuth.groupRoleMappingLabel') }}</Label>
                   <p class="text-[11px] text-muted-foreground">
-                    Map OIDC group claim values to Marquee roles (case-insensitive). Unmatched users fall back to the Default Role.
+                    {{ t('settingsAuth.oidcGroupRoleHint') }}
                   </p>
                 </div>
                 <div
@@ -876,7 +885,7 @@ async function saveForwardAuth() {
                     <code class="min-w-0 flex-1 break-all font-mono">{{ groupName }}</code>
                     <select
                       :value="roleName"
-                      aria-label="Mapped Marquee role"
+                      :aria-label="t('settingsAuth.mappedRoleAria')"
                       class="h-10 sm:h-7 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                       @change="updateGroupRoleMapping('oidc', String(groupName), ($event.target as HTMLSelectElement).value)"
                     >
@@ -887,7 +896,7 @@ async function saveForwardAuth() {
                       size="icon"
                       variant="ghost"
                       class="size-10 sm:size-7 shrink-0"
-                      :aria-label="`Remove OIDC group mapping ${groupName}`"
+                      :aria-label="t('settingsAuth.removeOidcGroupAria', { group: String(groupName) })"
                       @click="removeGroupRoleMapping('oidc', String(groupName))"
                     >
                       <X class="size-3.5 text-destructive" />
@@ -897,13 +906,13 @@ async function saveForwardAuth() {
                 <div class="flex flex-wrap items-center gap-2">
                   <Input
                     v-model="newOidcGroup"
-                    placeholder="Group name (e.g. marquee-admins)"
+                    :placeholder="t('settingsAuth.oidcGroupPlaceholder')"
                     class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
                     @keyup.enter.prevent="addGroupRoleMapping('oidc')"
                   />
                   <select
                     v-model="newOidcRole"
-                    aria-label="Role for new OIDC group mapping"
+                    :aria-label="t('settingsAuth.newOidcRoleAria')"
                     class="h-10 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   >
                     <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
@@ -917,13 +926,13 @@ async function saveForwardAuth() {
                     @click="addGroupRoleMapping('oidc')"
                   >
                     <Plus class="size-3.5" />
-                    Add
+                    {{ t('settingsAuth.add') }}
                   </Button>
                 </div>
               </div>
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:col-span-2 sm:min-h-0">
                 <input v-model="settings.oidc.allow_insecure_tls" type="checkbox" class="size-4 rounded accent-primary" />
-                Allow self-signed / insecure TLS certificates for this provider
+                {{ t('settingsAuth.allowInsecureTlsProvider') }}
               </label>
             </div>
           </div>
@@ -937,7 +946,7 @@ async function saveForwardAuth() {
 
           <div class="flex flex-wrap gap-2">
             <Button size="sm" class="h-10 sm:h-8" :disabled="savingOidc" @click="saveOidc">
-              {{ savingOidc ? 'Saving…' : 'Save OIDC' }}
+              {{ savingOidc ? t('common.saving') : t('settingsAuth.saveOidc') }}
             </Button>
             <Button
               size="sm"
@@ -946,7 +955,7 @@ async function saveForwardAuth() {
               :disabled="testingOidc || !settings.oidc.issuer_url.trim()"
               @click="testOidcDiscovery"
             >
-              {{ testingOidc ? 'Testing…' : 'Test Discovery' }}
+              {{ testingOidc ? t('settingsAuth.testing') : t('settingsAuth.testDiscovery') }}
             </Button>
           </div>
         </CardContent>
@@ -955,11 +964,11 @@ async function saveForwardAuth() {
           v-else-if="savedEnabled.oidc"
           class="flex flex-col gap-3 border-t p-4 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:p-6"
         >
-          <span>OIDC login will be disabled once saved.</span>
+          <span>{{ t('settingsAuth.oidcDisablePending') }}</span>
           <div class="flex flex-wrap gap-2 shrink-0">
-            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.oidc.enabled = true">Cancel</Button>
+            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.oidc.enabled = true">{{ t('common.cancel') }}</Button>
             <Button size="sm" variant="destructive" class="h-10 sm:h-8" :disabled="savingOidc" @click="saveOidc">
-              {{ savingOidc ? 'Disabling…' : 'Disable OIDC' }}
+              {{ savingOidc ? t('settingsAuth.disabling') : t('settingsAuth.disableOidc') }}
             </Button>
           </div>
         </CardContent>
@@ -971,20 +980,20 @@ async function saveForwardAuth() {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <Play class="size-4 shrink-0 text-muted-foreground" />
-              Plex Login (PIN OAuth)
+              {{ t('settingsAuth.plexCardTitle') }}
               <Badge
                 :variant="savedEnabled.plex ? 'secondary' : 'outline'"
                 class="text-[10px]"
                 :class="savedEnabled.plex ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.plex ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.plex ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
               <Badge v-if="plexDirty" variant="outline" class="border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300">
-                Unsaved changes
+                {{ t('settingsAuth.unsavedChanges') }}
               </Badge>
             </CardTitle>
             <CardDescription>
-              Authenticate with plex.tv and restrict access to owners and shared users of your Plex Media Server.
+              {{ t('settingsAuth.plexCardDesc') }}
             </CardDescription>
           </div>
 
@@ -992,10 +1001,10 @@ async function saveForwardAuth() {
             <input
               v-model="settings.plex.enabled"
               type="checkbox"
-              aria-label="Enable Plex login"
+              :aria-label="t('settingsAuth.enablePlexAria')"
               class="size-4 cursor-pointer rounded accent-primary"
             />
-            <span class="text-xs text-muted-foreground sm:hidden">Enabled</span>
+            <span class="text-xs text-muted-foreground sm:hidden">{{ t('settingsAuth.enabledBadge') }}</span>
           </label>
         </CardHeader>
 
@@ -1003,17 +1012,17 @@ async function saveForwardAuth() {
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
               <Label for="plex-machine-id">
-                PMS Machine Identifier <span class="text-destructive">*</span>
+                {{ t('settingsAuth.pmsMachineIdLabel') }} <span class="text-destructive">*</span>
               </Label>
               <Input
                 id="plex-machine-id"
                 v-model="settings.plex.server_machine_id"
                 class="text-base sm:text-sm"
-                placeholder="Required to restrict access to your server"
+                :placeholder="t('settingsAuth.pmsMachineIdPlaceholder')"
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="plex-default-role">Default Role for Shared Users</Label>
+              <Label for="plex-default-role">{{ t('settingsAuth.plexDefaultRoleLabel') }}</Label>
               <select
                 id="plex-default-role"
                 v-model="settings.plex.default_role"
@@ -1028,9 +1037,12 @@ async function saveForwardAuth() {
             v-if="plexMissingMachineId"
             class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
           >
-            <strong>Required:</strong> Enter your <em>PMS Machine Identifier</em> before enabling Plex login so only
-            your server's owner and (optionally) shared users can sign in. You can find it in Plex Web under
-            <strong>Settings → General</strong> or in any server URL (<code class="font-mono">machineIdentifier</code>).
+            <strong>{{ t('settingsAuth.plexMissingMachinePrefix') }}</strong>
+            {{ t('settingsAuth.plexMissingMachineBeforeEm') }}
+            <em>{{ t('settingsAuth.pmsMachineIdLabel') }}</em>
+            {{ t('settingsAuth.plexMissingMachineAfterEm') }}
+            <strong>{{ t('settingsAuth.plexMissingMachineSettingsPath') }}</strong>
+            {{ t('settingsAuth.plexMissingMachineBeforeCode') }}<code class="font-mono">machineIdentifier</code>{{ t('settingsAuth.plexMissingMachineAfterCode') }}
           </div>
 
           <div class="flex flex-wrap gap-x-6 gap-y-2">
@@ -1044,16 +1056,16 @@ async function saveForwardAuth() {
                 class="size-4 rounded accent-primary"
                 :disabled="plexMissingMachineId"
               />
-              Allow shared Plex server users
+              {{ t('settingsAuth.allowSharedPlexUsers') }}
             </label>
             <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
               <input v-model="settings.plex.auto_provision" type="checkbox" class="size-4 rounded accent-primary" />
-              Auto-provision new users on first login
+              {{ t('settingsAuth.autoProvisionLabel') }}
             </label>
           </div>
 
           <Button size="sm" class="h-10 sm:h-8" :disabled="savingPlex || plexMissingMachineId" @click="savePlex">
-            {{ savingPlex ? 'Saving…' : 'Save Plex' }}
+            {{ savingPlex ? t('common.saving') : t('settingsAuth.savePlex') }}
           </Button>
         </CardContent>
 
@@ -1061,11 +1073,11 @@ async function saveForwardAuth() {
           v-else-if="savedEnabled.plex"
           class="flex flex-col gap-3 border-t p-4 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:p-6"
         >
-          <span>Plex login will be disabled once saved.</span>
+          <span>{{ t('settingsAuth.plexDisablePending') }}</span>
           <div class="flex flex-wrap gap-2 shrink-0">
-            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.plex.enabled = true">Cancel</Button>
+            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.plex.enabled = true">{{ t('common.cancel') }}</Button>
             <Button size="sm" variant="destructive" class="h-10 sm:h-8" :disabled="savingPlex" @click="savePlex">
-              {{ savingPlex ? 'Disabling…' : 'Disable Plex' }}
+              {{ savingPlex ? t('settingsAuth.disabling') : t('settingsAuth.disablePlex') }}
             </Button>
           </div>
         </CardContent>
@@ -1077,20 +1089,20 @@ async function saveForwardAuth() {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <Tv class="size-4 shrink-0 text-muted-foreground" />
-              Jellyfin / Emby Login
+              {{ t('settingsAuth.jellyfinCardTitle') }}
               <Badge
                 :variant="savedEnabled.jellyfin ? 'secondary' : 'outline'"
                 class="text-[10px]"
                 :class="savedEnabled.jellyfin ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.jellyfin ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.jellyfin ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
               <Badge v-if="jellyfinDirty" variant="outline" class="border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300">
-                Unsaved changes
+                {{ t('settingsAuth.unsavedChanges') }}
               </Badge>
             </CardTitle>
             <CardDescription>
-              Authenticate directly against your Jellyfin or Emby server.
+              {{ t('settingsAuth.jellyfinCardDesc') }}
             </CardDescription>
           </div>
 
@@ -1098,17 +1110,17 @@ async function saveForwardAuth() {
             <input
               v-model="settings.jellyfin.enabled"
               type="checkbox"
-              aria-label="Enable Jellyfin or Emby login"
+              :aria-label="t('settingsAuth.enableJellyfinAria')"
               class="size-4 cursor-pointer rounded accent-primary"
             />
-            <span class="text-xs text-muted-foreground sm:hidden">Enabled</span>
+            <span class="text-xs text-muted-foreground sm:hidden">{{ t('settingsAuth.enabledBadge') }}</span>
           </label>
         </CardHeader>
 
         <CardContent v-if="settings.jellyfin.enabled" class="space-y-4 border-t p-4 sm:p-6">
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="jf-server-type">Server Type</Label>
+              <Label for="jf-server-type">{{ t('settingsAuth.serverTypeLabel') }}</Label>
               <select
                 id="jf-server-type"
                 v-model="settings.jellyfin.server_type"
@@ -1119,7 +1131,7 @@ async function saveForwardAuth() {
               </select>
             </div>
             <div class="space-y-1.5">
-              <Label for="jf-server-url">Server URL</Label>
+              <Label for="jf-server-url">{{ t('settingsAuth.serverUrlLabel') }}</Label>
               <Input
                 id="jf-server-url"
                 v-model="settings.jellyfin.server_url"
@@ -1128,7 +1140,7 @@ async function saveForwardAuth() {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="jf-default-role">Default Role (Non-Admin Users)</Label>
+              <Label for="jf-default-role">{{ t('settingsAuth.jellyfinDefaultRoleLabel') }}</Label>
               <select
                 id="jf-default-role"
                 v-model="settings.jellyfin.default_role"
@@ -1137,13 +1149,15 @@ async function saveForwardAuth() {
                 <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
               </select>
               <p class="text-[11px] text-muted-foreground">
-                Note: Jellyfin / Emby server administrators are automatically assigned the Marquee <strong>Admin</strong> role.
+                {{ t('settingsAuth.jellyfinAdminNotePrefix') }}
+                <strong>{{ t('settingsAuth.jellyfinAdminNoteStrong') }}</strong>
+                {{ t('settingsAuth.jellyfinAdminNoteSuffix') }}
               </p>
             </div>
             <div class="flex items-end pb-1">
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
                 <input v-model="settings.jellyfin.auto_provision" type="checkbox" class="size-4 rounded accent-primary" />
-                Auto-provision new users on first login
+                {{ t('settingsAuth.autoProvisionLabel') }}
               </label>
             </div>
           </div>
@@ -1158,12 +1172,12 @@ async function saveForwardAuth() {
                 class="size-3.5 transition-transform"
                 :class="{ 'rotate-180': showJellyfinAdvanced }"
               />
-              Advanced options
+              {{ t('settingsAuth.advancedOptions') }}
             </button>
             <div v-if="showJellyfinAdvanced" class="mt-3 rounded-md border bg-background/50 p-3">
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:min-h-0">
                 <input v-model="settings.jellyfin.allow_insecure_tls" type="checkbox" class="size-4 rounded accent-primary" />
-                Allow self-signed / insecure TLS certificates
+                {{ t('settingsAuth.allowInsecureTls') }}
               </label>
             </div>
           </div>
@@ -1177,7 +1191,7 @@ async function saveForwardAuth() {
 
           <div class="flex flex-wrap gap-2">
             <Button size="sm" class="h-10 sm:h-8" :disabled="savingJellyfin" @click="saveJellyfin">
-              {{ savingJellyfin ? 'Saving…' : 'Save Jellyfin/Emby' }}
+              {{ savingJellyfin ? t('common.saving') : t('settingsAuth.saveJellyfin') }}
             </Button>
             <Button
               size="sm"
@@ -1186,7 +1200,7 @@ async function saveForwardAuth() {
               :disabled="testingJellyfin || !settings.jellyfin.server_url.trim()"
               @click="testJellyfin"
             >
-              {{ testingJellyfin ? 'Testing…' : 'Test Connection' }}
+              {{ testingJellyfin ? t('settingsAuth.testing') : t('settingsAuth.testConnection') }}
             </Button>
           </div>
         </CardContent>
@@ -1195,11 +1209,11 @@ async function saveForwardAuth() {
           v-else-if="savedEnabled.jellyfin"
           class="flex flex-col gap-3 border-t p-4 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:p-6"
         >
-          <span>Jellyfin/Emby login will be disabled once saved.</span>
+          <span>{{ t('settingsAuth.jellyfinDisablePending') }}</span>
           <div class="flex flex-wrap gap-2 shrink-0">
-            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.jellyfin.enabled = true">Cancel</Button>
+            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.jellyfin.enabled = true">{{ t('common.cancel') }}</Button>
             <Button size="sm" variant="destructive" class="h-10 sm:h-8" :disabled="savingJellyfin" @click="saveJellyfin">
-              {{ savingJellyfin ? 'Disabling…' : 'Disable Jellyfin/Emby' }}
+              {{ savingJellyfin ? t('settingsAuth.disabling') : t('settingsAuth.disableJellyfin') }}
             </Button>
           </div>
         </CardContent>
@@ -1211,27 +1225,27 @@ async function saveForwardAuth() {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <ShieldAlert class="size-4 shrink-0 text-muted-foreground" />
-              Trusted Header / Forward-Auth
+              {{ t('settingsAuth.forwardAuthCardTitle') }}
               <Badge
                 :variant="savedEnabled.forward_auth ? 'secondary' : 'outline'"
                 class="text-[10px]"
                 :class="savedEnabled.forward_auth ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
               >
-                {{ savedEnabled.forward_auth ? 'Enabled' : 'Disabled' }}
+                {{ savedEnabled.forward_auth ? t('settingsAuth.enabledBadge') : t('settingsAuth.disabledBadge') }}
               </Badge>
               <Badge
                 v-if="!settings.trusted_proxies_configured"
                 variant="outline"
                 class="border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300"
               >
-                Requires TRUSTED_PROXIES
+                {{ t('settingsAuth.requiresTrustedProxiesBadge') }}
               </Badge>
               <Badge v-if="forwardAuthDirty" variant="outline" class="border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300">
-                Unsaved changes
+                {{ t('settingsAuth.unsavedChanges') }}
               </Badge>
             </CardTitle>
             <CardDescription>
-              Authelia, Authentik, Pangolin, Tailscale Serve, or Cloudflare Access (with JWKS verification).
+              {{ t('settingsAuth.forwardAuthCardDesc') }}
             </CardDescription>
           </div>
 
@@ -1242,11 +1256,11 @@ async function saveForwardAuth() {
             <input
               v-model="settings.forward_auth.enabled"
               type="checkbox"
-              aria-label="Enable Trusted Header / Forward-Auth"
+              :aria-label="t('settingsAuth.enableForwardAuthAria')"
               class="size-4 rounded accent-primary"
               :disabled="!settings.trusted_proxies_configured"
             />
-            <span class="text-xs text-muted-foreground sm:hidden">Enabled</span>
+            <span class="text-xs text-muted-foreground sm:hidden">{{ t('settingsAuth.enabledBadge') }}</span>
           </label>
         </CardHeader>
 
@@ -1255,31 +1269,36 @@ async function saveForwardAuth() {
           class="border-t p-4 sm:p-6"
         >
           <div class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
-            <strong>Action required:</strong> Configure <code class="font-mono">TRUSTED_PROXIES</code> in
-            <strong>Settings → General</strong> (with your reverse proxy's IP or CIDR) before enabling Forward-Auth.
-            Wildcard ranges like <code class="font-mono">0.0.0.0/0</code> are rejected for security.
+            <strong>{{ t('settingsAuth.forwardAuthActionRequired') }}</strong>
+            {{ t('settingsAuth.forwardAuthConfigurePrefix') }}
+            <code class="font-mono">TRUSTED_PROXIES</code>
+            {{ t('settingsAuth.forwardAuthConfigureIn') }}
+            <strong>{{ t('settingsAuth.forwardAuthSettingsPath') }}</strong>
+            {{ t('settingsAuth.forwardAuthConfigureSuffix') }}
+            <code class="font-mono">0.0.0.0/0</code>
+            {{ t('settingsAuth.forwardAuthWildcardSuffix') }}
           </div>
         </CardContent>
 
         <CardContent v-if="settings.forward_auth.enabled" class="space-y-4 border-t p-4 sm:p-6">
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="fa-preset">Proxy / Identity Preset</Label>
+              <Label for="fa-preset">{{ t('settingsAuth.proxyPresetLabel') }}</Label>
               <select
                 id="fa-preset"
                 v-model="settings.forward_auth.preset"
                 class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
               >
-                <option value="authelia">Authelia (Remote-User / Remote-Groups)</option>
-                <option value="authentik">Authentik (X-authentik-*)</option>
-                <option value="pangolin">Pangolin (Remote-User / Remote-Groups)</option>
-                <option value="tailscale">Tailscale Serve (Tailscale-User-Login)</option>
-                <option value="cloudflare">Cloudflare Access (JWKS Verified)</option>
-                <option value="custom">Custom Headers</option>
+                <option value="authelia">{{ t('settingsAuth.presets.authelia') }}</option>
+                <option value="authentik">{{ t('settingsAuth.presets.authentik') }}</option>
+                <option value="pangolin">{{ t('settingsAuth.presets.pangolin') }}</option>
+                <option value="tailscale">{{ t('settingsAuth.presets.tailscale') }}</option>
+                <option value="cloudflare">{{ t('settingsAuth.presets.cloudflare') }}</option>
+                <option value="custom">{{ t('settingsAuth.presets.custom') }}</option>
               </select>
             </div>
             <div class="space-y-1.5">
-              <Label for="fa-default-role">Default Role</Label>
+              <Label for="fa-default-role">{{ t('settingsAuth.defaultRoleLabel') }}</Label>
               <select
                 id="fa-default-role"
                 v-model="settings.forward_auth.default_role"
@@ -1292,7 +1311,7 @@ async function saveForwardAuth() {
 
           <div v-if="settings.forward_auth.preset === 'cloudflare'" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="fa-cf-domain">Cloudflare Team Domain</Label>
+              <Label for="fa-cf-domain">{{ t('settingsAuth.cfTeamDomainLabel') }}</Label>
               <Input
                 id="fa-cf-domain"
                 v-model="settings.forward_auth.cf_team_domain"
@@ -1301,7 +1320,7 @@ async function saveForwardAuth() {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="fa-cf-aud">Application Audience (AUD) Tag</Label>
+              <Label for="fa-cf-aud">{{ t('settingsAuth.cfAudienceTagLabel') }}</Label>
               <Input
                 id="fa-cf-aud"
                 v-model="settings.forward_auth.cf_audience_tag"
@@ -1311,20 +1330,26 @@ async function saveForwardAuth() {
             <div class="space-y-2 sm:col-span-2">
               <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
                 <input v-model="settings.forward_auth.cf_verify_jwt" type="checkbox" class="size-4 rounded accent-primary" />
-                <span>Verify <code class="font-mono text-xs">Cf-Access-Jwt-Assertion</code> signature against Cloudflare JWKS (recommended)</span>
+                <span>
+                  {{ t('settingsAuth.cfVerifyJwtPrefix') }}
+                  <code class="font-mono text-xs">Cf-Access-Jwt-Assertion</code>
+                  {{ t('settingsAuth.cfVerifyJwtSuffix') }}
+                </span>
               </label>
               <div
                 v-if="!settings.forward_auth.cf_verify_jwt"
                 class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300"
               >
-                Warning: Disabling JWKS verification trusts the raw Cloudflare email header from <code>TRUSTED_PROXIES</code> without cryptographic signature validation. Only disable if your proxy already verifies Cloudflare Access JWTs.
+                {{ t('settingsAuth.cfVerifyWarningPrefix') }}
+                <code>TRUSTED_PROXIES</code>
+                {{ t('settingsAuth.cfVerifyWarningSuffix') }}
               </div>
             </div>
           </div>
 
           <div v-if="settings.forward_auth.preset === 'custom'" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="fa-user-header">User Header</Label>
+              <Label for="fa-user-header">{{ t('settingsAuth.userHeaderLabel') }}</Label>
               <Input
                 id="fa-user-header"
                 v-model="settings.forward_auth.user_header"
@@ -1333,7 +1358,7 @@ async function saveForwardAuth() {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="fa-email-header">Email Header</Label>
+              <Label for="fa-email-header">{{ t('settingsAuth.emailHeaderLabel') }}</Label>
               <Input
                 id="fa-email-header"
                 v-model="settings.forward_auth.email_header"
@@ -1342,7 +1367,7 @@ async function saveForwardAuth() {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="fa-groups-header">Groups Header</Label>
+              <Label for="fa-groups-header">{{ t('settingsAuth.groupsHeaderLabel') }}</Label>
               <Input
                 id="fa-groups-header"
                 v-model="settings.forward_auth.groups_header"
@@ -1351,7 +1376,7 @@ async function saveForwardAuth() {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="fa-group-delim">Group Delimiter</Label>
+              <Label for="fa-group-delim">{{ t('settingsAuth.groupDelimiterLabel') }}</Label>
               <Input
                 id="fa-group-delim"
                 v-model="settings.forward_auth.group_delimiter"
@@ -1363,9 +1388,9 @@ async function saveForwardAuth() {
 
           <div class="space-y-2 rounded-md border bg-background/50 p-3">
             <div>
-              <Label class="text-xs">Group → Role Mapping</Label>
+              <Label class="text-xs">{{ t('settingsAuth.groupRoleMappingLabel') }}</Label>
               <p class="text-[11px] text-muted-foreground">
-                Map incoming groups header values to Marquee roles (case-insensitive). Unmatched users fall back to the Default Role.
+                {{ t('settingsAuth.forwardAuthGroupRoleHint') }}
               </p>
             </div>
             <div
@@ -1380,7 +1405,7 @@ async function saveForwardAuth() {
                 <code class="min-w-0 flex-1 break-all font-mono">{{ groupName }}</code>
                 <select
                   :value="roleName"
-                  aria-label="Mapped Marquee role"
+                  :aria-label="t('settingsAuth.mappedRoleAria')"
                   class="h-10 sm:h-7 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                   @change="updateGroupRoleMapping('forward_auth', String(groupName), ($event.target as HTMLSelectElement).value)"
                 >
@@ -1391,7 +1416,7 @@ async function saveForwardAuth() {
                   size="icon"
                   variant="ghost"
                   class="size-10 sm:size-7 shrink-0"
-                  :aria-label="`Remove Forward-Auth group mapping ${groupName}`"
+                  :aria-label="t('settingsAuth.removeFaGroupAria', { group: String(groupName) })"
                   @click="removeGroupRoleMapping('forward_auth', String(groupName))"
                 >
                   <X class="size-3.5 text-destructive" />
@@ -1401,13 +1426,13 @@ async function saveForwardAuth() {
             <div class="flex flex-wrap items-center gap-2">
               <Input
                 v-model="newFaGroup"
-                placeholder="Group name (e.g. admins)"
+                :placeholder="t('settingsAuth.faGroupPlaceholder')"
                 class="h-10 sm:h-8 min-w-0 flex-1 text-base sm:text-xs"
                 @keyup.enter.prevent="addGroupRoleMapping('forward_auth')"
               />
               <select
                 v-model="newFaRole"
-                aria-label="Role for new Forward-Auth group mapping"
+                :aria-label="t('settingsAuth.newFaRoleAria')"
                 class="h-10 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
               >
                 <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
@@ -1421,18 +1446,18 @@ async function saveForwardAuth() {
                 @click="addGroupRoleMapping('forward_auth')"
               >
                 <Plus class="size-3.5" />
-                Add
+                {{ t('settingsAuth.add') }}
               </Button>
             </div>
           </div>
 
           <label class="flex min-h-10 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
             <input v-model="settings.forward_auth.auto_provision" type="checkbox" class="size-4 rounded accent-primary" />
-            Auto-provision new users on first login
+            {{ t('settingsAuth.autoProvisionLabel') }}
           </label>
 
           <Button size="sm" class="h-10 sm:h-8" :disabled="savingForwardAuth" @click="saveForwardAuth">
-            {{ savingForwardAuth ? 'Saving…' : 'Save Forward-Auth' }}
+            {{ savingForwardAuth ? t('common.saving') : t('settingsAuth.saveForwardAuth') }}
           </Button>
         </CardContent>
 
@@ -1440,11 +1465,11 @@ async function saveForwardAuth() {
           v-else-if="savedEnabled.forward_auth"
           class="flex flex-col gap-3 border-t p-4 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:p-6"
         >
-          <span>Forward-Auth will be disabled once saved.</span>
+          <span>{{ t('settingsAuth.forwardAuthDisablePending') }}</span>
           <div class="flex flex-wrap gap-2 shrink-0">
-            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.forward_auth.enabled = true">Cancel</Button>
+            <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="settings.forward_auth.enabled = true">{{ t('common.cancel') }}</Button>
             <Button size="sm" variant="destructive" class="h-10 sm:h-8" :disabled="savingForwardAuth" @click="saveForwardAuth">
-              {{ savingForwardAuth ? 'Disabling…' : 'Disable Forward-Auth' }}
+              {{ savingForwardAuth ? t('settingsAuth.disabling') : t('settingsAuth.disableForwardAuth') }}
             </Button>
           </div>
         </CardContent>

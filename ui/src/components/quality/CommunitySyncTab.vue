@@ -12,16 +12,20 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch, getBasePath } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
 import type { CatalogProfileEntry, SyncSource, SyncSummary } from '@/lib/quality'
 import { useAuthStore } from '@/stores/auth'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   syncSources: SyncSource[]
@@ -56,7 +60,7 @@ async function copyUrl(key: string, value: string) {
       if (copiedKey.value === key) copiedKey.value = null
     }, 1800)
   } else {
-    emit('error', 'Could not copy to clipboard — please select and copy manually.')
+    emit('error', t('qualityCommunity.copyFailed'))
   }
 }
 
@@ -77,9 +81,9 @@ async function generateScopedApiKey() {
     )
     generatedRawKey.value = res.raw_key
     generatedKeyName.value = res.key.name
-    emit('notify', `Created scoped API key "${res.key.name}" for Profilarr / Recyclarr.`)
+    emit('notify', t('qualityCommunity.createdKeyNotice', { name: res.key.name }))
   } catch (err) {
-    emit('error', err instanceof ApiError ? err.displayMessage() : 'Failed to create API key')
+    emit('error', formatApiError(err, 'qualityCommunity.createKeyFailed'))
   } finally {
     generatingKey.value = false
   }
@@ -123,10 +127,10 @@ async function loadCatalog() {
     catalogEntries.value = entries
     selectedUrls.value = []
     if (!entries.length) {
-      emit('notify', 'No profiles found in that repository path.')
+      emit('notify', t('qualityCommunity.noProfilesFound'))
     }
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to load community catalog')
+    emit('error', formatApiError(err, 'qualityCommunity.loadCatalogFailed'))
   } finally {
     catalogLoading.value = false
   }
@@ -160,13 +164,17 @@ async function importSelected() {
     })
     emit(
       'notify',
-      `Imported ${res.profiles_synced} profile(s) and ${res.formats_synced} custom format(s) from ${res.kind}.`,
+      t('qualityCommunity.importedCatalogNotice', {
+        profiles: res.profiles_synced,
+        formats: res.formats_synced,
+        kind: res.kind,
+      }),
     )
     selectedUrls.value = []
     emit('reload')
     await loadCatalog()
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Catalog import failed')
+    emit('error', formatApiError(err, 'qualityCommunity.importCatalogFailed'))
   } finally {
     catalogImporting.value = false
   }
@@ -216,10 +224,10 @@ async function addSyncSource() {
         media_type: syncMediaType.value,
       }),
     })
-    emit('notify', 'Added sync source.')
+    emit('notify', t('qualityCommunity.addedSyncSource'))
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to add sync source')
+    emit('error', formatApiError(err, 'qualityCommunity.addSyncSourceFailed'))
   }
 }
 
@@ -229,10 +237,16 @@ async function triggerSync(id: string) {
     const res = await apiFetch<SyncSummary>(`/api/v1/quality/sync/sources/${id}/run`, {
       method: 'POST',
     })
-    emit('notify', `Synced ${res.profiles_synced} profile(s) and ${res.formats_synced} format(s).`)
+    emit(
+      'notify',
+      t('qualityCommunity.syncedNotice', {
+        profiles: res.profiles_synced,
+        formats: res.formats_synced,
+      }),
+    )
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Sync failed')
+    emit('error', formatApiError(err, 'qualityCommunity.syncFailed'))
   } finally {
     syncingId.value = null
   }
@@ -247,10 +261,13 @@ async function toggleSyncSource(id: string, enabled: boolean) {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     })
-    emit('notify', enabled ? 'Auto-sync enabled for repository.' : 'Auto-sync paused for repository.')
+    emit(
+      'notify',
+      enabled ? t('qualityCommunity.autoSyncEnabled') : t('qualityCommunity.autoSyncPaused'),
+    )
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to update sync source')
+    emit('error', formatApiError(err, 'qualityCommunity.updateSyncSourceFailed'))
   } finally {
     togglingId.value = null
   }
@@ -259,10 +276,10 @@ async function toggleSyncSource(id: string, enabled: boolean) {
 async function deleteSyncSource(id: string) {
   try {
     await apiFetch(`/api/v1/quality/sync/sources/${id}`, { method: 'DELETE' })
-    emit('notify', 'Removed sync source.')
+    emit('notify', t('qualityCommunity.removedSyncSource'))
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to remove sync source')
+    emit('error', formatApiError(err, 'qualityCommunity.removeSyncSourceFailed'))
   }
 }
 
@@ -285,10 +302,16 @@ async function importRaw() {
       }),
     })
     importPayload.value = ''
-    emit('notify', `Imported ${res.profiles_synced} profile(s) and ${res.formats_synced} format(s).`)
+    emit(
+      'notify',
+      t('qualityCommunity.importedRawNotice', {
+        profiles: res.profiles_synced,
+        formats: res.formats_synced,
+      }),
+    )
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Direct import failed')
+    emit('error', formatApiError(err, 'qualityCommunity.importRawFailed'))
   } finally {
     importing.value = false
   }
@@ -303,12 +326,12 @@ async function importRaw() {
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
-              Connect External Profilarr / Recyclarr
-              <Badge class="text-[10px]">/api/v3 Ready</Badge>
+              {{ t('qualityCommunity.externalTitle') }}
+              <Badge class="text-[10px]">{{ t('qualityCommunity.externalBadge') }}</Badge>
             </CardTitle>
             <CardDescription>
-              Already running a Profilarr or Recyclarr container? Point it at the URLs below and generate a scoped API key right here (or manage existing keys in
-              <strong>Settings → Security &amp; Audit</strong>).
+              {{ t('qualityCommunity.externalDescPrefix') }}
+              <strong>{{ t('qualityCommunity.externalDescSecurity') }}</strong>{{ t('qualityCommunity.externalDescSuffix') }}
             </CardDescription>
           </div>
           <div class="flex flex-wrap items-center gap-3 text-xs">
@@ -316,14 +339,14 @@ async function importRaw() {
               to="/settings/integrations"
               class="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline"
             >
-              External Apps &amp; YAML
+              {{ t('qualityCommunity.externalAppsLink') }}
               <ExternalLink class="size-3" />
             </RouterLink>
             <RouterLink
               to="/settings/security?preset=profilarr"
               class="inline-flex items-center gap-1 text-primary hover:underline"
             >
-              Manage API Keys
+              {{ t('qualityCommunity.manageApiKeysLink') }}
               <ExternalLink class="size-3" />
             </RouterLink>
           </div>
@@ -333,7 +356,7 @@ async function importRaw() {
         <div class="grid gap-3 sm:grid-cols-2">
           <div class="min-w-0 space-y-1.5 rounded-lg border border-border bg-muted/20 p-3">
             <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-semibold">Movies (Connect as Radarr)</span>
+              <span class="text-xs font-semibold">{{ t('qualityCommunity.moviesAsRadarr') }}</span>
               <Badge variant="outline" class="shrink-0 text-[10px]">Radarr v3</Badge>
             </div>
             <div class="flex items-center gap-2">
@@ -344,8 +367,8 @@ async function importRaw() {
                 size="icon"
                 variant="outline"
                 class="size-10 sm:size-8 shrink-0"
-                title="Copy Radarr v3 URL"
-                aria-label="Copy Radarr v3 URL"
+                :title="t('qualityCommunity.copyRadarrUrl')"
+                :aria-label="t('qualityCommunity.copyRadarrUrl')"
                 @click="copyUrl('radarr', radarrUrl)"
               >
                 <Check v-if="copiedKey === 'radarr'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -356,7 +379,7 @@ async function importRaw() {
 
           <div class="min-w-0 space-y-1.5 rounded-lg border border-border bg-muted/20 p-3">
             <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-semibold">TV Shows (Connect as Sonarr)</span>
+              <span class="text-xs font-semibold">{{ t('qualityCommunity.tvAsSonarr') }}</span>
               <Badge variant="outline" class="shrink-0 text-[10px]">Sonarr v3</Badge>
             </div>
             <div class="flex items-center gap-2">
@@ -367,8 +390,8 @@ async function importRaw() {
                 size="icon"
                 variant="outline"
                 class="size-10 sm:size-8 shrink-0"
-                title="Copy Sonarr v3 URL"
-                aria-label="Copy Sonarr v3 URL"
+                :title="t('qualityCommunity.copySonarrUrl')"
+                :aria-label="t('qualityCommunity.copySonarrUrl')"
                 @click="copyUrl('sonarr', sonarrUrl)"
               >
                 <Check v-if="copiedKey === 'sonarr'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -383,9 +406,9 @@ async function importRaw() {
           <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
             <div class="min-w-0 flex-1 space-y-1">
               <Label for="profilarr-quick-key-name" class="text-xs">
-                Quick-Create Scoped API Key
+                {{ t('qualityCommunity.quickCreateKeyLabel') }}
                 <span class="font-normal text-muted-foreground">
-                  (scopes: <code class="font-mono">library.view</code>, <code class="font-mono">system.settings</code>)
+                  ({{ t('qualityCommunity.scopesLabel') }} <code class="font-mono">library.view</code>, <code class="font-mono">system.settings</code>)
                 </span>
               </Label>
               <Input
@@ -404,7 +427,7 @@ async function importRaw() {
               @click="generateScopedApiKey"
             >
               <Key class="size-3.5" />
-              {{ generatingKey ? 'Generating…' : 'Generate API Key' }}
+              {{ generatingKey ? t('qualityCommunity.generating') : t('qualityCommunity.generateApiKey') }}
             </Button>
           </div>
 
@@ -417,17 +440,17 @@ async function importRaw() {
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
                 <p class="font-semibold text-emerald-700 dark:text-emerald-300">
-                  API key “{{ generatedKeyName }}” created — copy it now
+                  {{ t('qualityCommunity.keyCreatedTitle', { name: generatedKeyName }) }}
                 </p>
                 <p class="text-muted-foreground">
-                  For security, this key is only shown once. You can revoke it anytime in Settings → Security &amp; Audit.
+                  {{ t('qualityCommunity.keyCreatedHint') }}
                 </p>
               </div>
               <Button
                 size="icon"
                 variant="ghost"
                 class="size-8 shrink-0"
-                aria-label="Dismiss generated API key"
+                :aria-label="t('qualityCommunity.dismissKeyAria')"
                 @click="generatedRawKey = null"
               >
                 <X class="size-3.5" />
@@ -445,7 +468,7 @@ async function importRaw() {
               >
                 <Check v-if="copiedKey === 'api-key'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
                 <Copy v-else class="size-3.5" />
-                {{ copiedKey === 'api-key' ? 'Copied' : 'Copy' }}
+                {{ copiedKey === 'api-key' ? t('qualityCommunity.copied') : t('qualityCommunity.copy') }}
               </Button>
             </div>
           </div>
@@ -456,9 +479,9 @@ async function importRaw() {
     <!-- Native Community Catalog (Zero-Container Sync) -->
     <Card>
       <CardHeader class="pb-3">
-        <CardTitle class="text-base">Community Profile Catalog (Built-In Sync)</CardTitle>
+        <CardTitle class="text-base">{{ t('qualityCommunity.catalogTitle') }}</CardTitle>
         <CardDescription>
-          Pull profiles directly from <strong>Profilarr (Dictionarry)</strong> or <strong>TRaSH Guides</strong> without running any external container. Select as many profiles as you want—Marquee only imports the Custom Formats they need.
+          {{ t('qualityCommunity.catalogDescPrefix') }} <strong>Profilarr (Dictionarry)</strong> {{ t('qualityCommunity.catalogDescOr') }} <strong>TRaSH Guides</strong> {{ t('qualityCommunity.catalogDescSuffix') }}
         </CardDescription>
       </CardHeader>
       <CardContent class="space-y-4">
@@ -468,41 +491,41 @@ async function importRaw() {
             :variant="catalogKind === 'profilarr' ? 'default' : 'outline'"
             @click="selectEcosystem('profilarr')"
           >
-            Profilarr / Dictionarry (YAML)
+            {{ t('qualityCommunity.profilarrYaml') }}
           </Button>
           <Button
             size="sm"
             :variant="catalogKind === 'trash' ? 'default' : 'outline'"
             @click="selectEcosystem('trash')"
           >
-            TRaSH Guides (JSON)
+            {{ t('qualityCommunity.trashJson') }}
           </Button>
         </div>
 
         <div class="grid gap-3 sm:grid-cols-12 items-end">
           <div class="sm:col-span-6 space-y-1">
-            <Label class="text-xs">Repository URL</Label>
+            <Label class="text-xs">{{ t('qualityCommunity.repoUrl') }}</Label>
             <Input v-model="catalogRepoUrl" class="text-base sm:text-xs font-mono" />
           </div>
           <div class="sm:col-span-2 space-y-1">
-            <Label class="text-xs">Branch</Label>
+            <Label class="text-xs">{{ t('qualityCommunity.branch') }}</Label>
             <Input v-model="catalogBranch" class="text-base sm:text-xs font-mono" />
           </div>
           <div class="sm:col-span-2 space-y-1">
-            <Label class="text-xs">Media Type</Label>
+            <Label class="text-xs">{{ t('qualityCommunity.mediaType') }}</Label>
             <select
               v-model="catalogMediaType"
               class="flex h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
             >
-              <option value="movies">Movies</option>
-              <option value="tv">TV Shows</option>
-              <option value="anime">Anime</option>
+              <option value="movies">{{ t('common.movies') }}</option>
+              <option value="tv">{{ t('common.tvShows') }}</option>
+              <option value="anime">{{ t('common.anime') }}</option>
             </select>
           </div>
           <div class="sm:col-span-2">
             <Button size="sm" class="w-full" :disabled="catalogLoading" @click="loadCatalog">
               <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': catalogLoading }" />
-              Browse
+              {{ t('qualityCommunity.browse') }}
             </Button>
           </div>
         </div>
@@ -511,11 +534,11 @@ async function importRaw() {
         <div v-if="catalogEntries.length" class="space-y-3 pt-2 border-t border-border">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs text-muted-foreground">
-              Found {{ catalogEntries.length }} profile(s) · {{ selectedUrls.length }} selected
+              {{ t('qualityCommunity.foundProfilesSummary', { total: catalogEntries.length, selected: selectedUrls.length }) }}
             </span>
             <div class="flex items-center gap-2">
               <Button size="sm" variant="ghost" class="h-7 text-xs" @click="selectAllCatalog">
-                Select All
+                {{ t('qualityCommunity.selectAll') }}
               </Button>
               <Button
                 size="sm"
@@ -524,7 +547,7 @@ async function importRaw() {
                 @click="importSelected"
               >
                 <Download class="mr-1.5 h-3.5 w-3.5" />
-                Import Selected ({{ selectedUrls.length }})
+                {{ t('qualityCommunity.importSelected', { count: selectedUrls.length }) }}
               </Button>
             </div>
           </div>
@@ -550,7 +573,7 @@ async function importRaw() {
                 <span class="text-xs font-medium truncate">{{ entry.name }}</span>
               </div>
               <Badge v-if="entry.already_imported" variant="secondary" class="text-[10px] shrink-0">
-                Imported
+                {{ t('qualityCommunity.importedBadge') }}
               </Badge>
             </label>
           </div>
@@ -562,14 +585,14 @@ async function importRaw() {
     <div class="grid gap-5 lg:grid-cols-2">
       <Card>
         <CardHeader class="pb-3">
-          <CardTitle class="text-sm">Saved Sync Repositories</CardTitle>
+          <CardTitle class="text-sm">{{ t('qualityCommunity.savedReposTitle') }}</CardTitle>
           <CardDescription class="text-xs">
-            Save a TRaSH or Profilarr Git repo to re-sync all profiles with one click.
+            {{ t('qualityCommunity.savedReposDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-3">
           <div class="grid gap-2 sm:grid-cols-2">
-            <Input v-model="syncName" placeholder="Source name" class="h-9 sm:h-8 text-base sm:text-xs" />
+            <Input v-model="syncName" :placeholder="t('qualityCommunity.sourceNamePlaceholder')" class="h-9 sm:h-8 text-base sm:text-xs" />
             <select
               v-model="syncKind"
               class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
@@ -580,26 +603,26 @@ async function importRaw() {
             </select>
             <Input
               v-model="syncRepoUrl"
-              placeholder="GitHub repo URL"
+              :placeholder="t('qualityCommunity.repoUrlPlaceholder')"
               class="h-9 sm:h-8 text-base sm:text-xs font-mono sm:col-span-2"
             />
             <Input
               v-model="syncBranch"
-              placeholder="Branch (e.g. main or master)"
+              :placeholder="t('qualityCommunity.branchPlaceholder')"
               class="h-9 sm:h-8 text-base sm:text-xs font-mono"
             />
             <select
               v-model="syncMediaType"
               class="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
             >
-              <option value="movies">Movies</option>
-              <option value="tv">TV Shows</option>
-              <option value="anime">Anime</option>
+              <option value="movies">{{ t('common.movies') }}</option>
+              <option value="tv">{{ t('common.tvShows') }}</option>
+              <option value="anime">{{ t('common.anime') }}</option>
             </select>
           </div>
           <Button size="sm" variant="outline" @click="addSyncSource">
             <Plus class="mr-1.5 h-3.5 w-3.5" />
-            Save Repository
+            {{ t('qualityCommunity.saveRepository') }}
           </Button>
 
           <div v-if="props.syncSources.length" class="space-y-2 pt-2 border-t border-border">
@@ -615,11 +638,11 @@ async function importRaw() {
                   <Badge variant="outline" class="text-[10px] font-mono">{{ s.branch }}</Badge>
                   <Badge variant="secondary" class="text-[10px] uppercase">{{ s.media_type }}</Badge>
                   <Badge v-if="!s.enabled" variant="outline" class="text-[10px] uppercase text-muted-foreground">
-                    Paused
+                    {{ t('qualityCommunity.pausedBadge') }}
                   </Badge>
                 </div>
                 <div class="text-[11px] text-muted-foreground truncate">
-                  {{ s.last_status ?? 'Never synced' }}
+                  {{ s.last_status ?? t('qualityCommunity.neverSynced') }}
                 </div>
               </div>
               <div class="flex items-center gap-1 shrink-0">
@@ -630,13 +653,13 @@ async function importRaw() {
                   :disabled="togglingId === s.id"
                   @click="toggleSyncSource(s.id, !s.enabled)"
                 >
-                  {{ s.enabled ? 'Pause' : 'Enable' }}
+                  {{ s.enabled ? t('qualityCommunity.pause') : t('qualityCommunity.enable') }}
                 </Button>
                 <Button
                   size="sm"
                   variant="outline"
                   class="h-7 px-2 text-xs"
-                  aria-label="Sync repository now"
+                  :aria-label="t('qualityCommunity.syncNowAria')"
                   :disabled="syncingId === s.id"
                   @click="triggerSync(s.id)"
                 >
@@ -646,7 +669,7 @@ async function importRaw() {
                   size="sm"
                   variant="ghost"
                   class="h-7 px-2 text-destructive"
-                  aria-label="Delete sync repository"
+                  :aria-label="t('qualityCommunity.deleteRepoAria')"
                   @click="deleteSyncSource(s.id)"
                 >
                   <Trash2 class="h-3 w-3" />
@@ -659,9 +682,9 @@ async function importRaw() {
 
       <Card>
         <CardHeader class="pb-3">
-          <CardTitle class="text-sm">Direct YAML / JSON Import</CardTitle>
+          <CardTitle class="text-sm">{{ t('qualityCommunity.directImportTitle') }}</CardTitle>
           <CardDescription class="text-xs">
-            Paste any single Profilarr YAML or TRaSH JSON profile or custom format.
+            {{ t('qualityCommunity.directImportDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-2.5">
@@ -677,20 +700,20 @@ async function importRaw() {
               v-model="importMediaType"
               class="flex h-9 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-xs"
             >
-              <option value="movies">Movies</option>
-              <option value="tv">TV Shows</option>
-              <option value="any">Any</option>
+              <option value="movies">{{ t('common.movies') }}</option>
+              <option value="tv">{{ t('common.tvShows') }}</option>
+              <option value="any">{{ t('qualityCommunity.anyOption') }}</option>
             </select>
           </div>
           <textarea
             v-model="importPayload"
             rows="4"
-            placeholder="Paste Profilarr YAML or TRaSH JSON here..."
+            :placeholder="t('qualityCommunity.directImportPlaceholder')"
             class="w-full rounded-md border border-input bg-background p-2 text-base sm:text-xs font-mono"
           />
           <Button size="sm" :disabled="importing || !importPayload.trim()" @click="importRaw">
             <Upload class="mr-1.5 h-3.5 w-3.5" />
-            Import Payload
+            {{ t('qualityCommunity.importPayload') }}
           </Button>
         </CardContent>
       </Card>

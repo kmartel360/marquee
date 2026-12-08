@@ -10,7 +10,9 @@ pub mod libraries;
 pub mod logs;
 pub mod media_management;
 pub mod media_servers;
+pub mod native_api;
 pub mod notifications;
+pub mod openapi;
 pub mod providers;
 pub mod quality;
 pub mod security;
@@ -28,11 +30,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use chrono::{DateTime, Utc};
 use rust_embed::Embed;
 use sea_orm::DatabaseConnection;
 use serde::Serialize;
 use tower::ServiceBuilder;
 use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer, trace::TraceLayer};
+use utoipa::ToSchema;
 
 use crate::{
     auth::{
@@ -83,33 +87,49 @@ pub struct AppState {
     pub events: EventBus,
     pub scan_jobs: ScanJobStore,
     pub release_tokens: ReleaseTokenStore,
+    pub started_at: DateTime<Utc>,
+    pub api_key_touch_cache: moka::future::Cache<String, ()>,
 }
 
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    version: &'static str,
-    database: DatabaseHealth,
+/// Build the 5-minute TTL cache used to debounce `api_keys.last_used_at` writes.
+pub fn new_api_key_touch_cache() -> moka::future::Cache<String, ()> {
+    moka::future::Cache::builder()
+        .max_capacity(4096)
+        .time_to_live(Duration::from_secs(300))
+        .build()
 }
 
-#[derive(Serialize)]
-struct DatabaseHealth {
-    engine: DbEngine,
-    status: &'static str,
+#[derive(Serialize, ToSchema)]
+pub struct HealthResponse {
+    pub status: &'static str,
+    pub version: &'static str,
+    pub database: DatabaseHealth,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DatabaseHealth {
+    pub engine: DbEngine,
+    pub status: &'static str,
 }
 
 #[derive(Clone)]
-struct MountedBasePath(String);
+pub(crate) struct MountedBasePath(pub(crate) String);
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_v1_timed = Router::new()
         .route("/health", get(healthz))
+        .route("/openapi.json", get(openapi::openapi_json))
         .nest("/auth", auth::router(state.clone()))
         .nest("/logs", logs::router(state.clone()))
         .nest("/settings", settings::router())
         .nest("/settings/metadata", libraries::metadata_router())
         .nest("/libraries", libraries::libraries_router())
-        .nest("/library", libraries::library_items_router())
+        .nest(
+            "/library",
+            libraries::library_items_router().merge(native_api::library_extras_router()),
+        )
+        .nest("/wanted", native_api::wanted_router())
+        .nest("/tags", native_api::tags_router())
         .nest("/calendar", calendar::router())
         .nest("/media-management", media_management::router())
         .nest("/media-servers", media_servers::router())
@@ -143,6 +163,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let core_app = Router::new()
         .route("/", get(static_or_spa_fallback))
         .route("/healthz", get(healthz))
+        .route("/api/docs", get(openapi::api_docs_html))
+        .route("/api/docs/app.js", get(openapi::api_docs_js))
         .route("/api", get(arr_v3::api_version_info))
         .route("/radarr/api", get(arr_v3::api_version_info))
         .route("/sonarr/api", get(arr_v3::api_version_info))
@@ -189,7 +211,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     root.with_state(state).layer(outer_layers)
 }
 
-async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// Unauthenticated health and database connectivity check.
+#[utoipa::path(
+    get,
+    path = "/api/v1/health",
+    tag = "Health",
+    responses(
+        (status = 200, description = "Service and database healthy", body = HealthResponse),
+        (status = 503, description = "Database unavailable", body = crate::error::ErrorEnvelope)
+    )
+)]
+pub(crate) async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match db::health_check(&state.db).await {
         Ok(engine) => (
             StatusCode::OK,

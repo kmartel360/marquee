@@ -270,6 +270,48 @@ impl TaskRegistry {
                 last_message: None,
             },
         );
+        map.insert(
+            "anime_mapping_sync".to_string(),
+            TaskInfo {
+                id: "anime_mapping_sync".to_string(),
+                name: "Anime ID Mapping Sync".to_string(),
+                description: "Refreshes community anime cross-database ID mappings (Fribb anime-lists) using ETag caching."
+                    .to_string(),
+                interval_secs: 86_400,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(86_400),
+                last_message: None,
+            },
+        );
+        map.insert(
+            "metadata_refresh".to_string(),
+            TaskInfo {
+                id: "metadata_refresh".to_string(),
+                name: "Metadata Refresh".to_string(),
+                description: "Periodically refreshes TMDB/TVMaze metadata for monitored shows and upcoming movies (new episodes, air dates, and release dates)."
+                    .to_string(),
+                interval_secs: 43_200,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(43_200),
+                last_message: None,
+            },
+        );
+        map.insert(
+            "library_rescan".to_string(),
+            TaskInfo {
+                id: "library_rescan".to_string(),
+                name: "Library Disk Rescan".to_string(),
+                description: "Non-destructively rescans all library root folders to reconcile manually added, moved, or deleted media files."
+                    .to_string(),
+                interval_secs: 86_400,
+                status: TaskStatus::Idle,
+                last_run_at: None,
+                next_run_at: now + Duration::seconds(86_400),
+                last_message: None,
+            },
+        );
 
         Self {
             tasks: Arc::new(RwLock::new(map)),
@@ -342,7 +384,11 @@ impl TaskRegistry {
                             &deps.secret_key,
                         )
                         .await?;
-                        if mm_cfg.recycle_bin_path.is_none() || mm_cfg.recycle_bin_cleanup_days == 0
+                        if deps.config.read_only_mode || mm_cfg.read_only_mode {
+                            Ok("Recycle bin cleanup skipped (Read-Only Safe Mode is active)"
+                                .to_string())
+                        } else if mm_cfg.recycle_bin_path.is_none()
+                            || mm_cfg.recycle_bin_cleanup_days == 0
                         {
                             Ok("Recycle bin cleanup skipped (disabled or path not set)".to_string())
                         } else {
@@ -395,6 +441,25 @@ impl TaskRegistry {
                         )
                         .await
                     }
+                    "anime_mapping_sync" => {
+                        let summary = crate::library::anime::sync_fribb_mappings(
+                            &deps.db,
+                            &deps.secret_key,
+                            &deps.http_client,
+                            false,
+                        )
+                        .await?;
+                        if summary.skipped_not_modified {
+                            Ok("Anime mappings unchanged (HTTP 304 Not Modified)".to_string())
+                        } else {
+                            Ok(format!(
+                                "Synced {} anime ID mappings ({} entries parsed)",
+                                summary.upserted, summary.total_parsed
+                            ))
+                        }
+                    }
+                    "metadata_refresh" => run_scheduled_metadata_refresh(&deps).await,
+                    "library_rescan" => run_scheduled_library_rescan(&deps).await,
                     _ => bail!("Unknown task id: {id_inner}"),
                 }
             });
@@ -522,16 +587,43 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
         notification_channels: notification_rows,
     };
 
-    let filename = format!(
-        "marquee-backup-{}.json",
-        Utc::now().format("%Y%m%d-%H%M%S-%3f")
-    );
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let filename = format!("marquee-backup-{stamp}.json");
     let path = dir.join(&filename);
     let payload = serde_json::to_vec_pretty(&bundle)?;
     write_private_file(&path, &payload)
         .with_context(|| format!("Failed to write backup file {}", path.display()))?;
 
-    // Prune older backups, keeping the newest 20.
+    // On SQLite, also write an atomic full-database snapshot (`VACUUM INTO`) so the entire
+    // library catalog, episodes, files, blocklist, and history can be recovered alongside config.
+    if !config.is_postgres() {
+        let db_snap_path = dir.join(format!("marquee-db-{stamp}.sqlite"));
+        let snap_str = db_snap_path.to_string_lossy().to_string();
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let stmt = Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "VACUUM INTO ?",
+            [snap_str.into()],
+        );
+        match db.execute_raw(stmt).await {
+            Ok(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &db_snap_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                prune_sqlite_snapshots(&dir, 5);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "SQLite VACUUM INTO snapshot failed (JSON config backup succeeded)");
+            }
+        }
+    }
+
+    // Prune older JSON config backups, keeping the newest 20.
     let existing = list_backups(config);
     for stale in existing.into_iter().skip(20) {
         let _ = std::fs::remove_file(dir.join(stale.filename));
@@ -542,6 +634,182 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
         size_bytes: payload.len() as u64,
         created_at: bundle.created_at,
     })
+}
+
+fn prune_sqlite_snapshots(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut snaps: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("sqlite") {
+                return None;
+            }
+            let modified = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, p))
+        })
+        .collect();
+    snaps.sort_by_key(|(m, _)| std::cmp::Reverse(*m));
+    for (_, stale) in snaps.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(stale);
+    }
+}
+
+async fn run_scheduled_metadata_refresh(deps: &TaskDeps) -> Result<String> {
+    let Some(tmdb_key) = crate::library::tmdb::load_api_key(&deps.db, &deps.secret_key).await?
+    else {
+        return Ok("Metadata refresh skipped (TMDB API key not configured)".to_string());
+    };
+    let tmdb_base = crate::library::tmdb::load_base_url(&deps.db, &deps.secret_key).await;
+    let prefs = crate::library::tmdb::load_preferences(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
+
+    let monitored_item_ids: std::collections::HashSet<String> = version_targets::Entity::find()
+        .filter(version_targets::Column::Monitored.eq(true))
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|t| t.media_item_id)
+        .collect();
+
+    if monitored_item_ids.is_empty() {
+        return Ok("No monitored items to refresh".to_string());
+    }
+
+    let now = Utc::now();
+    let stale_24h = now - Duration::hours(24);
+    let stale_7d = now - Duration::days(7);
+
+    let mut candidates: Vec<crate::db::entities::media_items::Model> =
+        crate::db::entities::media_items::Entity::find()
+            .all(&deps.db)
+            .await?
+            .into_iter()
+            .filter(|item| {
+                if item.tmdb_id.is_none() || !monitored_item_ids.contains(&item.id) {
+                    return false;
+                }
+                let last_sync = item.last_metadata_sync_at.map(|dt| dt.with_timezone(&Utc));
+                let is_movie = item.media_type.eq_ignore_ascii_case("movies");
+                let is_settled = if is_movie {
+                    item.status.eq_ignore_ascii_case("released")
+                } else {
+                    item.status.eq_ignore_ascii_case("ended")
+                        || item.status.eq_ignore_ascii_case("canceled")
+                };
+                match last_sync {
+                    None => true,
+                    Some(ts) if !is_settled => ts <= stale_24h,
+                    Some(ts) => ts <= stale_7d,
+                }
+            })
+            .collect();
+
+    // Refresh never-synced and stalest items first; cap per-tick batch at 25 to respect TMDB rate limits.
+    candidates.sort_by_key(|item| {
+        item.last_metadata_sync_at
+            .map(|dt| dt.with_timezone(&Utc).timestamp())
+            .unwrap_or(i64::MIN)
+    });
+    candidates.truncate(25);
+
+    let mut refreshed = 0usize;
+    let mut failed = 0usize;
+    for item in candidates {
+        let Some(tmdb_id) = item.tmdb_id else {
+            continue;
+        };
+        let res = if item.media_type.eq_ignore_ascii_case("movies") {
+            crate::library::scanner::enrich_movie_details_with_prefs(
+                &deps.db,
+                &deps.http_client,
+                &tmdb_base,
+                &tmdb_key,
+                &item.id,
+                tmdb_id,
+                &prefs,
+            )
+            .await
+        } else {
+            crate::library::scanner::enrich_tv_details_and_seasons_with_prefs(
+                &deps.db,
+                &deps.http_client,
+                &tmdb_base,
+                &tmdb_key,
+                &item.id,
+                tmdb_id,
+                &prefs,
+            )
+            .await
+        };
+        match res {
+            Ok(_) => refreshed += 1,
+            Err(err) => {
+                failed += 1;
+                tracing::warn!(
+                    media_item_id = %item.id,
+                    title = %item.title,
+                    error = %err,
+                    "scheduled metadata refresh failed"
+                );
+            }
+        }
+    }
+
+    Ok(format!(
+        "Refreshed metadata for {refreshed} item(s) ({failed} error(s))"
+    ))
+}
+
+async fn run_scheduled_library_rescan(deps: &TaskDeps) -> Result<String> {
+    let libs = libraries::Entity::find().all(&deps.db).await?;
+    if libs.is_empty() {
+        return Ok("No libraries configured to rescan".to_string());
+    }
+
+    let mut total_discovered = 0usize;
+    let mut total_indexed = 0usize;
+    let mut total_pruned = 0usize;
+    let mut scanned_libs = 0usize;
+
+    for lib in libs {
+        match crate::library::scanner::scan_library(
+            &deps.db,
+            &deps.secret_key,
+            &deps.http_client,
+            &lib,
+            None,
+            lib.monitor_on_scan,
+        )
+        .await
+        {
+            Ok(summary) => {
+                scanned_libs += 1;
+                total_discovered += summary.items_discovered;
+                total_indexed += summary.files_indexed;
+                total_pruned += summary.files_pruned;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    library_id = %lib.id,
+                    library_name = %lib.name,
+                    error = %err,
+                    "scheduled library rescan failed"
+                );
+            }
+        }
+    }
+
+    Ok(format!(
+        "Rescanned {scanned_libs} librar(ies): {total_discovered} items, {total_indexed} indexed, {total_pruned} pruned"
+    ))
 }
 
 fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
@@ -610,7 +878,9 @@ pub fn safe_backup_path(config: &Config, filename: &str) -> Result<PathBuf> {
         bail!("Invalid backup filename");
     }
     let path = backups_dir(config).join(filename);
-    if !path.is_file() {
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|_| anyhow::anyhow!("Backup file not found"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         bail!("Backup file not found");
     }
     Ok(path)

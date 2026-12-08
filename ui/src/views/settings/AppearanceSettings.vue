@@ -1,31 +1,42 @@
 <script setup lang="ts">
-import { Check, Monitor, Moon, RotateCcw, Sun } from 'lucide-vue-next'
+import { Check, Globe, Monitor, Moon, RotateCcw, Sun } from 'lucide-vue-next'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { SUPPORTED_LOCALES, type LocalePreference } from '@/i18n'
 import { RADIUS_OPTIONS, THEME_PRESETS, type ColorMode } from '@/lib/themes'
 import { useAppearanceStore } from '@/stores/appearance'
+import { useLocaleStore } from '@/stores/locale'
 
+const { t } = useI18n()
 const appearance = useAppearanceStore()
+const localeStore = useLocaleStore()
 
-const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: typeof Moon }[] = [
+function onLocaleChange(event: Event) {
+  const target = event.target as HTMLSelectElement
+  void localeStore.setLocale(target.value as LocalePreference)
+}
+
+const COLOR_MODES: { id: ColorMode; labelKey: string; descriptionKey: string; icon: typeof Moon }[] = [
   {
     id: 'dark',
-    label: 'Dark',
-    description: 'Low-glare dark interface for theater & evening browsing.',
+    labelKey: 'appearance.modes.dark.label',
+    descriptionKey: 'appearance.modes.dark.description',
     icon: Moon,
   },
   {
     id: 'light',
-    label: 'Light',
-    description: 'Bright high-contrast interface for daytime clarity.',
+    labelKey: 'appearance.modes.light.label',
+    descriptionKey: 'appearance.modes.light.description',
     icon: Sun,
   },
   {
     id: 'system',
-    label: 'System',
-    description: 'Automatically follows your operating system preference.',
+    labelKey: 'appearance.modes.system.label',
+    descriptionKey: 'appearance.modes.system.description',
     icon: Monitor,
   },
 ]
@@ -34,24 +45,69 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
 <template>
   <div class="space-y-6">
     <div
-      v-if="appearance.saveError"
-      class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+      v-if="appearance.saveError || localeStore.saveError"
+      role="alert"
+      class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
     >
-      {{ appearance.saveError }}
+      {{ appearance.saveError || localeStore.saveError }}
     </div>
+
+    <!-- Language -->
+    <Card>
+      <CardHeader>
+        <CardTitle class="flex items-center gap-2 text-base">
+          <Globe class="size-4 text-primary" />
+          {{ t('language.title') }}
+        </CardTitle>
+        <CardDescription>
+          {{ t('language.description') }}
+        </CardDescription>
+      </CardHeader>
+      <CardContent class="space-y-3">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div class="min-w-0 flex-1 space-y-1.5 sm:max-w-xs">
+            <Label for="ui-locale-select">{{ t('language.fieldLabel') }}</Label>
+            <select
+              id="ui-locale-select"
+              :value="localeStore.preference"
+              :disabled="localeStore.loading"
+              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              @change="onLocaleChange"
+            >
+              <option value="auto">{{ t('language.autoOption') }}</option>
+              <option
+                v-for="loc in SUPPORTED_LOCALES"
+                :key="loc.code"
+                :value="loc.code"
+              >
+                {{ loc.nativeName }}{{ loc.nativeName !== loc.name ? ` (${loc.name})` : '' }}
+              </option>
+            </select>
+          </div>
+          <div class="flex items-center gap-2 text-xs text-muted-foreground">
+            <Badge variant="outline">
+              {{ t('language.activeStatus', { language: localeStore.activeDefinition.nativeName }) }}
+            </Badge>
+          </div>
+        </div>
+        <p v-if="SUPPORTED_LOCALES.length <= 1" class="text-xs text-muted-foreground">
+          {{ t('language.singleLocaleHint') }}
+        </p>
+      </CardContent>
+    </Card>
 
     <!-- Color Mode -->
     <Card>
-      <CardHeader class="flex-row items-start justify-between gap-4 space-y-0">
+      <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between space-y-0">
         <div>
-          <CardTitle class="text-base">Color Mode</CardTitle>
+          <CardTitle class="text-base">{{ t('appearance.colorModeTitle') }}</CardTitle>
           <CardDescription>
-            Choose dark, light, or follow your system preference. You can also toggle quickly from the top-right bar.
+            {{ t('appearance.colorModeDescription') }}
           </CardDescription>
         </div>
         <Button size="sm" variant="outline" @click="appearance.resetDefaults()">
           <RotateCcw class="size-3.5" />
-          Reset Defaults
+          {{ t('common.resetDefaults') }}
         </Button>
       </CardHeader>
       <CardContent>
@@ -71,11 +127,11 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
             <div class="flex w-full items-center justify-between">
               <div class="flex items-center gap-2">
                 <component :is="mode.icon" class="size-4 text-primary" />
-                <span class="text-sm font-medium">{{ mode.label }}</span>
+                <span class="text-sm font-medium">{{ t(mode.labelKey) }}</span>
               </div>
               <Check v-if="appearance.colorMode === mode.id" class="size-4 text-primary" />
             </div>
-            <p class="text-xs text-muted-foreground">{{ mode.description }}</p>
+            <p class="text-xs text-muted-foreground">{{ t(mode.descriptionKey) }}</p>
           </button>
         </div>
       </CardContent>
@@ -84,9 +140,9 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
     <!-- Color Theme Presets -->
     <Card>
       <CardHeader>
-        <CardTitle class="text-base">Color Theme</CardTitle>
+        <CardTitle class="text-base">{{ t('appearance.colorThemeTitle') }}</CardTitle>
         <CardDescription>
-          Pick a color palette for accents and surfaces. Every theme adapts cleanly to both dark and light mode.
+          {{ t('appearance.colorThemeDescription') }}
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -134,10 +190,10 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
 
             <div class="space-y-0.5">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-sm font-medium">{{ preset.name }}</span>
+                <span class="text-sm font-medium">{{ t(`appearance.themes.${preset.id}.name`) }}</span>
                 <Check v-if="appearance.theme === preset.id" class="size-4 shrink-0 text-primary" />
               </div>
-              <p class="text-xs text-muted-foreground">{{ preset.description }}</p>
+              <p class="text-xs text-muted-foreground">{{ t(`appearance.themes.${preset.id}.description`) }}</p>
             </div>
           </button>
         </div>
@@ -147,9 +203,9 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
     <!-- Corner Radius -->
     <Card>
       <CardHeader>
-        <CardTitle class="text-base">Corner Radius</CardTitle>
+        <CardTitle class="text-base">{{ t('appearance.cornerRadiusTitle') }}</CardTitle>
         <CardDescription>
-          Adjust how sharp or rounded cards, buttons, posters, and inputs appear across Marquee.
+          {{ t('appearance.cornerRadiusDescription') }}
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -172,7 +228,7 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
                 :style="{ borderRadius: opt.value }"
               />
               <div>
-                <p class="text-sm font-medium">{{ opt.label }}</p>
+                <p class="text-sm font-medium">{{ t(`appearance.radius.${opt.id}`) }}</p>
                 <p class="font-mono text-[11px] text-muted-foreground">{{ opt.pxLabel }}</p>
               </div>
             </div>
@@ -185,25 +241,25 @@ const COLOR_MODES: { id: ColorMode; label: string; description: string; icon: ty
     <!-- Live Preview -->
     <Card>
       <CardHeader>
-        <CardTitle class="text-base">Live Preview</CardTitle>
-        <CardDescription>Preview how buttons, badges, inputs, and cards look with your current settings.</CardDescription>
+        <CardTitle class="text-base">{{ t('appearance.livePreviewTitle') }}</CardTitle>
+        <CardDescription>{{ t('appearance.livePreviewDescription') }}</CardDescription>
       </CardHeader>
       <CardContent class="space-y-4">
         <div class="flex flex-wrap items-center gap-2">
-          <Button size="sm">Primary Action</Button>
-          <Button size="sm" variant="secondary">Secondary</Button>
-          <Button size="sm" variant="outline">Outline</Button>
-          <Button size="sm" variant="destructive">Delete</Button>
-          <Badge>4K Remux</Badge>
-          <Badge variant="secondary">Dolby Vision</Badge>
-          <Badge variant="outline">Monitored</Badge>
+          <Button size="sm">{{ t('appearance.previewPrimary') }}</Button>
+          <Button size="sm" variant="secondary">{{ t('appearance.previewSecondary') }}</Button>
+          <Button size="sm" variant="outline">{{ t('appearance.previewOutline') }}</Button>
+          <Button size="sm" variant="destructive">{{ t('common.delete') }}</Button>
+          <Badge>{{ t('appearance.previewBadgeRemux') }}</Badge>
+          <Badge variant="secondary">{{ t('appearance.previewBadgeDv') }}</Badge>
+          <Badge variant="outline">{{ t('appearance.previewBadgeMonitored') }}</Badge>
         </div>
         <div class="flex flex-wrap items-center gap-3">
-          <Input placeholder="Search library titles…" class="max-w-xs" readonly />
+          <Input :placeholder="t('appearance.previewSearchPlaceholder')" class="max-w-xs" readonly />
           <div class="flex items-center gap-2 rounded-lg border bg-background px-3 py-2 text-xs">
             <span class="size-2.5 rounded-full bg-primary" />
-            <span class="font-medium">Active Accent</span>
-            <span class="text-muted-foreground">· {{ appearance.resolvedDark ? 'Dark' : 'Light' }}</span>
+            <span class="font-medium">{{ t('appearance.previewActiveAccent') }}</span>
+            <span class="text-muted-foreground">· {{ appearance.resolvedDark ? t('common.dark') : t('common.light') }}</span>
           </div>
         </div>
       </CardContent>

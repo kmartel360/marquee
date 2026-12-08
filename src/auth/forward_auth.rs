@@ -132,6 +132,7 @@ impl ForwardAuthConfig {
 #[derive(Clone)]
 pub struct JwksCache {
     cache: Cache<String, JwkSet>,
+    refresh_cooldown: Cache<String, ()>,
 }
 
 impl JwksCache {
@@ -140,7 +141,14 @@ impl JwksCache {
             .max_capacity(64)
             .time_to_live(Duration::from_secs(3600))
             .build();
-        Self { cache }
+        let refresh_cooldown = Cache::builder()
+            .max_capacity(64)
+            .time_to_live(Duration::from_secs(30))
+            .build();
+        Self {
+            cache,
+            refresh_cooldown,
+        }
     }
 
     pub async fn get_or_fetch(
@@ -155,12 +163,23 @@ impl JwksCache {
     }
 
     pub async fn refresh(&self, http: &HttpClientFactory, jwks_url: &str) -> Result<JwkSet> {
+        crate::http_client::reject_cloud_metadata_url(jwks_url)?;
+        if self.refresh_cooldown.get(jwks_url).await.is_some()
+            && let Some(cached) = self.cache.get(jwks_url).await
+        {
+            return Ok(cached);
+        }
+        self.refresh_cooldown
+            .insert(jwks_url.to_string(), ())
+            .await;
+
         let client = http.default_client()?;
         let res = client
             .get(jwks_url)
             .send()
             .await
-            .with_context(|| format!("Failed to fetch JWKS from {jwks_url}"))?;
+            .map_err(|e| e.without_url())
+            .context("Failed to fetch JWKS")?;
         if !res.status().is_success() {
             bail!("JWKS endpoint returned HTTP {}", res.status());
         }

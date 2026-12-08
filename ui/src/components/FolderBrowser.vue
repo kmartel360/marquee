@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { ArrowUp, Check, Folder, FolderOpen } from 'lucide-vue-next'
 import { onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 
 interface FsEntry {
   name: string
@@ -64,7 +68,7 @@ async function load(path: string) {
     currentPath.value = res.current_path
     manualPath.value = res.current_path
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to browse directory'
+    error.value = formatApiError(err, 'folderBrowser.browseFailed')
   } finally {
     loading.value = false
   }
@@ -78,21 +82,21 @@ onMounted(() => load(currentPath.value))
     <div class="flex items-center gap-2">
       <Input
         v-model="manualPath"
-        aria-label="Directory path"
+        :aria-label="t('folderBrowser.pathAria')"
         placeholder="/data/media/movies"
         class="min-w-0 flex-1 h-10 sm:h-8 font-mono text-base sm:text-xs"
         @keyup.enter="load(manualPath)"
       />
       <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0" :disabled="loading" @click="load(manualPath)">
-        Go
+        {{ t('folderBrowser.go') }}
       </Button>
       <Button
         v-if="data?.parent_path"
         size="sm"
         variant="outline"
         class="h-10 sm:h-8 shrink-0"
-        title="Parent directory"
-        aria-label="Parent directory"
+        :title="t('folderBrowser.parentDirectory')"
+        :aria-label="t('folderBrowser.parentDirectory')"
         @click="load(data.parent_path)"
       >
         <ArrowUp class="size-3.5" />
@@ -103,21 +107,21 @@ onMounted(() => load(currentPath.value))
 
     <div v-if="data" class="flex flex-wrap items-center gap-2 text-xs">
       <Badge :variant="data.health.exists && data.health.readable ? 'success' : 'destructive'">
-        {{ data.health.exists && data.health.readable ? 'Readable' : 'Unavailable' }}
+        {{ data.health.exists && data.health.readable ? t('folderBrowser.readable') : t('folderBrowser.unavailable') }}
       </Badge>
-      <Badge v-if="data.health.writable" variant="outline">Writable</Badge>
+      <Badge v-if="data.health.writable" variant="outline">{{ t('folderBrowser.writable') }}</Badge>
       <Badge
         v-else-if="data.health.exists && data.health.readable"
         variant="outline"
-        class="border-amber-500/40 bg-amber-500/10 text-amber-300"
+        class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
       >
-        Read-Only
+        {{ t('folderBrowser.readOnly') }}
       </Badge>
       <span
         v-if="data.health.free_bytes != null && data.health.total_bytes != null"
         class="font-mono text-[11px] text-muted-foreground"
       >
-        {{ formatBytes(data.health.free_bytes) }} free / {{ formatBytes(data.health.total_bytes) }}
+        {{ t('folderBrowser.freeOfTotal', { free: formatBytes(data.health.free_bytes), total: formatBytes(data.health.total_bytes) }) }}
       </span>
       <span class="min-w-0 truncate font-mono text-muted-foreground">{{ data.current_path }}</span>
     </div>
@@ -138,15 +142,15 @@ onMounted(() => load(currentPath.value))
         class="flex items-center justify-center gap-2 py-6 text-muted-foreground"
       >
         <FolderOpen class="size-4" />
-        <span v-if="!data.health.exists">Directory does not exist</span>
-        <span v-else-if="!data.health.is_dir">Path is not a directory</span>
-        <span v-else-if="!data.health.readable">Directory is not readable</span>
-        <span v-else>No subdirectories</span>
+        <span v-if="!data.health.exists">{{ t('folderBrowser.dirDoesNotExist') }}</span>
+        <span v-else-if="!data.health.is_dir">{{ t('folderBrowser.notADirectory') }}</span>
+        <span v-else-if="!data.health.readable">{{ t('folderBrowser.notReadable') }}</span>
+        <span v-else>{{ t('folderBrowser.noSubdirectories') }}</span>
       </div>
     </div>
 
     <div class="flex justify-end gap-2">
-      <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="emit('cancel')">Cancel</Button>
+      <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="emit('cancel')">{{ t('common.cancel') }}</Button>
       <Button
         size="sm"
         class="h-10 sm:h-8"
@@ -154,7 +158,7 @@ onMounted(() => load(currentPath.value))
         @click="emit('select', currentPath)"
       >
         <Check class="size-3.5" />
-        Select This Folder
+        {{ t('folderBrowser.selectThisFolder') }}
       </Button>
     </div>
   </div>

@@ -379,6 +379,17 @@ async fn update_user(
         None
     };
 
+    // Enforce no-privilege-escalation on the *resulting* effective permissions too:
+    // clearing or narrowing `deny_permissions` must never grant a permission the caller
+    // does not hold (including on the caller's own account).
+    let next_roles = matched_roles.as_deref().unwrap_or(&existing_roles);
+    let next_overrides = match &body.policy_overrides {
+        Some(ov) => ov.as_ref(),
+        None => existing_overrides.as_ref(),
+    };
+    let next_effective = compute_effective_permissions(next_roles, next_overrides);
+    ensure_caller_dominates_permissions(&auth, &next_effective, "grant permissions to user")?;
+
     // Validate optional admin password reset before mutating anything.
     let new_password_hash = if let Some(ref raw_pw) = body.new_password {
         if raw_pw.is_empty() {

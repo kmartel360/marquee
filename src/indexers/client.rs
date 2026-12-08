@@ -342,8 +342,12 @@ async fn search_indexer_inner(
         Ok(list) => list,
         Err(err) => {
             let msg = err.to_string();
-            let is_unsupported_param =
-                msg.contains("error 201") || msg.contains("error 202") || msg.contains("code=\"201\"") || msg.contains("code=\"202\"");
+            let is_unsupported_param = msg.contains("(code 201)")
+                || msg.contains("(code 202)")
+                || msg.contains("error 201")
+                || msg.contains("error 202")
+                || msg.contains("code=\"201\"")
+                || msg.contains("code=\"202\"");
             if is_unsupported_param && trimmed_title.is_some() {
                 tracing::debug!(
                     indexer = %indexer.name,
@@ -636,6 +640,7 @@ pub fn parse_rss_xml(
     let mut seeders: Option<i32> = None;
     let mut peers: Option<i32> = None;
     let mut download_volume_factor: Option<f64> = None;
+    let mut indexer_flags: Vec<String> = Vec::new();
     let mut language: Option<String> = None;
     let mut imdb_id: Option<String> = None;
     let mut tmdb_id: Option<i32> = None;
@@ -658,6 +663,7 @@ pub fn parse_rss_xml(
                     seeders = None;
                     peers = None;
                     download_volume_factor = None;
+                    indexer_flags.clear();
                     language = None;
                     imdb_id = None;
                     tmdb_id = None;
@@ -672,6 +678,7 @@ pub fn parse_rss_xml(
                         &mut seeders,
                         &mut peers,
                         &mut download_volume_factor,
+                        &mut indexer_flags,
                         &mut language,
                         &mut imdb_id,
                         &mut tmdb_id,
@@ -693,6 +700,7 @@ pub fn parse_rss_xml(
                         &mut seeders,
                         &mut peers,
                         &mut download_volume_factor,
+                        &mut indexer_flags,
                         &mut language,
                         &mut imdb_id,
                         &mut tmdb_id,
@@ -776,7 +784,11 @@ pub fn parse_rss_xml(
                             seeders,
                             peers,
                             download_volume_factor,
-                            is_freeleech: download_volume_factor.is_some_and(|f| f <= 0.0),
+                            is_freeleech: download_volume_factor.is_some_and(|f| f <= 0.0)
+                                || indexer_flags
+                                    .iter()
+                                    .any(|f| f.eq_ignore_ascii_case("G_Freeleech")),
+                            indexer_flags: indexer_flags.clone(),
                             language: language.clone(),
                             imdb_id: imdb_id.clone(),
                             tmdb_id,
@@ -806,6 +818,7 @@ fn handle_item_attrs(
     seeders: &mut Option<i32>,
     peers: &mut Option<i32>,
     download_volume_factor: &mut Option<f64>,
+    indexer_flags: &mut Vec<String>,
     language: &mut Option<String>,
     imdb_id: &mut Option<String>,
     tmdb_id: &mut Option<i32>,
@@ -853,6 +866,29 @@ fn handle_item_attrs(
             "downloadvolumefactor" => {
                 if let Ok(f) = val.parse::<f64>() {
                     *download_volume_factor = Some(f);
+                    if f <= 0.0 {
+                        push_indexer_flag(indexer_flags, "G_Freeleech");
+                    } else if (f - 0.25).abs() < 0.01 {
+                        push_indexer_flag(indexer_flags, "G_Freeleech75");
+                    } else if (f - 0.5).abs() < 0.01 {
+                        push_indexer_flag(indexer_flags, "G_Halfleech");
+                    } else if (f - 0.75).abs() < 0.01 {
+                        push_indexer_flag(indexer_flags, "G_Freeleech25");
+                    }
+                }
+            }
+            "uploadvolumefactor" => {
+                if let Ok(f) = val.parse::<f64>()
+                    && f >= 2.0
+                {
+                    push_indexer_flag(indexer_flags, "G_DoubleUpload");
+                }
+            }
+            "tag" | "tags" | "flag" | "flags" | "indexerflag" | "indexerflags" => {
+                for raw_flag in val.split([',', ';']) {
+                    if let Some(norm) = normalize_torznab_flag(raw_flag) {
+                        push_indexer_flag(indexer_flags, &norm);
+                    }
                 }
             }
             "language" | "subs" => {
@@ -887,6 +923,33 @@ fn handle_item_attrs(
             _ => {}
         }
     }
+}
+
+fn push_indexer_flag(flags: &mut Vec<String>, flag: &str) {
+    if !flags.iter().any(|existing| existing.eq_ignore_ascii_case(flag)) {
+        flags.push(flag.to_string());
+    }
+}
+
+fn normalize_torznab_flag(raw: &str) -> Option<String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mapped = match clean.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "freeleech" | "g_freeleech" | "fl" => "G_Freeleech",
+        "halfleech" | "g_halfleech" | "freeleech50" => "G_Halfleech",
+        "freeleech75" | "g_freeleech75" => "G_Freeleech75",
+        "freeleech25" | "g_freeleech25" => "G_Freeleech25",
+        "doubleupload" | "double_upload" | "g_doubleupload" | "2x" => "G_DoubleUpload",
+        "internal" | "g_internal" | "hdb_internal" | "ahd_internal" => "G_Internal",
+        "scene" | "g_scene" => "G_Scene",
+        "nuked" | "g_nuked" => "G_Nuked",
+        "ptp_golden" | "golden" | "golden_popcorn" => "PTP_Golden",
+        "ptp_approved" | "approved" => "PTP_Approved",
+        _ => return Some(clean.to_string()),
+    };
+    Some(mapped.to_string())
 }
 
 fn compute_age_hours(pub_date: &str) -> Option<f64> {

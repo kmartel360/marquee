@@ -46,6 +46,16 @@ describe('ExternalAppsSettings', () => {
     })
     await flushPromises()
 
+    // Default tab leads with Marquee Native API (OpenAPI 3.1 + Homepage widget)
+    expect(wrapper.text()).toContain('Marquee Native REST API')
+    expect(wrapper.text()).toContain('/api/v1/openapi.json')
+    expect(wrapper.text()).toContain('/api/v1/system/summary')
+
+    // Switch to Prowlarr Sync tab
+    const prowlarrTab = wrapper.findAll('button').find((b) => b.text().includes('Prowlarr Sync'))
+    expect(prowlarrTab).toBeDefined()
+    await prowlarrTab!.trigger('click')
+
     const deleteBtn = wrapper.findAll('button').find((b) => b.text().includes('Delete Integration'))
     expect(deleteBtn).toBeDefined()
 

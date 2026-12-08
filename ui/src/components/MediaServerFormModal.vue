@@ -15,11 +15,15 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 
 export type MediaServerType = 'plex' | 'jellyfin' | 'emby'
 
@@ -85,11 +89,13 @@ type PlexDiscoveryPollResponse =
       servers: DiscoveredPlexServer[]
     }
 
-const SERVER_TYPE_OPTIONS: { value: MediaServerType; label: string; subtitle: string }[] = [
-  { value: 'plex', label: 'Plex Media Server', subtitle: 'OAuth PIN discovery & partial scans' },
-  { value: 'jellyfin', label: 'Jellyfin', subtitle: 'API key & targeted path updates' },
-  { value: 'emby', label: 'Emby', subtitle: 'API key & targeted path updates' },
-]
+const serverTypeOptions = computed<
+  { value: MediaServerType; label: string; subtitle: string }[]
+>(() => [
+  { value: 'plex', label: 'Plex Media Server', subtitle: t('mediaServerModal.plexSubtitle') },
+  { value: 'jellyfin', label: 'Jellyfin', subtitle: t('mediaServerModal.jellyfinSubtitle') },
+  { value: 'emby', label: 'Emby', subtitle: t('mediaServerModal.embySubtitle') },
+])
 
 const props = withDefaults(
   defineProps<{
@@ -150,7 +156,7 @@ const selectedPlexServer = computed(
 )
 
 const tokenLabel = computed(() =>
-  form.value.server_type === 'plex' ? 'X-Plex-Token' : 'API Key',
+  form.value.server_type === 'plex' ? 'X-Plex-Token' : t('mediaServerModal.apiKey'),
 )
 
 const urlPlaceholder = computed(() => {
@@ -160,27 +166,31 @@ const urlPlaceholder = computed(() => {
 })
 
 const triggersSummary = computed(() => {
-  if (!form.value.enabled) return 'Disabled'
+  if (!form.value.enabled) return t('mediaServerModal.triggersDisabled')
   const count = [
     form.value.notify_on_import,
     form.value.notify_on_upgrade,
     form.value.notify_on_rename,
     form.value.notify_on_delete,
   ].filter(Boolean).length
-  return `${count}/4 triggers active`
+  return t('mediaServerModal.triggersActiveSummary', { count })
 })
 
 const advancedSummary = computed(() => {
   const parts: string[] = []
   if (form.value.path_mappings.length > 0) {
     parts.push(
-      `${form.value.path_mappings.length} path mapping${form.value.path_mappings.length === 1 ? '' : 's'}`,
+      t(
+        'mediaServerModal.pathMappingCount',
+        { count: form.value.path_mappings.length },
+        form.value.path_mappings.length,
+      ),
     )
   }
   if (form.value.allow_insecure_tls) {
-    parts.push('Self-signed TLS')
+    parts.push(t('mediaServerModal.selfSignedTls'))
   }
-  return parts.length > 0 ? parts.join(' · ') : 'Defaults'
+  return parts.length > 0 ? parts.join(' · ') : t('mediaServerModal.defaults')
 })
 
 const discoveredRemotePaths = computed(() => {
@@ -368,12 +378,12 @@ function rankPlexConnection(conn: DiscoveredPlexConnection): number {
 function formatPlexConnectionLabel(conn: DiscoveredPlexConnection): string {
   const info = parsePlexHostIp(conn.uri)
   const tag = conn.relay
-    ? 'Relay'
+    ? t('mediaServerModal.connTagRelay')
     : conn.local
       ? info.isDockerBridge
-        ? 'Docker/Local'
-        : 'Local'
-      : 'Remote'
+        ? t('mediaServerModal.connTagDockerLocal')
+        : t('mediaServerModal.connTagLocal')
+      : t('mediaServerModal.connTagRemote')
   return `[${tag}] ${info.display}`
 }
 
@@ -435,7 +445,7 @@ async function startPlexSignIn() {
       attempts += 1
       if (attempts > 90) {
         stopPlexPolling()
-        modalError.value = 'Plex sign-in timed out. Please try again.'
+        modalError.value = t('mediaServerModal.plexTimedOut')
         return
       }
       pollInFlight = true
@@ -452,23 +462,25 @@ async function startPlexSignIn() {
 
           if (res.servers.length > 0 && res.servers[0]) {
             selectDiscoveredPlexServer(res.servers[0], Boolean(editingId.value))
-            modalNotice.value = `Signed in to Plex — found ${res.servers.length} server(s).`
+            modalNotice.value = t(
+              'mediaServerModal.plexSignedInFound',
+              { count: res.servers.length },
+              res.servers.length,
+            )
           } else {
-            modalNotice.value =
-              'Signed in to Plex, but no Plex Media Servers were advertised on your account. You can still enter your Server URL manually.'
+            modalNotice.value = t('mediaServerModal.plexSignedInNone')
           }
         }
       } catch (err) {
         stopPlexPolling()
-        modalError.value = err instanceof ApiError ? err.displayMessage() : 'Plex sign-in failed'
+        modalError.value = formatApiError(err, 'mediaServerModal.plexSignInFailed')
       } finally {
         pollInFlight = false
       }
     }, 2000)
   } catch (err) {
     stopPlexPolling()
-    modalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to start Plex sign-in'
+    modalError.value = formatApiError(err, 'mediaServerModal.plexStartFailed')
   }
 }
 
@@ -501,12 +513,16 @@ async function testFormConnection() {
       }),
     })
     testResult.value = res
-    modalNotice.value = `Connected to ${res.server_name} (v${res.server_version}) — found ${res.libraries.length} library section(s).`
+    modalNotice.value = t(
+      'mediaServerModal.testConnectedNotice',
+      { name: res.server_name, version: res.server_version, count: res.libraries.length },
+      res.libraries.length,
+    )
     if (editingId.value) {
       emit('tested')
     }
   } catch (err) {
-    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
+    modalError.value = formatApiError(err, 'mediaServerModal.testFailed')
   } finally {
     testing.value = false
   }
@@ -538,19 +554,18 @@ async function saveServer() {
         method: 'PUT',
         body: JSON.stringify(payload),
       })
-      emit('saved', `Updated "${form.value.name}".`)
+      emit('saved', t('mediaServerModal.updatedNotice', { name: form.value.name }))
     } else {
       await apiFetch('/api/v1/media-servers', {
         method: 'POST',
         body: JSON.stringify(payload),
       })
-      emit('saved', `Added "${form.value.name}".`)
+      emit('saved', t('mediaServerModal.addedNotice', { name: form.value.name }))
     }
     stopPlexPolling()
     emit('close')
   } catch (err) {
-    modalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to save media server'
+    modalError.value = formatApiError(err, 'mediaServerModal.saveFailed')
   } finally {
     saving.value = false
   }
@@ -563,7 +578,7 @@ async function saveServer() {
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-xs sm:p-4"
     role="dialog"
     aria-modal="true"
-    :aria-label="editingId ? 'Edit Media Server' : 'Add Media Server'"
+    :aria-label="editingId ? t('mediaServerModal.editTitle') : t('mediaServerModal.addTitle')"
   >
     <div
       class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
@@ -572,10 +587,10 @@ async function saveServer() {
       <div class="flex items-start justify-between gap-3 border-b px-4 py-3.5 sm:px-6">
         <div class="min-w-0">
           <h2 class="text-base font-semibold">
-            {{ editingId ? 'Edit Media Server' : 'Add Media Server' }}
+            {{ editingId ? t('mediaServerModal.editTitle') : t('mediaServerModal.addTitle') }}
           </h2>
           <p class="mt-0.5 text-xs text-muted-foreground">
-            API tokens are encrypted at rest with ChaCha20-Poly1305 and sent only via headers.
+            {{ t('mediaServerModal.description') }}
           </p>
         </div>
         <Button
@@ -583,7 +598,7 @@ async function saveServer() {
           variant="ghost"
           size="sm"
           class="size-10 shrink-0 p-0 sm:size-8"
-          aria-label="Close modal"
+          :aria-label="t('mediaServerModal.closeAria')"
           :disabled="saving"
           @click="closeModal"
         >
@@ -612,10 +627,10 @@ async function saveServer() {
 
         <!-- Server Type Picker -->
         <div class="space-y-1.5">
-          <Label>Server Type</Label>
+          <Label>{{ t('mediaServerModal.serverType') }}</Label>
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <button
-              v-for="opt in SERVER_TYPE_OPTIONS"
+              v-for="opt in serverTypeOptions"
               :key="opt.value"
               type="button"
               class="flex min-h-12 flex-col items-start rounded-md border p-2.5 text-left transition-colors"
@@ -634,12 +649,12 @@ async function saveServer() {
 
         <!-- Display Name -->
         <div class="space-y-1.5">
-          <Label for="ms-name">Display Name</Label>
+          <Label for="ms-name">{{ t('mediaServerModal.displayName') }}</Label>
           <Input
             id="ms-name"
             v-model="form.name"
             class="text-base sm:text-sm"
-            placeholder="Living Room Plex"
+            :placeholder="t('mediaServerModal.displayNamePlaceholder')"
             required
           />
         </div>
@@ -652,15 +667,14 @@ async function saveServer() {
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <p class="text-sm font-medium">Plex Account Sign-In</p>
+                <p class="text-sm font-medium">{{ t('mediaServerModal.plexSignInTitle') }}</p>
                 <Badge v-if="plexDiscoveryToken" variant="success">
                   <Check class="mr-1 size-3" />
-                  Signed In
+                  {{ t('mediaServerModal.signedIn') }}
                 </Badge>
               </div>
               <p class="text-xs text-muted-foreground">
-                Sign in with your Plex.tv account to authenticate automatically and discover your
-                servers.
+                {{ t('mediaServerModal.plexSignInDescription') }}
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -675,8 +689,8 @@ async function saveServer() {
                 <ExternalLink class="size-3.5" />
                 {{
                   plexDiscoveryToken || editingId
-                    ? 'Re-authenticate with Plex'
-                    : 'Sign in with Plex'
+                    ? t('mediaServerModal.reauthPlex')
+                    : t('mediaServerModal.signInPlex')
                 }}
               </Button>
               <Button
@@ -687,7 +701,7 @@ async function saveServer() {
                 variant="outline"
                 @click="stopPlexPolling"
               >
-                Cancel
+                {{ t('common.cancel') }}
               </Button>
             </div>
           </div>
@@ -699,7 +713,7 @@ async function saveServer() {
           >
             <div class="flex items-center gap-2 text-muted-foreground">
               <RefreshCw class="size-3.5 animate-spin text-foreground" />
-              <span>Waiting for Plex authorization in the opened tab…</span>
+              <span>{{ t('mediaServerModal.waitingPlexAuth') }}</span>
             </div>
             <a
               v-if="plexAuthUrl"
@@ -708,14 +722,14 @@ async function saveServer() {
               rel="noopener noreferrer"
               class="inline-flex min-h-8 items-center gap-1 font-medium text-foreground underline underline-offset-4"
             >
-              Open Plex sign-in page
+              {{ t('mediaServerModal.openPlexSignInPage') }}
               <ExternalLink class="size-3" />
             </a>
           </div>
 
           <!-- Discovered Servers List -->
           <div v-if="plexServers.length > 0" class="space-y-2">
-            <p class="text-xs font-medium text-muted-foreground">Discovered Plex Servers</p>
+            <p class="text-xs font-medium text-muted-foreground">{{ t('mediaServerModal.discoveredPlexServers') }}</p>
             <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 v-for="srv in plexServers"
@@ -739,7 +753,7 @@ async function saveServer() {
                   </p>
                 </div>
                 <Badge :variant="srv.owned ? 'secondary' : 'outline'" class="shrink-0">
-                  {{ srv.owned ? 'Owned' : 'Shared' }}
+                  {{ srv.owned ? t('mediaServerModal.owned') : t('mediaServerModal.shared') }}
                 </Badge>
               </button>
             </div>
@@ -751,7 +765,7 @@ async function saveServer() {
             class="space-y-1.5"
           >
             <Label for="plex-connection-select" class="text-xs font-medium text-muted-foreground">
-              Connection Endpoint ({{ groupedPlexConnections.all.length }} discovered)
+              {{ t('mediaServerModal.connectionEndpoint', { count: groupedPlexConnections.all.length }) }}
             </Label>
             <select
               id="plex-connection-select"
@@ -759,9 +773,9 @@ async function saveServer() {
               class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-1 text-base shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:h-9 sm:text-sm"
             >
               <option v-if="selectedPlexConnectionValue === '__custom__'" value="__custom__">
-                Custom URL (entered below)
+                {{ t('mediaServerModal.customUrlOption') }}
               </option>
-              <optgroup v-if="groupedPlexConnections.local.length > 0" label="Local Network">
+              <optgroup v-if="groupedPlexConnections.local.length > 0" :label="t('mediaServerModal.groupLocalNetwork')">
                 <option
                   v-for="conn in groupedPlexConnections.local"
                   :key="conn.uri"
@@ -770,7 +784,7 @@ async function saveServer() {
                   {{ formatPlexConnectionLabel(conn) }}
                 </option>
               </optgroup>
-              <optgroup v-if="groupedPlexConnections.remote.length > 0" label="Remote">
+              <optgroup v-if="groupedPlexConnections.remote.length > 0" :label="t('mediaServerModal.groupRemote')">
                 <option
                   v-for="conn in groupedPlexConnections.remote"
                   :key="conn.uri"
@@ -779,7 +793,7 @@ async function saveServer() {
                   {{ formatPlexConnectionLabel(conn) }}
                 </option>
               </optgroup>
-              <optgroup v-if="groupedPlexConnections.relay.length > 0" label="Relay (Indirect)">
+              <optgroup v-if="groupedPlexConnections.relay.length > 0" :label="t('mediaServerModal.groupRelay')">
                 <option
                   v-for="conn in groupedPlexConnections.relay"
                   :key="conn.uri"
@@ -802,8 +816,8 @@ async function saveServer() {
               <KeyRound class="size-3.5" />
               {{
                 showManualPlexToken
-                  ? 'Hide manual X-Plex-Token'
-                  : 'Enter X-Plex-Token manually instead'
+                  ? t('mediaServerModal.hideManualPlexToken')
+                  : t('mediaServerModal.enterManualPlexToken')
               }}
             </Button>
           </div>
@@ -812,7 +826,7 @@ async function saveServer() {
         <!-- Server URL & Token -->
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div class="space-y-1.5" :class="{ 'sm:col-span-2': isPlex && !showManualPlexToken }">
-            <Label for="ms-url">Server URL</Label>
+            <Label for="ms-url">{{ t('mediaServerModal.serverUrl') }}</Label>
             <Input
               id="ms-url"
               v-model="form.base_url"
@@ -821,8 +835,8 @@ async function saveServer() {
               required
             />
             <p v-if="isPlex" class="text-xs text-muted-foreground">
-              Pick a discovered endpoint above or override with your internal URL (e.g.
-              <code class="font-mono">http://plex:32400</code>).
+              {{ t('mediaServerModal.plexUrlHintPrefix') }}
+              <code class="font-mono">http://plex:32400</code>{{ t('mediaServerModal.plexUrlHintSuffix') }}
             </p>
           </div>
           <div v-if="!isPlex || showManualPlexToken" class="space-y-1.5">
@@ -833,14 +847,14 @@ async function saveServer() {
                 v-model="form.api_token"
                 :type="showToken ? 'text' : 'password'"
                 class="min-w-0 flex-1 text-base sm:text-sm"
-                :placeholder="editingId ? 'Leave blank to keep stored token' : 'Paste token'"
+                :placeholder="editingId ? t('mediaServerModal.tokenPlaceholderKeep') : t('mediaServerModal.tokenPlaceholderPaste')"
               />
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 class="size-10 shrink-0 p-0 sm:size-9"
-                :aria-label="showToken ? 'Hide token' : 'Show token'"
+                :aria-label="showToken ? t('mediaServerModal.hideTokenAria') : t('mediaServerModal.showTokenAria')"
                 @click="showToken = !showToken"
               >
                 <EyeOff v-if="showToken" class="size-4" />
@@ -865,7 +879,7 @@ async function saveServer() {
           </div>
           <div v-if="discoveredRemotePaths.length > 0" class="space-y-1.5 pt-1">
             <p class="text-[11px] text-muted-foreground">
-              Detected remote paths (click to prefill a Path Mapping):
+              {{ t('mediaServerModal.detectedRemotePaths') }}
             </p>
             <div class="flex flex-wrap gap-1.5">
               <button
@@ -892,7 +906,7 @@ async function saveServer() {
             <span class="flex items-center gap-2">
               <ChevronDown v-if="showTriggersSection" class="size-4 text-muted-foreground" />
               <ChevronRight v-else class="size-4 text-muted-foreground" />
-              Event Triggers &amp; Status
+              {{ t('mediaServerModal.eventTriggersTitle') }}
             </span>
             <Badge variant="secondary" class="text-xs font-normal">
               {{ triggersSummary }}
@@ -901,7 +915,7 @@ async function saveServer() {
           <div v-if="showTriggersSection" class="space-y-1 border-t px-3.5 py-3 text-sm">
             <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
               <input v-model="form.enabled" type="checkbox" class="size-4 rounded border-input" />
-              <span>Enabled</span>
+              <span>{{ t('mediaServerModal.enabled') }}</span>
             </label>
             <div class="grid grid-cols-1 gap-1 pt-1 sm:grid-cols-2">
               <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
@@ -910,7 +924,7 @@ async function saveServer() {
                   type="checkbox"
                   class="size-4 rounded border-input"
                 />
-                <span>Refresh on Import</span>
+                <span>{{ t('mediaServerModal.refreshOnImport') }}</span>
               </label>
               <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                 <input
@@ -918,7 +932,7 @@ async function saveServer() {
                   type="checkbox"
                   class="size-4 rounded border-input"
                 />
-                <span>Refresh on Upgrade</span>
+                <span>{{ t('mediaServerModal.refreshOnUpgrade') }}</span>
               </label>
               <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                 <input
@@ -926,7 +940,7 @@ async function saveServer() {
                   type="checkbox"
                   class="size-4 rounded border-input"
                 />
-                <span>Refresh on Rename / Organize</span>
+                <span>{{ t('mediaServerModal.refreshOnRename') }}</span>
               </label>
               <label class="flex min-h-10 cursor-pointer items-center gap-2.5 sm:min-h-8">
                 <input
@@ -934,7 +948,7 @@ async function saveServer() {
                   type="checkbox"
                   class="size-4 rounded border-input"
                 />
-                <span>Refresh on Delete</span>
+                <span>{{ t('mediaServerModal.refreshOnDelete') }}</span>
               </label>
             </div>
           </div>
@@ -950,7 +964,7 @@ async function saveServer() {
             <span class="flex items-center gap-2">
               <ChevronDown v-if="showAdvancedSection" class="size-4 text-muted-foreground" />
               <ChevronRight v-else class="size-4 text-muted-foreground" />
-              Path Mappings &amp; TLS
+              {{ t('mediaServerModal.pathMappingsAndTls') }}
             </span>
             <Badge variant="secondary" class="text-xs font-normal">
               {{ advancedSummary }}
@@ -960,10 +974,9 @@ async function saveServer() {
             <div class="space-y-2.5">
               <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div class="min-w-0">
-                  <p class="text-xs font-medium">Path Mappings (Optional)</p>
+                  <p class="text-xs font-medium">{{ t('mediaServerModal.pathMappingsOptional') }}</p>
                   <p class="text-xs text-muted-foreground">
-                    Map Marquee's local path prefix to the mount path inside Plex/Jellyfin for
-                    targeted partial scans.
+                    {{ t('mediaServerModal.pathMappingsDescription') }}
                   </p>
                 </div>
                 <Button
@@ -974,7 +987,7 @@ async function saveServer() {
                   @click="addMapping()"
                 >
                   <Plus class="size-3.5" />
-                  Add Mapping
+                  {{ t('mediaServerModal.addMapping') }}
                 </Button>
               </div>
               <div
@@ -984,22 +997,22 @@ async function saveServer() {
               >
                 <Input
                   v-model="mapping.local_prefix"
-                  aria-label="Marquee local path prefix"
+                  :aria-label="t('mediaServerModal.localPrefixAria')"
                   class="text-base sm:text-sm"
-                  placeholder="Marquee path (e.g. /data/movies)"
+                  :placeholder="t('mediaServerModal.localPrefixPlaceholder')"
                 />
                 <Input
                   v-model="mapping.remote_prefix"
-                  aria-label="Media server remote path prefix"
+                  :aria-label="t('mediaServerModal.remotePrefixAria')"
                   class="text-base sm:text-sm"
-                  placeholder="Server path (e.g. /movies)"
+                  :placeholder="t('mediaServerModal.remotePrefixPlaceholder')"
                 />
                 <Button
                   size="sm"
                   variant="ghost"
                   type="button"
                   class="size-10 p-0 sm:size-8"
-                  aria-label="Remove path mapping"
+                  :aria-label="t('mediaServerModal.removePathMappingAria')"
                   @click="removeMapping(idx)"
                 >
                   <Trash2 class="size-4 text-muted-foreground sm:size-3.5" />
@@ -1015,9 +1028,9 @@ async function saveServer() {
                   class="mt-0.5 size-4 shrink-0 rounded border-input"
                 />
                 <span class="min-w-0">
-                  <span class="block font-medium">Allow Self-Signed TLS</span>
+                  <span class="block font-medium">{{ t('mediaServerModal.allowSelfSignedTls') }}</span>
                   <span class="block text-xs text-muted-foreground">
-                    Skip certificate verification for local HTTPS servers with self-signed certs.
+                    {{ t('mediaServerModal.allowSelfSignedTlsHint') }}
                   </span>
                 </span>
               </label>
@@ -1039,7 +1052,7 @@ async function saveServer() {
           @click="testFormConnection"
         >
           <FlaskConical class="size-3.5" />
-          {{ testing ? 'Testing…' : 'Test Connection' }}
+          {{ testing ? t('mediaServerModal.testing') : t('mediaServerModal.testConnection') }}
         </Button>
         <div class="flex flex-wrap items-center gap-2">
           <Button
@@ -1050,7 +1063,7 @@ async function saveServer() {
             :disabled="saving"
             @click="closeModal"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </Button>
           <Button
             type="submit"
@@ -1059,7 +1072,7 @@ async function saveServer() {
             class="h-10 sm:h-8"
             :disabled="saving || testing"
           >
-            {{ saving ? 'Saving…' : editingId ? 'Save Changes' : 'Add Server' }}
+            {{ saving ? t('common.saving') : editingId ? t('common.saveChanges') : t('mediaServerModal.addServer') }}
           </Button>
         </div>
       </div>

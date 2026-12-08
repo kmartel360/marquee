@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { CircleCheck, KeyRound, Palette, Save, ShieldCheck, User } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch } from '@/lib/api'
 import { type AuthUser, useAuthStore } from '@/stores/auth'
 import AppearanceSettings from '@/views/settings/AppearanceSettings.vue'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const route = useRoute()
 
@@ -33,7 +36,7 @@ async function saveProfile() {
   profileError.value = null
   profileNotice.value = null
   if (newPassword.value && newPassword.value !== confirmPassword.value) {
-    profileError.value = 'New passwords do not match.'
+    profileError.value = t('account.passwordsMismatch')
     return
   }
   savingProfile.value = true
@@ -50,9 +53,9 @@ async function saveProfile() {
     currentPassword.value = ''
     newPassword.value = ''
     confirmPassword.value = ''
-    profileNotice.value = 'Account profile updated.'
+    profileNotice.value = t('account.profileUpdated')
   } catch (err) {
-    profileError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update profile'
+    profileError.value = err instanceof ApiError ? formatApiError(err, 'account.updateProfileFailed') : t('account.updateProfileFailed')
   } finally {
     savingProfile.value = false
   }
@@ -70,11 +73,11 @@ const userInitials = computed(() => {
 const authMethodLabel = computed(() => {
   switch (auth.user?.auth_method) {
     case 'session':
-      return 'Session Cookie'
+      return t('account.authMethods.session')
     case 'forward_auth':
-      return 'Reverse Proxy Forward-Auth'
+      return t('account.authMethods.forwardAuth')
     case 'api_key':
-      return 'API Key'
+      return t('account.authMethods.apiKey')
     default:
       return auth.user?.auth_method ?? '—'
   }
@@ -94,7 +97,7 @@ const authMethodLabel = computed(() => {
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
               <h1 class="truncate text-xl font-semibold tracking-tight">
-                {{ auth.user?.username ?? 'Account' }}
+                {{ auth.user?.username ?? t('account.titleFallback') }}
               </h1>
               <Badge
                 v-for="role in auth.user?.roles ?? []"
@@ -106,7 +109,7 @@ const authMethodLabel = computed(() => {
               </Badge>
             </div>
             <p class="mt-0.5 break-all text-sm text-muted-foreground">
-              {{ auth.user?.email || 'Manage your personal profile and display preferences.' }}
+              {{ auth.user?.email || t('account.subtitleFallback') }}
             </p>
           </div>
         </div>
@@ -116,7 +119,7 @@ const authMethodLabel = computed(() => {
       <div class="border-b border-border pb-3">
         <div class="scrollbar-none min-w-0 max-w-full overflow-x-auto">
           <nav
-            aria-label="Account sections"
+            :aria-label="t('account.sectionsAria')"
             class="flex w-max items-center gap-1.5 whitespace-nowrap pr-1"
           >
             <Button
@@ -130,7 +133,7 @@ const authMethodLabel = computed(() => {
                 :aria-current="activeTab === 'profile' ? 'page' : undefined"
               >
                 <User class="size-4 shrink-0" />
-                Profile
+                {{ t('account.tabProfile') }}
               </RouterLink>
             </Button>
             <Button
@@ -144,7 +147,7 @@ const authMethodLabel = computed(() => {
                 :aria-current="activeTab === 'appearance' ? 'page' : undefined"
               >
                 <Palette class="size-4 shrink-0" />
-                Appearance
+                {{ t('account.tabAppearance') }}
               </RouterLink>
             </Button>
           </nav>
@@ -155,30 +158,30 @@ const authMethodLabel = computed(() => {
       <div v-if="activeTab === 'profile'" class="space-y-6">
         <Card>
           <CardHeader class="p-4 sm:p-6">
-            <CardTitle class="text-base">Account Details</CardTitle>
+            <CardTitle class="text-base">{{ t('account.detailsTitle') }}</CardTitle>
             <CardDescription>
-              Your identity and access summary in Marquee. Personal preferences are saved to your account and follow you across devices.
+              {{ t('account.detailsDescription') }}
             </CardDescription>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <dl class="grid gap-4 sm:grid-cols-2">
               <div class="min-w-0 rounded-lg border bg-background/50 p-3.5">
-                <dt class="text-xs font-medium text-muted-foreground">Username</dt>
+                <dt class="text-xs font-medium text-muted-foreground">{{ t('account.username') }}</dt>
                 <dd class="mt-1 break-all text-sm font-medium">{{ auth.user?.username ?? '—' }}</dd>
               </div>
               <div class="min-w-0 rounded-lg border bg-background/50 p-3.5">
-                <dt class="text-xs font-medium text-muted-foreground">Email</dt>
-                <dd class="mt-1 break-all text-sm font-medium">{{ auth.user?.email || 'Not set' }}</dd>
+                <dt class="text-xs font-medium text-muted-foreground">{{ t('account.email') }}</dt>
+                <dd class="mt-1 break-all text-sm font-medium">{{ auth.user?.email || t('common.notSet') }}</dd>
               </div>
               <div class="min-w-0 rounded-lg border bg-background/50 p-3.5">
-                <dt class="text-xs font-medium text-muted-foreground">Sign-in Method</dt>
+                <dt class="text-xs font-medium text-muted-foreground">{{ t('account.signInMethod') }}</dt>
                 <dd class="mt-1 flex items-center gap-1.5 text-sm font-medium">
                   <ShieldCheck class="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   {{ authMethodLabel }}
                 </dd>
               </div>
               <div class="rounded-lg border bg-background/50 p-3.5">
-                <dt class="text-xs font-medium text-muted-foreground">Assigned Roles</dt>
+                <dt class="text-xs font-medium text-muted-foreground">{{ t('account.assignedRoles') }}</dt>
                 <dd class="mt-1.5 flex flex-wrap gap-1.5">
                   <Badge
                     v-for="role in auth.user?.roles ?? []"
@@ -188,7 +191,7 @@ const authMethodLabel = computed(() => {
                   >
                     {{ role }}
                   </Badge>
-                  <span v-if="!auth.user?.roles?.length" class="text-sm text-muted-foreground">None</span>
+                  <span v-if="!auth.user?.roles?.length" class="text-sm text-muted-foreground">{{ t('common.none') }}</span>
                 </dd>
               </div>
             </dl>
@@ -199,10 +202,10 @@ const authMethodLabel = computed(() => {
           <CardHeader class="p-4 sm:p-6">
             <CardTitle class="flex items-center gap-2 text-base">
               <KeyRound class="size-4" />
-              Edit Profile &amp; Password
+              {{ t('account.editProfileTitle') }}
             </CardTitle>
             <CardDescription>
-              Update your email address or change your local Marquee password.
+              {{ t('account.editProfileDescription') }}
             </CardDescription>
           </CardHeader>
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -223,53 +226,53 @@ const authMethodLabel = computed(() => {
             </div>
             <form class="space-y-4" @submit.prevent="saveProfile">
               <div class="space-y-1.5 sm:max-w-md">
-                <Label for="acct-email">Email</Label>
+                <Label for="acct-email">{{ t('account.email') }}</Label>
                 <Input
                   id="acct-email"
                   v-model="emailInput"
                   type="email"
                   class="text-base sm:text-sm"
-                  placeholder="you@example.com"
+                  :placeholder="t('account.emailPlaceholder')"
                 />
               </div>
               <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 <div class="space-y-1.5">
-                  <Label for="acct-cur-pw">Current Password</Label>
+                  <Label for="acct-cur-pw">{{ t('account.currentPassword') }}</Label>
                   <Input
                     id="acct-cur-pw"
                     v-model="currentPassword"
                     type="password"
                     autocomplete="current-password"
                     class="text-base sm:text-sm"
-                    placeholder="Required to change password"
+                    :placeholder="t('account.currentPasswordPlaceholder')"
                   />
                 </div>
                 <div class="space-y-1.5">
-                  <Label for="acct-new-pw">New Password</Label>
+                  <Label for="acct-new-pw">{{ t('account.newPassword') }}</Label>
                   <Input
                     id="acct-new-pw"
                     v-model="newPassword"
                     type="password"
                     autocomplete="new-password"
                     class="text-base sm:text-sm"
-                    placeholder="Min. 8 characters"
+                    :placeholder="t('account.newPasswordPlaceholder')"
                   />
                 </div>
                 <div class="space-y-1.5">
-                  <Label for="acct-confirm-pw">Confirm New Password</Label>
+                  <Label for="acct-confirm-pw">{{ t('account.confirmNewPassword') }}</Label>
                   <Input
                     id="acct-confirm-pw"
                     v-model="confirmPassword"
                     type="password"
                     autocomplete="new-password"
                     class="text-base sm:text-sm"
-                    placeholder="Repeat new password"
+                    :placeholder="t('account.confirmNewPasswordPlaceholder')"
                   />
                 </div>
               </div>
               <Button type="submit" size="sm" class="h-10 sm:h-8" :disabled="savingProfile">
                 <Save class="size-3.5" />
-                {{ savingProfile ? 'Saving…' : 'Save Changes' }}
+                {{ savingProfile ? t('common.saving') : t('common.saveChanges') }}
               </Button>
             </form>
           </CardContent>
@@ -277,9 +280,9 @@ const authMethodLabel = computed(() => {
 
         <Card>
           <CardHeader class="p-4 sm:p-6">
-            <CardTitle class="text-base">Permissions</CardTitle>
+            <CardTitle class="text-base">{{ t('account.permissionsTitle') }}</CardTitle>
             <CardDescription>
-              Effective permissions granted by your assigned roles and any per-user overrides.
+              {{ t('account.permissionsDescription') }}
             </CardDescription>
           </CardHeader>
           <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
@@ -293,7 +296,7 @@ const authMethodLabel = computed(() => {
                 {{ perm }}
               </Badge>
             </div>
-            <p v-else class="text-sm text-muted-foreground">No permissions assigned.</p>
+            <p v-else class="text-sm text-muted-foreground">{{ t('account.noPermissions') }}</p>
           </CardContent>
         </Card>
       </div>

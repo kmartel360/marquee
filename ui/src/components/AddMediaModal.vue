@@ -15,13 +15,15 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
 import {
   type DiscoverSearchItem,
   MINIMUM_AVAILABILITY_OPTIONS,
@@ -69,6 +71,7 @@ const emit = defineEmits<{
   added: [item: SearchLibraryItem]
 }>()
 
+const { t, te } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 const canSearchOnAdd = computed(
@@ -128,28 +131,28 @@ const showAnimeSearchOption = computed(
 
 const searchTypeOptions = computed(() => {
   const opts: { value: 'movies' | 'tv' | 'anime'; label: string }[] = [
-    { value: 'movies', label: 'Movies' },
-    { value: 'tv', label: 'TV Shows' },
+    { value: 'movies', label: t('common.movies') },
+    { value: 'tv', label: t('common.tvShows') },
   ]
   if (showAnimeSearchOption.value) {
-    opts.push({ value: 'anime', label: 'Anime' })
+    opts.push({ value: 'anime', label: t('common.anime') })
   }
   return opts
 })
 
 const searchModalTitle = computed(() => {
   if (defaultLibrary.value && defaultLibrary.value.media_type === searchMediaType.value) {
-    return `Add to ${defaultLibrary.value.name}`
+    return t('addMedia.addToLibraryName', { name: defaultLibrary.value.name })
   }
-  if (searchMediaType.value === 'tv') return 'Add TV Show'
-  if (searchMediaType.value === 'anime') return 'Add Anime'
-  return 'Add Movie'
+  if (searchMediaType.value === 'tv') return t('addMedia.addTvShow')
+  if (searchMediaType.value === 'anime') return t('addMedia.addAnime')
+  return t('addMedia.addMovie')
 })
 
 const searchPlaceholder = computed(() => {
-  if (searchMediaType.value === 'tv') return 'Search TV shows on TMDB…'
-  if (searchMediaType.value === 'anime') return 'Search anime on TMDB…'
-  return 'Search movies on TMDB…'
+  if (searchMediaType.value === 'tv') return t('addMedia.searchTvPlaceholder')
+  if (searchMediaType.value === 'anime') return t('addMedia.searchAnimePlaceholder')
+  return t('addMedia.searchMoviesPlaceholder')
 })
 
 const matchingLibraries = computed(() =>
@@ -158,7 +161,7 @@ const matchingLibraries = computed(() =>
   ),
 )
 
-const hasMonitoredTarget = computed(() => targets.value.some((t) => t.monitored))
+const hasMonitoredTarget = computed(() => targets.value.some((draft) => draft.monitored))
 watch(hasMonitoredTarget, (hasMon) => {
   if (!hasMon && searchOnAdd.value) {
     searchOnAdd.value = false
@@ -207,7 +210,22 @@ function rootFoldersFor(libId: string) {
 }
 
 function profileNameFor(pid: string): string {
-  return profiles.value.find((p) => p.id === pid)?.name ?? 'Select Profile'
+  return profiles.value.find((p) => p.id === pid)?.name ?? t('addMedia.selectProfile')
+}
+
+function translateMonitorPreset(value: string, fallback: string): string {
+  const key = `common.monitorPresets.${value}`
+  return te(key) ? t(key) : fallback
+}
+
+function translateMinimumAvailability(value: string, fallback: string): string {
+  const key = `common.minimumAvailability.${value}`
+  return te(key) ? t(key) : fallback
+}
+
+function translateSeriesType(value: string, fallback: string): string {
+  const key = `common.seriesTypes.${value}`
+  return te(key) ? t(key) : fallback
 }
 
 function defaultProfileFor(lib: SearchLibraryOption | undefined): string {
@@ -234,15 +252,15 @@ function makeDraftForLibrary(lib: SearchLibraryOption): DraftTarget {
 }
 
 function initFromTarget() {
-  const t = activeTarget.value
-  if (!t) return
+  const target = activeTarget.value
+  if (!target) return
   addError.value = null
   tagsInput.value = ''
   searchOnAdd.value = false
   addAsMediaType.value =
-    t.media_type === 'movies'
+    target.media_type === 'movies'
       ? 'movies'
-      : t.media_type === 'anime'
+      : target.media_type === 'anime'
         ? 'anime'
         : 'tv'
   seriesType.value = addAsMediaType.value === 'anime' ? 'anime' : 'standard'
@@ -294,13 +312,13 @@ function onLibraryChange(draft: DraftTarget) {
 }
 
 function addAnotherTarget() {
-  const usedLibIds = new Set(targets.value.map((t) => t.library_id))
+  const usedLibIds = new Set(targets.value.map((draft) => draft.library_id))
   const unusedLib = matchingLibraries.value.find((l) => !usedLibIds.has(l.id))
   const lib = unusedLib ?? matchingLibraries.value[0]
   if (!lib) return
   const draft = makeDraftForLibrary(lib)
   if (!unusedLib || !lib.default_quality_profile_id) {
-    const usedProfiles = new Set(targets.value.map((t) => t.quality_profile_id))
+    const usedProfiles = new Set(targets.value.map((item) => item.quality_profile_id))
     const altProfile = compatibleProfiles.value.find((p) => !usedProfiles.has(p.id))
     if (altProfile) {
       draft.quality_profile_id = altProfile.id
@@ -316,8 +334,8 @@ function removeTarget(index: number) {
 
 const sameFolderCollisionWarning = computed(() => {
   const seen = new Set<string>()
-  for (const t of targets.value) {
-    const k = `${t.library_id}::${t.root_folder_id}`
+  for (const draft of targets.value) {
+    const k = `${draft.library_id}::${draft.root_folder_id}`
     if (seen.has(k)) return true
     seen.add(k)
   }
@@ -359,7 +377,7 @@ async function runSearch(q: string) {
       return
     }
     if (reqId !== searchSeq) return
-    searchError.value = err instanceof ApiError ? err.displayMessage() : 'TMDB search failed'
+    searchError.value = formatApiError(err, 'addMedia.searchFailed')
   } finally {
     if (!controller.signal.aborted && reqId === searchSeq) {
       searching.value = false
@@ -451,10 +469,10 @@ async function loadOptions() {
     if (activeTarget.value && targets.value.length === 0) {
       initFromTarget()
     } else {
-      for (const t of targets.value) {
-        if (!t.quality_profile_id) {
-          const lib = matchingLibraries.value.find((l) => l.id === t.library_id)
-          t.quality_profile_id = defaultProfileFor(lib)
+      for (const draft of targets.value) {
+        if (!draft.quality_profile_id) {
+          const lib = matchingLibraries.value.find((l) => l.id === draft.library_id)
+          draft.quality_profile_id = defaultProfileFor(lib)
         }
       }
     }
@@ -464,24 +482,25 @@ async function loadOptions() {
 }
 
 async function confirmAdd() {
-  const t = activeTarget.value
-  if (!t) return
+  const target = activeTarget.value
+  if (!target) return
   if (targets.value.length === 0) {
-    addError.value = 'Create a library with a root folder in Settings → Libraries first.'
+    addError.value = t('addMedia.createLibraryFirst')
     return
   }
 
   const missingRf = targets.value.find((item) => !item.root_folder_id)
   if (missingRf) {
     const libName =
-      matchingLibraries.value.find((l) => l.id === missingRf.library_id)?.name ?? 'Selected library'
-    addError.value = `${libName} has no root folder configured. Add one in Settings → Libraries.`
+      matchingLibraries.value.find((l) => l.id === missingRf.library_id)?.name ??
+      t('addMedia.selectedLibraryFallback')
+    addError.value = t('addMedia.missingRootFolder', { library: libName })
     return
   }
 
   const missingProfile = targets.value.find((item) => !item.quality_profile_id)
   if (missingProfile) {
-    addError.value = 'Choose a Quality Profile for each version target.'
+    addError.value = t('addMedia.missingProfile')
     return
   }
 
@@ -498,7 +517,7 @@ async function confirmAdd() {
       method: 'POST',
       body: JSON.stringify({
         media_type: addAsMediaType.value,
-        tmdb_id: t.tmdb_id,
+        tmdb_id: target.tmdb_id,
         minimum_availability: isMovie.value ? minimumAvailability.value : undefined,
         series_type: !isMovie.value ? seriesType.value : undefined,
         use_season_folders: !isMovie.value ? useSeasonFolders.value : undefined,
@@ -517,7 +536,7 @@ async function confirmAdd() {
 
     emit('added', created)
   } catch (err) {
-    addError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add title'
+    addError.value = formatApiError(err, 'addMedia.addFailed')
   } finally {
     adding.value = false
   }
@@ -634,14 +653,14 @@ onBeforeUnmount(() => {
             {{ searchModalTitle }}
           </CardTitle>
           <CardDescription>
-            Search TMDB and pick a title to configure libraries, quality profiles, and monitoring.
+            {{ t('addMedia.searchDescription') }}
           </CardDescription>
         </div>
         <Button
           size="icon"
           variant="ghost"
           class="size-10 shrink-0 sm:size-8"
-          aria-label="Close add title modal"
+          :aria-label="t('addMedia.closeModalAria')"
           @click="requestClose"
         >
           <X class="size-4" />
@@ -655,7 +674,7 @@ onBeforeUnmount(() => {
           <div
             class="inline-flex max-w-full shrink-0 items-center self-start overflow-x-auto rounded-md border bg-background p-0.5"
             role="tablist"
-            aria-label="Search media type"
+            :aria-label="t('addMedia.searchMediaTypeAria')"
           >
             <button
               v-for="opt in searchTypeOptions"
@@ -691,14 +710,14 @@ onBeforeUnmount(() => {
               v-model="searchQuery"
               type="search"
               :placeholder="searchPlaceholder"
-              aria-label="Search TMDB title"
+              :aria-label="t('addMedia.searchTitleAria')"
               class="h-10 w-full rounded-md border border-input bg-background pl-9 pr-9 text-base text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 sm:h-9 sm:text-sm [&::-webkit-search-cancel-button]:hidden"
               @keyup.enter="submitSearchNow"
             />
             <button
               v-if="searchQuery.length > 0"
               type="button"
-              aria-label="Clear search query"
+              :aria-label="t('addMedia.clearSearchAria')"
               class="absolute right-1 top-1/2 flex size-9 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground sm:size-7"
               @click="clearSearchQuery"
             >
@@ -721,17 +740,17 @@ onBeforeUnmount(() => {
           v-else-if="!tmdbConfigured && hasSearched"
           class="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground"
         >
-          <p class="font-medium text-foreground">TMDB API key not configured</p>
+          <p class="font-medium text-foreground">{{ t('addMedia.tmdbNotConfiguredTitle') }}</p>
           <p class="mt-1">
-            Add your TMDB API key in
+            {{ t('addMedia.tmdbNotConfiguredPrefix') }}
             <RouterLink
               to="/settings/metadata"
               class="font-medium text-foreground underline underline-offset-2"
               @click="requestClose"
             >
-              Settings → Metadata Providers
+              {{ t('addMedia.tmdbNotConfiguredLink') }}
             </RouterLink>
-            to search and add new titles.
+            {{ t('addMedia.tmdbNotConfiguredSuffix') }}
           </p>
         </div>
 
@@ -739,7 +758,7 @@ onBeforeUnmount(() => {
           v-else-if="tmdbError"
           class="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
         >
-          TMDB search unavailable: {{ tmdbError }}
+          {{ t('addMedia.tmdbUnavailable', { error: tmdbError }) }}
         </div>
 
         <div
@@ -748,10 +767,16 @@ onBeforeUnmount(() => {
         >
           <component :is="iconForMediaType(searchMediaType)" class="size-9 opacity-40" />
           <p class="mt-3 text-sm font-medium text-foreground">
-            Start typing to search {{ searchMediaType === 'movies' ? 'movies' : searchMediaType === 'anime' ? 'anime' : 'TV shows' }}
+            {{
+              searchMediaType === 'movies'
+                ? t('addMedia.startTypingMovies')
+                : searchMediaType === 'anime'
+                  ? t('addMedia.startTypingAnime')
+                  : t('addMedia.startTypingTv')
+            }}
           </p>
           <p class="mt-1 max-w-xs text-xs">
-            Results appear automatically as you type. Titles already in your library are marked.
+            {{ t('addMedia.startTypingHint') }}
           </p>
         </div>
 
@@ -760,7 +785,7 @@ onBeforeUnmount(() => {
           class="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground"
         >
           <LoaderCircle class="size-4 animate-spin" />
-          Searching TMDB…
+          {{ t('addMedia.searchingTmdb') }}
         </div>
 
         <div
@@ -769,10 +794,16 @@ onBeforeUnmount(() => {
         >
           <Search class="size-8 opacity-40" />
           <p class="mt-2.5 text-sm font-medium text-foreground">
-            No {{ searchMediaType === 'movies' ? 'movies' : searchMediaType === 'anime' ? 'anime' : 'TV shows' }} found for “{{ searchQuery.trim() }}”
+            {{
+              searchMediaType === 'movies'
+                ? t('addMedia.noResultsMovies', { query: searchQuery.trim() })
+                : searchMediaType === 'anime'
+                  ? t('addMedia.noResultsAnime', { query: searchQuery.trim() })
+                  : t('addMedia.noResultsTv', { query: searchQuery.trim() })
+            }}
           </p>
           <p class="mt-1 text-xs">
-            Check the spelling or try switching the media type above.
+            {{ t('addMedia.noResultsHint') }}
           </p>
         </div>
 
@@ -825,14 +856,14 @@ onBeforeUnmount(() => {
                 class="gap-1 bg-emerald-500/15 text-[11px] text-emerald-700 dark:text-emerald-400"
               >
                 <Check class="size-3" />
-                In Library
+                {{ t('addMedia.inLibrary') }}
               </Badge>
               <span
                 v-else
                 class="inline-flex h-9 items-center gap-1 rounded-md border bg-background px-2.5 text-xs font-medium text-foreground sm:h-8"
               >
                 <Plus class="size-3.5" />
-                Add
+                {{ t('addMedia.add') }}
               </span>
             </div>
           </button>
@@ -845,7 +876,7 @@ onBeforeUnmount(() => {
       v-else
       role="dialog"
       aria-modal="true"
-      :aria-label="`Add ${activeTarget.title}`"
+      :aria-label="t('addMedia.addTitle', { title: activeTarget.title })"
       class="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden shadow-2xl"
     >
       <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
@@ -855,7 +886,7 @@ onBeforeUnmount(() => {
             size="icon"
             variant="ghost"
             class="size-10 shrink-0 sm:size-8"
-            aria-label="Back to search results"
+            :aria-label="t('addMedia.backToSearchAria')"
             @click="backToSearch"
           >
             <ArrowLeft class="size-4" />
@@ -868,13 +899,13 @@ onBeforeUnmount(() => {
           />
           <div class="min-w-0">
             <CardTitle class="truncate text-base">
-              Add {{ activeTarget.title }}
+              {{ t('addMedia.addTitle', { title: activeTarget.title }) }}
               <span v-if="activeTarget.year" class="font-normal text-muted-foreground">
                 ({{ activeTarget.year }})
               </span>
             </CardTitle>
             <CardDescription class="mt-0.5">
-              Choose a library, quality profile, and monitoring options. Add multiple versions (e.g. 1080p + 4K) if desired.
+              {{ t('addMedia.configureDescription') }}
             </CardDescription>
           </div>
         </div>
@@ -882,7 +913,7 @@ onBeforeUnmount(() => {
           size="icon"
           variant="ghost"
           class="size-10 shrink-0 sm:size-8"
-          aria-label="Close modal"
+          :aria-label="t('addMedia.closeConfigureAria')"
           :disabled="adding"
           @click="requestClose"
         >
@@ -893,7 +924,7 @@ onBeforeUnmount(() => {
       <CardContent class="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
         <!-- TV vs Anime toggle -->
         <div v-if="activeTarget.media_type !== 'movies'" class="space-y-1.5">
-          <Label class="text-xs text-muted-foreground">Library Type</Label>
+          <Label class="text-xs text-muted-foreground">{{ t('addMedia.libraryType') }}</Label>
           <div class="flex gap-2">
             <button
               type="button"
@@ -905,7 +936,7 @@ onBeforeUnmount(() => {
               "
               @click="setMediaType('tv')"
             >
-              TV Shows
+              {{ t('common.tvShows') }}
             </button>
             <button
               type="button"
@@ -917,7 +948,7 @@ onBeforeUnmount(() => {
               "
               @click="setMediaType('anime')"
             >
-              Anime
+              {{ t('common.anime') }}
             </button>
           </div>
         </div>
@@ -927,7 +958,7 @@ onBeforeUnmount(() => {
           <div class="flex items-center justify-between gap-2">
             <Label class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               <Layers class="size-3.5" />
-              Versions ({{ targets.length }})
+              {{ t('addMedia.versionsCount', { count: targets.length }) }}
             </Label>
             <Button
               v-if="matchingLibraries.length > 0"
@@ -937,7 +968,7 @@ onBeforeUnmount(() => {
               @click="addAnotherTarget"
             >
               <Plus class="size-3" />
-              Add Version
+              {{ t('addMedia.addVersion') }}
             </Button>
           </div>
 
@@ -945,15 +976,17 @@ onBeforeUnmount(() => {
             v-if="matchingLibraries.length === 0"
             class="rounded-md border border-dashed p-4 text-center text-xs text-muted-foreground"
           >
-            No <span class="font-medium text-foreground">{{ addAsMediaType }}</span> libraries configured yet.
+            {{ t('addMedia.noLibrariesPrefix') }}
+            <span class="font-medium text-foreground">{{ addAsMediaType }}</span>
+            {{ t('addMedia.noLibrariesMiddle') }}
             <RouterLink
               to="/settings/libraries"
               class="ml-1 font-medium text-foreground underline underline-offset-2"
               @click="requestClose"
             >
-              Create a library in Settings → Libraries
+              {{ t('addMedia.noLibrariesLink') }}
             </RouterLink>
-            first.
+            {{ t('addMedia.noLibrariesSuffix') }}
           </div>
 
           <div v-else class="space-y-3">
@@ -969,14 +1002,14 @@ onBeforeUnmount(() => {
                 <div class="flex shrink-0 items-center gap-3">
                   <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center gap-1.5 text-xs">
                     <input v-model="draft.monitored" type="checkbox" class="accent-primary" />
-                    Monitored
+                    {{ t('addMedia.monitored') }}
                   </label>
                   <Button
                     v-if="targets.length > 1"
                     size="icon"
                     variant="ghost"
                     class="size-10 sm:size-8"
-                    aria-label="Remove version target"
+                    :aria-label="t('addMedia.removeVersionAria')"
                     @click="removeTarget(idx)"
                   >
                     <Trash2 class="size-3.5 text-destructive" />
@@ -986,7 +1019,7 @@ onBeforeUnmount(() => {
 
               <div class="grid gap-2.5 sm:grid-cols-2">
                 <div class="min-w-0 space-y-1">
-                  <Label :for="`add-lib-${draft.key}`" class="text-[11px] text-muted-foreground">Library</Label>
+                  <Label :for="`add-lib-${draft.key}`" class="text-[11px] text-muted-foreground">{{ t('addMedia.library') }}</Label>
                   <select
                     :id="`add-lib-${draft.key}`"
                     v-model="draft.library_id"
@@ -1000,7 +1033,7 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="min-w-0 space-y-1">
-                  <Label :for="`add-prof-${draft.key}`" class="text-[11px] text-muted-foreground">Quality Profile</Label>
+                  <Label :for="`add-prof-${draft.key}`" class="text-[11px] text-muted-foreground">{{ t('addMedia.qualityProfile') }}</Label>
                   <select
                     :id="`add-prof-${draft.key}`"
                     v-model="draft.quality_profile_id"
@@ -1013,14 +1046,14 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div v-if="rootFoldersFor(draft.library_id).length !== 1" class="min-w-0 space-y-1 sm:col-span-2">
-                  <Label :for="`add-rf-${draft.key}`" class="text-[11px] text-muted-foreground">Root Folder</Label>
+                  <Label :for="`add-rf-${draft.key}`" class="text-[11px] text-muted-foreground">{{ t('addMedia.rootFolder') }}</Label>
                   <select
                     :id="`add-rf-${draft.key}`"
                     v-model="draft.root_folder_id"
                     class="flex h-10 w-full rounded-md border border-input bg-background px-2 font-mono text-base sm:h-8 sm:text-[11px]"
                   >
                     <option v-if="rootFoldersFor(draft.library_id).length === 0" value="">
-                      (No root folder configured)
+                      {{ t('addMedia.noRootFolderOption') }}
                     </option>
                     <option
                       v-for="rf in rootFoldersFor(draft.library_id)"
@@ -1034,7 +1067,7 @@ onBeforeUnmount(() => {
 
                 <div v-if="isMovie" class="min-w-0 space-y-1.5 sm:col-span-2">
                   <div class="flex flex-wrap items-center justify-between gap-1.5">
-                    <Label :for="`add-ed-${draft.key}`" class="text-[11px] text-muted-foreground">Edition (optional)</Label>
+                    <Label :for="`add-ed-${draft.key}`" class="text-[11px] text-muted-foreground">{{ t('addMedia.editionLabel') }}</Label>
                     <div class="flex flex-wrap gap-1">
                       <button
                         v-for="preset in EDITION_PRESETS"
@@ -1056,12 +1089,12 @@ onBeforeUnmount(() => {
                     :id="`add-ed-${draft.key}`"
                     v-model="draft.edition"
                     class="h-10 text-base sm:h-8 sm:text-xs"
-                    placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)"
+                    :placeholder="t('addMedia.editionPlaceholder')"
                   />
                 </div>
 
                 <div v-else class="min-w-0 space-y-1 sm:col-span-2">
-                  <Label :for="`add-mon-${draft.key}`" class="text-[11px] text-muted-foreground">Monitor Preset</Label>
+                  <Label :for="`add-mon-${draft.key}`" class="text-[11px] text-muted-foreground">{{ t('addMedia.monitorPreset') }}</Label>
                   <select
                     :id="`add-mon-${draft.key}`"
                     v-model="draft.monitor_preset"
@@ -1072,7 +1105,7 @@ onBeforeUnmount(() => {
                       :key="opt.value"
                       :value="opt.value"
                     >
-                      {{ opt.label }}
+                      {{ translateMonitorPreset(opt.value, opt.label) }}
                     </option>
                   </select>
                 </div>
@@ -1086,9 +1119,9 @@ onBeforeUnmount(() => {
           >
             <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
             <span>
-              Multiple versions share the same folder. Make sure your naming template in
-              Media Management includes <code>{Quality Full}</code> or <code>{Edition}</code> to
-              avoid filename collisions.
+              {{ t('addMedia.sameFolderWarningPrefix') }}
+              <code>{Quality Full}</code> {{ t('addMedia.sameFolderWarningOr') }} <code>{Edition}</code>
+              {{ t('addMedia.sameFolderWarningSuffix') }}
             </span>
           </div>
         </div>
@@ -1096,7 +1129,7 @@ onBeforeUnmount(() => {
         <!-- Item-level Lifecycle Options -->
         <div class="grid gap-3 border-t pt-3 sm:grid-cols-2">
           <div v-if="isMovie" class="space-y-1">
-            <Label class="text-xs text-muted-foreground">Minimum Availability</Label>
+            <Label class="text-xs text-muted-foreground">{{ t('addMedia.minimumAvailability') }}</Label>
             <select
               v-model="minimumAvailability"
               class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
@@ -1106,14 +1139,14 @@ onBeforeUnmount(() => {
                 :key="opt.value"
                 :value="opt.value"
               >
-                {{ opt.label }}
+                {{ translateMinimumAvailability(opt.value, opt.label) }}
               </option>
             </select>
           </div>
 
           <template v-else>
             <div class="space-y-1">
-              <Label class="text-xs text-muted-foreground">Series Type</Label>
+              <Label class="text-xs text-muted-foreground">{{ t('addMedia.seriesType') }}</Label>
               <select
                 v-model="seriesType"
                 class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
@@ -1123,24 +1156,24 @@ onBeforeUnmount(() => {
                   :key="opt.value"
                   :value="opt.value"
                 >
-                  {{ opt.label }}
+                  {{ translateSeriesType(opt.value, opt.label) }}
                 </option>
               </select>
             </div>
             <div class="flex items-end pb-1">
               <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center gap-2 text-xs">
                 <input v-model="useSeasonFolders" type="checkbox" class="accent-primary" />
-                Use Season Folders
+                {{ t('addMedia.useSeasonFolders') }}
               </label>
             </div>
           </template>
 
           <div class="space-y-1" :class="isMovie ? '' : 'sm:col-span-2'">
-            <Label class="text-xs text-muted-foreground">Tags (comma-separated)</Label>
+            <Label class="text-xs text-muted-foreground">{{ t('addMedia.tagsLabel') }}</Label>
             <Input
               v-model="tagsInput"
               class="h-10 text-base sm:h-8 sm:text-xs"
-              placeholder="e.g. hdr, family, anime"
+              :placeholder="t('addMedia.tagsPlaceholder')"
             />
           </div>
         </div>
@@ -1157,8 +1190,8 @@ onBeforeUnmount(() => {
             :disabled="!hasMonitoredTarget"
           />
           <span>
-            Search for missing media after adding
-            <span v-if="!hasMonitoredTarget" class="text-muted-foreground">(requires at least one monitored version)</span>
+            {{ t('addMedia.searchOnAdd') }}
+            <span v-if="!hasMonitoredTarget" class="text-muted-foreground">{{ t('addMedia.searchOnAddRequiresMonitored') }}</span>
           </span>
         </label>
 
@@ -1172,7 +1205,7 @@ onBeforeUnmount(() => {
 
       <!-- Pinned Footer -->
       <div class="flex shrink-0 items-center justify-end gap-2 border-t bg-card p-4 sm:px-6">
-        <Button variant="ghost" size="sm" class="h-10 sm:h-8" :disabled="adding" @click="requestClose">Cancel</Button>
+        <Button variant="ghost" size="sm" class="h-10 sm:h-8" :disabled="adding" @click="requestClose">{{ t('common.cancel') }}</Button>
         <Button
           size="sm"
           class="h-10 sm:h-8"
@@ -1180,7 +1213,7 @@ onBeforeUnmount(() => {
           @click="confirmAdd"
         >
           <LoaderCircle v-if="adding" class="size-3.5 animate-spin" />
-          {{ adding ? 'Adding…' : 'Add to Library' }}
+          {{ adding ? t('addMedia.adding') : t('addMedia.addToLibrary') }}
         </Button>
       </div>
     </Card>

@@ -34,6 +34,7 @@ struct MediaManagementSettingsResponse {
     config: MediaManagementConfig,
     previews: NamingPreviewSet,
     ffprobe_available: bool,
+    read_only_env_locked: bool,
     tokens: Vec<TokenDoc>,
     presets: NamingPresets,
 }
@@ -86,6 +87,7 @@ async fn get_settings(
         config,
         previews,
         ffprobe_available: ffprobe,
+        read_only_env_locked: state.config.read_only_mode,
         tokens: token_reference(),
         presets: NamingPresets {
             trash: MediaManagementConfig::preset_trash(),
@@ -151,6 +153,7 @@ async fn update_settings(
         config: req,
         previews,
         ffprobe_available: ffprobe,
+        read_only_env_locked: state.config.read_only_mode,
         tokens: token_reference(),
         presets: NamingPresets {
             trash: MediaManagementConfig::preset_trash(),
@@ -195,6 +198,12 @@ async fn organize_apply(
     let config = load_config(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?;
+    if state.config.read_only_mode || config.read_only_mode {
+        return Err(AppError::Forbidden(
+            "Read-Only Safe Mode is enabled: renaming and moving files on disk is blocked."
+                .to_string(),
+        ));
+    }
 
     let result = execute_organize(&state.db, &config, &scope)
         .await
@@ -237,6 +246,11 @@ async fn import_file(
     let config = load_config(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?;
+    if state.config.read_only_mode || config.read_only_mode {
+        return Err(AppError::Forbidden(
+            "Read-Only Safe Mode is enabled: importing files onto disk is blocked.".to_string(),
+        ));
+    }
 
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let mut existing_query = crate::db::entities::media_files::Entity::find()
@@ -411,7 +425,94 @@ pub(crate) async fn ensure_root_not_overlapping_recycle_bin(
     Ok(())
 }
 
-async fn validate_recycle_bin_path(
+pub(crate) async fn ensure_path_not_overlapping_root_folders(
+    db: &sea_orm::DatabaseConnection,
+    raw_path: &str,
+    label: &str,
+) -> Result<(), AppError> {
+    use sea_orm::EntityTrait;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let roots = crate::db::entities::root_folders::Entity::find()
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let root_paths: Vec<String> = roots.into_iter().map(|r| r.path).collect();
+    let cand_owned = trimmed.to_string();
+    let label_owned = label.to_string();
+
+    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        let canonical = canonicalize_or_normalize(std::path::Path::new(&cand_owned));
+        for root_str in root_paths {
+            let canonical_root = canonicalize_or_normalize(std::path::Path::new(&root_str));
+            if canonical.starts_with(&canonical_root) || canonical_root.starts_with(&canonical) {
+                return Err(AppError::BadRequest(format!(
+                    "{label_owned} cannot overlap with a configured library root folder"
+                )));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))??;
+
+    Ok(())
+}
+
+pub(crate) async fn ensure_root_not_overlapping_blackhole(
+    db: &sea_orm::DatabaseConnection,
+    root_path: &str,
+) -> Result<(), AppError> {
+    use sea_orm::EntityTrait;
+
+    let clients = crate::db::entities::download_clients::Entity::find()
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let mut bh_paths: Vec<String> = Vec::new();
+    for c in clients {
+        if crate::downloads::ClientType::parse(&c.client_type)
+            .is_some_and(crate::downloads::ClientType::is_blackhole)
+        {
+            if !c.base_url.trim().is_empty() {
+                bh_paths.push(c.base_url);
+            }
+            if let Some(cp) = c.seed_relocate_path
+                && !cp.trim().is_empty()
+            {
+                bh_paths.push(cp);
+            }
+        }
+    }
+    if bh_paths.is_empty() {
+        return Ok(());
+    }
+    let root_owned = root_path.to_string();
+    let overlaps = tokio::task::spawn_blocking(move || {
+        let canon_root = canonicalize_or_normalize(std::path::Path::new(&root_owned));
+        bh_paths.into_iter().any(|p| {
+            let canon_bh = canonicalize_or_normalize(std::path::Path::new(&p));
+            canon_bh.starts_with(&canon_root) || canon_root.starts_with(&canon_bh)
+        })
+    })
+    .await
+    .unwrap_or(false);
+    if overlaps {
+        return Err(AppError::BadRequest(
+            "Root folder path cannot overlap with a configured Blackhole watch or completed folder"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_recycle_bin_path(
     db: &sea_orm::DatabaseConnection,
     raw_path: &str,
     config_dir: &std::path::Path,

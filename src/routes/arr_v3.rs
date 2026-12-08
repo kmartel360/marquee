@@ -233,7 +233,9 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
         )
         .route(
             "/movie",
-            get(super::arr_v3_read::list_movies).post(super::arr_v3_write::add_movie),
+            get(super::arr_v3_read::list_movies)
+                .post(super::arr_v3_write::add_movie)
+                .put(super::arr_v3_write::update_movie_from_body),
         )
         .route("/movie/lookup", get(super::arr_v3_write::lookup_movies))
         .route(
@@ -251,10 +253,15 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
                 .delete(super::arr_v3_write::delete_movie),
         )
         .route("/moviefile", get(super::arr_v3_read::list_movie_files))
-        .route("/moviefile/{id}", get(super::arr_v3_read::get_movie_file))
+        .route(
+            "/moviefile/{id}",
+            get(super::arr_v3_read::get_movie_file).delete(super::arr_v3_write::delete_movie_file),
+        )
         .route(
             "/series",
-            get(super::arr_v3_read::list_series).post(super::arr_v3_write::add_series),
+            get(super::arr_v3_read::list_series)
+                .post(super::arr_v3_write::add_series)
+                .put(super::arr_v3_write::update_series_from_body),
         )
         .route("/series/lookup", get(super::arr_v3_write::lookup_series))
         .route(
@@ -269,7 +276,11 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             put(super::arr_v3_write::monitor_episodes),
         )
         .route("/episodefile", get(super::arr_v3_read::list_episode_files))
-        .route("/episodefile/{id}", get(super::arr_v3_read::get_episode_file))
+        .route(
+            "/episodefile/{id}",
+            get(super::arr_v3_read::get_episode_file)
+                .delete(super::arr_v3_write::delete_episode_file),
+        )
         .route(
             "/config/naming",
             get(move |state, auth| async move {
@@ -315,6 +326,16 @@ pub fn router(flavor: ArrFlavor) -> Router<Arc<AppState>> {
             "/queue",
             get(move |state, auth, query| async move {
                 super::arr_v3_read::list_queue(state, auth, flavor, query).await
+            }),
+        )
+        .route(
+            "/queue/{id}",
+            axum::routing::delete(super::arr_v3_write::delete_queue_item),
+        )
+        .route(
+            "/queue/details",
+            get(move |state, auth| async move {
+                super::arr_v3_read::queue_details(state, auth, flavor).await
             }),
         )
         .route(
@@ -766,7 +787,10 @@ async fn create_custom_format(
     }
     .insert(&state.db)
     .await
-    .map_err(|e| AppError::BadRequest(format!("Failed to create custom format: {e}")))?;
+    .map_err(|e| {
+        tracing::warn!(error = ?e, "failed to create custom format via arr_v3");
+        AppError::BadRequest("Failed to create custom format (name may already exist)".to_string())
+    })?;
 
     Ok((
         StatusCode::CREATED,
@@ -904,13 +928,62 @@ struct ArrFormatItem {
 }
 
 fn profile_to_arr(profile: &QualityProfile, all_cfs: &[CustomFormat]) -> ArrQualityProfile {
-    // Radarr/Sonarr orders items lowest-to-highest (or highest-to-lowest); we emit canonical tiers.
-    let items: Vec<ArrQualityItem> = profile
-        .qualities
-        .iter()
-        .map(|q| {
+    // Emit grouped qualities as real Radarr/Sonarr v3 quality groups so Recyclarr/Profilarr
+    // preserve Quality Groups across round-trips.
+    let mut items: Vec<ArrQualityItem> = Vec::new();
+    let mut emitted_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_group_id: i32 = 1000;
+    let mut cutoff_id = canonical_quality_id(&profile.cutoff_quality);
+
+    for q in &profile.qualities {
+        if let Some(grp_name) = q.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            let key = grp_name.to_ascii_lowercase();
+            if !emitted_groups.insert(key.clone()) {
+                continue;
+            }
+            let gid = next_group_id;
+            next_group_id += 1;
+            let members: Vec<&QualityTierConfig> = profile
+                .qualities
+                .iter()
+                .filter(|m| {
+                    m.group
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|g| g.eq_ignore_ascii_case(grp_name))
+                })
+                .collect();
+            let group_allowed = members.iter().any(|m| m.allowed);
+            if grp_name.eq_ignore_ascii_case(&profile.cutoff_quality)
+                || members
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&profile.cutoff_quality))
+            {
+                cutoff_id = gid;
+            }
+            let sub_items = members
+                .into_iter()
+                .map(|m| ArrQualityItem {
+                    id: None,
+                    name: None,
+                    quality: Some(ArrQualityRef {
+                        id: canonical_quality_id(&m.name),
+                        name: m.name.clone(),
+                    }),
+                    items: Vec::new(),
+                    allowed: m.allowed,
+                })
+                .collect();
+            items.push(ArrQualityItem {
+                id: Some(gid),
+                name: Some(grp_name.to_string()),
+                quality: None,
+                items: sub_items,
+                allowed: group_allowed,
+            });
+        } else {
             let qid = canonical_quality_id(&q.name);
-            ArrQualityItem {
+            items.push(ArrQualityItem {
                 id: None,
                 name: None,
                 quality: Some(ArrQualityRef {
@@ -919,9 +992,9 @@ fn profile_to_arr(profile: &QualityProfile, all_cfs: &[CustomFormat]) -> ArrQual
                 }),
                 items: Vec::new(),
                 allowed: q.allowed,
-            }
-        })
-        .collect();
+            });
+        }
+    }
 
     let format_items: Vec<ArrFormatItem> = all_cfs
         .iter()
@@ -936,7 +1009,7 @@ fn profile_to_arr(profile: &QualityProfile, all_cfs: &[CustomFormat]) -> ArrQual
         id: uuid_to_arr_id(&profile.id),
         name: profile.name.clone(),
         upgrade_allowed: profile.upgrade_allowed,
-        cutoff: canonical_quality_id(&profile.cutoff_quality),
+        cutoff: cutoff_id,
         items,
         min_format_score: profile.min_format_score,
         cutoff_format_score: profile.cutoff_format_score,
@@ -966,13 +1039,21 @@ fn collect_arr_items(
                         allowed: effective_allowed,
                         min_mb_per_min: None,
                         max_mb_per_min: None,
+                        group: None,
                     },
                 );
             }
         } else if !item.items.is_empty() {
             // Radarr/Sonarr orders merged quality groups lowest-to-highest (e.g. SDTV/DVD first),
             // whereas CANONICAL_QUALITIES is ordered highest-to-lowest. Pick the highest-priority
-            // canonical quality in the group as the representative cutoff quality.
+            // canonical quality in the group as the representative cutoff quality, and preserve
+            // the group name on every member tier so CF scores break ties within the group.
+            let group_opt = item
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_string);
             let mut best_canon: Option<(usize, String)> = None;
             for sub in &item.items {
                 if let Some(qref) = &sub.quality
@@ -994,6 +1075,7 @@ fn collect_arr_items(
                             allowed: effective_allowed,
                             min_mb_per_min: None,
                             max_mb_per_min: None,
+                            group: group_opt.clone(),
                         },
                     );
                 }

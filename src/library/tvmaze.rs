@@ -213,7 +213,7 @@ pub async fn fetch_show_and_episodes(
 
     let ep_url = format!("{base}/shows/{}/episodes", show.id);
     let mut eps_out = Vec::new();
-    if let Ok(res) = client.get(&ep_url).send().await
+    if let Ok(res) = send_tvmaze_with_retry(|| client.get(&ep_url)).await
         && res.status().is_success()
         && let Ok(raw_eps) = res.json::<Vec<TvMazeEpisodeResponse>>().await
     {

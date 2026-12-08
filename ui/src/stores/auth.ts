@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { ApiError, apiFetch } from '@/lib/api'
 import { useAppearanceStore } from '@/stores/appearance'
+import { useLocaleStore } from '@/stores/locale'
 
 export interface AppearancePreferences {
   color_mode?: string
@@ -11,6 +12,7 @@ export interface AppearancePreferences {
 
 export interface UserPreferences {
   appearance?: AppearancePreferences
+  locale?: string
   dashboard?: unknown
 }
 
@@ -26,6 +28,9 @@ export interface AuthStatus {
   onboarding_completed: boolean
   local_login_enabled: boolean
   base_path: string
+  read_only_mode?: boolean
+  read_only_env_locked?: boolean
+  recycle_bin_configured?: boolean
   providers?: AuthProvidersStatus
 }
 
@@ -50,6 +55,9 @@ export const useAuthStore = defineStore('auth', () => {
   const setupRequired = ref(false)
   const onboardingCompleted = ref(true)
   const localLoginEnabled = ref(true)
+  const readOnlyMode = ref(false)
+  const readOnlyEnvLocked = ref(false)
+  const recycleBinConfigured = ref(false)
   const providers = ref<AuthProvidersStatus>({
     oidc: { enabled: false, button_label: 'Sign in with SSO' },
     plex: { enabled: false },
@@ -62,6 +70,7 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = next
     if (next) {
       useAppearanceStore().syncFromServer(next.preferences?.appearance)
+      useLocaleStore().syncFromServer(next.preferences?.locale)
     }
   }
 
@@ -70,6 +79,9 @@ export const useAuthStore = defineStore('auth', () => {
     setupRequired.value = status.setup_required
     onboardingCompleted.value = status.onboarding_completed ?? !status.setup_required
     localLoginEnabled.value = status.local_login_enabled
+    readOnlyMode.value = Boolean(status.read_only_mode)
+    readOnlyEnvLocked.value = Boolean(status.read_only_env_locked)
+    recycleBinConfigured.value = Boolean(status.recycle_bin_configured)
     if (status.providers) {
       providers.value = status.providers
     }
@@ -118,6 +130,16 @@ export const useAuthStore = defineStore('auth', () => {
 
   function setOnboardingCompleted(completed: boolean) {
     onboardingCompleted.value = completed
+  }
+
+  function setSafetyState(next: {
+    readOnlyMode?: boolean
+    readOnlyEnvLocked?: boolean
+    recycleBinConfigured?: boolean
+  }) {
+    if (next.readOnlyMode !== undefined) readOnlyMode.value = next.readOnlyMode
+    if (next.readOnlyEnvLocked !== undefined) readOnlyEnvLocked.value = next.readOnlyEnvLocked
+    if (next.recycleBinConfigured !== undefined) recycleBinConfigured.value = next.recycleBinConfigured
   }
 
   async function login(username: string, password: string) {
@@ -169,6 +191,9 @@ export const useAuthStore = defineStore('auth', () => {
     setupRequired,
     onboardingCompleted,
     localLoginEnabled,
+    readOnlyMode,
+    readOnlyEnvLocked,
+    recycleBinConfigured,
     providers,
     user,
     hasPermission,
@@ -176,6 +201,7 @@ export const useAuthStore = defineStore('auth', () => {
     bootstrap,
     setup,
     setOnboardingCompleted,
+    setSafetyState,
     login,
     loginJellyfin,
     createPlexPin,

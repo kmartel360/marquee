@@ -71,6 +71,8 @@ pub struct MediaManagementConfig {
     pub delete_empty_folders: bool,
     pub minimum_free_space_mb: u64,
     pub unmonitor_deleted_media: bool,
+    /// App-level Read-Only Safe Mode: blocks all disk writes, moves, renames, imports, and deletions.
+    pub read_only_mode: bool,
 }
 
 impl Default for MediaManagementConfig {
@@ -117,6 +119,7 @@ impl MediaManagementConfig {
             delete_empty_folders: true,
             minimum_free_space_mb: 100,
             unmonitor_deleted_media: false,
+            read_only_mode: false,
         }
     }
 
@@ -219,4 +222,20 @@ pub async fn save_config(
     normalized.normalize();
     let json = serde_json::to_string(&normalized)?;
     settings_store::set_setting(db, secret_key, SETTING_MEDIA_MANAGEMENT_CONFIG, &json, false).await
+}
+
+/// Returns `true` when Read-Only Safe Mode is active via either the `MARQUEE_READ_ONLY`
+/// environment variable or the persisted Media Management setting.
+pub async fn is_read_only_effective(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+    env_locked: bool,
+) -> bool {
+    if env_locked {
+        return true;
+    }
+    load_config(db, secret_key)
+        .await
+        .map(|c| c.read_only_mode)
+        .unwrap_or(false)
 }

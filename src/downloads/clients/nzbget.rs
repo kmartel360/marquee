@@ -262,8 +262,12 @@ pub async fn remove_download(
     };
     let group_res = rpc_call(http, conn, "editqueue", json!([group_cmd, "", [id_num]])).await;
     let hist_res = rpc_call(http, conn, "editqueue", json!([hist_cmd, "", [id_num]])).await;
-    if let (Err(e1), Err(_)) = (group_res, hist_res) {
-        return Err(e1);
+    let group_ok = matches!(&group_res, Ok(v) if v.as_bool() == Some(true));
+    let hist_ok = matches!(&hist_res, Ok(v) if v.as_bool() == Some(true));
+    if !group_ok && !hist_ok {
+        group_res?;
+        hist_res?;
+        bail!("NZBGet editqueue returned false for NZBID {id_num}");
     }
     Ok(())
 }

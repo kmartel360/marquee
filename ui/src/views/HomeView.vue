@@ -13,20 +13,23 @@ import {
   Search,
   SlidersHorizontal,
   Table2,
+  X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import AddMediaModal from '@/components/AddMediaModal.vue'
 import LibraryScrubber from '@/components/LibraryScrubber.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { formatRelativeTime } from '@/lib/format'
 import {
   buildScrubberModel,
   filterLibraryItems,
   formatBytes,
-  formatRelativeDate,
   getEpisodeProgressPct,
   getItemHdr,
   getItemResolution,
@@ -49,6 +52,7 @@ import { useShellStore } from '@/stores/shell'
 
 const PREFS_STORAGE_KEY = 'marquee.library.viewPrefs.v1'
 
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const shell = useShellStore()
@@ -117,7 +121,7 @@ const activeVirtualLibrary = computed(() =>
 )
 
 const pageTitle = computed(
-  () => activeVirtualLibrary.value?.name || activeLibrary.value?.name || 'Library',
+  () => activeVirtualLibrary.value?.name || activeLibrary.value?.name || t('library.titleFallback'),
 )
 
 watch(
@@ -336,12 +340,14 @@ async function bulkSetMonitored(monitored: boolean) {
     }
     if (updatedTargets > 0) {
       await loadItems()
-      showNotice(
-        `${monitored ? 'Monitored' : 'Unmonitored'} ${updatedTargets} version target(s)${failedTargets > 0 ? ` (${failedTargets} failed)` : ''}.`,
-      )
+      const base = monitored
+        ? t('library.bulk.monitoredNotice', updatedTargets)
+        : t('library.bulk.unmonitoredNotice', updatedTargets)
+      const suffix = failedTargets > 0 ? t('library.bulk.failedSuffix', { failed: failedTargets }) : ''
+      showNotice(`${base}${suffix}.`)
     }
     if (failedTargets > 0 && updatedTargets === 0) {
-      error.value = `Failed to update ${failedTargets} version target(s).`
+      error.value = t('library.bulk.updateFailed', failedTargets)
     }
   } finally {
     bulkBusy.value = false
@@ -368,12 +374,12 @@ async function bulkRefreshMetadata() {
     }
     if (refreshed > 0) {
       await loadItems()
-      showNotice(
-        `Refreshed metadata for ${refreshed} title(s)${failed > 0 ? ` (${failed} skipped/failed)` : ''}.`,
-      )
+      const base = t('library.bulk.refreshedNotice', refreshed)
+      const suffix = failed > 0 ? t('library.bulk.skippedSuffix', { failed }) : ''
+      showNotice(`${base}${suffix}.`)
     }
     if (failed > 0 && refreshed === 0) {
-      error.value = `Metadata refresh failed for ${failed} title(s) (check TMDB matches).`
+      error.value = t('library.bulk.refreshFailed', failed)
     }
   } finally {
     bulkBusy.value = false
@@ -394,7 +400,7 @@ async function loadItems() {
     items.value = loaded
   } catch (err) {
     if (seq !== loadItemsSeq) return
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load library'
+    error.value = err instanceof ApiError ? formatApiError(err, 'library.loadFailed') : t('library.loadFailed')
   } finally {
     if (seq === loadItemsSeq) {
       loading.value = false
@@ -521,11 +527,11 @@ function connectEvents() {
       if (!isRelevantScanEvent(payload)) return
       scanning.value = false
       scanProgress.value = null
-      error.value = payload.error ? `Scan failed: ${payload.error}` : 'Background library scan failed'
+      error.value = payload.error ? t('library.scanFailed', { error: payload.error }) : t('library.backgroundScanFailed')
     } catch {
       scanning.value = false
       scanProgress.value = null
-      error.value = 'Background library scan failed'
+      error.value = t('library.backgroundScanFailed')
     }
   })
   eventSource.addEventListener('media_updated', () => {
@@ -546,14 +552,14 @@ async function scanNow() {
     await apiFetch(`${base}?background=true`, { method: 'POST' })
   } catch (err) {
     scanning.value = false
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Library scan failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'library.scanStartFailed') : t('library.scanStartFailed')
   }
 }
 
 async function onMediaAdded(created: SearchLibraryItem) {
   showAddModal.value = false
   await loadItems()
-  showNotice(`Added “${created.title}” to library.`)
+  showNotice(t('library.addedNotice', { title: created.title }))
 }
 
 function onDocumentClick(e: MouseEvent) {
@@ -619,18 +625,18 @@ watch(sortedItems, (visible) => {
 </script>
 
 <template>
-  <div class="w-full space-y-4">
+  <div class="w-full space-y-6">
       <!-- Top Summary & Actions Row -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-col gap-3 border-b pb-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
         <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <h1 class="truncate text-lg font-semibold tracking-tight">{{ pageTitle }}</h1>
-            <Badge variant="secondary" class="font-mono text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <h1 class="truncate text-xl font-semibold tracking-tight">{{ pageTitle }}</h1>
+            <Badge variant="secondary" class="font-mono text-xs tabular-nums">
               {{ sortedItems.length }}<span v-if="sortedItems.length !== items.length" class="text-muted-foreground"> / {{ items.length }}</span>
             </Badge>
           </div>
-          <p class="text-xs text-muted-foreground">
-            {{ formatBytes(totalFootprintBytes) }} on disk · {{ missingCount }} missing
+          <p class="mt-0.5 text-sm text-muted-foreground tabular-nums">
+            {{ t('library.summaryFootprint', { size: formatBytes(totalFootprintBytes), missing: missingCount }) }}
           </p>
         </div>
 
@@ -639,7 +645,7 @@ watch(sortedItems, (visible) => {
             <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2.5 size-3.5 text-muted-foreground" />
             <Input
               v-model="search"
-              placeholder="Filter titles, genre, year…"
+              :placeholder="t('library.filterPlaceholder')"
               class="h-10 sm:h-8 pl-8 text-base sm:text-xs"
             />
           </div>
@@ -651,7 +657,7 @@ watch(sortedItems, (visible) => {
             @click="toggleSelectMode"
           >
             <SquareCheck class="size-3.5" />
-            Select
+            {{ t('library.select') }}
           </Button>
           <Button
             v-if="canManageLibrary"
@@ -662,20 +668,20 @@ watch(sortedItems, (visible) => {
             @click="scanNow"
           >
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': scanning }" />
-            {{ scanning ? 'Scanning…' : 'Scan' }}
+            {{ scanning ? t('library.scanning') : t('library.scan') }}
           </Button>
           <Button v-if="canManageLibrary" size="sm" class="h-10 sm:h-8 text-xs" @click="showAddModal = true">
             <Plus class="size-3.5" />
-            Add Title
+            {{ t('library.addTitle') }}
           </Button>
           <RouterLink
             v-if="canManageSettings"
             to="/settings/libraries"
-            aria-label="Manage libraries"
+            :aria-label="t('library.manageLibrariesAria')"
             class="inline-flex h-10 min-w-10 sm:h-8 sm:min-w-0 items-center justify-center gap-1.5 rounded-md bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary/80"
           >
             <FolderPlus class="size-3.5" />
-            <span class="hidden sm:inline">Manage</span>
+            <span class="hidden sm:inline">{{ t('library.manage') }}</span>
           </RouterLink>
         </div>
       </div>
@@ -685,25 +691,25 @@ watch(sortedItems, (visible) => {
         <div class="flex flex-wrap items-center gap-2">
           <!-- Sort selector + direction -->
           <div class="flex items-center overflow-hidden rounded-md border bg-background">
-            <span class="select-none pl-2.5 pr-1 text-xs text-muted-foreground">Sort:</span>
+            <span class="select-none pl-2.5 pr-1 text-xs text-muted-foreground">{{ t('library.sortLabel') }}</span>
             <select
               :value="sortKey"
-              aria-label="Sort library items"
+              :aria-label="t('library.sortAria')"
               class="h-10 sm:h-8 cursor-pointer bg-transparent pr-2 text-base sm:text-xs font-medium focus:outline-none"
               @change="onSortKeyChange(($event.target as HTMLSelectElement).value as LibrarySortKey)"
             >
-              <option value="title">Title (A–Z)</option>
-              <option value="year">Release Year</option>
-              <option value="rating">Content Rating</option>
-              <option value="added">Date Added</option>
-              <option value="size">File Size</option>
-              <option value="runtime">Runtime</option>
-              <option v-if="hasTvItems" value="progress">Episode Progress</option>
+              <option value="title">{{ t('library.sortOptions.title') }}</option>
+              <option value="year">{{ t('library.sortOptions.year') }}</option>
+              <option value="rating">{{ t('library.sortOptions.rating') }}</option>
+              <option value="added">{{ t('library.sortOptions.added') }}</option>
+              <option value="size">{{ t('library.sortOptions.size') }}</option>
+              <option value="runtime">{{ t('library.sortOptions.runtime') }}</option>
+              <option v-if="hasTvItems" value="progress">{{ t('library.sortOptions.progress') }}</option>
             </select>
             <button
               type="button"
-              :title="sortDir === 'asc' ? 'Ascending (click to reverse)' : 'Descending (click to reverse)'"
-              :aria-label="sortDir === 'asc' ? 'Sort ascending' : 'Sort descending'"
+              :title="sortDir === 'asc' ? t('library.sortAscTitle') : t('library.sortDescTitle')"
+              :aria-label="sortDir === 'asc' ? t('library.sortAscAria') : t('library.sortDescAria')"
               class="flex h-10 sm:h-8 cursor-pointer items-center justify-center border-l px-2.5 sm:px-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               @click="toggleSortDir"
             >
@@ -721,7 +727,7 @@ watch(sortedItems, (visible) => {
             @click="showFilters = !showFilters"
           >
             <SlidersHorizontal class="size-3.5" />
-            Filters
+            {{ t('library.filters') }}
             <Badge v-if="activeFilterCount > 0" variant="default" class="ml-1 h-4 px-1.5 font-mono text-[10px]">
               {{ activeFilterCount }}
             </Badge>
@@ -735,7 +741,7 @@ watch(sortedItems, (visible) => {
               :class="filters.status === 'missing' ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
               @click="filters.status = filters.status === 'missing' ? '' : 'missing'"
             >
-              Missing
+              {{ t('library.quickMissing') }}
             </button>
             <button
               type="button"
@@ -759,7 +765,7 @@ watch(sortedItems, (visible) => {
               :class="filters.multiVersion ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
               @click="filters.multiVersion = !filters.multiVersion"
             >
-              Multi-Version
+              {{ t('library.quickMultiVersion') }}
             </button>
             <button
               v-if="hasTvItems"
@@ -768,7 +774,7 @@ watch(sortedItems, (visible) => {
               :class="filters.seriesStatus === 'continuing' ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-accent'"
               @click="filters.seriesStatus = filters.seriesStatus === 'continuing' ? '' : 'continuing'"
             >
-              Continuing
+              {{ t('library.quickContinuing') }}
             </button>
           </div>
 
@@ -779,7 +785,7 @@ watch(sortedItems, (visible) => {
             class="h-10 sm:h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
             @click="clearAllFilters"
           >
-            Reset
+            {{ t('library.reset') }}
           </Button>
         </div>
 
@@ -789,7 +795,7 @@ watch(sortedItems, (visible) => {
             v-if="viewMode === 'poster'"
             class="hidden h-8 items-center gap-2 rounded-md border bg-background px-2.5 text-xs sm:flex"
           >
-            <span class="text-muted-foreground">Size</span>
+            <span class="text-muted-foreground">{{ t('library.size') }}</span>
             <input
               v-model.number="displayOpts.density"
               type="range"
@@ -797,7 +803,7 @@ watch(sortedItems, (visible) => {
               max="3"
               step="1"
               class="w-16 cursor-pointer accent-primary"
-              aria-label="Poster size"
+              :aria-label="t('library.posterSizeAria')"
             />
           </div>
 
@@ -810,81 +816,81 @@ watch(sortedItems, (visible) => {
               :aria-expanded="showDisplayMenu"
               @click="showDisplayMenu = !showDisplayMenu"
             >
-              Options
+              {{ t('library.options') }}
             </Button>
             <div
               v-if="showDisplayMenu"
               class="fixed inset-x-3 top-44 sm:inset-x-auto sm:top-auto sm:absolute sm:right-0 z-40 mt-1.5 sm:w-56 space-y-1.5 rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-lg"
             >
-              <p class="border-b pb-1.5 font-semibold">Display Options</p>
+              <p class="border-b pb-1.5 font-semibold">{{ t('library.displayOptions') }}</p>
               <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
-                <span>Section Divider Lines</span>
+                <span>{{ t('library.optGroupHeaders') }}</span>
                 <input v-model="displayOpts.groupHeaders" type="checkbox" class="accent-primary" />
               </label>
               <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
-                <span>Quality & Version Badges</span>
+                <span>{{ t('library.optShowBadges') }}</span>
                 <input v-model="displayOpts.showBadges" type="checkbox" class="accent-primary" />
               </label>
               <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
-                <span>Monitored Indicator</span>
+                <span>{{ t('library.optShowMonitored') }}</span>
                 <input v-model="displayOpts.showMonitored" type="checkbox" class="accent-primary" />
               </label>
               <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center justify-between py-1 sm:py-0.5">
-                <span>Side Scrubber Rail</span>
+                <span>{{ t('library.optShowScrubber') }}</span>
                 <input v-model="displayOpts.showScrubber" type="checkbox" class="accent-primary" />
               </label>
             </div>
           </div>
 
           <!-- 4-Way View Mode Switcher -->
-          <div class="flex items-center rounded-md border bg-background p-0.5 text-xs">
+          <div role="group" :aria-label="t('library.viewModeAria')" class="flex items-center rounded-md border bg-background p-0.5 text-xs">
             <button
               type="button"
-              title="Poster Grid"
-              aria-label="Poster Grid"
+              :title="t('library.viewPosterTitle')"
+              :aria-label="t('library.viewPosterTitle')"
               :aria-pressed="viewMode === 'poster'"
               class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'poster' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'poster'"
             >
               <LayoutGrid class="size-3.5" />
-              <span class="hidden md:inline">Posters</span>
+              <span class="hidden md:inline">{{ t('library.viewPosterShort') }}</span>
             </button>
             <button
               type="button"
-              title="Overview Cards"
-              aria-label="Overview Cards"
+              :title="t('library.viewOverviewTitle')"
+              :aria-label="t('library.viewOverviewTitle')"
               :aria-pressed="viewMode === 'overview'"
               class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'overview' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'overview'"
             >
               <LayoutList class="size-3.5" />
-              <span class="hidden md:inline">Overview</span>
+              <span class="hidden md:inline">{{ t('library.viewOverviewShort') }}</span>
             </button>
             <button
               type="button"
-              title="Detail List"
-              aria-label="Detail List"
+              :title="t('library.viewTableTitle')"
+              :aria-label="t('library.viewTableTitle')"
               :aria-pressed="viewMode === 'table'"
               class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'table' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'table'"
             >
               <Table2 class="size-3.5" />
-              <span class="hidden md:inline">Detail List</span>
+              <span class="hidden md:inline">{{ t('library.viewTableTitle') }}</span>
             </button>
             <button
               type="button"
-              title="Compact List"
-              aria-label="Compact List"
+              :title="t('library.viewCompactTitle')"
+              :aria-label="t('library.viewCompactTitle')"
               :aria-pressed="viewMode === 'compact'"
               class="flex h-10 min-w-10 sm:h-7 sm:min-w-0 cursor-pointer items-center justify-center gap-1 rounded px-2 transition-colors"
               :class="viewMode === 'compact' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="viewMode = 'compact'"
             >
               <List class="size-3.5" />
-              <span class="hidden md:inline">Compact</span>
+              <span class="hidden md:inline">{{ t('library.viewCompactShort') }}</span>
             </button>
           </div>
         </div>
@@ -896,28 +902,28 @@ watch(sortedItems, (visible) => {
         class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-center rounded-xl border bg-card/50 px-3.5 py-3 text-xs"
       >
         <label class="flex min-w-0 items-center gap-1.5">
-          <span class="shrink-0 text-muted-foreground">Genre:</span>
+          <span class="shrink-0 text-muted-foreground">{{ t('library.filterGenreLabel') }}</span>
           <select v-model="filters.genre" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
-            <option value="">All Genres</option>
+            <option value="">{{ t('library.filterAllGenres') }}</option>
             <option v-for="g in availableGenres" :key="g" :value="g">{{ g }}</option>
           </select>
         </label>
 
         <label class="flex min-w-0 items-center gap-1.5">
-          <span class="shrink-0 text-muted-foreground">Status:</span>
+          <span class="shrink-0 text-muted-foreground">{{ t('library.filterStatusLabel') }}</span>
           <select v-model="filters.status" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
-            <option value="">Any Status</option>
-            <option value="available">Available / Complete</option>
-            <option value="missing">Missing / Incomplete</option>
-            <option value="cutoff_unmet">Upgrades Needed</option>
-            <option value="unmonitored">Unmonitored</option>
+            <option value="">{{ t('library.filterAnyStatus') }}</option>
+            <option value="available">{{ t('library.filterStatusAvailable') }}</option>
+            <option value="missing">{{ t('library.filterStatusMissing') }}</option>
+            <option value="cutoff_unmet">{{ t('library.filterStatusUpgrades') }}</option>
+            <option value="unmonitored">{{ t('library.filterStatusUnmonitored') }}</option>
           </select>
         </label>
 
         <label class="flex min-w-0 items-center gap-1.5">
-          <span class="shrink-0 text-muted-foreground">Quality:</span>
+          <span class="shrink-0 text-muted-foreground">{{ t('library.filterQualityLabel') }}</span>
           <select v-model="filters.quality" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
-            <option value="">Any Quality</option>
+            <option value="">{{ t('library.filterAnyQuality') }}</option>
             <option value="4K">4K / 2160p</option>
             <option value="1080p">1080p</option>
             <option value="HDR">HDR / Dolby Vision</option>
@@ -925,38 +931,38 @@ watch(sortedItems, (visible) => {
         </label>
 
         <label v-if="availableContentRatings.length > 0" class="flex min-w-0 items-center gap-1.5">
-          <span class="shrink-0 text-muted-foreground">Rating:</span>
+          <span class="shrink-0 text-muted-foreground">{{ t('library.filterRatingLabel') }}</span>
           <select v-model="filters.contentRating" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
-            <option value="">Any Rating</option>
+            <option value="">{{ t('library.filterAnyRating') }}</option>
             <option v-for="cr in availableContentRatings" :key="cr" :value="cr">{{ cr }}</option>
           </select>
         </label>
 
         <label v-if="hasTvItems" class="flex min-w-0 items-center gap-1.5">
-          <span class="shrink-0 text-muted-foreground">Series:</span>
+          <span class="shrink-0 text-muted-foreground">{{ t('library.filterSeriesLabel') }}</span>
           <select v-model="filters.seriesStatus" class="h-10 sm:h-8 w-full lg:w-auto min-w-0 rounded-md border bg-background px-2 text-base sm:text-xs">
-            <option value="">All Series</option>
-            <option value="continuing">Continuing</option>
-            <option value="ended">Ended</option>
+            <option value="">{{ t('library.filterAllSeries') }}</option>
+            <option value="continuing">{{ t('library.filterSeriesContinuing') }}</option>
+            <option value="ended">{{ t('library.filterSeriesEnded') }}</option>
           </select>
         </label>
 
         <label class="flex min-h-10 sm:min-h-0 cursor-pointer items-center gap-2 py-1 sm:py-0">
           <input v-model="filters.multiVersion" type="checkbox" class="accent-primary" />
-          <span>Multi-Version only</span>
+          <span>{{ t('library.filterMultiVersionOnly') }}</span>
         </label>
       </div>
 
       <!-- Live SSE Scan Progress Banner -->
-      <div v-if="scanning" class="space-y-2 rounded-lg border bg-card p-3 text-xs">
+      <div v-if="scanning" class="space-y-2 rounded-lg border bg-card p-3.5 text-xs">
         <div class="flex items-center justify-between gap-2">
           <span class="min-w-0 flex-1 truncate font-medium">
-            Scanning {{ scanProgress?.library_name ?? 'Libraries' }}…
+            {{ t('library.scanningBanner', { name: scanProgress?.library_name ?? t('nav.libraries') }) }}
             <span v-if="scanProgress?.current_title" class="text-muted-foreground">
               — {{ scanProgress.current_title }}
             </span>
           </span>
-          <span v-if="scanProgress && scanProgress.total > 0" class="shrink-0 font-mono text-muted-foreground">
+          <span v-if="scanProgress && scanProgress.total > 0" class="shrink-0 font-mono tabular-nums text-muted-foreground">
             {{ scanProgress.processed }} / {{ scanProgress.total }}
           </span>
         </div>
@@ -975,25 +981,42 @@ watch(sortedItems, (visible) => {
 
       <div
         v-if="error"
-        class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+        role="alert"
+        class="flex items-start justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
       >
-        {{ error }}
+        <span class="min-w-0 break-words">{{ error }}</span>
+        <button
+          type="button"
+          class="shrink-0 cursor-pointer rounded p-1 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
+          :aria-label="t('common.dismissError')"
+          @click="error = null"
+        >
+          <X class="size-4" />
+        </button>
       </div>
 
       <div
         v-if="statusNotice"
-        class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+        role="status"
+        class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400"
       >
         {{ statusNotice }}
       </div>
 
-      <!-- Loading State -->
+      <!-- Loading Skeleton State -->
       <div
         v-if="loading && items.length === 0"
-        class="flex min-h-[40dvh] items-center justify-center gap-2 text-sm text-muted-foreground"
+        aria-busy="true"
+        class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
       >
-        <RefreshCw class="size-4 animate-spin" />
-        Loading library…
+        <span class="sr-only">{{ t('library.loadingLibrary') }}</span>
+        <div v-for="n in 12" :key="n" class="overflow-hidden rounded-xl border bg-card">
+          <div class="aspect-[2/3] w-full animate-pulse bg-muted" />
+          <div class="space-y-1.5 p-2.5">
+            <div class="h-3.5 w-3/4 animate-pulse rounded bg-muted" />
+            <div class="h-3 w-1/2 animate-pulse rounded bg-muted" />
+          </div>
+        </div>
       </div>
 
       <!-- Empty Library State -->
@@ -1002,22 +1025,22 @@ watch(sortedItems, (visible) => {
         class="flex min-h-[50dvh] flex-col items-center justify-center rounded-xl border border-dashed p-6 sm:p-10 text-center"
       >
         <Film class="size-10 text-muted-foreground/60" />
-        <h2 class="mt-3 text-base font-medium">No media items indexed yet</h2>
+        <h2 class="mt-3 text-base font-medium">{{ t('library.emptyTitle') }}</h2>
         <p class="mt-1 max-w-sm text-sm text-muted-foreground">
           {{
             canManageSettings
-              ? 'Add your Movies, TV, or Anime root folders in Settings → Libraries and run a read-only scan, or click Add Title above.'
-              : 'No titles have been added to this library yet.'
+              ? t('library.emptyDescriptionAdmin')
+              : t('library.emptyDescriptionUser')
           }}
         </p>
         <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
           <Button v-if="canManageLibrary" size="sm" class="h-10 sm:h-8" @click="showAddModal = true">
             <Plus class="size-3.5" />
-            Add Title
+            {{ t('library.addTitle') }}
           </Button>
           <RouterLink v-if="canManageSettings" to="/settings/libraries">
             <Button size="sm" :variant="canManageLibrary ? 'outline' : 'default'" class="h-10 sm:h-8">
-              Configure Libraries
+              {{ t('library.configureLibraries') }}
             </Button>
           </RouterLink>
         </div>
@@ -1028,12 +1051,12 @@ watch(sortedItems, (visible) => {
         v-else-if="!loading && sortedItems.length === 0"
         class="flex min-h-[36dvh] flex-col items-center justify-center rounded-xl border border-dashed p-6 sm:p-10 text-center"
       >
-        <h2 class="text-sm font-medium">No matching titles</h2>
+        <h2 class="text-sm font-medium">{{ t('library.noMatchesTitle') }}</h2>
         <p class="mt-1 text-xs text-muted-foreground">
-          Try clearing one of your active filters or search terms.
+          {{ t('library.noMatchesDescription') }}
         </p>
         <Button size="sm" variant="outline" class="mt-3 h-10 sm:h-8" @click="clearAllFilters">
-          Reset Filters
+          {{ t('library.resetFilters') }}
         </Button>
       </div>
 
@@ -1055,7 +1078,7 @@ watch(sortedItems, (visible) => {
                 {{ group.key }}
               </span>
               <div class="h-px flex-1 bg-border" />
-              <span class="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+              <span class="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
                 {{ group.items.length }}
               </span>
             </div>
@@ -1092,13 +1115,13 @@ watch(sortedItems, (visible) => {
                       v-if="selectMode"
                       type="checkbox"
                       :checked="selectedIds.has(item.id)"
-                      :aria-label="`Select ${item.title}`"
+                      :aria-label="t('library.selectItemAria', { title: item.title })"
                       class="size-4 cursor-pointer accent-primary"
                       @click.stop="toggleSelected(item.id)"
                     />
                     <span
                       v-if="displayOpts.showMonitored"
-                      :title="isItemMonitored(item) ? 'Monitored' : 'Unmonitored'"
+                      :title="isItemMonitored(item) ? t('library.monitored') : t('library.unmonitored')"
                       class="size-2.5 rounded-full border border-black/50 shadow-xs"
                       :class="isItemMonitored(item) ? 'bg-emerald-500' : 'bg-zinc-500/80'"
                     />
@@ -1111,7 +1134,7 @@ watch(sortedItems, (visible) => {
                       variant="destructive"
                       class="text-[10px] shadow-xs"
                     >
-                      Missing
+                      {{ t('library.missing') }}
                     </Badge>
                     <Badge
                       v-else-if="getItemResolution(item)"
@@ -1132,7 +1155,7 @@ watch(sortedItems, (visible) => {
                       variant="secondary"
                       class="bg-background/85 text-[10px] text-sky-700 dark:text-sky-400 backdrop-blur-xs"
                     >
-                      {{ item.versions.length }} ver
+                      {{ t('library.versionsShort', { count: item.versions.length }) }}
                     </Badge>
                   </div>
 
@@ -1141,8 +1164,8 @@ watch(sortedItems, (visible) => {
                     v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0"
                     class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-2 pt-5"
                   >
-                    <div class="mb-1 flex items-center justify-between font-mono text-[10px] text-white/90">
-                      <span>{{ item.available_episode_count ?? 0 }}/{{ item.episode_count }} eps</span>
+                    <div class="mb-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-white/90">
+                      <span>{{ t('library.episodesShort', { available: item.available_episode_count ?? 0, total: item.episode_count }) }}</span>
                       <span>{{ getEpisodeProgressPct(item) }}%</span>
                     </div>
                     <div class="h-1 w-full overflow-hidden rounded-full bg-white/25">
@@ -1203,7 +1226,7 @@ watch(sortedItems, (visible) => {
                           v-if="selectMode"
                           type="checkbox"
                           :checked="selectedIds.has(item.id)"
-                          :aria-label="`Select ${item.title}`"
+                          :aria-label="t('library.selectItemAria', { title: item.title })"
                           class="size-4 cursor-pointer accent-primary"
                           @click.stop="toggleSelected(item.id)"
                         />
@@ -1218,11 +1241,11 @@ watch(sortedItems, (visible) => {
                         class="text-[10px]"
                         :class="isItemMonitored(item) ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
                       >
-                        {{ isItemMonitored(item) ? 'Monitored' : 'Unmonitored' }}
+                        {{ isItemMonitored(item) ? t('library.monitored') : t('library.unmonitored') }}
                       </Badge>
                     </div>
                     <p class="mt-1.5 line-clamp-2 text-xs text-muted-foreground">
-                      {{ item.overview || 'No overview available.' }}
+                      {{ item.overview || t('library.noOverview') }}
                     </p>
                   </div>
 
@@ -1246,10 +1269,10 @@ watch(sortedItems, (visible) => {
                     </div>
                     <div class="flex items-center gap-3 font-mono text-[11px] text-muted-foreground">
                       <span v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0">
-                        {{ item.season_count }}S · {{ item.available_episode_count }}/{{ item.episode_count }} eps
+                        {{ t('library.seasonsEpisodesShort', { seasons: item.season_count, available: item.available_episode_count, total: item.episode_count }) }}
                       </span>
-                      <span v-else-if="item.runtime_mins">{{ item.runtime_mins }}m</span>
-                      <span>{{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : 'Missing' }}</span>
+                      <span v-else-if="item.runtime_mins">{{ t('library.runtimeMins', { mins: item.runtime_mins }) }}</span>
+                      <span>{{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : t('library.missing') }}</span>
                     </div>
                   </div>
                 </div>
@@ -1262,13 +1285,13 @@ watch(sortedItems, (visible) => {
                 <thead v-if="groupIdx === 0">
                   <tr class="text-muted-foreground">
                     <th v-if="selectMode" class="w-9 py-2 pl-3 pr-1" />
-                    <th class="px-3 py-2 font-medium">Title</th>
-                    <th class="px-3 py-2 font-medium whitespace-nowrap">Year</th>
-                    <th class="px-3 py-2 font-medium whitespace-nowrap">Rating</th>
-                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ hasTvItems ? 'Versions / Progress' : 'Versions / Quality' }}</th>
-                    <th class="px-3 py-2 font-medium whitespace-nowrap">Size</th>
-                    <th class="px-3 py-2 font-medium whitespace-nowrap">Added</th>
-                    <th class="px-3 py-2 text-right font-medium whitespace-nowrap">Status</th>
+                    <th class="px-3 py-2 font-medium">{{ t('library.table.title') }}</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ t('library.table.year') }}</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ t('library.table.rating') }}</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ hasTvItems ? t('library.table.versionsProgress') : t('library.table.versionsQuality') }}</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ t('library.table.size') }}</th>
+                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ t('library.table.added') }}</th>
+                    <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ t('library.table.status') }}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1283,7 +1306,7 @@ watch(sortedItems, (visible) => {
                       <input
                         type="checkbox"
                         :checked="selectedIds.has(item.id)"
-                        :aria-label="`Select ${item.title}`"
+                        :aria-label="t('library.selectItemAria', { title: item.title })"
                         class="cursor-pointer accent-primary"
                         @click.stop="toggleSelected(item.id)"
                       />
@@ -1343,7 +1366,7 @@ watch(sortedItems, (visible) => {
                       {{ getItemSizeBytes(item) > 0 ? formatBytes(getItemSizeBytes(item)) : '—' }}
                     </td>
                     <td class="px-3 py-2 whitespace-nowrap text-muted-foreground">
-                      {{ formatRelativeDate(item.created_at) }}
+                      {{ item.created_at ? formatRelativeTime(item.created_at, Date.now(), locale) : '—' }}
                     </td>
                     <td class="rounded-r-lg px-3 py-2 whitespace-nowrap text-right">
                       <Badge
@@ -1351,7 +1374,7 @@ watch(sortedItems, (visible) => {
                         class="text-[10px]"
                         :class="!isItemMissing(item) ? 'text-emerald-700 dark:text-emerald-400' : ''"
                       >
-                        {{ isItemMissing(item) ? 'Missing' : 'Available' }}
+                        {{ isItemMissing(item) ? t('library.missing') : t('library.available') }}
                       </Badge>
                     </td>
                   </tr>
@@ -1374,7 +1397,7 @@ watch(sortedItems, (visible) => {
                     v-if="selectMode"
                     type="checkbox"
                     :checked="selectedIds.has(item.id)"
-                    :aria-label="`Select ${item.title}`"
+                    :aria-label="t('library.selectItemAria', { title: item.title })"
                     class="cursor-pointer accent-primary"
                     @click.stop="toggleSelected(item.id)"
                   />
@@ -1386,7 +1409,7 @@ watch(sortedItems, (visible) => {
                   <span v-if="item.year" class="shrink-0 font-mono text-muted-foreground">{{ item.year }}</span>
                 </div>
                 <div class="flex shrink-0 items-center gap-3 font-mono text-[11px] text-muted-foreground">
-                  <span class="hidden sm:inline">{{ getItemResolution(item) || 'Missing' }}</span>
+                  <span class="hidden sm:inline">{{ getItemResolution(item) || t('library.missing') }}</span>
                   <span v-if="item.media_type !== 'movies' && (item.episode_count ?? 0) > 0">
                     {{ item.available_episode_count }}/{{ item.episode_count }}
                   </span>
@@ -1416,26 +1439,26 @@ watch(sortedItems, (visible) => {
     >
       <div class="flex w-full flex-wrap items-center justify-between gap-2 text-xs">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="font-semibold">{{ selectedIds.size }} selected</span>
+          <span class="font-semibold">{{ t('library.bulk.selectedCount', { count: selectedIds.size }) }}</span>
           <Button size="sm" variant="ghost" class="h-10 sm:h-8 px-2 text-xs text-primary" @click="selectAllVisible">
-            Select all ({{ sortedItems.length }})
+            {{ t('library.bulk.selectAll', { count: sortedItems.length }) }}
           </Button>
           <Button size="sm" variant="ghost" class="h-10 sm:h-8 px-2 text-xs text-muted-foreground" @click="clearSelection">
-            Clear
+            {{ t('library.bulk.clear') }}
           </Button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(true)">
-            Monitor
+            {{ t('library.bulk.monitor') }}
           </Button>
           <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkSetMonitored(false)">
-            Unmonitor
+            {{ t('library.bulk.unmonitor') }}
           </Button>
           <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="bulkBusy || selectedIds.size === 0" @click="bulkRefreshMetadata">
-            Refresh Metadata
+            {{ t('library.bulk.refreshMetadata') }}
           </Button>
           <Button size="sm" variant="ghost" class="h-10 sm:h-8 text-xs" @click="toggleSelectMode">
-            Done
+            {{ t('library.bulk.done') }}
           </Button>
         </div>
       </div>

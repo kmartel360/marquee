@@ -1,12 +1,55 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Certificate, Client, Proxy};
 use url::Url;
 
-/// Rejects URLs targeting cloud instance metadata endpoints (AWS/GCP/Azure/OpenStack)
+/// Returns true if an IP address belongs to cloud instance metadata ranges or link-local ranges
+/// (AWS/GCP/Azure `169.254.0.0/16`, Alibaba `100.100.100.200`, AWS IPv6 `fd00:ec2::254`, IPv6 link-local `fe80::/10`).
+pub fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200]
+        }
+        IpAddr::V6(v6) => {
+            v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Custom DNS resolver that enforces cloud metadata IP blocking on resolved addresses
+/// (preventing DNS-rebinding bypasses of `reject_cloud_metadata_url`).
+#[derive(Debug, Default)]
+struct MetadataSafeDnsResolver;
+
+impl Resolve for MetadataSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .collect();
+            for addr in &addrs {
+                if is_blocked_metadata_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Resolved address is in a blocked cloud metadata / link-local range",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Rejects URLs targeting cloud instance metadata endpoints (AWS/GCP/Azure/OpenStack/Alibaba)
 /// or non-HTTP(S) schemes while still allowing normal homelab LAN/Docker addresses.
 pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
     let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
@@ -27,6 +70,7 @@ pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
         host.as_str(),
         "169.254.169.254"
             | "169.254.170.2"
+            | "100.100.100.200"
             | "metadata.google.internal"
             | "metadata.goog"
             | "fd00:ec2::254"
@@ -34,16 +78,10 @@ pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
         bail!("Requests to cloud metadata endpoints are blocked");
     }
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        match ip.to_canonical() {
-            IpAddr::V4(v4) if v4.octets()[0] == 169 && v4.octets()[1] == 254 => {
-                bail!("Requests to link-local metadata addresses (169.254.0.0/16) are blocked");
-            }
-            IpAddr::V6(v6) if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) => {
-                bail!("Requests to cloud metadata endpoints are blocked");
-            }
-            _ => {}
-        }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_blocked_metadata_ip(ip)
+    {
+        bail!("Requests to cloud metadata / link-local addresses are blocked");
     }
 
     Ok(())
@@ -142,6 +180,7 @@ impl HttpClientFactory {
             .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(MetadataSafeDnsResolver))
             .redirect(redirect_policy);
 
         for cert in &self.custom_certs {
@@ -153,8 +192,7 @@ impl HttpClientFactory {
         }
 
         if let Some(proxy_url) = explicit_proxy.map(str::trim).filter(|s| !s.is_empty()) {
-            let proxy = Proxy::all(proxy_url)
-                .with_context(|| format!("Invalid outbound proxy URL: {proxy_url}"))?;
+            let proxy = Proxy::all(proxy_url).context("Invalid outbound proxy URL")?;
             builder = builder.proxy(proxy);
         }
 

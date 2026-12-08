@@ -8,11 +8,11 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOr
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    automation::config::load_automation_config,
+    automation::{BlocklistIndex, config::load_automation_config},
     crypto::SecretKey,
     db::entities::{
         custom_formats, download_blocklist, download_clients, episodes, indexers, media_files,
-        media_items, quality_profiles, version_targets,
+        media_items, quality_profiles, tracked_downloads, version_targets,
     },
     downloads::manager::{GrabReleaseRequest, grab_release},
     events::EventBus,
@@ -20,7 +20,8 @@ use crate::{
     library::parser::{ParsedRelease, parse_release_name},
     quality::{
         CustomFormat, QualityProfile, resolve_quality_name,
-        scorer::{ReleaseEvaluation, is_upgrade, score_release_with_bad_groups},
+        scorer::{ReleaseEvaluation, ScoreContext, is_upgrade, score_release_with_context},
+        seadex::{self, SeaDexEntry, SeaDexMatch},
     },
 };
 
@@ -77,6 +78,8 @@ pub struct ScoredRelease {
     pub languages: Vec<String>,
     pub indexer_priority: i32,
     pub evaluation: Option<ReleaseEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seadex: Option<SeaDexMatch>,
     pub edition_match: Option<bool>,
     pub accepted: bool,
     pub rejection_reasons: Vec<String>,
@@ -148,6 +151,7 @@ pub async fn run_automatic_search(
     let mut resolved_version_target_id = req.version_target_id.clone();
 
     let mut slot_runtime_mins: Option<i32> = None;
+    let mut slot_original_language: Option<String> = None;
     let media_type = if let Some(item_id) = req.media_item_id.as_deref().filter(|s| !s.is_empty()) {
         if resolved_version_target_id.is_none()
             && let Some(vt) = version_targets::Entity::find()
@@ -159,6 +163,7 @@ pub async fn run_automatic_search(
         }
         let item = media_items::Entity::find_by_id(item_id).one(db).await?;
         slot_runtime_mins = item.as_ref().and_then(|m| m.runtime_mins);
+        slot_original_language = item.as_ref().and_then(|m| m.original_language.clone());
         item.map(|m| m.media_type)
     } else {
         None
@@ -246,14 +251,16 @@ pub async fn run_automatic_search(
                         .original_filename
                         .as_deref()
                         .unwrap_or(&existing.relative_path);
-                    let current_eval = score_release_with_bad_groups(
-                        fname,
-                        Some(existing.size_bytes.max(0) as u64),
-                        slot_runtime_mins,
-                        &profile,
-                        &formats,
-                        &bad_groups.groups,
-                    );
+                    let cur_ctx = ScoreContext {
+                        size_bytes: Some(existing.size_bytes.max(0) as u64),
+                        runtime_mins: slot_runtime_mins,
+                        indexer_flags: &[],
+                        original_language: slot_original_language.as_deref(),
+                        community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                    };
+                    let current_eval =
+                        score_release_with_context(fname, &profile, &formats, &cur_ctx);
                     Some((current_eval, profile))
                 } else {
                     None
@@ -402,9 +409,17 @@ async fn run_search_internal(
     let mut media_tags: Vec<String> = Vec::new();
     let mut has_media_context = false;
     let mut expected_item_title: Option<String> = None;
+    let mut expected_item_aliases: Vec<String> = Vec::new();
     let mut expected_item_year: Option<i32> = None;
     let mut expected_item_media_type: Option<String> = None;
+    let mut expected_item_orig_lang: Option<String> = None;
+    let mut is_anime_item = false;
+    let mut expected_anilist_id: Option<i32> = None;
     let mut expected_abs_episode: Option<i32> = None;
+    let mut expected_scene_season: Option<i32> = None;
+    let mut expected_scene_episode: Option<i32> = None;
+    let mut expected_scene_abs: Option<i32> = None;
+    let mut expected_air_date: Option<String> = None;
 
     // Enrich search params from media_item if provided
     if let Some(item_id) = req.media_item_id.as_deref().filter(|s| !s.is_empty())
@@ -412,8 +427,13 @@ async fn run_search_internal(
     {
         has_media_context = true;
         expected_item_title = Some(item.title.clone());
+        expected_item_aliases = crate::library::anime::parse_aliases_json(&item.aliases_json);
         expected_item_year = item.year;
         expected_item_media_type = Some(item.media_type.clone());
+        expected_item_orig_lang = item.original_language.clone();
+        is_anime_item = item.media_type.eq_ignore_ascii_case("anime")
+            || item.series_type.eq_ignore_ascii_case("anime");
+        expected_anilist_id = item.anilist_id;
         media_tags.extend(crate::library::lifecycle::parse_tags_json(&item.tags_json));
         if params.query.as_deref().unwrap_or("").trim().is_empty() {
             params.query = Some(item.title.clone());
@@ -430,6 +450,10 @@ async fn run_search_internal(
                 runtime_mins = ep.runtime_mins;
             }
             expected_abs_episode = ep.absolute_number;
+            expected_scene_season = ep.scene_season_number;
+            expected_scene_episode = ep.scene_episode_number;
+            expected_scene_abs = ep.scene_absolute_number;
+            expected_air_date = ep.air_date;
         } else if let (Some(s_num), Some(e_num)) = (req.season, req.episode)
             && let Some(ep) = episodes::Entity::find()
                 .filter(episodes::Column::MediaItemId.eq(&item.id))
@@ -442,6 +466,10 @@ async fn run_search_internal(
                 runtime_mins = ep.runtime_mins;
             }
             expected_abs_episode = ep.absolute_number;
+            expected_scene_season = ep.scene_season_number;
+            expected_scene_episode = ep.scene_episode_number;
+            expected_scene_abs = ep.scene_absolute_number;
+            expected_air_date = ep.air_date;
         }
 
         if req.search_type.is_none() {
@@ -480,14 +508,42 @@ async fn run_search_internal(
 
     // Load blocklisted releases so neither interactive nor automatic/fallback searches re-grab them
     let blocklist_rows = download_blocklist::Entity::find().all(db).await?;
-    let blocklisted_titles: HashSet<String> = blocklist_rows
-        .into_iter()
-        .filter(|entry| match (&req.media_item_id, &entry.media_item_id) {
+    let blocklist = BlocklistIndex::from_models(blocklist_rows.into_iter().filter(|entry| {
+        match (&req.media_item_id, &entry.media_item_id) {
             (Some(req_mid), Some(entry_mid)) => req_mid == entry_mid,
             _ => true,
-        })
-        .map(|entry| entry.release_title.trim().to_ascii_lowercase())
-        .collect();
+        }
+    }));
+
+    // Load active queued downloads for QueueSpecification comparison
+    let active_queued_downloads: Vec<tracked_downloads::Model> =
+        if let Some(vt_id) = req.version_target_id.as_deref().filter(|s| !s.is_empty()) {
+            let rows = tracked_downloads::Entity::find()
+                .filter(tracked_downloads::Column::VersionTargetId.eq(vt_id))
+                .filter(tracked_downloads::Column::State.is_in([
+                    "queued",
+                    "downloading",
+                    "relocating",
+                    "importing",
+                ]))
+                .all(db)
+                .await?;
+            if req.episode_ids.is_empty() {
+                rows
+            } else {
+                let wanted_eps: HashSet<&str> = req.episode_ids.iter().map(String::as_str).collect();
+                rows.into_iter()
+                    .filter(|td| {
+                        let td_eps: Vec<String> =
+                            serde_json::from_str(&td.episode_ids_json).unwrap_or_default();
+                        td_eps.is_empty()
+                            || td_eps.iter().any(|e| wanted_eps.contains(e.as_str()))
+                    })
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
 
     // Load Quality Profile + Global Size Limits + Custom Formats
     let global_limits = crate::quality::load_global_size_limits(db, secret_key)
@@ -499,6 +555,13 @@ async fn run_search_internal(
     let bad_groups = crate::quality::simple::load_bad_groups_feed(db, secret_key)
         .await
         .unwrap_or_default();
+    let seadex_entry: Option<SeaDexEntry> = if let Some(al_id) = expected_anilist_id {
+        seadex::fetch_seadex_entry(db, secret_key, http, al_id)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
     let profile: Option<QualityProfile> = if let Some(pid) = &resolved_profile_id {
         quality_profiles::Entity::find_by_id(pid)
             .one(db)
@@ -632,13 +695,56 @@ async fn run_search_internal(
         runnable.push((idx, api_key));
     }
 
+    // For anime items, build a dual-format secondary text query (e.g., `"One Piece 1122"` or
+    // Romaji/cour alias) so anime indexers like Nyaa/AnimeTosho that expect absolute numbering
+    // are queried seamlessly alongside standard `tvsearch`.
+    let anime_fallback_params: Option<SearchQueryParams> = if is_anime_item {
+        let base_title = expected_item_title
+            .as_deref()
+            .or(params.query.as_deref())
+            .unwrap_or("")
+            .trim();
+        let target_abs = expected_scene_abs
+            .or(expected_abs_episode)
+            .or_else(|| (req.season == Some(1)).then_some(req.episode).flatten());
+        if !base_title.is_empty()
+            && let Some(abs_num) = target_abs
+        {
+            let mut alt = params.clone();
+            alt.search_type = "search".to_string();
+            alt.season = None;
+            alt.episode = None;
+            alt.imdb_id = None;
+            alt.tmdb_id = None;
+            alt.tvdb_id = None;
+            alt.query = Some(format!("{base_title} {abs_num:02}"));
+            Some(alt)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Fan out concurrently across all runnable indexers
     let futures = runnable.into_iter().map(|(idx, api_key)| {
         let http_ref = http.clone();
         let params_clone = params.clone();
+        let anime_alt = anime_fallback_params.clone();
         async move {
             let start = Instant::now();
-            let res = client::search_indexer(&http_ref, &idx, api_key.as_deref(), &params_clone).await;
+            let mut res =
+                client::search_indexer(&http_ref, &idx, api_key.as_deref(), &params_clone).await;
+            if let Some(alt_params) = anime_alt
+                && let Ok(mut extra) =
+                    client::search_indexer(&http_ref, &idx, api_key.as_deref(), &alt_params).await
+            {
+                match &mut res {
+                    Ok(existing) => existing.append(&mut extra),
+                    Err(_) if !extra.is_empty() => res = Ok(extra),
+                    Err(_) => {}
+                }
+            }
             let elapsed_ms = start.elapsed().as_millis().min(i32::MAX as u128) as i32;
             (idx, elapsed_ms, res)
         }
@@ -715,7 +821,7 @@ async fn run_search_internal(
                 "No enabled '{dl_proto}' download client configured"
             ));
         }
-        if blocklisted_titles.contains(&rel.title.trim().to_ascii_lowercase()) {
+        if blocklist.is_blocked(&rel.title, Some(&rel.guid), Some(&rel.download_url)) {
             rejection_reasons.push("Release is blocklisted".to_string());
         }
         if rel.protocol == "torznab"
@@ -739,6 +845,16 @@ async fn run_search_internal(
         }
 
         let pre_parsed = parse_release_name(&rel.title);
+        let magnet_hash = rel
+            .download_url
+            .to_ascii_lowercase()
+            .split("btih:")
+            .nth(1)
+            .map(|rest| rest.split(['&', '#']).next().unwrap_or("").trim().to_string())
+            .filter(|h| h.len() == 40 || h.len() == 32);
+        let seadex_match = seadex_entry
+            .as_ref()
+            .and_then(|entry| seadex::match_release_to_seadex(entry, magnet_hash.as_deref(), &pre_parsed));
         let is_season_pack_search =
             req.season.is_some() && req.episode.is_none() && req.episode_ids.len() > 1;
         let effective_runtime_mins = if is_season_pack_search && pre_parsed.episode.is_none() {
@@ -748,15 +864,40 @@ async fn run_search_internal(
         };
 
         let evaluation = profile.as_ref().map(|p| {
-            let eval = score_release_with_bad_groups(
-                &rel.title,
-                rel.size_bytes,
-                effective_runtime_mins,
-                p,
-                &formats,
-                &bad_groups.groups,
-            );
+            let ctx = ScoreContext {
+                size_bytes: rel.size_bytes,
+                runtime_mins: effective_runtime_mins,
+                indexer_flags: &rel.indexer_flags,
+                original_language: expected_item_orig_lang.as_deref(),
+                community_bad_groups: &bad_groups.groups,
+                seadex_match: seadex_match.as_ref(),
+            };
+            let eval = score_release_with_context(&rel.title, p, &formats, &ctx);
             rejection_reasons.extend(eval.rejection_reasons.clone());
+
+            // QueueSpecification: reject if an overlapping active download in the queue is already
+            // of equal or higher quality/score under the target's profile.
+            if eval.accepted && !active_queued_downloads.is_empty() {
+                let superseded_by_queue = active_queued_downloads.iter().any(|queued| {
+                    let q_ctx = ScoreContext {
+                        size_bytes: queued.size_bytes.map(|s| s.max(0) as u64),
+                        runtime_mins: effective_runtime_mins,
+                        indexer_flags: &[],
+                        original_language: expected_item_orig_lang.as_deref(),
+                        community_bad_groups: &bad_groups.groups,
+                        seadex_match: None,
+                    };
+                    let q_eval =
+                        score_release_with_context(&queued.release_title, p, &formats, &q_ctx);
+                    !is_upgrade(&q_eval, &eval, p).should_upgrade
+                });
+                if superseded_by_queue {
+                    rejection_reasons.push(
+                        "Release in queue is of equal or higher quality/score".to_string(),
+                    );
+                }
+            }
+
             eval
         });
 
@@ -764,6 +905,10 @@ async fn run_search_internal(
             .as_ref()
             .map(|e| e.parsed.clone())
             .unwrap_or(pre_parsed);
+
+        if parsed.is_extra {
+            rejection_reasons.push("Anime extra file (NCOP/NCED/PV/CM/Menu)".to_string());
+        }
 
         // Verify returned release actually matches the requested media item (prevents wrong-movie/
         // wrong-show grabs on text fallback searches).
@@ -804,13 +949,17 @@ async fn run_search_internal(
             }
 
             if !id_matched && !id_conflicted {
-                if let Some(exp_title) = expected_item_title.as_deref()
-                    && !release_title_matches_expected(&parsed.title, exp_title)
-                {
-                    rejection_reasons.push(format!(
-                        "Title mismatch: '{}' does not match '{}'",
-                        parsed.title, exp_title
-                    ));
+                if let Some(exp_title) = expected_item_title.as_deref() {
+                    let title_ok = release_title_matches_expected(&parsed.title, exp_title)
+                        || expected_item_aliases
+                            .iter()
+                            .any(|alias| release_title_matches_expected(&parsed.title, alias));
+                    if !title_ok {
+                        rejection_reasons.push(format!(
+                            "Title mismatch: '{}' does not match '{}'",
+                            parsed.title, exp_title
+                        ));
+                    }
                 }
                 if expected_item_media_type.as_deref() == Some("movies")
                     && let (Some(exp_yr), Some(rel_yr)) = (expected_item_year, parsed.year)
@@ -827,14 +976,38 @@ async fn run_search_internal(
             if let Some(req_ep) = req.episode {
                 let has_explicit_se = parsed.season.is_some() || !parsed.episodes.is_empty();
                 if has_explicit_se {
-                    if parsed.season != Some(req_season) || !parsed.episodes.contains(&req_ep) {
+                    let canonical_se_match =
+                        parsed.season == Some(req_season) && parsed.episodes.contains(&req_ep);
+                    let scene_se_match = expected_scene_season.is_some()
+                        && parsed.season == expected_scene_season
+                        && expected_scene_episode
+                            .is_some_and(|se| parsed.episodes.contains(&se));
+                    if !canonical_se_match && !scene_se_match {
                         rejection_reasons.push(format!(
                             "Release does not match S{req_season:02}E{req_ep:02}"
                         ));
                     }
                 } else {
+                    let daily_matched = expected_air_date.is_some()
+                        && parsed.air_date.as_deref() == expected_air_date.as_deref();
                     let expected_abs = expected_abs_episode.or((req_season == 1).then_some(req_ep));
-                    if parsed.absolute_episode.is_none() || parsed.absolute_episode != expected_abs {
+                    let matches_target_num = |target: Option<i32>| -> bool {
+                        let Some(t) = target else { return false };
+                        if parsed.absolute_episode == Some(t) && parsed.absolute_episode_end.is_none()
+                        {
+                            return true;
+                        }
+                        if let (Some(start), Some(end)) =
+                            (parsed.absolute_episode, parsed.absolute_episode_end)
+                        {
+                            return (start..=end).contains(&t);
+                        }
+                        false
+                    };
+                    let abs_matched = matches_target_num(expected_abs)
+                        || matches_target_num(expected_scene_abs)
+                        || (is_anime_item && matches_target_num(expected_scene_episode));
+                    if !daily_matched && !abs_matched {
                         rejection_reasons.push(format!(
                             "Release does not match S{req_season:02}E{req_ep:02}"
                         ));
@@ -843,11 +1016,15 @@ async fn run_search_internal(
             } else {
                 // Season-only search: always enforce matching season number, and reject
                 // single-episode releases during season pack searches.
+                let is_anime_batch_pack = is_anime_item
+                    && parsed.is_batch
+                    && parsed.absolute_episode.is_some()
+                    && parsed.absolute_episode_end.is_some();
                 if is_season_pack_search && !parsed.episodes.is_empty() {
                     rejection_reasons.push(
                         "Single-episode release skipped during season pack search".to_string(),
                     );
-                } else if parsed.season != Some(req_season) {
+                } else if !is_anime_batch_pack && parsed.season != Some(req_season) {
                     rejection_reasons.push(format!(
                         "Release does not match Season {req_season:02}"
                     ));
@@ -895,6 +1072,7 @@ async fn run_search_internal(
             languages,
             indexer_priority,
             evaluation,
+            seadex: seadex_match,
             edition_match,
             accepted,
             rejection_reasons,

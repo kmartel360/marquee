@@ -44,9 +44,13 @@ pub struct NamingContext {
     pub quality_source: Option<String>,
     pub resolution: Option<String>,
     pub video_codec: Option<String>,
+    #[serde(default)]
+    pub video_bit_depth: Option<u8>,
     pub hdr_format: Option<String>,
     pub audio_codec: Option<String>,
     pub audio_channels: Option<String>,
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
     pub release_group: Option<String>,
     pub custom_formats: Vec<String>,
     pub original_filename: Option<String>,
@@ -539,11 +543,61 @@ fn build_token_map(ctx: &NamingContext) -> HashMap<String, String> {
         // Quality & MediaInfo
         ("quality full", quality_full.clone()),
         ("quality title", quality_full),
+        (
+            "quality proper",
+            crate::library::parser::parse_release_name(&orig_name)
+                .revision
+                .label()
+                .unwrap_or("")
+                .to_string(),
+        ),
         ("mediainfo videocodec", ctx.video_codec.clone().unwrap_or_default()),
+        (
+            "mediainfo videobitdepth",
+            ctx.video_bit_depth
+                .map(|b| b.to_string())
+                .unwrap_or_default(),
+        ),
         ("mediainfo videodynamicrange", hdr_basic),
         ("mediainfo videodynamicrangetype", hdr_type),
         ("mediainfo audiocodec", ctx.audio_codec.clone().unwrap_or_default()),
         ("mediainfo audiochannels", ctx.audio_channels.clone().unwrap_or_default()),
+        (
+            "mediainfo audiolanguages",
+            ctx.audio_languages
+                .iter()
+                .map(|l| l.trim().to_ascii_uppercase())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("+"),
+        ),
+        (
+            "mediainfo simple",
+            [
+                ctx.video_codec.as_deref().unwrap_or(""),
+                ctx.audio_codec.as_deref().unwrap_or(""),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        ),
+        (
+            "mediainfo full",
+            [
+                ctx.video_codec.as_deref().unwrap_or("").to_string(),
+                ctx.video_bit_depth
+                    .map(|b| format!("{b}bit"))
+                    .unwrap_or_default(),
+                ctx.hdr_format.as_deref().unwrap_or("").to_string(),
+                ctx.audio_codec.as_deref().unwrap_or("").to_string(),
+                ctx.audio_channels.as_deref().unwrap_or("").to_string(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        ),
         ("release group", ctx.release_group.clone().unwrap_or_default()),
         ("custom formats", ctx.custom_formats.join(" ")),
         ("original title", orig_stem),

@@ -12,14 +12,17 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, getBasePath } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
 
+const { t } = useI18n()
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
@@ -116,7 +119,7 @@ async function onSubmit() {
     }
     await router.replace({ name: 'home' })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Unable to sign in'
+    error.value = err instanceof ApiError ? formatApiError(err, 'auth.unableToSignIn') : t('auth.unableToSignIn')
   } finally {
     submitting.value = false
   }
@@ -136,10 +139,9 @@ async function retryForwardAuth() {
       await router.replace({ name: 'home' })
       return
     }
-    error.value =
-      'Forward-Auth identity headers were not detected. Ensure you are accessing Marquee through your configured reverse proxy.'
+    error.value = t('auth.forwardAuthMissingHeaders')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Forward-Auth check failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'auth.forwardAuthCheckFailed') : t('auth.forwardAuthCheckFailed')
   } finally {
     retryingForwardAuth.value = false
   }
@@ -163,7 +165,7 @@ async function startPlexLogin() {
       attempts += 1
       if (attempts > 45) {
         stopPlexPolling()
-        error.value = 'Plex sign-in timed out. Please try again.'
+        error.value = t('auth.plexTimedOut')
         return
       }
       plexPollInFlight = true
@@ -181,7 +183,7 @@ async function startPlexLogin() {
           return
         }
         stopPlexPolling()
-        error.value = err instanceof ApiError ? err.displayMessage() : 'Plex sign-in failed'
+        error.value = err instanceof ApiError ? formatApiError(err, 'auth.plexSignInFailed') : t('auth.plexSignInFailed')
       } finally {
         plexPollInFlight = false
       }
@@ -189,7 +191,7 @@ async function startPlexLogin() {
   } catch (err) {
     if (unmounted) return
     stopPlexPolling()
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to start Plex sign-in'
+    error.value = err instanceof ApiError ? formatApiError(err, 'auth.plexStartFailed') : t('auth.plexStartFailed')
   }
 }
 </script>
@@ -202,8 +204,8 @@ async function startPlexLogin() {
           <Clapperboard class="size-5 text-foreground" />
         </div>
         <div>
-          <h1 class="text-xl font-semibold tracking-tight">Marquee</h1>
-          <p class="text-xs text-muted-foreground">Sign in to continue</p>
+          <h1 class="text-xl font-semibold tracking-tight">{{ t('common.appName') }}</h1>
+          <p class="text-xs text-muted-foreground">{{ t('auth.signInSubtitle') }}</p>
         </div>
       </div>
 
@@ -211,15 +213,15 @@ async function startPlexLogin() {
         <CardHeader class="p-4 sm:p-6">
           <CardTitle class="flex items-center gap-2">
             <Lock class="size-4" />
-            {{ mode === 'jellyfin' ? `Sign in with ${jellyfinLabel}` : 'Sign In' }}
+            {{ mode === 'jellyfin' ? t('auth.signInWithProvider', { provider: jellyfinLabel }) : t('auth.signInTitle') }}
           </CardTitle>
           <CardDescription>
             {{
               mode === 'jellyfin'
-                ? `Use your ${jellyfinLabel} server account credentials.`
+                ? t('auth.providerCredentialsDescription', { provider: jellyfinLabel })
                 : showCredentialsForm
-                  ? 'Enter your account credentials or choose a sign-in provider.'
-                  : 'Choose a sign-in provider to continue.'
+                  ? t('auth.credentialsOrProviderDescription')
+                  : t('auth.chooseProviderDescription')
             }}
           </CardDescription>
         </CardHeader>
@@ -236,7 +238,7 @@ async function startPlexLogin() {
           <form v-if="showCredentialsForm" class="space-y-4" @submit.prevent="onSubmit">
             <div class="space-y-2">
               <Label for="login-username">
-                {{ mode === 'jellyfin' ? `${jellyfinLabel} Username` : 'Username or Email' }}
+                {{ mode === 'jellyfin' ? t('auth.providerUsername', { provider: jellyfinLabel }) : t('auth.usernameOrEmail') }}
               </Label>
               <Input
                 id="login-username"
@@ -250,7 +252,7 @@ async function startPlexLogin() {
             </div>
 
             <div class="space-y-2">
-              <Label for="login-password">Password</Label>
+              <Label for="login-password">{{ t('auth.password') }}</Label>
               <div class="relative">
                 <Input
                   id="login-password"
@@ -263,7 +265,7 @@ async function startPlexLogin() {
                 <button
                   type="button"
                   class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer"
-                  :aria-label="showPassword ? 'Hide password' : 'Show password'"
+                  :aria-label="showPassword ? t('auth.hidePassword') : t('auth.showPassword')"
                   @click="showPassword = !showPassword"
                 >
                   <EyeOff v-if="showPassword" class="size-4" />
@@ -273,7 +275,7 @@ async function startPlexLogin() {
             </div>
 
             <Button type="submit" class="h-10 w-full sm:h-9" :disabled="submitting">
-              {{ submitting ? 'Signing in…' : 'Sign In' }}
+              {{ submitting ? t('auth.signingIn') : t('auth.signInTitle') }}
             </Button>
           </form>
 
@@ -281,8 +283,9 @@ async function startPlexLogin() {
             v-else-if="!hasExternalProviders"
             class="rounded-md border border-border bg-muted/40 p-3 text-sm text-muted-foreground"
           >
-            Local password login is disabled. Run
-            <code class="font-mono text-xs text-foreground">marquee reset-auth</code> to recover.
+            {{ t('auth.localLoginDisabledPrefix') }}
+            <code class="font-mono text-xs text-foreground">marquee reset-auth</code>
+            {{ t('auth.localLoginDisabledSuffix') }}
           </div>
 
           <!-- External provider buttons -->
@@ -292,7 +295,7 @@ async function startPlexLogin() {
                 <span class="w-full border-t" />
               </div>
               <div class="relative flex justify-center text-xs uppercase">
-                <span class="bg-card px-2 text-muted-foreground">Or continue with</span>
+                <span class="bg-card px-2 text-muted-foreground">{{ t('auth.orContinueWith') }}</span>
               </div>
             </div>
 
@@ -318,7 +321,7 @@ async function startPlexLogin() {
                 >
                   <ExternalLink class="size-4 shrink-0" />
                   <span class="truncate">
-                    {{ plexPolling ? 'Waiting for Plex…' : 'Sign in with Plex' }}
+                    {{ plexPolling ? t('auth.waitingForPlex') : t('auth.signInWithPlex') }}
                   </span>
                 </Button>
                 <Button
@@ -327,7 +330,7 @@ async function startPlexLogin() {
                   variant="ghost"
                   size="icon"
                   class="size-10 shrink-0 sm:size-9"
-                  aria-label="Cancel Plex sign-in"
+                  :aria-label="t('auth.cancelPlexSignIn')"
                   @click="stopPlexPolling"
                 >
                   <X class="size-4" />
@@ -337,15 +340,15 @@ async function startPlexLogin() {
                 v-if="plexPolling && plexAuthUrl"
                 class="rounded-md border bg-muted/40 p-2.5 text-xs text-muted-foreground"
               >
-                <span v-if="plexPopupBlocked">Popup blocked by your browser. </span>
-                <span v-else>Didn't see the Plex window? </span>
+                <span v-if="plexPopupBlocked">{{ t('auth.plexPopupBlocked') }} </span>
+                <span v-else>{{ t('auth.plexWindowMissing') }} </span>
                 <a
                   :href="plexAuthUrl"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="font-medium text-primary underline underline-offset-2"
                 >
-                  Open Plex authorization
+                  {{ t('auth.openPlexAuth') }}
                 </a>
               </div>
             </div>
@@ -360,8 +363,8 @@ async function startPlexLogin() {
               <Tv class="size-4" />
               {{
                 mode === 'jellyfin'
-                  ? 'Use Local Account Instead'
-                  : `Sign in with ${jellyfinLabel}`
+                  ? t('auth.useLocalAccount')
+                  : t('auth.signInWithProvider', { provider: jellyfinLabel })
               }}
             </Button>
 
@@ -371,10 +374,10 @@ async function startPlexLogin() {
             >
               <div class="flex items-center gap-2 font-medium text-foreground">
                 <ShieldCheck class="size-4 shrink-0 text-muted-foreground" />
-                Forward-Auth Enabled
+                {{ t('auth.forwardAuthEnabled') }}
               </div>
               <p>
-                Access Marquee through your reverse proxy to sign in automatically, or retry if your proxy session was just refreshed.
+                {{ t('auth.forwardAuthDescription') }}
               </p>
               <Button
                 type="button"
@@ -385,7 +388,7 @@ async function startPlexLogin() {
                 @click="retryForwardAuth"
               >
                 <RefreshCw class="size-3.5" :class="{ 'animate-spin': retryingForwardAuth }" />
-                {{ retryingForwardAuth ? 'Checking Proxy Session…' : 'Retry Forward-Auth' }}
+                {{ retryingForwardAuth ? t('auth.checkingProxySession') : t('auth.retryForwardAuth') }}
               </Button>
             </div>
           </div>

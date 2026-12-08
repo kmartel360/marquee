@@ -98,7 +98,7 @@ pub struct TmdbSeasonSummary {
     pub air_date: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TmdbEpisodeSummary {
     pub season_number: i32,
     pub episode_number: i32,
@@ -1004,6 +1004,217 @@ pub async fn find_tv_by_tvdb_id(
             vote_average: r.vote_average,
         }
     }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbEpisodeGroupSummary {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub group_type: i32,
+    pub group_type_label: String,
+    pub episode_count: i32,
+    pub group_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbEpisodeGroupSeason {
+    pub order: i32,
+    pub name: String,
+    pub episodes: Vec<TmdbEpisodeSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbEpisodeGroupDetails {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub group_type: i32,
+    pub group_type_label: String,
+    pub groups: Vec<TmdbEpisodeGroupSeason>,
+}
+
+pub fn episode_group_type_label(group_type: i32) -> &'static str {
+    match group_type {
+        1 => "Original Air Date",
+        2 => "Absolute",
+        3 => "DVD",
+        4 => "Digital",
+        5 => "Story Arc",
+        6 => "Production",
+        7 => "TV",
+        _ => "Custom",
+    }
+}
+
+#[derive(Deserialize)]
+struct TmdbEpisodeGroupsResponse {
+    #[serde(default)]
+    results: Vec<TmdbEpisodeGroupRaw>,
+}
+
+#[derive(Deserialize)]
+struct TmdbEpisodeGroupRaw {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(rename = "type", default)]
+    group_type: i32,
+    #[serde(default)]
+    episode_count: i32,
+    #[serde(default)]
+    group_count: i32,
+}
+
+#[derive(Deserialize)]
+struct TmdbEpisodeGroupDetailRaw {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(rename = "type", default)]
+    group_type: i32,
+    #[serde(default)]
+    groups: Vec<TmdbEpisodeGroupBucketRaw>,
+}
+
+#[derive(Deserialize)]
+struct TmdbEpisodeGroupBucketRaw {
+    #[serde(default)]
+    order: i32,
+    name: String,
+    #[serde(default)]
+    episodes: Vec<TmdbEpisodeGroupItemRaw>,
+}
+
+#[derive(Deserialize)]
+struct TmdbEpisodeGroupItemRaw {
+    #[serde(default)]
+    order: i32,
+    #[serde(default)]
+    episode_number: i32,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    air_date: Option<String>,
+    #[serde(default)]
+    runtime: Option<i32>,
+}
+
+/// List community-curated TMDB Episode Groups for a TV series (Absolute, DVD, Story Arc, etc.).
+pub async fn tv_episode_groups(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    tmdb_id: i32,
+) -> Result<Vec<TmdbEpisodeGroupSummary>> {
+    let client = http.default_client()?;
+    let url = format!("{}/tv/{tmdb_id}/episode_groups", base_url.trim_end_matches('/'));
+    let res = send_tmdb_with_retry(|| build_tmdb_get(&client, &url, api_key))
+        .await
+        .context("TMDB episode groups request failed")?;
+
+    if !res.status().is_success() {
+        bail!(
+            "TMDB tv/{tmdb_id}/episode_groups returned HTTP {}",
+            res.status()
+        );
+    }
+
+    let raw: TmdbEpisodeGroupsResponse = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB episode groups JSON")?;
+
+    Ok(raw
+        .results
+        .into_iter()
+        .map(|g| TmdbEpisodeGroupSummary {
+            id: g.id,
+            name: g.name,
+            description: g.description.filter(|s| !s.trim().is_empty()),
+            group_type: g.group_type,
+            group_type_label: episode_group_type_label(g.group_type).to_string(),
+            episode_count: g.episode_count,
+            group_count: g.group_count,
+        })
+        .collect())
+}
+
+/// Fetch full season/episode layout for a specific TMDB Episode Group ID.
+pub async fn tv_episode_group_details(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    group_id: &str,
+    prefs: &TmdbPreferences,
+) -> Result<TmdbEpisodeGroupDetails> {
+    let trimmed = group_id.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("Invalid episode group ID");
+    }
+    let client = http.default_client()?;
+    let url = format!("{}/tv/episode_group/{trimmed}", base_url.trim_end_matches('/'));
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[("language", prefs.language.as_str())])
+    })
+    .await
+    .context("TMDB episode group detail request failed")?;
+
+    if !res.status().is_success() {
+        bail!("TMDB tv/episode_group/{trimmed} returned HTTP {}", res.status());
+    }
+
+    let raw: TmdbEpisodeGroupDetailRaw = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB episode group detail JSON")?;
+
+    let mut groups: Vec<TmdbEpisodeGroupSeason> = raw
+        .groups
+        .into_iter()
+        .map(|mut bucket| {
+            bucket.episodes.sort_by_key(|e| (e.order, e.episode_number));
+            let season_num = bucket.order.max(0);
+            let episodes = bucket
+                .episodes
+                .into_iter()
+                .enumerate()
+                .map(|(idx, e)| TmdbEpisodeSummary {
+                    season_number: season_num,
+                    episode_number: (idx as i32) + 1,
+                    title: e.name.filter(|s| !s.is_empty()),
+                    overview: e.overview.filter(|s| !s.is_empty()),
+                    air_date: e.air_date.filter(|s| !s.is_empty()),
+                    runtime_mins: e.runtime.filter(|&r| r > 0),
+                })
+                .collect();
+            TmdbEpisodeGroupSeason {
+                order: season_num,
+                name: bucket.name,
+                episodes,
+            }
+        })
+        .collect();
+    groups.sort_by_key(|g| g.order);
+
+    Ok(TmdbEpisodeGroupDetails {
+        id: raw.id,
+        name: raw.name,
+        description: raw.description.filter(|s| !s.trim().is_empty()),
+        group_type: raw.group_type,
+        group_type_label: episode_group_type_label(raw.group_type).to_string(),
+        groups,
+    })
 }
 
 fn is_v4_bearer_token(key: &str) -> bool {

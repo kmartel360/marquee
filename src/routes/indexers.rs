@@ -8,13 +8,13 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     auth::extractor::AuthUser,
     db::entities::indexers,
-    error::AppError,
+    error::{AppError, ErrorEnvelope},
     indexers::{
         IndexerCapabilities, IndexerView, client,
         prowlarr::{
@@ -142,9 +142,15 @@ struct TestIndexerRequest {
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_indexers).post(create_indexer))
-        .route("/{id}", axum::routing::put(update_indexer).delete(delete_indexer))
+        .route(
+            "/{id}",
+            get(get_indexer)
+                .put(update_indexer)
+                .delete(delete_indexer),
+        )
         .route("/{id}/reset-health", post(reset_indexer_health))
         .route("/test", post(test_indexer_connection))
+        .route("/presets", get(list_indexer_presets))
         .route("/search", post(interactive_search))
         .route("/auto-search", post(automatic_search))
         .route(
@@ -157,7 +163,76 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/prowlarr/sync", post(sync_prowlarr))
 }
 
-async fn list_indexers(
+#[derive(Serialize)]
+struct IndexerPreset {
+    id: &'static str,
+    name: &'static str,
+    protocol: &'static str,
+    base_url: &'static str,
+    api_path: &'static str,
+    api_key_placeholder: Option<&'static str>,
+    requires_api_key: bool,
+    categories: Vec<i32>,
+    minimum_seeders: i32,
+    description: &'static str,
+}
+
+async fn list_indexer_presets(
+    auth: AuthUser,
+) -> Result<Json<Vec<IndexerPreset>>, AppError> {
+    auth.require_permission("library.view")?;
+    Ok(Json(vec![
+        IndexerPreset {
+            id: "animetosho_torznab",
+            name: "AnimeTosho (Torznab)",
+            protocol: "torznab",
+            base_url: "https://feed.animetosho.org",
+            api_path: "/api",
+            api_key_placeholder: Some("0"),
+            requires_api_key: false,
+            categories: vec![5070],
+            minimum_seeders: 1,
+            description: "Keyless anime torrent indexer mirroring Nyaa with AniDB metadata.",
+        },
+        IndexerPreset {
+            id: "animetosho_newznab",
+            name: "AnimeTosho (Newznab)",
+            protocol: "newznab",
+            base_url: "https://feed.animetosho.org",
+            api_path: "/api",
+            api_key_placeholder: Some("0"),
+            requires_api_key: false,
+            categories: vec![5070],
+            minimum_seeders: 0,
+            description: "Keyless anime Usenet NZB indexer mirroring Nyaa with AniDB metadata.",
+        },
+        IndexerPreset {
+            id: "nyaa_prowlarr",
+            name: "Nyaa.si (Torznab via Prowlarr/Jackett)",
+            protocol: "torznab",
+            base_url: "http://prowlarr:9696",
+            api_path: "/1/api",
+            api_key_placeholder: None,
+            requires_api_key: true,
+            categories: vec![5070],
+            minimum_seeders: 1,
+            description: "Primary public anime tracker (connect via Prowlarr or Jackett Torznab URL).",
+        },
+    ]))
+}
+
+/// List configured Newznab/Torznab/RSS indexers.
+#[utoipa::path(
+    get,
+    path = "/api/v1/indexers",
+    tag = "Indexers",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Configured indexers", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_indexers(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<IndexerView>>, AppError> {
@@ -177,6 +252,34 @@ async fn list_indexers(
         })
         .collect();
     Ok(Json(views))
+}
+
+/// Get a single indexer by ID.
+#[utoipa::path(
+    get,
+    path = "/api/v1/indexers/{id}",
+    tag = "Indexers",
+    params(("id" = String, Path, description = "Indexer UUID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Indexer details", body = serde_json::Value),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_indexer(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<IndexerView>, AppError> {
+    auth.require_permission("library.view")?;
+    let can_manage = auth.has_permission("system.settings");
+    let row = indexers::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    let v = IndexerView::from_model(row);
+    Ok(Json(if can_manage { v } else { v.redacted() }))
 }
 
 async fn create_indexer(
@@ -410,8 +513,13 @@ async fn test_indexer_connection(
                 || override_path.is_some()
                 || body.allow_insecure_tls.is_some();
 
+            let url = override_url
+                .map(str::to_string)
+                .unwrap_or_else(|| existing.base_url.clone());
             let key = if let Some(raw) = override_key {
                 Some(raw.to_string())
+            } else if !crate::http_client::same_url_origin(&url, &existing.base_url) {
+                None
             } else {
                 existing.api_key_enc.as_deref().and_then(|enc| {
                     match state.secret_key.decrypt(enc) {
@@ -430,9 +538,6 @@ async fn test_indexer_connection(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&existing.protocol)
                 .to_ascii_lowercase();
-            let url = override_url
-                .map(str::to_string)
-                .unwrap_or_else(|| existing.base_url.clone());
             let path = override_path
                 .map(normalize_api_path)
                 .unwrap_or_else(|| existing.api_path.clone());

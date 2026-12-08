@@ -406,7 +406,10 @@ pub fn derive_quality_tier(resolution: Option<&str>, source: Option<&str>) -> Op
     Some(tier.to_string())
 }
 
-/// Evaluate whether a version target's files meet its quality profile cutoff.
+/// Evaluate whether a version target's files meet its quality profile cutoff
+/// (group-aware quality tier check). Prefer `compute_target_cutoff_met_with_formats`
+/// when Custom Formats / Simple Profile rules are available so `cutoff_format_score`
+/// is enforced consistently with RSS Sync and Missing/Upgrade Sweep.
 pub fn compute_target_cutoff_met(
     profile: Option<&quality_profiles::Model>,
     files: &[media_files::Model],
@@ -424,9 +427,7 @@ pub fn compute_target_cutoff_met(
     let custom_tiers: Vec<crate::quality::QualityTierConfig> =
         serde_json::from_str(&profile.qualities_json).unwrap_or_default();
     let tier_rank = |name: &str| -> usize {
-        custom_tiers
-            .iter()
-            .position(|q| q.name.eq_ignore_ascii_case(name))
+        crate::quality::effective_quality_rank(&custom_tiers, name)
             .unwrap_or_else(|| quality_rank(name))
     };
 
@@ -440,6 +441,58 @@ pub fn compute_target_cutoff_met(
             return false;
         };
         tier_rank(&t) <= cutoff_rank
+    })
+}
+
+/// Evaluate whether a version target's files meet BOTH the quality cutoff (group-aware)
+/// AND `cutoff_format_score` under the given `QualityProfile` (Simple or Custom Format mode).
+pub fn compute_target_cutoff_met_with_formats(
+    profile: Option<&crate::quality::QualityProfile>,
+    files: &[media_files::Model],
+    formats: &[crate::quality::CustomFormat],
+    community_bad_groups: &[String],
+    original_language: Option<&str>,
+    runtime_mins: Option<i32>,
+) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    let Some(profile) = profile else {
+        return true;
+    };
+    if !profile.upgrade_allowed {
+        return true;
+    }
+
+    let cutoff_rank = crate::quality::effective_quality_rank(&profile.qualities, &profile.cutoff_quality)
+        .unwrap_or_else(|| quality_rank(&profile.cutoff_quality));
+
+    files.iter().all(|f| {
+        let fname = f.original_filename.as_deref().unwrap_or(&f.relative_path);
+        let ctx = crate::quality::scorer::ScoreContext {
+            size_bytes: Some(f.size_bytes.max(0) as u64),
+            runtime_mins,
+            indexer_flags: &[],
+            original_language,
+            community_bad_groups,
+            seadex_match: None,
+        };
+        let eval = crate::quality::scorer::score_release_with_context(fname, profile, formats, &ctx);
+
+        let cur_rank = eval.quality_rank.unwrap_or_else(|| {
+            f.quality_tier
+                .clone()
+                .or_else(|| derive_quality_tier(f.resolution.as_deref(), f.quality_source.as_deref()))
+                .map(|t| {
+                    crate::quality::effective_quality_rank(&profile.qualities, &t)
+                        .unwrap_or_else(|| quality_rank(&t))
+                })
+                .unwrap_or(usize::MAX)
+        });
+
+        let meets_quality = cur_rank <= cutoff_rank;
+        let meets_cf = eval.custom_format_score >= profile.cutoff_format_score;
+        meets_quality && meets_cf
     })
 }
 

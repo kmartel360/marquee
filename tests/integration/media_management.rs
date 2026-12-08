@@ -156,6 +156,12 @@ async fn media_management_settings_import_hardlink_sidecars_recycle_and_organize
         broadcast_type: Set(None),
         network_name: Set(None),
         tvmaze_id: Set(None),
+        anilist_id: Set(None),
+        anidb_id: Set(None),
+        mal_id: Set(None),
+        episode_ordering: Set("tmdb_aired".to_string()),
+        tmdb_episode_group_id: Set(None),
+        aliases_json: Set("[]".to_string()),
         tags_json: Set("[]".to_string()),
         last_metadata_sync_at: Set(None),
         created_at: Set(now),
@@ -659,6 +665,12 @@ async fn simple_naming_template_disambiguates_multi_version_imports_and_organize
         broadcast_type: Set(None),
         network_name: Set(None),
         tvmaze_id: Set(None),
+        anilist_id: Set(None),
+        anidb_id: Set(None),
+        mal_id: Set(None),
+        episode_ordering: Set("tmdb_aired".to_string()),
+        tmdb_episode_group_id: Set(None),
+        aliases_json: Set("[]".to_string()),
         tags_json: Set("[]".to_string()),
         last_metadata_sync_at: Set(None),
         created_at: Set(now),
@@ -998,6 +1010,12 @@ async fn obfuscated_import_and_reorganize_preserves_edition_and_original_filenam
         broadcast_type: Set(None),
         network_name: Set(None),
         tvmaze_id: Set(None),
+        anilist_id: Set(None),
+        anidb_id: Set(None),
+        mal_id: Set(None),
+        episode_ordering: Set("tmdb_aired".into()),
+        tmdb_episode_group_id: Set(None),
+        aliases_json: Set("[]".into()),
         tags_json: Set("[]".into()),
         last_metadata_sync_at: Set(None),
         created_at: Set(now),
@@ -1427,4 +1445,614 @@ async fn media_management_recycle_cleanup_unmonitor_deleted_and_settings_roundtr
         !targets_after[0].monitored,
         "deleted movie target should be unmonitored when unmonitor_deleted_media is enabled"
     );
+}
+
+#[tokio::test]
+async fn safety_guards_protect_unmounted_roots_non_marquee_recycle_files_and_blackhole_overlap() {
+    use sea_orm::EntityTrait;
+
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    // 1. Recycle bin cleanup must ONLY delete files with Marquee's YYYYMMDDHHMMSS_<8hex>_ prefix,
+    // never arbitrary pre-existing files (even if old).
+    let recycle = tempfile::tempdir().unwrap();
+    let non_marquee_file = recycle.path().join("personal_backup_2019.mkv");
+    let expired_recycled_file = recycle
+        .path()
+        .join("20200101000000_deadbeef_old_upgrade.mkv");
+    std::fs::write(&non_marquee_file, b"keep-me").unwrap();
+    std::fs::write(&expired_recycled_file, b"purge-me").unwrap();
+
+    let mm_cfg = marquee::library::media_management::MediaManagementConfig {
+        recycle_bin_path: Some(recycle.path().to_string_lossy().to_string()),
+        recycle_bin_cleanup_days: 7,
+        ..Default::default()
+    };
+    let removed = marquee::library::importer::cleanup_recycle_bin(&mm_cfg).unwrap();
+    assert_eq!(removed, 1, "only the expired Marquee-recycled file should be purged");
+    assert!(!expired_recycled_file.exists());
+    assert!(
+        non_marquee_file.exists(),
+        "pre-existing non-Marquee file must never be deleted by recycle bin cleanup"
+    );
+
+    // 2. Empty-mountpoint guard: if a root folder with indexed files suddenly reads 0 entries
+    // (simulating an unmounted NFS/SMB share), scanning must skip pruning and keep DB rows intact.
+    let root = tempfile::tempdir().unwrap();
+    let movie_dir = root.path().join("Safe Movie (2024)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let movie_file = movie_dir.join("Safe.Movie.2024.1080p.WEB-DL.mkv");
+    std::fs::write(&movie_file, b"video").unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Safety Movies",
+                        "media_type": "movies",
+                        "monitor_on_scan": true,
+                        "root_paths": [root.path().to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let files_before = marquee::db::entities::media_files::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(files_before.len(), 1);
+
+    // Simulate an unmounted share: root directory still exists and is readable, but has 0 entries.
+    std::fs::remove_dir_all(&movie_dir).unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let files_after = marquee::db::entities::media_files::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        files_after.len(),
+        1,
+        "empty root folder with indexed files must not prune media_files rows"
+    );
+
+    // 3. Blackhole completed_path / watch_path cannot overlap with a configured library root folder.
+    let bh_watch = tempfile::tempdir().unwrap();
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/downloads/clients")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Bad Blackhole",
+                        "client_type": "torrent_blackhole",
+                        "base_url": bh_watch.path().to_string_lossy(),
+                        "seed_relocate_path": root.path().to_string_lossy(),
+                        "priority": 10,
+                        "enabled": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::BAD_REQUEST,
+        "Blackhole completed_path overlapping a library root folder must be rejected"
+    );
+
+    // 4. Read-Only Safe Mode blocks disk deletions and organize/apply while preserving files on disk.
+    let ro_cfg = marquee::library::media_management::MediaManagementConfig {
+        read_only_mode: true,
+        ..Default::default()
+    };
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(serde_json::to_string(&ro_cfg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Confirm /api/v1/auth/status advertises read_only_mode = true
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let auth_status = body_json(res).await;
+    assert_eq!(auth_status["read_only_mode"], true);
+    assert_eq!(auth_status["recycle_bin_configured"], false);
+
+    // Attempting to delete the indexed item with delete_files=true must be rejected with 403
+    let item_id = marquee::db::entities::media_items::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()[0]
+        .id
+        .clone();
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{item_id}?delete_files=true"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Attempting to run organize/apply must also be rejected with 403
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/media-management/organize/apply")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(json!({ "library_id": lib_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn recycle_or_remove_refuses_directories_even_with_recycle_bin_configured() {
+    let tmp = TempDir::new().unwrap();
+    let movies_dir = tmp.path().join("movies");
+    let recycle_dir = tmp.path().join("recycle");
+    let sibling_dir = movies_dir.join("Sibling Movie (2024)");
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::create_dir_all(&recycle_dir).unwrap();
+    let sibling_file = sibling_dir.join("Sibling Movie (2024).mkv");
+    fs::write(&sibling_file, b"precious-movie").unwrap();
+
+    let cfg = marquee::library::media_management::MediaManagementConfig {
+        recycle_bin_path: Some(recycle_dir.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+
+    // Must refuse to move or remove a directory even when recycle_bin_path is configured
+    let err = marquee::library::importer::recycle_or_remove(&movies_dir, &cfg)
+        .expect_err("recycle_or_remove must reject directories");
+    assert!(
+        err.to_string().to_lowercase().contains("directory"),
+        "unexpected error: {err}"
+    );
+    assert!(movies_dir.is_dir(), "library root folder must remain intact");
+    assert!(sibling_file.is_file(), "sibling movie must remain intact");
+    assert!(
+        fs::read_dir(&recycle_dir).unwrap().next().is_none(),
+        "recycle bin must remain empty"
+    );
+}
+
+#[tokio::test]
+async fn blast_radius_poisoned_relative_path_cannot_wipe_root_folder() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let movies_dir = tmp.path().join("movies");
+    let recycle_dir = tmp.path().join("recycle");
+    let sibling_dir = movies_dir.join("Keep Me (2024)");
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::create_dir_all(&recycle_dir).unwrap();
+    let sibling_file = sibling_dir.join("Keep Me (2024).mkv");
+    fs::write(&sibling_file, b"do-not-delete").unwrap();
+
+    // Configure recycle bin on the same filesystem (the scenario where rename() works on dirs)
+    let cfg = marquee::library::media_management::MediaManagementConfig {
+        recycle_bin_path: Some(recycle_dir.to_string_lossy().to_string()),
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/media-management/settings")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(serde_json::to_string(&cfg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Create library pointing at movies_dir
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [movies_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let rf = root_folders::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let item_id = Uuid::new_v4().to_string();
+    media_items::ActiveModel {
+        id: Set(item_id.clone()),
+        media_type: Set("movies".to_string()),
+        tmdb_id: Set(Some(999001)),
+        tvdb_id: Set(None),
+        imdb_id: Set(None),
+        title: Set("Poisoned Path Test".to_string()),
+        sort_title: Set("poisoned path test".to_string()),
+        year: Set(Some(2024)),
+        overview: Set(None),
+        status: Set("released".to_string()),
+        poster_url: Set(None),
+        backdrop_url: Set(None),
+        runtime_mins: Set(None),
+        genres: Set(None),
+        content_rating: Set(None),
+        original_language: Set(None),
+        in_cinemas_date: Set(None),
+        digital_release_date: Set(None),
+        physical_release_date: Set(None),
+        minimum_availability: Set("released".to_string()),
+        collection_tmdb_id: Set(None),
+        collection_name: Set(None),
+        series_type: Set("standard".to_string()),
+        use_season_folders: Set(true),
+        broadcast_type: Set(None),
+        network_name: Set(None),
+        tvmaze_id: Set(None),
+        anilist_id: Set(None),
+        anidb_id: Set(None),
+        mal_id: Set(None),
+        episode_ordering: Set("tmdb_aired".to_string()),
+        tmdb_episode_group_id: Set(None),
+        aliases_json: Set("[]".to_string()),
+        tags_json: Set("[]".to_string()),
+        last_metadata_sync_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let target_id = Uuid::new_v4().to_string();
+    version_targets::ActiveModel {
+        id: Set(target_id.clone()),
+        media_item_id: Set(item_id.clone()),
+        library_id: Set(lib_id),
+        root_folder_id: Set(rf.id),
+        label: Set("1080p".to_string()),
+        folder_path: Set(movies_dir.to_string_lossy().to_string()),
+        quality_profile_id: Set(None),
+        monitored: Set(true),
+        monitor_preset: Set("all".to_string()),
+        edition: Set(None),
+        minimum_availability: Set(None),
+        tags_json: Set("[]".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // Insert poisoned media_files rows pointing to "." and ""
+    let dot_file_id = Uuid::new_v4().to_string();
+    marquee::db::entities::media_files::ActiveModel {
+        id: Set(dot_file_id.clone()),
+        version_target_id: Set(target_id.clone()),
+        episode_id: Set(None),
+        relative_path: Set(".".to_string()),
+        size_bytes: Set(100),
+        resolution: Set(None),
+        video_codec: Set(None),
+        hdr_format: Set(None),
+        audio_codec: Set(None),
+        audio_channels: Set(None),
+        release_group: Set(None),
+        quality_source: Set(None),
+        quality_tier: Set(None),
+        custom_format_score: Set(Some(0)),
+        edition: Set(None),
+        original_filename: Set(None),
+        media_info_json: Set(None),
+        discovered_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let empty_file_id = Uuid::new_v4().to_string();
+    marquee::db::entities::media_files::ActiveModel {
+        id: Set(empty_file_id),
+        version_target_id: Set(target_id),
+        episode_id: Set(None),
+        relative_path: Set(String::new()),
+        size_bytes: Set(100),
+        resolution: Set(None),
+        video_codec: Set(None),
+        hdr_format: Set(None),
+        audio_codec: Set(None),
+        audio_channels: Set(None),
+        release_group: Set(None),
+        quality_source: Set(None),
+        quality_tier: Set(None),
+        custom_format_score: Set(Some(0)),
+        edition: Set(None),
+        original_filename: Set(None),
+        media_info_json: Set(None),
+        discovered_at: Set(now),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    // 1. Direct file delete on "." must return 400 Bad Request and leave root intact
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{item_id}/files/{dot_file_id}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(movies_dir.is_dir());
+    assert!(sibling_file.is_file());
+
+    // 2. Deleting the entire media item with delete_files=true must NOT touch root or sibling
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/library/items/{item_id}?delete_files=true"))
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(movies_dir.is_dir(), "library root folder must survive");
+    assert!(sibling_file.is_file(), "sibling movie must survive");
+    assert!(
+        fs::read_dir(&recycle_dir).unwrap().next().is_none(),
+        "recycle bin must remain empty"
+    );
+}
+
+#[tokio::test]
+async fn arr_v3_media_management_validates_recycle_bin_path() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let movies_dir = tmp.path().join("movies");
+    let nested_recycle = movies_dir.join(".trash");
+    let safe_recycle = tmp.path().join("recycle");
+    fs::create_dir_all(&movies_dir).unwrap();
+    fs::create_dir_all(&safe_recycle).unwrap();
+
+    // Create an API key for /api/v3
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/security/api-keys")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({ "name": "arr-test", "scopes": ["system.settings"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let api_key = body_json(res).await["raw_key"].as_str().unwrap().to_string();
+
+    // Create library pointing at movies_dir
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "default_tier": "1080p",
+                        "root_paths": [movies_dir.to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // 1. Overlapping recycleBin (root folder itself) must be rejected via /api/v3
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v3/config/mediamanagement")
+                .header("x-api-key", &api_key)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "recycleBin": movies_dir.to_string_lossy() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Subdirectory inside root folder must also be rejected
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v3/config/mediamanagement")
+                .header("x-api-key", &api_key)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "recycleBin": nested_recycle.to_string_lossy() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Separate non-overlapping recycleBin must succeed
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v3/config/mediamanagement")
+                .header("x-api-key", &api_key)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "recycleBin": safe_recycle.to_string_lossy() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }

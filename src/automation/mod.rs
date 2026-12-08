@@ -5,9 +5,160 @@ pub mod hygiene;
 pub mod rss;
 pub mod sweep;
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 
-use crate::db::entities::{episodes, media_items};
+use crate::db::entities::{download_blocklist, episodes, media_items};
+
+/// Multi-key blocklist index supporting exact title, punctuation-normalized title,
+/// external download/GUID IDs, and torrent infohashes (40-hex / 32-base32 / magnet `btih:`).
+#[derive(Debug, Default, Clone)]
+pub struct BlocklistIndex {
+    exact_titles: HashSet<String>,
+    normalized_titles: HashSet<String>,
+    ids_and_hashes: HashSet<String>,
+}
+
+impl BlocklistIndex {
+    pub fn from_models<I>(rows: I) -> Self
+    where
+        I: IntoIterator<Item = download_blocklist::Model>,
+    {
+        let mut idx = Self::default();
+        for row in rows {
+            let trimmed = row.release_title.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                idx.exact_titles.insert(trimmed);
+                let norm = normalize_blocklist_title(&row.release_title);
+                if !norm.is_empty() {
+                    idx.normalized_titles.insert(norm);
+                }
+            }
+            if let Some(dl_id) = row.download_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                idx.ids_and_hashes.insert(dl_id.to_ascii_lowercase());
+                if let Some(hash) = extract_infohash(dl_id) {
+                    idx.ids_and_hashes.insert(hash);
+                }
+            }
+        }
+        idx
+    }
+
+    pub fn is_blocked(
+        &self,
+        title: &str,
+        guid: Option<&str>,
+        download_url: Option<&str>,
+    ) -> bool {
+        let lower = title.trim().to_ascii_lowercase();
+        if !lower.is_empty() && self.exact_titles.contains(&lower) {
+            return true;
+        }
+        let norm = normalize_blocklist_title(title);
+        if !norm.is_empty() && self.normalized_titles.contains(&norm) {
+            return true;
+        }
+        for candidate in [guid, download_url].into_iter().flatten() {
+            let clean = candidate.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if self.ids_and_hashes.contains(&clean.to_ascii_lowercase()) {
+                return true;
+            }
+            if let Some(hash) = extract_infohash(clean)
+                && self.ids_and_hashes.contains(&hash)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Strip punctuation/separators and collapse whitespace so minor title reformatting
+/// (e.g. dots vs spaces or brackets) still matches a blocklisted release.
+pub fn normalize_blocklist_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Extract a lowercase torrent infohash (40-char hex or 32-char base32) from a magnet URI,
+/// tracker GUID/URL, or bare download client hash.
+pub fn extract_infohash(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(idx) = lower.find("urn:btih:") {
+        let after = &lower[idx + 9..];
+        let token: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if (token.len() == 40 && token.chars().all(|c| c.is_ascii_hexdigit()))
+            || (token.len() == 32
+                && token
+                    .chars()
+                    .all(|c| matches!(c, 'a'..='z' | '2'..='7')))
+        {
+            return Some(token);
+        }
+    }
+    // Check standalone 40-char hex segments separated by non-hex characters
+    for seg in lower.split(|c: char| !c.is_ascii_hexdigit()) {
+        if seg.len() == 40 {
+            return Some(seg.to_string());
+        }
+    }
+    None
+}
+
+/// Sonarr-style `FullSeasonSpecification`: returns `true` only when a season has at least one
+/// episode and every episode in that season has aired (preventing premature incomplete season-pack grabs).
+pub fn full_season_is_aired(
+    item: &media_items::Model,
+    season_episodes: &[&episodes::Model],
+    broadcast_pre_air_guard_enabled: bool,
+    now: DateTime<Utc>,
+    today: &str,
+) -> bool {
+    if season_episodes.is_empty() {
+        return false;
+    }
+    let show_ended = item.status.eq_ignore_ascii_case("ended");
+    season_episodes.iter().all(|ep| {
+        if let Some(ts) = ep.air_timestamp {
+            let air_ts = ts.with_timezone(&Utc);
+            if air_ts <= now {
+                return true;
+            }
+            if broadcast_pre_air_guard_enabled && item.broadcast_type.as_deref() != Some("streaming")
+            {
+                return false;
+            }
+            if let Some(air_date) = ep.air_date.as_deref().filter(|s| !s.is_empty()) {
+                return air_date <= today;
+            }
+            return air_ts.date_naive() <= now.date_naive();
+        }
+        if let Some(air_date) = ep.air_date.as_deref().filter(|s| !s.is_empty()) {
+            return air_date <= today;
+        }
+        show_ended
+    })
+}
 
 /// Evaluate whether a movie satisfies its effective `minimum_availability` threshold.
 /// Precedence: per-target `minimum_availability` override -> `media_item.minimum_availability`.
@@ -127,6 +278,12 @@ mod tests {
             broadcast_type: None,
             network_name: None,
             tvmaze_id: None,
+            anilist_id: None,
+            anidb_id: None,
+            mal_id: None,
+            episode_ordering: "tmdb_aired".to_string(),
+            tmdb_episode_group_id: None,
+            aliases_json: "[]".to_string(),
             tags_json: "[]".to_string(),
             last_metadata_sync_at: None,
             created_at: now,
@@ -179,6 +336,9 @@ mod tests {
             season_number: 1,
             episode_number: 1,
             absolute_number: None,
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
             title: Some("Pilot".to_string()),
             overview: None,
             air_date: air_date.map(str::to_string),
@@ -249,5 +409,62 @@ mod tests {
             now,
             today
         ));
+    }
+
+    #[test]
+    fn blocklist_index_matches_normalized_titles_guids_and_infohashes() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let row = download_blocklist::Model {
+            id: "bl-1".to_string(),
+            media_item_id: Some("m1".to_string()),
+            indexer_name: Some("Tracker".to_string()),
+            protocol: "torznab".to_string(),
+            release_title: "Dune.Part.Two.2024.1080p.WEB-DL-BADGRP".to_string(),
+            download_id: Some(hash.to_uppercase()),
+            reason: "Download failed".to_string(),
+            created_at: Utc::now().fixed_offset(),
+        };
+        let idx = BlocklistIndex::from_models([row]);
+
+        // Exact match
+        assert!(idx.is_blocked("Dune.Part.Two.2024.1080p.WEB-DL-BADGRP", None, None));
+        // Punctuation/separator variation
+        assert!(idx.is_blocked("Dune Part Two 2024 1080p WEB DL BADGRP", None, None));
+        // Different title, same magnet infohash
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&dn=Repackaged.Title");
+        assert!(idx.is_blocked("Completely.Different.Title.1080p", None, Some(&magnet)));
+        // Different title, same GUID containing infohash
+        let guid = format!("https://tracker.example/torrent/{hash}");
+        assert!(idx.is_blocked("Another.Title.1080p", Some(&guid), None));
+        // Unrelated release passes
+        assert!(!idx.is_blocked(
+            "Dune.Part.Two.2024.1080p.BluRay-GOODGRP",
+            Some("https://tracker.example/torrent/99999"),
+            None
+        ));
+    }
+
+    #[test]
+    fn full_season_is_aired_requires_every_episode_in_season_to_have_aired() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = "2026-12-06";
+        let past = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let future = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut show = sample_movie("returning", "released", None, None);
+        show.media_type = "tv".to_string();
+        show.broadcast_type = Some("broadcast".to_string());
+        let ep1 = sample_episode(Some("2026-12-01"), Some(past));
+        let ep2 = sample_episode(Some("2026-12-20"), Some(future));
+
+        assert!(!full_season_is_aired(&show, &[], true, now, today));
+        assert!(!full_season_is_aired(&show, &[&ep1, &ep2], true, now, today));
+        assert!(full_season_is_aired(&show, &[&ep1], true, now, today));
     }
 }

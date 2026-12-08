@@ -21,6 +21,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError, apiFetch } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth'
+
+const auth = useAuthStore()
 
 interface DownloadClientItem {
   id: string
@@ -664,7 +667,8 @@ async function removeMapping(id: string) {
 }
 
 function requestRemoveQueue(item: QueueItem, blocklistItem: boolean) {
-  const fileNote = deleteQueueFiles.value
+  const willDeleteFiles = deleteQueueFiles.value && !auth.readOnlyMode
+  const fileNote = willDeleteFiles
     ? ' Downloaded files on disk WILL also be deleted.'
     : ' Downloaded files on disk will be kept.'
   openConfirm({
@@ -678,8 +682,9 @@ function requestRemoveQueue(item: QueueItem, blocklistItem: boolean) {
 async function removeQueue(item: QueueItem, blocklistItem: boolean) {
   error.value = null
   notice.value = null
+  const willDeleteFiles = deleteQueueFiles.value && !auth.readOnlyMode
   const params = new URLSearchParams({
-    delete_files: deleteQueueFiles.value ? 'true' : 'false',
+    delete_files: willDeleteFiles ? 'true' : 'false',
     blocklist: blocklistItem ? 'true' : 'false',
     release_title: item.title,
     reason: item.error_message || 'manual_blocklist',
@@ -689,6 +694,7 @@ async function removeQueue(item: QueueItem, blocklistItem: boolean) {
       `/api/v1/downloads/queue/${encodeURIComponent(item.client_id)}/${encodeURIComponent(item.external_id)}?${params}`,
       { method: 'DELETE' },
     )
+    deleteQueueFiles.value = false
     notice.value = blocklistItem ? 'Removed & added to blocklist.' : 'Removed from client.'
     await Promise.all([refreshQueue(), loadAll()])
   } catch (err) {
@@ -807,7 +813,7 @@ function formatSpeed(bps: number): string {
     </div>
     <div
       v-if="notice"
-      class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-400"
+      class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400"
     >
       {{ notice }}
     </div>
@@ -839,7 +845,7 @@ function formatSpeed(bps: number): string {
 
       <div
         v-if="syncWarnings.length > 0"
-        class="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300"
+        class="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300"
       >
         <p v-for="(w, idx) in syncWarnings" :key="idx">• {{ w }}</p>
       </div>
@@ -861,7 +867,7 @@ function formatSpeed(bps: number): string {
                   variant="outline"
                   class="gap-1.5 text-[10px]"
                   :class="{
-                    'border-emerald-500/40 bg-emerald-500/10 text-emerald-400': getClientStatus(c).state === 'ok',
+                    'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400': getClientStatus(c).state === 'ok',
                     'border-destructive/40 bg-destructive/10 text-destructive': getClientStatus(c).state === 'error',
                     'text-muted-foreground': getClientStatus(c).state === 'disabled' || getClientStatus(c).state === 'checking' || getClientStatus(c).state === 'unknown',
                   }"
@@ -878,10 +884,10 @@ function formatSpeed(bps: number): string {
                 </Badge>
                 <Badge variant="outline" class="uppercase text-[10px]">{{ c.client_type }}</Badge>
                 <Badge variant="secondary" class="uppercase text-[10px]">{{ c.protocol }}</Badge>
-                <Badge v-if="c.remove_completed === false" variant="outline" class="text-[10px] text-amber-400">
+                <Badge v-if="c.remove_completed === false" variant="outline" class="text-[10px] text-amber-700 dark:text-amber-400">
                   Keep Completed
                 </Badge>
-                <Badge v-if="c.remove_failed === false" variant="outline" class="text-[10px] text-amber-400">
+                <Badge v-if="c.remove_failed === false" variant="outline" class="text-[10px] text-amber-700 dark:text-amber-400">
                   Keep Failed
                 </Badge>
                 <span class="text-xs text-muted-foreground">Priority {{ c.priority }}</span>
@@ -1360,8 +1366,16 @@ function formatSpeed(bps: number): string {
           </Badge>
         </div>
         <div class="flex flex-wrap items-center gap-3">
-          <label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-            <input v-model="deleteQueueFiles" type="checkbox" class="accent-primary" />
+          <label
+            class="flex items-center gap-1.5 text-xs text-muted-foreground"
+            :class="auth.readOnlyMode ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'"
+          >
+            <input
+              v-model="deleteQueueFiles"
+              type="checkbox"
+              :disabled="auth.readOnlyMode"
+              class="accent-destructive"
+            />
             <span>Delete files on remove</span>
           </label>
           <Button size="sm" variant="outline" :disabled="loadingQueue" @click="refreshQueue">

@@ -3,6 +3,7 @@ export interface QualityTierConfig {
   allowed: boolean
   min_mb_per_min: number | null
   max_mb_per_min: number | null
+  group?: string | null
 }
 
 export interface SimpleProfileConfig {

@@ -29,14 +29,18 @@ import {
   Zap,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
+import AnimeMetadataPanel from '@/components/AnimeMetadataPanel.vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { formatDateTime } from '@/lib/format'
 import { useShellStore } from '@/stores/shell'
 import {
   MINIMUM_AVAILABILITY_OPTIONS,
@@ -137,6 +141,12 @@ interface MediaItemDetail {
   broadcast_type?: string | null
   network_name?: string | null
   tvmaze_id?: number | null
+  anilist_id?: number | null
+  anidb_id?: number | null
+  mal_id?: number | null
+  episode_ordering?: string
+  tmdb_episode_group_id?: string | null
+  aliases?: string[]
   tags?: string[]
   last_metadata_sync_at?: string | null
   versions: VersionTarget[]
@@ -214,6 +224,13 @@ interface ScoredRelease {
     accepted: boolean
     rejection_reasons: string[]
   } | null
+  seadex?: {
+    is_best: boolean
+    dual_audio: boolean
+    release_group: string | null
+    matched_by: string
+    notes: string | null
+  } | null
   edition_match?: boolean | null
   accepted: boolean
   rejection_reasons: string[]
@@ -256,6 +273,7 @@ interface AutoSearchResponse {
   message: string
 }
 
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -296,8 +314,27 @@ const addingVersion = ref(false)
 const showDeleteModal = ref(false)
 const deleteFiles = ref(false)
 const addExclusion = ref(false)
+const deleteConfirmInput = ref('')
 const deleting = ref(false)
 const deleteModalError = ref<string | null>(null)
+
+const totalIndexedFileCount = computed(() =>
+  (item.value?.versions ?? []).reduce((sum, v) => sum + v.files.length, 0),
+)
+const totalIndexedSizeBytes = computed(() =>
+  (item.value?.versions ?? []).reduce((sum, v) => sum + (v.total_size_bytes || 0), 0),
+)
+const requiresTypedDeleteConfirm = computed(() => {
+  if (!item.value || !deleteFiles.value || totalIndexedFileCount.value === 0) return false
+  return item.value.media_type !== 'movies' || totalIndexedFileCount.value > 1
+})
+const typedDeleteConfirmed = computed(() => {
+  if (!requiresTypedDeleteConfirm.value) return true
+  const entered = deleteConfirmInput.value.trim()
+  if (!entered) return false
+  const title = item.value?.title.trim() ?? ''
+  return entered === 'DELETE' || (title.length > 0 && entered.toLowerCase() === title.toLowerCase())
+})
 
 // Remove Version confirmation modal
 const versionToRemove = ref<VersionTarget | null>(null)
@@ -486,11 +523,11 @@ async function saveFileMatch() {
     )
     item.value = updated
     notice.value = matchEpisodeId.value
-      ? 'File linked to episode.'
-      : 'File unlinked from episode.'
+      ? t('media.notices.fileLinked')
+      : t('media.notices.fileUnlinked')
     fileToMatch.value = null
   } catch (e) {
-    fileMatchError.value = e instanceof ApiError ? e.displayMessage() : 'Failed to update file match'
+    fileMatchError.value = e instanceof ApiError ? formatApiError(e, 'media.notices.fileMatchFailed') : t('media.notices.fileMatchFailed')
   } finally {
     savingFileMatch.value = false
   }
@@ -512,10 +549,10 @@ async function confirmDeleteFile() {
       { method: 'DELETE' },
     )
     item.value = updated
-    notice.value = `Deleted ${deletedPath}.`
+    notice.value = t('media.notices.fileDeleted', { path: deletedPath })
     fileToDelete.value = null
   } catch (e) {
-    fileDeleteError.value = e instanceof ApiError ? e.displayMessage() : 'Failed to delete media file'
+    fileDeleteError.value = e instanceof ApiError ? formatApiError(e, 'media.notices.fileDeleteFailed') : t('media.notices.fileDeleteFailed')
   } finally {
     deletingFile.value = false
   }
@@ -620,7 +657,7 @@ function formatRuntime(mins: number | null): string | null {
 }
 
 function formatStatus(status: string): string {
-  if (!status) return 'Unknown'
+  if (!status) return t('media.unknownStatus')
   return status.charAt(0).toUpperCase() + status.slice(1)
 }
 
@@ -751,7 +788,7 @@ async function load(opts?: { preserveOrganize?: boolean; background?: boolean })
   } catch (err) {
     if (seq !== loadSeq) return
     if (!opts?.background) {
-      error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load media item'
+      error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.loadFailed') : t('media.notices.loadFailed')
     }
   }
 }
@@ -781,9 +818,9 @@ async function refreshMetadata() {
     item.value = await apiFetch<MediaItemDetail>(`/api/v1/library/items/${item.value.id}/refresh`, {
       method: 'POST',
     })
-    notice.value = 'Metadata refreshed from TMDB.'
+    notice.value = t('media.notices.metadataRefreshed')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Refresh failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.refreshFailed') : t('media.notices.refreshFailed')
   } finally {
     refreshing.value = false
   }
@@ -810,13 +847,19 @@ async function rescanFolder() {
     }
     initExpandedSeasons(res.item.seasons)
     const prunedPart =
-      res.summary.files_pruned > 0 ? `, ${res.summary.files_pruned} missing removed` : ''
-    notice.value = `Rescanned ${res.summary.folders_scanned} folder(s): ${res.summary.files_indexed} file(s) found${prunedPart}.`
+      res.summary.files_pruned > 0
+        ? t('media.notices.rescannedPrunedSuffix', { pruned: res.summary.files_pruned })
+        : ''
+    notice.value = t('media.notices.rescannedSummary', {
+      folders: res.summary.folders_scanned,
+      indexed: res.summary.files_indexed,
+      pruned: prunedPart,
+    })
     if (showOrganize.value) {
       await loadOrganizePreview()
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Folder rescan failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.rescanFailed') : t('media.notices.rescanFailed')
   } finally {
     rescanning.value = false
   }
@@ -843,9 +886,9 @@ async function saveEdit() {
     })
     syncEditFieldsFromItem(item.value)
     showEdit.value = false
-    notice.value = 'Media settings updated.'
+    notice.value = t('media.notices.settingsUpdated')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update media'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.updateFailed') : t('media.notices.updateFailed')
   } finally {
     savingEdit.value = false
   }
@@ -895,9 +938,9 @@ async function submitAddVersion() {
       }),
     })
     showAddVersion.value = false
-    notice.value = 'Added new version target.'
+    notice.value = t('media.notices.versionAdded')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add version target'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.versionAddFailed') : t('media.notices.versionAddFailed')
   } finally {
     addingVersion.value = false
   }
@@ -915,7 +958,7 @@ async function patchVersion(vt: VersionTarget, payload: Record<string, unknown>)
       },
     )
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update version target'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.versionUpdateFailed') : t('media.notices.versionUpdateFailed')
   }
 }
 
@@ -945,10 +988,10 @@ async function confirmRemoveVersion() {
     if (activeVersionId.value === vt.id) {
       activeVersionId.value = updated.versions[0]?.id ?? ''
     }
-    notice.value = `Removed version target '${vt.label}'.`
+    notice.value = t('media.notices.versionRemoved', { label: vt.label })
   } catch (err) {
     removeVersionError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to remove version target'
+      err instanceof ApiError ? formatApiError(err, 'media.notices.versionRemoveFailed') : t('media.notices.versionRemoveFailed')
   } finally {
     removingVersion.value = false
   }
@@ -966,13 +1009,14 @@ async function updateMonitoring(payload: Record<string, unknown>) {
       },
     )
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update monitoring'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.monitoringUpdateFailed') : t('media.notices.monitoringUpdateFailed')
   }
 }
 
 function openDeleteModal() {
   deleteFiles.value = false
   addExclusion.value = false
+  deleteConfirmInput.value = ''
   deleteModalError.value = null
   showDeleteModal.value = true
 }
@@ -993,7 +1037,7 @@ async function confirmDeleteMedia() {
     showDeleteModal.value = false
     await router.push(dest)
   } catch (err) {
-    deleteModalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete title'
+    deleteModalError.value = err instanceof ApiError ? formatApiError(err, 'media.notices.deleteTitleFailed') : t('media.notices.deleteTitleFailed')
   } finally {
     deleting.value = false
   }
@@ -1034,10 +1078,10 @@ async function runAutoSearch(
       notice.value = res.message
     } else {
       noticeTone.value = 'info'
-      notice.value = res.message || 'Auto search completed with no matching releases.'
+      notice.value = res.message || t('media.notices.autoSearchEmpty')
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Auto search failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.autoSearchFailed') : t('media.notices.autoSearchFailed')
   } finally {
     autoSearchingKey.value = null
   }
@@ -1063,7 +1107,7 @@ async function openInteractiveSearch(
     opts?.season !== undefined && opts?.episode !== undefined
       ? ` S${pad2(opts.season)}E${pad2(opts.episode)}`
       : opts?.season !== undefined
-        ? ` Season ${opts.season}`
+        ? ` ${t('media.seasons.seasonNumber', { number: opts.season })}`
         : ''
   const edSuffix = vt.edition ? ` · ${vt.edition}` : ''
   searchContextLabel.value = `${item.value.title}${epSuffix} (${vt.label}${edSuffix})`
@@ -1087,7 +1131,7 @@ async function openInteractiveSearch(
   } catch (err) {
     if (seq !== searchSeq) return
     searchModalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Interactive search failed'
+      err instanceof ApiError ? formatApiError(err, 'media.notices.interactiveSearchFailed') : t('media.notices.interactiveSearchFailed')
   } finally {
     if (seq === searchSeq) {
       searchingReleases.value = false
@@ -1098,7 +1142,7 @@ async function openInteractiveSearch(
 async function grabRelease(rel: ScoredRelease) {
   if (!item.value || grabbingToken.value) return
   if (!rel.release_token && !rel.release.download_url) {
-    searchModalError.value = 'Release has no download URL.'
+    searchModalError.value = t('media.notices.releaseNoUrl')
     return
   }
   grabbingToken.value = rel.release_token
@@ -1124,10 +1168,10 @@ async function grabRelease(rel: ScoredRelease) {
       }),
     })
     noticeTone.value = 'success'
-    notice.value = `Sent '${rel.release.title}' to ${res.client_name}.`
+    notice.value = t('media.notices.grabSent', { title: rel.release.title, client: res.client_name })
     showSearchModal.value = false
   } catch (err) {
-    searchModalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab release'
+    searchModalError.value = err instanceof ApiError ? formatApiError(err, 'media.notices.grabFailed') : t('media.notices.grabFailed')
   } finally {
     grabbingToken.value = null
   }
@@ -1158,7 +1202,7 @@ async function searchFixMatch() {
       `/api/v1/library/tmdb/search?media_type=${item.value.media_type}&q=${encodeURIComponent(matchQuery.value.trim())}`,
     )
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'TMDB search failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.tmdbSearchFailed') : t('media.notices.tmdbSearchFailed')
   }
 }
 
@@ -1174,7 +1218,7 @@ async function applyFixMatch(tmdbId: number) {
     showFixMatch.value = false
     matchResults.value = []
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Fix Match failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.fixMatchFailed') : t('media.notices.fixMatchFailed')
   } finally {
     matching.value = false
   }
@@ -1240,7 +1284,7 @@ async function loadOrganizePreview(opts?: { preserveError?: boolean }) {
       },
     )
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to preview rename'
+    error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.organizePreviewFailed') : t('media.notices.organizePreviewFailed')
   } finally {
     loadingOrganize.value = false
   }
@@ -1265,7 +1309,11 @@ async function applyOrganize() {
       body: JSON.stringify(organizeScopePayload()),
     })
     organizeHasFailures.value = res.failed > 0
-    organizeNotice.value = `Renamed ${res.renamed} file(s)${res.sidecars_moved > 0 ? ` and ${res.sidecars_moved} sidecar(s)` : ''}${res.failed > 0 ? ` (${res.failed} failed)` : ''}.`
+    organizeNotice.value = t('media.notices.organizeRenamed', {
+      renamed: res.renamed,
+      sidecars: res.sidecars_moved > 0 ? t('media.notices.organizeSidecarsSuffix', { count: res.sidecars_moved }) : '',
+      failed: res.failed > 0 ? t('media.notices.organizeFailedSuffix', { count: res.failed }) : '',
+    })
     if (res.errors.length > 0) {
       organizeErrors.value = res.errors
     }
@@ -1274,7 +1322,7 @@ async function applyOrganize() {
     await loadOrganizePreview({ preserveError: res.errors.length > 0 })
   } catch (err) {
     organizeHasFailures.value = true
-    organizeErrors.value = [err instanceof ApiError ? err.displayMessage() : 'Failed to rename files']
+    organizeErrors.value = [err instanceof ApiError ? formatApiError(err, 'media.notices.organizeApplyFailed') : t('media.notices.organizeApplyFailed')]
   } finally {
     applyingOrganize.value = false
   }
@@ -1360,9 +1408,9 @@ watch(
 )
 const shell = useShellStore()
 watch(
-  () => item.value?.title,
-  (t) => {
-    shell.setTitle(t ?? 'Media Details')
+  [() => item.value?.title, locale],
+  ([title]) => {
+    shell.setTitle(title ?? t('media.pageTitleFallback'))
   },
   { immediate: true },
 )
@@ -1400,7 +1448,7 @@ watch(activeVersionId, () => {
             <img
               v-if="item.backdrop_url"
               :src="item.backdrop_url"
-              :alt="`${item.title} backdrop`"
+              :alt="t('media.backdropAlt', { title: item.title })"
               class="h-full w-full object-cover object-center opacity-35"
             />
             <div
@@ -1418,7 +1466,7 @@ watch(activeVersionId, () => {
                 class="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-md bg-background/50 px-3 text-xs font-medium text-foreground backdrop-blur-xs transition-colors hover:bg-background/80"
               >
                 <ArrowLeft class="size-4" />
-                Back to Library
+                {{ t('media.backToLibrary') }}
               </RouterLink>
 
               <div class="flex flex-wrap items-center gap-1.5">
@@ -1466,17 +1514,17 @@ watch(activeVersionId, () => {
                     variant="secondary"
                     class="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
                   >
-                    {{ onDiskRegularEpisodes }} / {{ totalRegularEpisodes }} Episodes On Disk
+                    {{ t('media.episodesOnDiskBadge', { onDisk: onDiskRegularEpisodes, total: totalRegularEpisodes }) }}
                   </Badge>
                   <Badge
                     v-else-if="totalFileCount > 0"
                     variant="secondary"
                     class="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
                   >
-                    Available ({{ versionsWithFiles }} {{ versionsWithFiles === 1 ? 'Version' : 'Versions' }})
+                    {{ t('media.availableVersionsBadge', versionsWithFiles) }}
                   </Badge>
                   <Badge v-else variant="outline" class="text-muted-foreground">
-                    No Files On Disk
+                    {{ t('media.noFilesOnDisk') }}
                   </Badge>
                   <Badge variant="outline" class="uppercase">{{ item.media_type }}</Badge>
                   <Badge v-if="item.content_rating" variant="outline">{{ item.content_rating }}</Badge>
@@ -1512,24 +1560,24 @@ watch(activeVersionId, () => {
                 <div class="flex flex-wrap items-center gap-2 pt-1">
                   <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" :disabled="refreshing" @click="refreshMetadata">
                     <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshing }" />
-                    Refresh
+                    {{ t('common.refresh') }}
                   </Button>
                   <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" :disabled="rescanning" @click="rescanFolder">
                     <LoaderCircle v-if="rescanning" class="size-3.5 animate-spin" />
                     <FolderSearch v-else class="size-3.5" />
-                    {{ rescanning ? 'Rescanning…' : 'Rescan Folder' }}
+                    {{ rescanning ? t('media.actions.rescanning') : t('media.actions.rescanFolder') }}
                   </Button>
                   <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" @click="toggleOrganize">
                     <FolderSync class="size-3.5" />
-                    Organize / Rename
+                    {{ t('media.actions.organizeRename') }}
                   </Button>
                   <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" @click="toggleFixMatch">
                     <Wrench class="size-3.5" />
-                    Fix Match
+                    {{ t('media.actions.fixMatch') }}
                   </Button>
                   <Button v-if="canManage" size="sm" variant="outline" class="h-10 sm:h-8" @click="toggleEdit">
                     <Pencil class="size-3.5" />
-                    Edit
+                    {{ t('media.actions.edit') }}
                   </Button>
                   <Button
                     v-if="canDelete"
@@ -1539,7 +1587,7 @@ watch(activeVersionId, () => {
                     @click="openDeleteModal"
                   >
                     <Trash2 class="size-3.5" />
-                    Delete
+                    {{ t('common.delete') }}
                   </Button>
                 </div>
               </div>
@@ -1549,19 +1597,19 @@ watch(activeVersionId, () => {
 
         <!-- Edit Settings Drawer -->
         <Card v-if="showEdit">
-          <CardHeader class="flex-row items-start justify-between gap-2 space-y-0">
+          <CardHeader class="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between space-y-0">
             <div class="min-w-0">
-              <CardTitle class="text-base">Edit Media Settings</CardTitle>
-              <CardDescription>Configure lifecycle flags, availability, and routing tags.</CardDescription>
+              <CardTitle class="text-base">{{ t('media.editDrawer.title') }}</CardTitle>
+              <CardDescription>{{ t('media.editDrawer.description') }}</CardDescription>
             </div>
-            <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close edit settings" @click="showEdit = false">
+            <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" :aria-label="t('media.editDrawer.closeAria')" @click="showEdit = false">
               <X class="size-4" />
             </Button>
           </CardHeader>
           <CardContent class="space-y-4">
             <div class="grid gap-3 sm:grid-cols-2">
               <div v-if="isMovie" class="min-w-0 space-y-1">
-                <Label for="edit-min-avail" class="text-xs">Minimum Availability</Label>
+                <Label for="edit-min-avail" class="text-xs">{{ t('media.editDrawer.minAvailability') }}</Label>
                 <select
                   id="edit-min-avail"
                   v-model="editMinAvail"
@@ -1574,7 +1622,7 @@ watch(activeVersionId, () => {
               </div>
               <template v-else>
                 <div class="min-w-0 space-y-1">
-                  <Label for="edit-series-type" class="text-xs">Series Type</Label>
+                  <Label for="edit-series-type" class="text-xs">{{ t('media.editDrawer.seriesType') }}</Label>
                   <select
                     id="edit-series-type"
                     v-model="editSeriesType"
@@ -1588,19 +1636,19 @@ watch(activeVersionId, () => {
                 <div class="flex items-end pb-1">
                   <label class="flex min-h-10 sm:min-h-0 items-center gap-2 text-sm cursor-pointer">
                     <input v-model="editSeasonFolders" type="checkbox" class="accent-primary" />
-                    Use Season Folders
+                    {{ t('media.editDrawer.useSeasonFolders') }}
                   </label>
                 </div>
               </template>
               <div class="min-w-0 space-y-1 sm:col-span-2">
-                <Label for="edit-tags" class="text-xs">Tags (comma-separated)</Label>
-                <Input id="edit-tags" v-model="editTags" class="h-10 sm:h-9 text-base sm:text-sm" placeholder="e.g. hdr, family, anime" />
+                <Label for="edit-tags" class="text-xs">{{ t('media.editDrawer.tagsLabel') }}</Label>
+                <Input id="edit-tags" v-model="editTags" class="h-10 sm:h-9 text-base sm:text-sm" :placeholder="t('media.editDrawer.tagsPlaceholder')" />
               </div>
             </div>
             <div class="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showEdit = false">Cancel</Button>
+              <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showEdit = false">{{ t('common.cancel') }}</Button>
               <Button size="sm" class="h-10 sm:h-8" :disabled="savingEdit" @click="saveEdit">
-                {{ savingEdit ? 'Saving…' : 'Save Changes' }}
+                {{ savingEdit ? t('common.saving') : t('common.saveChanges') }}
               </Button>
             </div>
           </CardContent>
@@ -1610,9 +1658,9 @@ watch(activeVersionId, () => {
         <Card v-if="showOrganize">
           <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between space-y-0">
             <div class="min-w-0">
-              <CardTitle class="text-base">Organize &amp; Rename Files</CardTitle>
+              <CardTitle class="text-base">{{ t('media.organizeDrawer.title') }}</CardTitle>
               <CardDescription>
-                Preview and apply your Media Management naming templates to this title's files and sidecars.
+                {{ t('media.organizeDrawer.description') }}
               </CardDescription>
             </div>
             <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -1630,7 +1678,7 @@ watch(activeVersionId, () => {
                   "
                   @click="setOrganizeScopeMode('all')"
                 >
-                  All Versions ({{ item.versions.length }})
+                  {{ t('media.organizeDrawer.allVersions', { count: item.versions.length }) }}
                 </button>
                 <button
                   type="button"
@@ -1642,7 +1690,7 @@ watch(activeVersionId, () => {
                   "
                   @click="setOrganizeScopeMode('version')"
                 >
-                  {{ activeVersion?.label ?? 'Active Version' }}
+                  {{ activeVersion?.label ?? t('media.organizeDrawer.activeVersionFallback') }}
                 </button>
               </div>
               <Button
@@ -1651,9 +1699,9 @@ watch(activeVersionId, () => {
                 :disabled="applyingOrganize"
                 @click="applyOrganize"
               >
-                {{ applyingOrganize ? 'Renaming…' : `Rename ${organizePreview.changes_count} File(s)` }}
+                {{ applyingOrganize ? t('media.organizeDrawer.renaming') : t('media.organizeDrawer.renameCount', { count: organizePreview.changes_count }) }}
               </Button>
-              <Button size="icon" variant="ghost" aria-label="Close organize drawer" @click="showOrganize = false">
+              <Button size="icon" variant="ghost" :aria-label="t('media.organizeDrawer.closeAria')" @click="showOrganize = false">
                 <X class="size-4" />
               </Button>
             </div>
@@ -1665,7 +1713,7 @@ watch(activeVersionId, () => {
               :class="
                 organizeHasFailures
                   ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
               "
             >
               {{ organizeNotice }}
@@ -1676,7 +1724,7 @@ watch(activeVersionId, () => {
             >
               <p v-for="(msg, idx) in organizeErrors" :key="idx">{{ msg }}</p>
             </div>
-            <p v-if="loadingOrganize" class="text-muted-foreground">Calculating rename preview…</p>
+            <p v-if="loadingOrganize" class="text-muted-foreground">{{ t('media.organizeDrawer.calculating') }}</p>
             <template v-else-if="organizePreview">
               <div
                 v-if="organizePreview.warnings && organizePreview.warnings.length > 0"
@@ -1710,9 +1758,9 @@ watch(activeVersionId, () => {
                       <Badge
                         v-if="plan.disambiguated"
                         variant="outline"
-                        class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+                        class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
                       >
-                        Auto-disambiguated
+                        {{ t('media.organizeDrawer.autoDisambiguated') }}
                       </Badge>
                       <Badge
                         :variant="plan.status === 'ready' ? 'success' : 'destructive'"
@@ -1722,27 +1770,27 @@ watch(activeVersionId, () => {
                       </Badge>
                     </div>
                   </div>
-                  <div class="flex items-start gap-1.5 font-mono text-[11px] text-emerald-300 break-all">
+                  <div class="flex items-start gap-1.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300 break-all">
                     <ArrowRight class="mt-0.5 size-3 shrink-0" />
                     <span>{{ plan.target_relative_path }}</span>
                   </div>
                   <div v-if="plan.sidecars.length > 0" class="text-[11px] text-muted-foreground">
-                    + {{ plan.sidecars.length }} sidecar file(s)
+                    {{ t('media.organizeDrawer.sidecarsCount', { count: plan.sidecars.length }) }}
                   </div>
                   <div
                     v-if="plan.reason"
                     class="text-[11px]"
-                    :class="plan.status === 'ready' ? 'text-amber-300' : 'text-destructive'"
+                    :class="plan.status === 'ready' ? 'text-amber-700 dark:text-amber-300' : 'text-destructive'"
                   >
                     {{ plan.reason }}
                   </div>
                 </div>
               </div>
               <p v-else-if="organizePreview.total_files === 0" class="text-muted-foreground">
-                No indexed files found for {{ organizeScopeMode === 'version' ? 'this version' : 'this title' }}.
+                {{ organizeScopeMode === 'version' ? t('media.organizeDrawer.noFilesVersion') : t('media.organizeDrawer.noFilesTitle') }}
               </p>
               <p v-else class="text-muted-foreground">
-                All {{ organizePreview.total_files }} indexed file(s) already match your configured naming templates.
+                {{ t('media.organizeDrawer.allMatch', { count: organizePreview.total_files }) }}
               </p>
             </template>
           </CardContent>
@@ -1750,21 +1798,21 @@ watch(activeVersionId, () => {
 
         <!-- Fix Match Drawer -->
         <Card v-if="showFixMatch">
-          <CardHeader class="flex-row items-start justify-between gap-2 space-y-0">
+          <CardHeader class="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between space-y-0">
             <div class="min-w-0">
-              <CardTitle class="text-base">Fix TMDB Match</CardTitle>
-              <CardDescription>Search TMDB to re-link this title and refresh metadata/episodes.</CardDescription>
+              <CardTitle class="text-base">{{ t('media.fixMatchDrawer.title') }}</CardTitle>
+              <CardDescription>{{ t('media.fixMatchDrawer.description') }}</CardDescription>
             </div>
-            <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close fix match" @click="showFixMatch = false">
+            <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" :aria-label="t('media.fixMatchDrawer.closeAria')" @click="showFixMatch = false">
               <X class="size-4" />
             </Button>
           </CardHeader>
           <CardContent class="space-y-3">
             <div class="flex flex-col sm:flex-row gap-2">
-              <Input v-model="matchQuery" class="h-10 sm:h-9 flex-1 text-base sm:text-sm" aria-label="Search TMDB title" @keyup.enter="searchFixMatch" />
+              <Input v-model="matchQuery" class="h-10 sm:h-9 flex-1 text-base sm:text-sm" :aria-label="t('media.fixMatchDrawer.searchAria')" @keyup.enter="searchFixMatch" />
               <Button size="sm" class="h-10 sm:h-9 shrink-0" @click="searchFixMatch">
                 <Search class="size-3.5" />
-                Search
+                {{ t('media.fixMatchDrawer.searchButton') }}
               </Button>
             </div>
             <div v-if="matchResults.length > 0" class="divide-y rounded-md border text-sm">
@@ -1780,7 +1828,7 @@ watch(activeVersionId, () => {
                 </div>
                 <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0" :disabled="matching" @click="applyFixMatch(r.tmdb_id)">
                   <Check class="size-3.5" />
-                  Select
+                  {{ t('media.fixMatchDrawer.selectButton') }}
                 </Button>
               </div>
             </div>
@@ -1790,38 +1838,51 @@ watch(activeVersionId, () => {
         <!-- Main Content + Right Metadata Rail -->
         <div class="grid gap-6 lg:grid-cols-[1fr_280px] xl:grid-cols-[1fr_320px]">
           <div class="min-w-0 space-y-6">
+            <AnimeMetadataPanel
+              v-if="item.media_type === 'anime' || item.series_type === 'anime'"
+              :media-item-id="item.id"
+              :tmdb-id="item.tmdb_id"
+              :anilist-id="item.anilist_id ?? null"
+              :anidb-id="item.anidb_id ?? null"
+              :mal-id="item.mal_id ?? null"
+              :episode-ordering="item.episode_ordering ?? 'tmdb_aired'"
+              :tmdb-episode-group-id="item.tmdb_episode_group_id ?? null"
+              :aliases="item.aliases ?? []"
+              :can-manage="canManage"
+              @updated="load({ background: true })"
+            />
             <!-- Version Target Switcher + Active Version Files -->
             <section class="space-y-3">
               <PageTabs
                 v-model="activeVersionTabModel"
                 :tabs="versionTabs"
-                aria-label="Version targets"
+                :aria-label="t('media.versions.tabsAria')"
               >
                 <template v-if="canManage" #actions>
                   <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs shrink-0" @click="openAddVersion">
                     <Plus class="size-3.5" />
-                    Add Version
+                    {{ t('media.versions.addVersion') }}
                   </Button>
                 </template>
               </PageTabs>
 
               <!-- Add Version Drawer -->
               <Card v-if="showAddVersion">
-                <CardHeader class="flex-row items-start justify-between gap-2 space-y-0 py-3">
+                <CardHeader class="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between space-y-0 py-3">
                   <div class="min-w-0">
-                    <CardTitle class="text-sm">Add Version Target</CardTitle>
+                    <CardTitle class="text-sm">{{ t('media.versions.addDrawerTitle') }}</CardTitle>
                     <CardDescription>
-                      Track an additional quality tier (e.g. 4K HDR) or movie edition on this title.
+                      {{ t('media.versions.addDrawerDescription') }}
                     </CardDescription>
                   </div>
-                  <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close add version" @click="showAddVersion = false">
+                  <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" :aria-label="t('media.versions.closeAddAria')" @click="showAddVersion = false">
                     <X class="size-4" />
                   </Button>
                 </CardHeader>
                 <CardContent class="space-y-3">
                   <div class="grid gap-3 sm:grid-cols-2">
                     <div class="min-w-0 space-y-1">
-                      <Label for="add-ver-lib" class="text-xs">Library</Label>
+                      <Label for="add-ver-lib" class="text-xs">{{ t('media.versions.libraryLabel') }}</Label>
                       <select
                         id="add-ver-lib"
                         v-model="newVerLibraryId"
@@ -1834,7 +1895,7 @@ watch(activeVersionId, () => {
                       </select>
                     </div>
                     <div class="min-w-0 space-y-1">
-                      <Label for="add-ver-prof" class="text-xs">Quality Profile</Label>
+                      <Label for="add-ver-prof" class="text-xs">{{ t('media.versions.qualityProfileLabel') }}</Label>
                       <select
                         id="add-ver-prof"
                         v-model="newVerProfileId"
@@ -1846,7 +1907,7 @@ watch(activeVersionId, () => {
                       </select>
                     </div>
                     <div v-if="newVerRootFolders.length !== 1" class="min-w-0 space-y-1 sm:col-span-2">
-                      <Label for="add-ver-rf" class="text-xs">Root Folder</Label>
+                      <Label for="add-ver-rf" class="text-xs">{{ t('media.versions.rootFolderLabel') }}</Label>
                       <select
                         id="add-ver-rf"
                         v-model="newVerRootFolderId"
@@ -1859,7 +1920,7 @@ watch(activeVersionId, () => {
                     </div>
                     <div v-if="isMovie" class="min-w-0 space-y-1.5 sm:col-span-2">
                       <div class="flex flex-wrap items-center justify-between gap-2">
-                        <Label for="add-ver-ed" class="text-xs">Edition (optional)</Label>
+                        <Label for="add-ver-ed" class="text-xs">{{ t('media.versions.editionLabel') }}</Label>
                         <div class="flex flex-wrap gap-1">
                           <button
                             v-for="preset in EDITION_PRESETS"
@@ -1877,18 +1938,17 @@ watch(activeVersionId, () => {
                           </button>
                         </div>
                       </div>
-                      <Input id="add-ver-ed" v-model="newVerEdition" class="h-10 sm:h-9 text-base sm:text-sm" placeholder="Leave blank for standard, or type custom edition (e.g. Extended Super Cut)" />
+                      <Input id="add-ver-ed" v-model="newVerEdition" class="h-10 sm:h-9 text-base sm:text-sm" :placeholder="t('media.versions.editionPlaceholder')" />
                       <p
                         v-if="item.versions.some((v) => v.root_folder_id === newVerRootFolderId)"
                         class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
                       >
-                        Sharing a root folder with an existing version: if your movie naming template omits
-                        <code class="font-mono">{Quality Full}</code> or <code class="font-mono">{edition-{Edition}}</code>,
-                        Marquee will automatically append a disambiguating suffix so versions never overwrite each other.
+                        {{ t('media.versions.sharedRootWarningPrefix') }}
+                        <code class="font-mono">{Quality Full}</code> {{ t('media.versions.sharedRootWarningOr') }} <code class="font-mono">{edition-{Edition}}</code>{{ t('media.versions.sharedRootWarningSuffix') }}
                       </p>
                     </div>
                     <div v-else class="min-w-0 space-y-1 sm:col-span-2">
-                      <Label for="add-ver-preset" class="text-xs">Monitor Preset</Label>
+                      <Label for="add-ver-preset" class="text-xs">{{ t('media.versions.monitorPresetLabel') }}</Label>
                       <select
                         id="add-ver-preset"
                         v-model="newVerPreset"
@@ -1901,9 +1961,9 @@ watch(activeVersionId, () => {
                     </div>
                   </div>
                   <div class="flex justify-end gap-2">
-                    <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showAddVersion = false">Cancel</Button>
+                    <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="showAddVersion = false">{{ t('common.cancel') }}</Button>
                     <Button size="sm" class="h-10 sm:h-8" :disabled="addingVersion" @click="submitAddVersion">
-                      {{ addingVersion ? 'Adding…' : 'Add Version Target' }}
+                      {{ addingVersion ? t('media.versions.adding') : t('media.versions.addSubmit') }}
                     </Button>
                   </div>
                 </CardContent>
@@ -1917,8 +1977,8 @@ watch(activeVersionId, () => {
                         v-if="canManage"
                         type="button"
                         class="inline-flex size-10 sm:size-7 -ml-2 sm:-ml-1 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
-                        :title="activeVersion.monitored ? 'Monitored (click to unmonitor)' : 'Unmonitored (click to monitor)'"
-                        :aria-label="activeVersion.monitored ? 'Unmonitor version' : 'Monitor version'"
+                        :title="activeVersion.monitored ? t('media.versions.monitoredTitle') : t('media.versions.unmonitoredTitle')"
+                        :aria-label="activeVersion.monitored ? t('media.versions.unmonitorAria') : t('media.versions.monitorAria')"
                         @click="patchVersion(activeVersion, { monitored: !activeVersion.monitored })"
                       >
                         <BookmarkCheck v-if="activeVersion.monitored" class="size-4 text-emerald-600 dark:text-emerald-400" />
@@ -1933,14 +1993,14 @@ watch(activeVersionId, () => {
                         class="text-[10px]"
                         :class="activeVersion.monitored ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'"
                       >
-                        {{ activeVersion.monitored ? 'Monitored' : 'Unmonitored' }}
+                        {{ activeVersion.monitored ? t('library.monitored') : t('library.unmonitored') }}
                       </Badge>
                       <Badge
                         v-if="activeVersion.cutoff_met !== undefined"
                         :variant="activeVersion.files.length === 0 ? 'outline' : activeVersion.cutoff_met ? 'success' : 'secondary'"
                         class="text-[10px]"
                       >
-                        {{ activeVersion.files.length === 0 ? 'Missing' : activeVersion.cutoff_met ? 'Cutoff Met' : 'Upgrade Wanted' }}
+                        {{ activeVersion.files.length === 0 ? t('library.missing') : activeVersion.cutoff_met ? t('media.versions.cutoffMet') : t('media.versions.upgradeWanted') }}
                       </Badge>
                     </CardTitle>
 
@@ -1949,11 +2009,11 @@ watch(activeVersionId, () => {
                         v-if="canManage && compatibleProfiles.length > 0"
                         :value="activeVersion.quality_profile_id ?? ''"
                         class="h-10 sm:h-8 max-w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
-                        title="Quality Profile"
-                        aria-label="Quality Profile"
+                        :title="t('media.versions.qualityProfileLabel')"
+                        :aria-label="t('media.versions.qualityProfileLabel')"
                         @change="patchVersion(activeVersion, { quality_profile_id: ($event.target as HTMLSelectElement).value })"
                       >
-                        <option v-if="!activeVersion.quality_profile_id" value="">Select Profile…</option>
+                        <option v-if="!activeVersion.quality_profile_id" value="">{{ t('media.versions.selectProfile') }}</option>
                         <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
                           {{ p.name }}
                         </option>
@@ -1974,7 +2034,7 @@ watch(activeVersionId, () => {
                             class="size-3.5 animate-spin"
                           />
                           <Search v-else class="size-3.5" />
-                          {{ autoSearchingKey === `ver:${activeVersion.id}` ? 'Searching…' : 'Search' }}
+                          {{ autoSearchingKey === `ver:${activeVersion.id}` ? t('search.searching') : t('media.versions.searchButton') }}
                           <ChevronDown class="size-3 opacity-70" />
                         </Button>
                         <div
@@ -1993,9 +2053,9 @@ watch(activeVersionId, () => {
                           >
                             <Zap class="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                             <div>
-                              <div class="font-medium">Auto Search</div>
+                              <div class="font-medium">{{ t('media.versions.autoSearchTitle') }}</div>
                               <div class="text-[11px] text-muted-foreground">
-                                Grab the best matching release automatically
+                                {{ t('media.versions.autoSearchDescription') }}
                               </div>
                             </div>
                           </button>
@@ -2006,9 +2066,9 @@ watch(activeVersionId, () => {
                           >
                             <Search class="mt-0.5 size-3.5 shrink-0 text-primary" />
                             <div>
-                              <div class="font-medium">Interactive Search</div>
+                              <div class="font-medium">{{ t('media.versions.interactiveSearchTitle') }}</div>
                               <div class="text-[11px] text-muted-foreground">
-                                Browse releases, compare scores &amp; pick manually
+                                {{ t('media.versions.interactiveSearchDescription') }}
                               </div>
                             </div>
                           </button>
@@ -2022,21 +2082,21 @@ watch(activeVersionId, () => {
                         @click="openInteractiveSearch(activeVersion)"
                       >
                         <Search class="size-3.5" />
-                        Interactive Search
+                        {{ t('media.versions.interactiveSearchTitle') }}
                       </Button>
                       <Button
                         v-if="canManage && item.versions.length > 1"
                         size="icon"
                         variant="ghost"
                         class="size-10 sm:size-8"
-                        title="Remove version target"
-                        aria-label="Remove version target"
+                        :title="t('media.versions.removeVersionAria')"
+                        :aria-label="t('media.versions.removeVersionAria')"
                         @click="requestRemoveVersion(activeVersion)"
                       >
                         <Trash2 class="size-3.5 text-destructive" />
                       </Button>
                       <span class="text-xs text-muted-foreground">
-                        {{ activeVersion.files.length }} {{ activeVersion.files.length === 1 ? 'file' : 'files' }}
+                        {{ t('media.versions.fileCount', activeVersion.files.length) }}
                       </span>
                     </div>
                   </div>
@@ -2047,7 +2107,7 @@ watch(activeVersionId, () => {
 
                 <CardContent v-if="!isSeries || unmatchedSeriesFiles.length > 0" class="divide-y text-xs">
                   <p v-if="isSeries" class="pb-2 text-[11px] font-medium text-muted-foreground">
-                    Unmatched Files ({{ unmatchedSeriesFiles.length }})
+                    {{ t('media.versions.unmatchedFiles', { count: unmatchedSeriesFiles.length }) }}
                   </p>
                   <div
                     v-for="f in isSeries ? unmatchedSeriesFiles : activeVersion.files"
@@ -2071,15 +2131,15 @@ watch(activeVersionId, () => {
                           @click="openMatchFile(f)"
                         >
                           <Link2 class="size-3.5" />
-                          Match
+                          {{ t('media.versions.matchButton') }}
                         </Button>
                         <Button
                           v-if="canDelete"
                           size="icon"
                           variant="ghost"
                           class="size-9 sm:size-7 text-destructive hover:text-destructive"
-                          aria-label="Delete file from disk"
-                          title="Delete file from disk"
+                          :aria-label="t('media.versions.deleteFileAria')"
+                          :title="t('media.versions.deleteFileAria')"
                           @click="openDeleteFile(f)"
                         >
                           <Trash2 class="size-3.5" />
@@ -2090,13 +2150,13 @@ watch(activeVersionId, () => {
                       v-if="f.original_filename && originalFilenameDiffers(f)"
                       class="min-w-0 pl-5 text-[11px] text-muted-foreground"
                     >
-                      Original: <span class="font-mono break-all">{{ f.original_filename }}</span>
+                      {{ t('media.versions.originalLabel') }} <span class="font-mono break-all">{{ f.original_filename }}</span>
                     </div>
                     <div class="flex flex-wrap gap-1.5 pl-5">
                       <Badge
                         v-if="f.edition"
                         variant="outline"
-                        class="border-amber-500/40 bg-amber-500/10 text-amber-400"
+                        class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
                       >
                         {{ f.edition }}
                       </Badge>
@@ -2113,7 +2173,7 @@ watch(activeVersionId, () => {
                         variant="outline"
                         :class="
                           f.custom_format_score > 0
-                            ? 'border-emerald-500/40 text-emerald-400'
+                            ? 'border-emerald-500/40 text-emerald-700 dark:text-emerald-400'
                             : f.custom_format_score < 0
                               ? 'border-destructive/40 text-destructive'
                               : ''
@@ -2125,7 +2185,7 @@ watch(activeVersionId, () => {
                   </div>
 
                   <p v-if="!isSeries && activeVersion.files.length === 0" class="py-4 text-muted-foreground">
-                    No media files on disk yet for this version target.
+                    {{ t('media.versions.noFilesForVersion') }}
                   </p>
                 </CardContent>
               </Card>
@@ -2135,15 +2195,15 @@ watch(activeVersionId, () => {
             <section v-if="item.seasons.length > 0" class="space-y-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Seasons &amp; Episodes
+                  {{ t('media.seasons.heading') }}
                 </h2>
                 <div class="flex flex-wrap items-center gap-2">
                   <select
                     v-if="canManage && activeVersion"
                     :value="activeVersion.monitor_preset || 'all'"
                     class="h-10 sm:h-8 max-w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
-                    title="Monitor Preset"
-                    aria-label="Monitor Preset"
+                    :title="t('media.versions.monitorPresetLabel')"
+                    :aria-label="t('media.versions.monitorPresetLabel')"
                     @change="updateMonitoring({ preset: ($event.target as HTMLSelectElement).value })"
                   >
                     <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
@@ -2157,7 +2217,7 @@ watch(activeVersionId, () => {
                       :class="episodeFilter === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
                       @click="episodeFilter = 'all'"
                     >
-                      All
+                      {{ t('common.all') }}
                     </button>
                     <button
                       type="button"
@@ -2165,7 +2225,7 @@ watch(activeVersionId, () => {
                       :class="episodeFilter === 'missing' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
                       @click="episodeFilter = 'missing'"
                     >
-                      Missing
+                      {{ t('library.missing') }}
                     </button>
                     <button
                       type="button"
@@ -2173,7 +2233,7 @@ watch(activeVersionId, () => {
                       :class="episodeFilter === 'on_disk' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'"
                       @click="episodeFilter = 'on_disk'"
                     >
-                      On Disk
+                      {{ t('media.seasons.filterOnDisk') }}
                     </button>
                   </div>
                 </div>
@@ -2187,8 +2247,8 @@ watch(activeVersionId, () => {
                         v-if="canManage && activeVersion"
                         type="button"
                         class="inline-flex size-10 sm:size-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
-                        :title="seasonAllMonitored(s) ? 'Unmonitor season' : 'Monitor season'"
-                        :aria-label="seasonAllMonitored(s) ? `Unmonitor Season ${s.season_number}` : `Monitor Season ${s.season_number}`"
+                        :title="seasonAllMonitored(s) ? t('media.seasons.unmonitorSeasonTitle') : t('media.seasons.monitorSeasonTitle')"
+                        :aria-label="seasonAllMonitored(s) ? t('media.seasons.unmonitorSeasonAria', { number: s.season_number }) : t('media.seasons.monitorSeasonAria', { number: s.season_number })"
                         @click.stop="updateMonitoring({ season_number: s.season_number, monitored: !seasonAllMonitored(s) })"
                       >
                         <BookmarkCheck v-if="seasonAllMonitored(s)" class="size-4 text-emerald-600 dark:text-emerald-400" />
@@ -2201,20 +2261,20 @@ watch(activeVersionId, () => {
                       >
                         <ChevronDown v-if="expandedSeasons[s.id]" class="size-4 shrink-0 text-muted-foreground" />
                         <ChevronRight v-else class="size-4 shrink-0 text-muted-foreground" />
-                        <span class="truncate">{{ s.name || (s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`) }}</span>
+                        <span class="truncate">{{ s.name || (s.season_number === 0 ? t('media.seasons.specials') : t('media.seasons.seasonNumber', { number: s.season_number })) }}</span>
                       </button>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
                       <Badge variant="secondary" class="text-xs">
-                        {{ s.episodes.filter((e) => episodeHasFile(e)).length }} / {{ s.episodes.length }} On Disk
+                        {{ t('media.seasons.onDiskRatio', { onDisk: s.episodes.filter((e) => episodeHasFile(e)).length, total: s.episodes.length }) }}
                       </Badge>
                       <Button
                         v-if="canQueueManage && activeVersion"
                         size="icon"
                         variant="ghost"
                         class="size-10 sm:size-7"
-                        :title="`Auto Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
-                        :aria-label="`Auto Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
+                        :title="t('media.seasons.autoSearchTarget', { target: s.season_number === 0 ? t('media.seasons.specials') : t('media.seasons.seasonNumber', { number: s.season_number }) })"
+                        :aria-label="t('media.seasons.autoSearchTarget', { target: s.season_number === 0 ? t('media.seasons.specials') : t('media.seasons.seasonNumber', { number: s.season_number }) })"
                         :disabled="autoSearching"
                         @click.stop="runAutoSearch(activeVersion, { season: s.season_number })"
                       >
@@ -2229,8 +2289,8 @@ watch(activeVersionId, () => {
                         size="icon"
                         variant="ghost"
                         class="size-10 sm:size-7"
-                        :title="`Interactive Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
-                        :aria-label="`Interactive Search ${s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`}`"
+                        :title="t('media.seasons.interactiveSearchTarget', { target: s.season_number === 0 ? t('media.seasons.specials') : t('media.seasons.seasonNumber', { number: s.season_number }) })"
+                        :aria-label="t('media.seasons.interactiveSearchTarget', { target: s.season_number === 0 ? t('media.seasons.specials') : t('media.seasons.seasonNumber', { number: s.season_number }) })"
                         @click.stop="openInteractiveSearch(activeVersion, { season: s.season_number })"
                       >
                         <Search class="size-3.5" />
@@ -2252,8 +2312,8 @@ watch(activeVersionId, () => {
                           class="inline-flex size-10 sm:size-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
                           :aria-label="
                             (epStatusForActive(ep)?.monitored ?? true)
-                              ? `Unmonitor S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`
-                              : `Monitor S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`
+                              ? t('media.seasons.unmonitorEpisodeAria', { code: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })
+                              : t('media.seasons.monitorEpisodeAria', { code: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })
                           "
                           @click="updateMonitoring({ episode_ids: [ep.id], monitored: !(epStatusForActive(ep)?.monitored ?? true) })"
                         >
@@ -2267,11 +2327,11 @@ watch(activeVersionId, () => {
                           <span class="font-mono text-muted-foreground">
                             S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
                           </span>
-                          <span class="ml-2 font-medium break-words">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
+                          <span class="ml-2 font-medium break-words">{{ ep.title || t('calendar.episodeFallback', { number: ep.episode_number }) }}</span>
                           <span
                             v-if="ep.air_date"
                             class="ml-2 text-muted-foreground"
-                            :title="ep.air_timestamp ? `Exact air time (TVMaze): ${new Date(ep.air_timestamp).toLocaleString()}` : undefined"
+                            :title="ep.air_timestamp ? t('media.seasons.airTimeTooltip', { time: formatDateTime(ep.air_timestamp, undefined, locale) }) : undefined"
                           >{{ ep.air_date }}</span>
                         </div>
                       </div>
@@ -2281,7 +2341,7 @@ watch(activeVersionId, () => {
                           variant="outline"
                           class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px]"
                         >
-                          {{ filesForEpisode(ep.id).length }} files (Duplicate)
+                          {{ t('media.seasons.duplicateFiles', { count: filesForEpisode(ep.id).length }) }}
                         </Badge>
                         <Badge
                           v-if="episodeQualityLabel(ep)"
@@ -2291,15 +2351,15 @@ watch(activeVersionId, () => {
                           {{ episodeQualityLabel(ep) }}
                         </Badge>
                         <Badge :variant="episodeHasFile(ep) ? 'success' : 'outline'" class="text-[10px]">
-                          {{ episodeHasFile(ep) ? 'On Disk' : 'Missing' }}
+                          {{ episodeHasFile(ep) ? t('media.seasons.filterOnDisk') : t('library.missing') }}
                         </Badge>
                         <Button
                           v-if="canQueueManage && activeVersion"
                           size="icon"
                           variant="ghost"
                           class="size-10 sm:size-7"
-                          title="Auto Search for episode"
-                          :aria-label="`Auto Search S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`"
+                          :title="t('media.seasons.autoSearchEpisodeTitle')"
+                          :aria-label="t('media.seasons.autoSearchTarget', { target: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })"
                           :disabled="autoSearching"
                           @click="runAutoSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
                         >
@@ -2314,8 +2374,8 @@ watch(activeVersionId, () => {
                           size="icon"
                           variant="ghost"
                           class="size-10 sm:size-7"
-                          title="Interactive Search for episode"
-                          :aria-label="`Interactive Search S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`"
+                          :title="t('media.seasons.interactiveSearchEpisodeTitle')"
+                          :aria-label="t('media.seasons.interactiveSearchTarget', { target: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}` })"
                           @click="openInteractiveSearch(activeVersion, { season: ep.season_number, episode: ep.episode_number, episodeId: ep.id })"
                         >
                           <Search class="size-3.5 sm:size-3" />
@@ -2349,8 +2409,8 @@ watch(activeVersionId, () => {
                           size="icon"
                           variant="ghost"
                           class="size-10 sm:size-7"
-                          aria-label="Reassign file to episode"
-                          title="Reassign file to episode"
+                          :aria-label="t('media.seasons.reassignFileAria')"
+                          :title="t('media.seasons.reassignFileAria')"
                           @click="openMatchFile(f)"
                         >
                           <Link2 class="size-3.5 sm:size-3" />
@@ -2360,8 +2420,8 @@ watch(activeVersionId, () => {
                           size="icon"
                           variant="ghost"
                           class="size-10 sm:size-7 text-destructive hover:text-destructive"
-                          aria-label="Delete file from disk"
-                          title="Delete file from disk"
+                          :aria-label="t('media.versions.deleteFileAria')"
+                          :title="t('media.versions.deleteFileAria')"
                           @click="openDeleteFile(f)"
                         >
                           <Trash2 class="size-3.5 sm:size-3" />
@@ -2379,89 +2439,89 @@ watch(activeVersionId, () => {
             <Card>
               <CardHeader class="pb-3">
                 <CardTitle class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  {{ isSeries ? 'Series Info' : 'Media Info' }}
+                  {{ isSeries ? t('media.infoRail.seriesInfo') : t('media.infoRail.mediaInfo') }}
                 </CardTitle>
               </CardHeader>
               <CardContent class="space-y-2.5 text-xs">
                 <div class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Status</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.status') }}</span>
                   <span class="font-medium">{{ formatStatus(item.status) }}</span>
                 </div>
                 <div v-if="isSeries" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Seasons</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.seasons') }}</span>
                   <span class="font-medium">
-                    {{ regularSeasons.length }}{{ hasSpecials ? ' + Specials' : '' }}
+                    {{ regularSeasons.length }}{{ hasSpecials ? t('media.infoRail.plusSpecials') : '' }}
                   </span>
                 </div>
                 <div v-if="isMovie && item.minimum_availability" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Min. Avail.</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.minAvail') }}</span>
                   <span class="capitalize">{{ item.minimum_availability.replace('_', ' ') }}</span>
                 </div>
                 <div v-if="item.in_cinemas_date" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">In Cinemas</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.inCinemas') }}</span>
                   <span class="font-mono">{{ item.in_cinemas_date }}</span>
                 </div>
                 <div v-if="item.digital_release_date" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Digital</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.digital') }}</span>
                   <span class="font-mono">{{ item.digital_release_date }}</span>
                 </div>
                 <div v-if="item.physical_release_date" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Physical</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.physical') }}</span>
                   <span class="font-mono">{{ item.physical_release_date }}</span>
                 </div>
                 <div v-if="isSeries && item.series_type" class="flex items-center justify-between gap-2">
-                  <span class="shrink-0 text-muted-foreground">Series Type</span>
+                  <span class="shrink-0 text-muted-foreground">{{ t('media.infoRail.seriesType') }}</span>
                   <span class="min-w-0 truncate capitalize">{{ item.series_type }}</span>
                 </div>
                 <div v-if="isSeries && item.network_name" class="flex items-center justify-between gap-2">
-                  <span class="shrink-0 text-muted-foreground">Network</span>
+                  <span class="shrink-0 text-muted-foreground">{{ t('media.infoRail.network') }}</span>
                   <span class="min-w-0 truncate">{{ item.network_name }}</span>
                 </div>
                 <div v-if="isSeries && item.broadcast_type" class="flex items-center justify-between gap-2">
-                  <span class="shrink-0 text-muted-foreground">Release Type</span>
+                  <span class="shrink-0 text-muted-foreground">{{ t('media.infoRail.releaseType') }}</span>
                   <Badge
                     variant="outline"
                     class="text-[10px] capitalize"
                     :title="
                       item.broadcast_type === 'broadcast'
-                        ? 'Broadcast TV (TVMaze Pre-Air Guard blocks releases before exact airstamp)'
-                        : 'Streaming release (TVMaze Pre-Air Guard does not delay streaming drops)'
+                        ? t('media.infoRail.broadcastTooltip')
+                        : t('media.infoRail.streamingTooltip')
                     "
                   >
                     {{ item.broadcast_type }}
                   </Badge>
                 </div>
                 <div v-if="isSeries && item.tvmaze_id" class="flex items-center justify-between gap-2">
-                  <span class="shrink-0 text-muted-foreground">TVMaze ID</span>
+                  <span class="shrink-0 text-muted-foreground">{{ t('media.infoRail.tvmazeId') }}</span>
                   <span class="font-mono text-xs text-muted-foreground">#{{ item.tvmaze_id }}</span>
                 </div>
                 <div v-if="item.runtime_mins" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Runtime</span>
-                  <span>{{ item.runtime_mins }} min</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.runtime') }}</span>
+                  <span>{{ t('media.infoRail.runtimeMin', { mins: item.runtime_mins }) }}</span>
                 </div>
                 <div v-if="item.content_rating" class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Rating</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.rating') }}</span>
                   <span>{{ item.content_rating }}</span>
                 </div>
                 <div class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Versions</span>
+                  <span class="text-muted-foreground">{{ t('media.infoRail.versions') }}</span>
                   <span class="font-medium">{{ item.versions.length }}</span>
                 </div>
                 <div class="flex items-center justify-between">
-                  <span class="text-muted-foreground">Monitoring</span>
-                  <span :class="isAnyMonitored ? 'font-medium text-emerald-400' : 'text-muted-foreground'">
-                    {{ isAnyMonitored ? 'Monitored' : 'Unmonitored' }}
+                  <span class="text-muted-foreground">{{ t('media.infoRail.monitoring') }}</span>
+                  <span :class="isAnyMonitored ? 'font-medium text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'">
+                    {{ isAnyMonitored ? t('library.monitored') : t('library.unmonitored') }}
                   </span>
                 </div>
                 <div v-if="item.tags && item.tags.length > 0" class="flex flex-wrap gap-1 pt-1">
-                  <Badge v-for="t in item.tags" :key="t" variant="outline" class="text-[10px]">
-                    #{{ t }}
+                  <Badge v-for="tag in item.tags" :key="tag" variant="outline" class="text-[10px]">
+                    #{{ tag }}
                   </Badge>
                 </div>
                 <div class="flex items-center justify-between border-t pt-2.5">
                   <span class="inline-flex items-center gap-1.5 text-muted-foreground">
                     <HardDrive class="size-3.5" />
-                    Total Disk
+                    {{ t('media.infoRail.totalDisk') }}
                   </span>
                   <span class="font-mono font-medium">{{ formatSize(totalBytes) }}</span>
                 </div>
@@ -2480,17 +2540,17 @@ watch(activeVersionId, () => {
       <Card
         role="dialog"
         aria-modal="true"
-        aria-label="Match File to Episode"
+        :aria-label="t('media.matchFileModal.title')"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
         <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
           <div class="min-w-0">
-            <CardTitle class="text-base">Match File to Episode</CardTitle>
+            <CardTitle class="text-base">{{ t('media.matchFileModal.title') }}</CardTitle>
             <CardDescription class="font-mono text-xs break-all">
               {{ fileToMatch.relative_path }}
             </CardDescription>
           </div>
-          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close match file modal" :disabled="savingFileMatch" @click="fileToMatch = null">
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" :aria-label="t('media.matchFileModal.closeAria')" :disabled="savingFileMatch" @click="fileToMatch = null">
             <X class="size-4" />
           </Button>
         </CardHeader>
@@ -2502,29 +2562,29 @@ watch(activeVersionId, () => {
             {{ fileMatchError }}
           </div>
           <div class="space-y-1.5">
-            <Label for="match-episode-select">Episode</Label>
+            <Label for="match-episode-select">{{ t('media.matchFileModal.episodeLabel') }}</Label>
             <select
               id="match-episode-select"
               v-model="matchEpisodeId"
               class="h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 text-base sm:text-sm"
             >
-              <option value="">Unmatched (no episode)</option>
+              <option value="">{{ t('media.matchFileModal.unmatchedOption') }}</option>
               <optgroup
                 v-for="s in item.seasons"
                 :key="s.id"
-                :label="s.season_number === 0 ? 'Specials' : `Season ${s.season_number}`"
+                :label="s.season_number === 0 ? t('media.seasons.specials') : t('media.seasons.seasonNumber', { number: s.season_number })"
               >
                 <option v-for="ep in s.episodes" :key="ep.id" :value="ep.id">
-                  S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }} — {{ ep.title || `Episode ${ep.episode_number}` }}
+                  S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }} — {{ ep.title || t('calendar.episodeFallback', { number: ep.episode_number }) }}
                 </option>
               </optgroup>
             </select>
           </div>
         </CardContent>
         <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
-          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="savingFileMatch" @click="fileToMatch = null">Cancel</Button>
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="savingFileMatch" @click="fileToMatch = null">{{ t('common.cancel') }}</Button>
           <Button size="sm" class="min-h-10 sm:min-h-9" :disabled="savingFileMatch" @click="saveFileMatch">
-            {{ savingFileMatch ? 'Saving…' : 'Save Match' }}
+            {{ savingFileMatch ? t('common.saving') : t('media.matchFileModal.saveMatch') }}
           </Button>
         </div>
       </Card>
@@ -2538,22 +2598,22 @@ watch(activeVersionId, () => {
       <Card
         role="dialog"
         aria-modal="true"
-        aria-label="Delete Media File"
+        :aria-label="t('media.deleteFileModal.aria')"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
         <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
           <div class="min-w-0">
-            <CardTitle class="text-base text-destructive">Delete Media File?</CardTitle>
+            <CardTitle class="text-base text-destructive">{{ t('media.deleteFileModal.title') }}</CardTitle>
             <CardDescription>
               <template v-if="item.recycle_bin_path">
-                This moves the file to your Recycle Bin (<code class="font-mono text-foreground">{{ item.recycle_bin_path }}</code>) and removes it from Marquee.
+                {{ t('media.deleteFileModal.recyclePrefix') }}<code class="font-mono text-foreground">{{ item.recycle_bin_path }}</code>{{ t('media.deleteFileModal.recycleSuffix') }}
               </template>
               <template v-else>
-                This permanently deletes the file from disk (Recycle Bin is not configured) and removes it from Marquee.
+                {{ t('media.deleteFileModal.permanentDescription') }}
               </template>
             </CardDescription>
           </div>
-          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close delete file modal" :disabled="deletingFile" @click="fileToDelete = null">
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" :aria-label="t('media.deleteFileModal.closeAria')" :disabled="deletingFile" @click="fileToDelete = null">
             <X class="size-4" />
           </Button>
         </CardHeader>
@@ -2564,15 +2624,21 @@ watch(activeVersionId, () => {
           >
             {{ fileDeleteError }}
           </div>
+          <div
+            v-if="auth.readOnlyMode"
+            class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            {{ t('media.deleteFileModal.readOnlyBlocked') }}
+          </div>
           <div class="rounded-md border bg-muted/40 p-3 text-xs space-y-1">
             <p class="font-mono break-all">{{ fileToDelete.relative_path }}</p>
-            <p class="text-muted-foreground">{{ formatSize(fileToDelete.size_bytes) }}</p>
+            <p class="tabular-nums text-muted-foreground">{{ formatSize(fileToDelete.size_bytes) }}</p>
           </div>
         </CardContent>
         <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
-          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="deletingFile" @click="fileToDelete = null">Cancel</Button>
-          <Button size="sm" variant="destructive" class="min-h-10 sm:min-h-9" :disabled="deletingFile" @click="confirmDeleteFile">
-            {{ deletingFile ? 'Deleting…' : item.recycle_bin_path ? 'Move to Recycle Bin' : 'Delete Permanently' }}
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="deletingFile" @click="fileToDelete = null">{{ t('common.cancel') }}</Button>
+          <Button size="sm" variant="destructive" class="min-h-10 sm:min-h-9" :disabled="deletingFile || auth.readOnlyMode" @click="confirmDeleteFile">
+            {{ deletingFile ? t('media.deleteFileModal.deleting') : item.recycle_bin_path ? t('media.deleteFileModal.moveToRecycle') : t('media.deleteFileModal.deletePermanently') }}
           </Button>
         </div>
       </Card>
@@ -2586,17 +2652,17 @@ watch(activeVersionId, () => {
       <Card
         role="dialog"
         aria-modal="true"
-        :aria-label="`Remove Version ${versionToRemove.label}`"
+        :aria-label="t('media.removeVersionModal.aria', { label: versionToRemove.label })"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
         <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
           <div class="min-w-0">
-            <CardTitle class="text-base text-destructive">Remove “{{ versionToRemove.label }}”?</CardTitle>
+            <CardTitle class="text-base text-destructive">{{ t('media.removeVersionModal.title', { label: versionToRemove.label }) }}</CardTitle>
             <CardDescription>
-              This removes the version target from Marquee without deleting any files on disk.
+              {{ t('media.removeVersionModal.description') }}
             </CardDescription>
           </div>
-          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close remove version modal" :disabled="removingVersion" @click="versionToRemove = null">
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" :aria-label="t('media.removeVersionModal.closeAria')" :disabled="removingVersion" @click="versionToRemove = null">
             <X class="size-4" />
           </Button>
         </CardHeader>
@@ -2610,14 +2676,14 @@ watch(activeVersionId, () => {
           <div class="rounded-md border bg-muted/40 p-3 text-xs space-y-1">
             <p class="font-mono break-all">{{ versionToRemove.folder_path }}</p>
             <p class="text-muted-foreground">
-              {{ versionToRemove.files.length }} {{ versionToRemove.files.length === 1 ? 'file' : 'files' }} preserved on disk
+              {{ t('media.removeVersionModal.filesPreserved', { files: t('media.versions.fileCount', versionToRemove.files.length) }) }}
             </p>
           </div>
         </CardContent>
         <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
-          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="removingVersion" @click="versionToRemove = null">Cancel</Button>
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="removingVersion" @click="versionToRemove = null">{{ t('common.cancel') }}</Button>
           <Button size="sm" variant="destructive" class="min-h-10 sm:min-h-9" :disabled="removingVersion" @click="confirmRemoveVersion">
-            {{ removingVersion ? 'Removing…' : 'Remove Version' }}
+            {{ removingVersion ? t('media.removeVersionModal.removing') : t('media.removeVersionModal.confirm') }}
           </Button>
         </div>
       </Card>
@@ -2631,17 +2697,17 @@ watch(activeVersionId, () => {
       <Card
         role="dialog"
         aria-modal="true"
-        :aria-label="`Delete ${item.title}`"
+        :aria-label="t('media.deleteTitleModal.aria', { title: item.title })"
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl"
       >
         <CardHeader class="flex shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b p-4 sm:p-6">
           <div class="min-w-0">
-            <CardTitle class="text-base text-destructive">Delete {{ item.title }}?</CardTitle>
+            <CardTitle class="text-base text-destructive">{{ t('media.deleteTitleModal.title', { title: item.title }) }}</CardTitle>
             <CardDescription>
-              This removes the title and all version targets from Marquee.
+              {{ t('media.deleteTitleModal.description') }}
             </CardDescription>
           </div>
-          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" aria-label="Close delete title modal" :disabled="deleting" @click="showDeleteModal = false">
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8 shrink-0" :aria-label="t('media.deleteTitleModal.closeAria')" :disabled="deleting" @click="showDeleteModal = false">
             <X class="size-4" />
           </Button>
         </CardHeader>
@@ -2652,42 +2718,78 @@ watch(activeVersionId, () => {
           >
             {{ deleteModalError }}
           </div>
-          <label class="flex min-h-10 sm:min-h-0 items-center gap-2 text-sm cursor-pointer">
-            <input v-model="deleteFiles" type="checkbox" class="accent-destructive" />
-            {{ item.recycle_bin_path ? 'Also move media files to Recycle Bin' : 'Also permanently delete media files from disk' }}
+          <div
+            v-if="auth.readOnlyMode"
+            class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            {{ t('media.deleteTitleModal.readOnlyBlocked') }}
+          </div>
+          <label
+            class="flex min-h-10 sm:min-h-0 items-center gap-2 text-sm"
+            :class="auth.readOnlyMode ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'"
+          >
+            <input v-model="deleteFiles" type="checkbox" :disabled="auth.readOnlyMode" class="size-4 accent-destructive" />
+            {{ item.recycle_bin_path ? t('media.deleteTitleModal.alsoRecycle') : t('media.deleteTitleModal.alsoDelete') }}
           </label>
           <div
             v-if="deleteFiles && item.versions.length > 0"
-            class="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive space-y-1"
+            class="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive space-y-2"
           >
-            <p class="font-medium">
+            <p class="font-semibold tabular-nums">
+              {{
+                t('media.deleteTitleModal.filesSummary', {
+                  files: t('media.versions.fileCount', totalIndexedFileCount),
+                  size: formatSize(totalIndexedSizeBytes),
+                  versions: t('media.deleteTitleModal.versionCount', item.versions.length),
+                })
+              }}
+            </p>
+            <p>
               <template v-if="item.recycle_bin_path">
-                Indexed files in these folder(s) will be moved to your Recycle Bin (<code class="font-mono">{{ item.recycle_bin_path }}</code>):
+                {{ t('media.deleteTitleModal.recycleListPrefix') }}<code class="font-mono break-all">{{ item.recycle_bin_path }}</code>{{ t('media.deleteTitleModal.recycleListSuffix') }}
               </template>
               <template v-else>
-                Indexed files in these folder(s) will be permanently deleted from disk (Recycle Bin is not configured):
+                <strong>{{ t('media.deleteTitleModal.permanentWarningStrong') }}</strong> {{ t('media.deleteTitleModal.permanentWarningBody') }}
               </template>
             </p>
             <p v-for="v in item.versions" :key="v.id" class="font-mono break-all text-[11px]">
-              {{ v.folder_path }} ({{ formatSize(v.total_size_bytes) }})
+              {{ v.folder_path }} ({{ t('media.versions.fileCount', v.files.length) }} · {{ formatSize(v.total_size_bytes) }})
             </p>
           </div>
+          <div v-if="requiresTypedDeleteConfirm" class="space-y-1.5">
+            <Label for="delete-confirm-input" class="text-xs">
+              {{ t('media.deleteTitleModal.typedConfirmPrefix') }} <span class="font-mono font-semibold text-foreground">DELETE</span> {{ t('media.deleteTitleModal.typedConfirmOr') }} <span class="font-semibold text-foreground">{{ item.title }}</span> {{ t('media.deleteTitleModal.typedConfirmSuffix', { count: totalIndexedFileCount }) }}
+            </Label>
+            <Input
+              id="delete-confirm-input"
+              v-model="deleteConfirmInput"
+              autocomplete="off"
+              :placeholder="t('media.deleteTitleModal.typedConfirmPlaceholder')"
+              class="h-10 sm:h-9 text-base sm:text-sm"
+            />
+          </div>
           <label class="flex min-h-10 sm:min-h-0 items-center gap-2 text-sm cursor-pointer">
-            <input v-model="addExclusion" type="checkbox" class="accent-primary" />
-            Prevent re-adding from import lists (add to exclusions)
+            <input v-model="addExclusion" type="checkbox" class="size-4 accent-primary" />
+            {{ t('media.deleteTitleModal.addExclusion') }}
           </label>
         </CardContent>
         <div class="flex shrink-0 justify-end gap-2 border-t px-4 py-3 sm:px-6">
-          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="deleting" @click="showDeleteModal = false">Cancel</Button>
-          <Button size="sm" variant="destructive" class="min-h-10 sm:min-h-9" :disabled="deleting" @click="confirmDeleteMedia">
+          <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="deleting" @click="showDeleteModal = false">{{ t('common.cancel') }}</Button>
+          <Button
+            size="sm"
+            variant="destructive"
+            class="min-h-10 sm:min-h-9"
+            :disabled="deleting || (deleteFiles && auth.readOnlyMode) || !typedDeleteConfirmed"
+            @click="confirmDeleteMedia"
+          >
             {{
               deleting
-                ? 'Deleting…'
+                ? t('media.deleteFileModal.deleting')
                 : deleteFiles
                   ? item.recycle_bin_path
-                    ? 'Delete Title & Recycle Files'
-                    : 'Delete Title & Files'
-                  : 'Remove from Library'
+                    ? t('media.deleteTitleModal.deleteAndRecycle')
+                    : t('media.deleteTitleModal.deleteAndFiles')
+                  : t('media.deleteTitleModal.removeFromLibrary')
             }}
           </Button>
         </div>
@@ -2702,16 +2804,16 @@ watch(activeVersionId, () => {
       <Card
         role="dialog"
         aria-modal="true"
-        :aria-label="`Interactive Search — ${searchContextLabel}`"
+        :aria-label="t('media.searchModal.title', { context: searchContextLabel })"
         class="flex max-h-[90dvh] w-full max-w-6xl flex-col overflow-hidden shadow-2xl"
       >
         <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 border-b pb-3">
           <div class="min-w-0 space-y-1">
-            <CardTitle class="text-base break-words">Interactive Search — {{ searchContextLabel }}</CardTitle>
+            <CardTitle class="text-base break-words">{{ t('media.searchModal.title', { context: searchContextLabel }) }}</CardTitle>
             <CardDescription v-if="searchResp" class="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>Query: <span class="font-mono break-all text-foreground">{{ searchResp.query_used }}</span></span>
-              <span v-if="searchResp.profile_name">· Profile: <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span></span>
-              <span>· {{ searchResp.releases.length }} release(s)</span>
+              <span>{{ t('media.searchModal.queryLabel') }} <span class="font-mono break-all text-foreground">{{ searchResp.query_used }}</span></span>
+              <span v-if="searchResp.profile_name">· {{ t('media.searchModal.profileLabel') }} <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span></span>
+              <span>· {{ t('media.searchModal.releaseCount', { count: searchResp.releases.length }) }}</span>
             </CardDescription>
             <div v-if="searchResp?.indexer_statuses?.length" class="flex flex-wrap gap-1.5 pt-1">
               <Badge
@@ -2729,7 +2831,7 @@ watch(activeVersionId, () => {
               </Badge>
             </div>
           </div>
-          <Button size="icon" variant="ghost" aria-label="Close interactive search" @click="showSearchModal = false">
+          <Button size="icon" variant="ghost" :aria-label="t('media.searchModal.closeAria')" @click="showSearchModal = false">
             <X class="size-4" />
           </Button>
         </CardHeader>
@@ -2742,7 +2844,7 @@ watch(activeVersionId, () => {
           <div class="flex w-full sm:w-auto flex-wrap items-center gap-2">
             <Input
               v-model="releaseFilterText"
-              placeholder="Filter title, indexer, quality, language…"
+              :placeholder="t('media.searchModal.filterPlaceholder')"
               class="h-10 sm:h-8 w-full sm:w-64 text-base sm:text-sm"
             />
             <div
@@ -2759,7 +2861,7 @@ watch(activeVersionId, () => {
                 "
                 @click="showAllReleases = false"
               >
-                Matching Profile ({{ searchResp.releases.length - rejectedReleaseCount }})
+                {{ t('media.searchModal.matchingProfile', { count: searchResp.releases.length - rejectedReleaseCount }) }}
               </button>
               <button
                 type="button"
@@ -2771,22 +2873,22 @@ watch(activeVersionId, () => {
                 "
                 @click="showAllReleases = true"
               >
-                Show All ({{ searchResp.releases.length }})
+                {{ t('media.searchModal.showAll', { count: searchResp.releases.length }) }}
               </button>
             </div>
           </div>
           <div class="flex items-center gap-2 text-xs">
-            <span class="text-muted-foreground">Sort:</span>
+            <span class="text-muted-foreground">{{ t('library.sortLabel') }}</span>
             <select
               v-model="releaseSort"
-              aria-label="Sort releases"
+              :aria-label="t('media.searchModal.sortReleasesAria')"
               class="h-10 sm:h-8 rounded-md border border-input bg-background px-2 text-base sm:text-sm"
             >
-              <option value="best">Best Match</option>
-              <option value="score">CF Score (High → Low)</option>
-              <option value="size">Size (Large → Small)</option>
-              <option value="age">Age (Newest)</option>
-              <option value="seeders">Seeders (High → Low)</option>
+              <option value="best">{{ t('media.searchModal.sortBest') }}</option>
+              <option value="score">{{ t('media.searchModal.sortScore') }}</option>
+              <option value="size">{{ t('media.searchModal.sortSize') }}</option>
+              <option value="age">{{ t('media.searchModal.sortAge') }}</option>
+              <option value="seeders">{{ t('media.searchModal.sortSeeders') }}</option>
             </select>
           </div>
         </div>
@@ -2800,21 +2902,21 @@ watch(activeVersionId, () => {
           </div>
           <div v-if="searchingReleases" class="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
             <LoaderCircle class="size-4 animate-spin" />
-            Searching configured indexers…
+            {{ t('media.searchModal.searchingIndexers') }}
           </div>
 
           <div v-else-if="searchResp && searchResp.releases.length === 0" class="py-12 text-center text-xs text-muted-foreground">
-            No releases returned by your configured indexers.
+            {{ t('media.searchModal.noReleasesReturned') }}
           </div>
 
           <template v-else-if="searchResp">
             <div v-if="displayedReleases.length === 0" class="space-y-2 py-8 text-center text-xs text-muted-foreground">
               <p v-if="searchResp.profile_id && !showAllReleases && rejectedReleaseCount > 0">
-                No releases matched profile <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span>
-                ({{ rejectedReleaseCount }} rejected release{{ rejectedReleaseCount === 1 ? '' : 's' }} hidden).
+                {{ t('media.searchModal.noReleasesMatchedPrefix') }} <span class="font-medium text-foreground">{{ searchResp.profile_name }}</span>
+                {{ t('media.searchModal.rejectedHidden', rejectedReleaseCount) }}
               </p>
               <p v-else>
-                No releases match the current filter.
+                {{ t('media.searchModal.noReleasesFilter') }}
               </p>
               <Button
                 v-if="searchResp.profile_id && !showAllReleases && rejectedReleaseCount > 0"
@@ -2823,7 +2925,7 @@ watch(activeVersionId, () => {
                 class="h-7 text-xs"
                 @click="showAllReleases = true"
               >
-                Show All ({{ searchResp.releases.length }})
+                {{ t('media.searchModal.showAll', { count: searchResp.releases.length }) }}
               </Button>
             </div>
 
@@ -2846,8 +2948,8 @@ watch(activeVersionId, () => {
                       target="_blank"
                       rel="noopener noreferrer"
                       class="mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
-                      title="Open indexer details"
-                      aria-label="Open indexer details"
+                      :title="t('media.searchModal.openIndexerDetails')"
+                      :aria-label="t('media.searchModal.openIndexerDetails')"
                     >
                       <ExternalLink class="size-3.5" />
                     </a>
@@ -2880,7 +2982,7 @@ watch(activeVersionId, () => {
                   </div>
                   <div class="flex flex-wrap items-center gap-1">
                     <Badge variant="secondary" class="text-[10px]">
-                      {{ rel.evaluation?.quality || rel.quality || 'Unknown' }}
+                      {{ rel.evaluation?.quality || rel.quality || t('media.unknownStatus') }}
                     </Badge>
                     <span
                       v-if="rel.evaluation"
@@ -2896,7 +2998,14 @@ watch(activeVersionId, () => {
                       CF {{ formatScore(rel.evaluation.custom_format_score) }}
                     </span>
                     <Badge v-if="rel.edition_match === true" variant="success" class="px-1.5 py-0 text-[10px]">
-                      Edition Match
+                      {{ t('media.searchModal.editionMatch') }}
+                    </Badge>
+                    <Badge
+                      v-if="rel.seadex"
+                      :variant="rel.seadex.is_best ? 'success' : 'secondary'"
+                      class="px-1.5 py-0 text-[10px]"
+                    >
+                      {{ rel.seadex.is_best ? 'SeaDex Best' : 'SeaDex Alt' }}
                     </Badge>
                     <Badge v-if="rel.parsed?.hdr_format" variant="outline" class="px-1.5 py-0 text-[10px]">
                       {{ rel.parsed.hdr_format }}
@@ -2927,22 +3036,22 @@ watch(activeVersionId, () => {
                     :disabled="grabbingToken !== null || isMissingClientRejection(rel)"
                     :title="
                       isMissingClientRejection(rel)
-                        ? 'Configure an enabled download client for this protocol in Settings → Download Clients'
+                        ? t('media.searchModal.noClientTooltip')
                         : rel.accepted
-                          ? 'Grab release'
-                          : 'Override rejection and grab release'
+                          ? t('media.searchModal.grabTooltip')
+                          : t('media.searchModal.overrideTooltip')
                     "
                     @click="grabRelease(rel)"
                   >
                     <Download class="size-3.5" />
                     {{
                       grabbingToken === rel.release_token
-                        ? 'Grabbing…'
+                        ? t('media.searchModal.grabbing')
                         : isMissingClientRejection(rel)
-                          ? 'No Client'
+                          ? t('media.searchModal.noClient')
                           : rel.accepted
-                            ? 'Grab'
-                            : 'Override'
+                            ? t('media.searchModal.grab')
+                            : t('media.searchModal.override')
                     }}
                   </Button>
                 </div>
@@ -2953,14 +3062,14 @@ watch(activeVersionId, () => {
                 <table class="w-full text-left text-xs">
                   <thead class="sticky top-0 z-10 border-b bg-muted/95 backdrop-blur-xs text-[11px] uppercase tracking-wider text-muted-foreground">
                     <tr>
-                      <th class="px-3 py-2">Source</th>
-                      <th class="px-3 py-2">Age</th>
-                      <th class="px-3 py-2">Title</th>
-                      <th class="px-3 py-2">Size</th>
-                      <th class="px-3 py-2">Language</th>
-                      <th class="px-3 py-2">Quality</th>
-                      <th class="px-3 py-2" title="Custom Format Score">CF Score</th>
-                      <th v-if="canQueueManage" class="px-3 py-2 text-right">Action</th>
+                      <th class="px-3 py-2">{{ t('media.searchModal.table.source') }}</th>
+                      <th class="px-3 py-2">{{ t('media.searchModal.table.age') }}</th>
+                      <th class="px-3 py-2">{{ t('media.searchModal.table.title') }}</th>
+                      <th class="px-3 py-2">{{ t('media.searchModal.table.size') }}</th>
+                      <th class="px-3 py-2">{{ t('media.searchModal.table.language') }}</th>
+                      <th class="px-3 py-2">{{ t('media.searchModal.table.quality') }}</th>
+                      <th class="px-3 py-2" :title="t('media.searchModal.table.cfScoreTitle')">{{ t('media.searchModal.table.cfScore') }}</th>
+                      <th v-if="canQueueManage" class="px-3 py-2 text-right">{{ t('media.searchModal.table.action') }}</th>
                     </tr>
                   </thead>
                   <tbody class="divide-y">
@@ -2989,7 +3098,7 @@ watch(activeVersionId, () => {
                           </div>
                           <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                             <span v-if="rel.release.seeders !== null">
-                              {{ rel.release.seeders }}<span v-if="rel.release.peers !== null"> / {{ rel.release.peers }}</span> peers
+                              {{ rel.release.seeders }}<span v-if="rel.release.peers !== null"> / {{ rel.release.peers }}</span> {{ t('media.searchModal.table.peers') }}
                             </span>
                             <Badge
                               v-if="rel.release.download_volume_factor === 0"
@@ -3022,15 +3131,22 @@ watch(activeVersionId, () => {
                             target="_blank"
                             rel="noopener noreferrer"
                             class="mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
-                            title="Open indexer details"
-                            aria-label="Open indexer details"
+                            :title="t('media.searchModal.openIndexerDetails')"
+                            :aria-label="t('media.searchModal.openIndexerDetails')"
                           >
                             <ExternalLink class="size-3" />
                           </a>
                         </div>
                         <div class="mt-1 flex flex-wrap items-center gap-1">
                           <Badge v-if="rel.edition_match === true" variant="success" class="px-1.5 py-0 text-[10px]">
-                            Edition Match
+                            {{ t('media.searchModal.editionMatch') }}
+                          </Badge>
+                          <Badge
+                            v-if="rel.seadex"
+                            :variant="rel.seadex.is_best ? 'success' : 'secondary'"
+                            class="px-1.5 py-0 text-[10px]"
+                          >
+                            {{ rel.seadex.is_best ? 'SeaDex Best' : 'SeaDex Alt' }}
                           </Badge>
                           <Badge v-if="rel.parsed?.hdr_format" variant="outline" class="px-1.5 py-0 text-[10px]">
                             {{ rel.parsed.hdr_format }}
@@ -3072,7 +3188,7 @@ watch(activeVersionId, () => {
                       <!-- Quality -->
                       <td class="px-3 py-2.5 whitespace-nowrap">
                         <Badge variant="secondary" class="text-[10px]">
-                          {{ rel.evaluation?.quality || rel.quality || 'Unknown' }}
+                          {{ rel.evaluation?.quality || rel.quality || t('media.unknownStatus') }}
                         </Badge>
                       </td>
 
@@ -3118,22 +3234,22 @@ watch(activeVersionId, () => {
                           :disabled="grabbingToken !== null || isMissingClientRejection(rel)"
                           :title="
                             isMissingClientRejection(rel)
-                              ? 'Configure an enabled download client for this protocol in Settings → Download Clients'
+                              ? t('media.searchModal.noClientTooltip')
                               : rel.accepted
-                                ? 'Grab release'
-                                : 'Override rejection and grab release'
+                                ? t('media.searchModal.grabTooltip')
+                                : t('media.searchModal.overrideTooltip')
                           "
                           @click="grabRelease(rel)"
                         >
                           <Download class="size-3" />
                           {{
                             grabbingToken === rel.release_token
-                              ? 'Grabbing…'
+                              ? t('media.searchModal.grabbing')
                               : isMissingClientRejection(rel)
-                                ? 'No Client'
+                                ? t('media.searchModal.noClient')
                                 : rel.accepted
-                                  ? 'Grab'
-                                  : 'Override'
+                                  ? t('media.searchModal.grab')
+                                  : t('media.searchModal.override')
                           }}
                         </Button>
                       </td>

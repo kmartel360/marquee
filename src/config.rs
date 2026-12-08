@@ -23,6 +23,8 @@ pub struct Config {
     pub secret_key_env: Option<String>,
     pub frame_ancestors: String,
     pub log_format: LogFormat,
+    /// When set via `MARQUEE_READ_ONLY=true`, hard-locks Read-Only Safe Mode on.
+    pub read_only_mode: bool,
 }
 
 impl Config {
@@ -83,6 +85,15 @@ impl Config {
             _ => LogFormat::Pretty,
         };
 
+        let read_only_mode = matches!(
+            std::env::var("MARQUEE_READ_ONLY")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+
         Ok(Self {
             config_dir,
             database_url,
@@ -94,6 +105,7 @@ impl Config {
             secret_key_env,
             frame_ancestors,
             log_format,
+            read_only_mode,
         })
     }
 

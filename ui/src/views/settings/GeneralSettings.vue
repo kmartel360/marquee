@@ -16,14 +16,18 @@ import {
   TriangleAlert,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch, getBasePath } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch, getBasePath } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
+
+const { t } = useI18n()
 
 type GeneralTabId = 'proxy' | 'diagnostics'
 
@@ -63,64 +67,64 @@ interface ProxyPreset {
   snippet?: string
 }
 
-const PROXY_PRESETS: ProxyPreset[] = [
+const proxyPresets = computed<ProxyPreset[]>(() => [
   {
     id: 'direct',
-    label: 'Direct LAN Only (No Reverse Proxy)',
+    label: t('settingsGeneral.presets.directLabel'),
     cidrs: '',
-    tip: 'Leave Public URL and Trusted Proxies blank when accessing Marquee directly via http://<server-ip>:9898.',
+    tip: t('settingsGeneral.presets.directTip'),
   },
   {
     id: 'pangolin',
-    label: 'Pangolin (Newt Tunnel)',
+    label: t('settingsGeneral.presets.pangolinLabel'),
     cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
-    tip: 'Enter your Pangolin domain as Public URL (e.g. https://marquee.yourdomain.com). If you enable Pangolin SSO on this resource, select the Pangolin preset in Settings → Authentication.',
+    tip: t('settingsGeneral.presets.pangolinTip'),
   },
   {
     id: 'npm',
-    label: 'Nginx / Nginx Proxy Manager (NPM) / SWAG',
+    label: t('settingsGeneral.presets.npmLabel'),
     cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
-    tip: 'In NPM, enable WebSockets Support. Marquee automatically sends X-Accel-Buffering: no so SSE live events work without extra Nginx config.',
+    tip: t('settingsGeneral.presets.npmTip'),
     snippet:
       'proxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header X-Forwarded-Host $host;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
   },
   {
     id: 'caddy',
-    label: 'Caddy',
+    label: t('settingsGeneral.presets.caddyLabel'),
     cidrs: '127.0.0.1/32,172.16.0.0/12',
-    tip: 'Caddy forwards all X-Forwarded-* headers and streams SSE automatically with zero extra directives.',
+    tip: t('settingsGeneral.presets.caddyTip'),
     snippet: 'marquee.yourdomain.com {\n    reverse_proxy marquee:9898\n}',
   },
   {
     id: 'traefik',
-    label: 'Traefik',
+    label: t('settingsGeneral.presets.traefikLabel'),
     cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8',
-    tip: 'Traefik forwards X-Forwarded-* headers automatically. If using Authelia or Authentik Forward-Auth middleware, select that preset in Settings → Authentication.',
+    tip: t('settingsGeneral.presets.traefikTip'),
   },
   {
     id: 'cloudflare',
-    label: 'Cloudflare Tunnel (cloudflared) / Access',
+    label: t('settingsGeneral.presets.cloudflareLabel'),
     cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
-    tip: 'Marquee automatically honors CF-Connecting-IP when cloudflared is trusted. For Cloudflare Zero Trust Access, select Cloudflare Access (JWKS) in Settings → Authentication.',
+    tip: t('settingsGeneral.presets.cloudflareTip'),
   },
   {
     id: 'tailscale',
-    label: 'Tailscale Serve',
+    label: t('settingsGeneral.presets.tailscaleLabel'),
     cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12',
-    tip: 'Point tailscale serve to http://127.0.0.1:9898 and enter your https://<host>.<tailnet>.ts.net URL above. Select Tailscale Serve in Settings → Authentication for passwordless tailnet login.',
+    tip: t('settingsGeneral.presets.tailscaleTip'),
   },
   {
     id: 'custom',
-    label: 'Custom',
+    label: t('settingsGeneral.presets.customLabel'),
     cidrs: '',
-    tip: 'Enter the exact IP address or CIDR subnet(s) of your reverse proxy separated by commas.',
+    tip: t('settingsGeneral.presets.customTip'),
   },
-]
+])
 
-const TABS: PageTabItem<GeneralTabId>[] = [
-  { id: 'proxy', label: 'Proxy & URLs', icon: Globe },
-  { id: 'diagnostics', label: 'Diagnostics & Storage', icon: Activity },
-]
+const tabs = computed<PageTabItem<GeneralTabId>[]>(() => [
+  { id: 'proxy', label: t('settingsGeneral.tabProxy'), icon: Globe },
+  { id: 'diagnostics', label: t('settingsGeneral.tabDiagnostics'), icon: Activity },
+])
 
 const activeTab = ref<GeneralTabId>('proxy')
 const loading = ref(true)
@@ -137,8 +141,8 @@ const error = ref<string | null>(null)
 
 const activePreset = computed(
   () =>
-    PROXY_PRESETS.find((p) => p.id === selectedPreset.value) ??
-    PROXY_PRESETS[PROXY_PRESETS.length - 1],
+    proxyPresets.value.find((p) => p.id === selectedPreset.value) ??
+    proxyPresets.value[proxyPresets.value.length - 1],
 )
 
 const isDirty = computed(() => {
@@ -184,10 +188,10 @@ function syncFormFromData(res: GeneralSettings) {
       // ignore storage errors
     }
     const savedPreset = savedPresetId
-      ? PROXY_PRESETS.find((p) => p.id === savedPresetId && p.cidrs === trustedProxiesInput.value)
+      ? proxyPresets.value.find((p) => p.id === savedPresetId && p.cidrs === trustedProxiesInput.value)
       : undefined
     const matched =
-      savedPreset ?? PROXY_PRESETS.find((p) => p.cidrs && p.cidrs === trustedProxiesInput.value)
+      savedPreset ?? proxyPresets.value.find((p) => p.cidrs && p.cidrs === trustedProxiesInput.value)
     selectedPreset.value = matched ? matched.id : 'custom'
   }
 }
@@ -206,7 +210,7 @@ async function load(isRefresh = false) {
       syncFormFromData(res)
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load general settings'
+    error.value = formatApiError(err, 'settingsGeneral.loadFailed')
   } finally {
     loading.value = false
     refreshing.value = false
@@ -266,7 +270,7 @@ async function copySnippet() {
       copiedSnippet.value = false
     }, 2000)
   } else {
-    error.value = 'Could not copy to clipboard — please select and copy the snippet manually.'
+    error.value = t('settingsGeneral.copySnippetFailed')
   }
 }
 
@@ -287,10 +291,10 @@ async function saveGeneral() {
     syncFormFromData(res)
     notice.value =
       res.base_path !== res.mounted_base_path
-        ? 'Proxy & URL settings saved. Restart Marquee so the server mounts the new URL subpath (cookies and OAuth callbacks already use the new path).'
-        : 'Proxy & URL settings saved and applied immediately (no restart needed).'
+        ? t('settingsGeneral.savedRestartNotice')
+        : t('settingsGeneral.savedImmediateNotice')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save settings'
+    error.value = formatApiError(err, 'settingsGeneral.saveFailed')
   } finally {
     saving.value = false
   }
@@ -305,7 +309,7 @@ async function saveGeneral() {
       class="flex items-center gap-2 rounded-lg border bg-card p-6 text-sm text-muted-foreground"
     >
       <RefreshCw class="size-4 animate-spin" />
-      Loading network &amp; URL settings…
+      {{ t('settingsGeneral.loading') }}
     </div>
 
     <div
@@ -315,12 +319,12 @@ async function saveGeneral() {
       <span>{{ error }}</span>
       <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0" @click="load(false)">
         <RefreshCw class="size-3.5" />
-        Retry
+        {{ t('settingsGeneral.retry') }}
       </Button>
     </div>
 
     <template v-if="data">
-      <PageTabs v-model="activeTab" :tabs="TABS" aria-label="Network and URL sections" />
+      <PageTabs v-model="activeTab" :tabs="tabs" :aria-label="t('settingsGeneral.tabsAria')" />
 
       <div
         v-if="notice"
@@ -344,11 +348,11 @@ async function saveGeneral() {
       >
         <TriangleAlert class="mt-0.5 size-5 shrink-0" />
         <div>
-          <p class="font-medium">Restart required to mount new URL subpath</p>
+          <p class="font-medium">{{ t('settingsGeneral.restartBannerTitle') }}</p>
           <p class="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
-            Marquee is currently serving on
-            <code class="font-mono">{{ data.mounted_base_path || '/' }}</code>, while your saved Public URL uses
-            <code class="font-mono">{{ data.base_path || '/' }}</code>. Restart Marquee for the new subpath to take effect.
+            {{ t('settingsGeneral.restartBannerPrefix') }}
+            <code class="font-mono">{{ data.mounted_base_path || '/' }}</code>{{ t('settingsGeneral.restartBannerMiddle') }}
+            <code class="font-mono">{{ data.base_path || '/' }}</code>{{ t('settingsGeneral.restartBannerSuffix') }}
           </p>
         </div>
       </div>
@@ -360,12 +364,12 @@ async function saveGeneral() {
       >
         <TriangleAlert class="mt-0.5 size-5 shrink-0" />
         <div class="min-w-0 flex-1">
-          <p class="font-medium">Back up your encryption key for PostgreSQL</p>
+          <p class="font-medium">{{ t('settingsGeneral.pgKeyWarningTitle') }}</p>
           <p class="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
-            Marquee is connected to PostgreSQL while using an auto-generated local
-            <code class="font-mono">secret.key</code> in <code class="break-all font-mono">{{ data.config_dir }}</code>.
-            Set <code class="font-mono">MARQUEE_SECRET_KEY</code> in your environment or back up
-            <code class="font-mono">secret.key</code> so encrypted provider secrets remain readable across container rebuilds.
+            {{ t('settingsGeneral.pgKeyWarningPrefix') }}
+            <code class="font-mono">secret.key</code> {{ t('settingsGeneral.pgKeyWarningIn') }} <code class="break-all font-mono">{{ data.config_dir }}</code>.
+            {{ t('settingsGeneral.pgKeyWarningSet') }} <code class="font-mono">MARQUEE_SECRET_KEY</code> {{ t('settingsGeneral.pgKeyWarningOr') }}
+            <code class="font-mono">secret.key</code> {{ t('settingsGeneral.pgKeyWarningSuffix') }}
           </p>
         </div>
       </div>
@@ -376,22 +380,22 @@ async function saveGeneral() {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex flex-wrap items-center gap-2 text-base">
               <Globe class="size-4 shrink-0 text-muted-foreground" />
-              Reverse Proxy &amp; URL Configuration
+              {{ t('settingsGeneral.proxyCardTitle') }}
               <Badge
                 v-if="isDirty"
                 variant="outline"
                 class="border-amber-500/40 text-[10px] text-amber-800 dark:text-amber-300"
               >
-                Unsaved changes
+                {{ t('settingsGeneral.unsavedChanges') }}
               </Badge>
             </CardTitle>
             <CardDescription>
-              Pick how you access Marquee to auto-fill recommended proxy settings. Origin, trusted proxies, and framing rules apply immediately; changing the URL subpath requires a restart.
+              {{ t('settingsGeneral.proxyCardDesc') }}
             </CardDescription>
           </div>
 
           <div class="flex flex-wrap items-center gap-2 rounded-md border bg-background/60 px-2.5 py-1.5 text-xs shrink-0">
-            <span class="text-muted-foreground">Peer IP:</span>
+            <span class="text-muted-foreground">{{ t('settingsGeneral.peerIpLabel') }}</span>
             <code class="break-all font-mono">{{ data.observed_peer_ip }}</code>
             <Badge
               :variant="data.matched_trusted_proxy ? 'secondary' : 'outline'"
@@ -402,7 +406,7 @@ async function saveGeneral() {
                   : 'text-muted-foreground'
               "
             >
-              {{ data.matched_trusted_proxy ? 'Trusted' : 'Direct / Untrusted' }}
+              {{ data.matched_trusted_proxy ? t('settingsGeneral.trustedBadge') : t('settingsGeneral.directUntrustedBadge') }}
             </Badge>
             <Button
               v-if="!data.matched_trusted_proxy"
@@ -413,7 +417,7 @@ async function saveGeneral() {
               @click="addCurrentPeerIp"
             >
               <Plus class="size-3" />
-              Trust IP
+              {{ t('settingsGeneral.trustIp') }}
             </Button>
           </div>
         </CardHeader>
@@ -421,14 +425,14 @@ async function saveGeneral() {
         <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
           <form class="space-y-4" @submit.prevent="saveGeneral">
             <div class="space-y-1.5">
-              <Label for="proxy-preset">How are you accessing Marquee?</Label>
+              <Label for="proxy-preset">{{ t('settingsGeneral.accessQuestionLabel') }}</Label>
               <select
                 id="proxy-preset"
                 v-model="selectedPreset"
                 class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                 @change="onPresetChange"
               >
-                <option v-for="p in PROXY_PRESETS" :key="p.id" :value="p.id">
+                <option v-for="p in proxyPresets" :key="p.id" :value="p.id">
                   {{ p.label }}
                 </option>
               </select>
@@ -440,7 +444,7 @@ async function saveGeneral() {
                 <p>{{ activePreset.tip }}</p>
                 <div v-if="activePreset.snippet" class="space-y-1.5">
                   <div class="flex items-center justify-between gap-2">
-                    <span class="font-medium text-foreground">Recommended proxy snippet</span>
+                    <span class="font-medium text-foreground">{{ t('settingsGeneral.recommendedSnippet') }}</span>
                     <Button
                       type="button"
                       size="sm"
@@ -450,7 +454,7 @@ async function saveGeneral() {
                     >
                       <Check v-if="copiedSnippet" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
                       <Copy v-else class="size-3.5" />
-                      {{ copiedSnippet ? 'Copied' : 'Copy' }}
+                      {{ copiedSnippet ? t('settingsGeneral.copied') : t('settingsGeneral.copy') }}
                     </Button>
                   </div>
                   <pre
@@ -461,7 +465,7 @@ async function saveGeneral() {
             </div>
 
             <div class="space-y-1.5">
-              <Label for="public-url">Public URL</Label>
+              <Label for="public-url">{{ t('settingsGeneral.publicUrlLabel') }}</Label>
               <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
                 <Input
                   id="public-url"
@@ -477,16 +481,16 @@ async function saveGeneral() {
                   @click="useCurrentBrowserUrl"
                 >
                   <Link2 class="size-3.5" />
-                  Use Current URL
+                  {{ t('settingsGeneral.useCurrentUrl') }}
                 </Button>
               </div>
               <p class="text-xs text-muted-foreground">
-                The exact URL you open in your browser (scheme, host, optional port/subpath — no query string or credentials). Used for CSRF origin validation, OIDC/Plex callbacks, and subpath routing. HTTPS <code class="font-mono">Secure</code> cookies require <code class="font-mono">X-Forwarded-Proto: https</code> from a trusted proxy.
+                {{ t('settingsGeneral.publicUrlHintPrefix') }} <code class="font-mono">Secure</code> {{ t('settingsGeneral.publicUrlHintMiddle') }} <code class="font-mono">X-Forwarded-Proto: https</code> {{ t('settingsGeneral.publicUrlHintSuffix') }}
               </p>
             </div>
 
             <div class="space-y-1.5">
-              <Label for="trusted-proxies">Trusted Proxies (CIDRs or IPs, comma-separated)</Label>
+              <Label for="trusted-proxies">{{ t('settingsGeneral.trustedProxiesLabel') }}</Label>
               <Input
                 id="trusted-proxies"
                 v-model="trustedProxiesInput"
@@ -494,12 +498,12 @@ async function saveGeneral() {
                 class="font-mono text-base sm:text-sm"
               />
               <p class="text-xs text-muted-foreground">
-                Only connections from these IPs/subnets are allowed to set <code class="font-mono">X-Forwarded-*</code> and Forward-Auth headers. Wildcard ranges like <code class="font-mono">0.0.0.0/0</code> are rejected.
+                {{ t('settingsGeneral.trustedProxiesHintPrefix') }} <code class="font-mono">X-Forwarded-*</code> {{ t('settingsGeneral.trustedProxiesHintMiddle') }} <code class="font-mono">0.0.0.0/0</code> {{ t('settingsGeneral.trustedProxiesHintSuffix') }}
               </p>
             </div>
 
             <div class="space-y-1.5">
-              <Label for="frame-ancestors">CSP frame-ancestors</Label>
+              <Label for="frame-ancestors">{{ t('settingsGeneral.frameAncestorsLabel') }}</Label>
               <Input
                 id="frame-ancestors"
                 v-model="frameAncestorsInput"
@@ -507,14 +511,14 @@ async function saveGeneral() {
                 class="font-mono text-base sm:text-sm"
               />
               <p class="text-xs text-muted-foreground">
-                Default <code class="font-mono">'none'</code> blocks iframe embedding. Set to e.g. <code class="font-mono">'self' https://home.example.com</code> for Homarr/Homepage iframes. Wildcard <code class="font-mono">*</code> is not permitted.
+                {{ t('settingsGeneral.frameAncestorsHintPrefix') }} <code class="font-mono">'none'</code> {{ t('settingsGeneral.frameAncestorsHintMiddle') }} <code class="font-mono">'self' https://home.example.com</code> {{ t('settingsGeneral.frameAncestorsHintHomarr') }} <code class="font-mono">*</code> {{ t('settingsGeneral.frameAncestorsHintSuffix') }}
               </p>
             </div>
 
             <div class="flex flex-wrap items-center gap-2 pt-1">
               <Button type="submit" size="sm" class="h-10 sm:h-8" :disabled="saving">
                 <Save class="size-3.5" />
-                {{ saving ? 'Saving…' : 'Save Proxy Settings' }}
+                {{ saving ? t('common.saving') : t('settingsGeneral.saveProxySettings') }}
               </Button>
               <Button
                 v-if="isDirty"
@@ -526,7 +530,7 @@ async function saveGeneral() {
                 @click="discardChanges"
               >
                 <RotateCcw class="size-3.5" />
-                Discard
+                {{ t('settingsGeneral.discard') }}
               </Button>
             </div>
           </form>
@@ -540,10 +544,10 @@ async function saveGeneral() {
             <div class="min-w-0 space-y-1">
               <CardTitle class="flex items-center gap-2 text-base">
                 <Activity class="size-4 shrink-0 text-muted-foreground" />
-                Live Connection &amp; Proxy Diagnostics
+                {{ t('settingsGeneral.diagnosticsTitle') }}
               </CardTitle>
               <CardDescription>
-                What Marquee currently sees on your request. Use this to verify reverse-proxy trust, HTTPS cookie flags, and forwarded headers.
+                {{ t('settingsGeneral.diagnosticsDesc') }}
               </CardDescription>
             </div>
             <Button
@@ -555,14 +559,14 @@ async function saveGeneral() {
               @click="load(true)"
             >
               <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshing }" />
-              Refresh
+              {{ t('common.refresh') }}
             </Button>
           </CardHeader>
 
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div class="rounded-lg border bg-background/50 p-3">
-                <div class="text-xs text-muted-foreground">TCP Peer IP</div>
+                <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.tcpPeerIp') }}</div>
                 <div class="mt-1 flex flex-wrap items-center gap-2">
                   <code class="break-all font-mono text-sm">{{ data.observed_peer_ip }}</code>
                   <Badge
@@ -574,18 +578,18 @@ async function saveGeneral() {
                         : 'text-muted-foreground'
                     "
                   >
-                    {{ data.matched_trusted_proxy ? 'Trusted Proxy' : 'Untrusted / Direct' }}
+                    {{ data.matched_trusted_proxy ? t('settingsGeneral.trustedProxyBadge') : t('settingsGeneral.untrustedDirectBadge') }}
                   </Badge>
                 </div>
               </div>
 
               <div class="rounded-lg border bg-background/50 p-3">
-                <div class="text-xs text-muted-foreground">Resolved Client IP</div>
+                <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.resolvedClientIp') }}</div>
                 <code class="mt-1 block break-all font-mono text-sm">{{ data.effective_client_ip }}</code>
               </div>
 
               <div class="rounded-lg border bg-background/50 p-3">
-                <div class="text-xs text-muted-foreground">Effective Origin &amp; TLS</div>
+                <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.effectiveOriginTls') }}</div>
                 <div class="mt-1 flex flex-wrap items-center gap-2">
                   <code class="break-all font-mono text-sm">{{ data.effective_origin ?? '—' }}</code>
                   <Badge
@@ -597,14 +601,14 @@ async function saveGeneral() {
                         : 'text-muted-foreground'
                     "
                   >
-                    {{ data.is_https ? 'HTTPS (Secure Cookies)' : 'HTTP' }}
+                    {{ data.is_https ? t('settingsGeneral.httpsSecureCookies') : t('settingsGeneral.httpBadge') }}
                   </Badge>
                 </div>
               </div>
             </div>
 
             <div class="space-y-2 rounded-lg border bg-background/50 p-3">
-              <div class="text-xs font-medium text-foreground">Observed Forwarding Headers</div>
+              <div class="text-xs font-medium text-foreground">{{ t('settingsGeneral.observedHeadersTitle') }}</div>
               <div class="divide-y divide-border text-xs">
                 <div
                   v-for="row in headerRows"
@@ -625,34 +629,34 @@ async function saveGeneral() {
           <CardHeader class="p-4 sm:p-6">
             <CardTitle class="flex items-center gap-2 text-base">
               <Database class="size-4 shrink-0 text-muted-foreground" />
-              Storage, Encryption &amp; Outbound Network
+              {{ t('settingsGeneral.storageCardTitle') }}
             </CardTitle>
           </CardHeader>
           <CardContent class="grid grid-cols-1 gap-4 p-4 pt-0 sm:grid-cols-2 sm:p-6 sm:pt-0 lg:grid-cols-4">
             <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-xs text-muted-foreground">Database Engine</div>
+              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.databaseEngine') }}</div>
               <div class="mt-1 font-mono text-sm uppercase">{{ data.database_engine }}</div>
             </div>
             <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-xs text-muted-foreground">Secret Key Source</div>
+              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.secretKeySource') }}</div>
               <div class="mt-1 font-mono text-sm uppercase">{{ data.secret_key_source }}</div>
             </div>
             <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-xs text-muted-foreground">Outbound Proxy Env</div>
+              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.outboundProxyEnv') }}</div>
               <div class="mt-1 text-sm">
-                {{ data.outbound_proxy_configured ? 'Active (HTTP_PROXY / ALL_PROXY)' : 'Direct (not set)' }}
+                {{ data.outbound_proxy_configured ? t('settingsGeneral.outboundProxyActive') : t('settingsGeneral.outboundProxyDirect') }}
               </div>
             </div>
             <div class="rounded-lg border bg-background/50 p-3">
               <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Shield class="size-3.5 shrink-0" />
-                Custom CA Certs
+                {{ t('settingsGeneral.customCaCerts') }}
               </div>
               <div class="mt-1 break-all text-sm">
-                {{ data.loaded_ca_certs.length > 0 ? data.loaded_ca_certs.join(', ') : 'System defaults' }}
+                {{ data.loaded_ca_certs.length > 0 ? data.loaded_ca_certs.join(', ') : t('settingsGeneral.systemDefaults') }}
               </div>
               <p class="mt-1 text-[11px] text-muted-foreground">
-                Loaded from <code class="font-mono">certs/</code> at startup (restart required after changes).
+                {{ t('settingsGeneral.caCertsHintPrefix') }} <code class="font-mono">certs/</code> {{ t('settingsGeneral.caCertsHintSuffix') }}
               </p>
             </div>
           </CardContent>

@@ -47,6 +47,9 @@ pub struct AuthStatusResponse {
     pub onboarding_completed: bool,
     pub local_login_enabled: bool,
     pub base_path: String,
+    pub read_only_mode: bool,
+    pub read_only_env_locked: bool,
+    pub recycle_bin_configured: bool,
     pub providers: AuthProvidersStatus,
 }
 
@@ -165,6 +168,8 @@ pub struct UserPreferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub appearance: Option<AppearancePreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dashboard: Option<serde_json::Value>,
 }
 
@@ -194,6 +199,32 @@ fn validate_appearance(app: &AppearancePreferences) -> Result<(), AppError> {
         if !matches!(radius.as_str(), "sharp" | "compact" | "standard" | "rounded") {
             return Err(AppError::BadRequest(format!("Invalid radius '{}'", radius)));
         }
+    }
+    Ok(())
+}
+
+fn validate_locale(locale: &str) -> Result<(), AppError> {
+    if locale == "auto" {
+        return Ok(());
+    }
+    let valid_bcp47 = !locale.is_empty()
+        && locale.len() <= 35
+        && locale
+            .split('-')
+            .enumerate()
+            .all(|(idx, part)| {
+                if idx == 0 {
+                    (2..=3).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_lowercase())
+                } else {
+                    (2..=8).contains(&part.len())
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric())
+                }
+            });
+    if !valid_bcp47 {
+        return Err(AppError::BadRequest(format!(
+            "Invalid locale '{}': expected 'auto' or a BCP-47 language tag (e.g. 'en', 'pt-BR')",
+            locale
+        )));
     }
     Ok(())
 }
@@ -298,11 +329,23 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<AuthStatusRes
 
     let onboarding = load_onboarding_state(&state, user_count).await?;
     let proxy_snap = state.proxy_config.snapshot();
+    let mm_cfg = crate::library::media_management::load_config(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let read_only_env_locked = state.config.read_only_mode;
+    let read_only_mode = read_only_env_locked || mm_cfg.read_only_mode;
+    let recycle_bin_configured = mm_cfg
+        .recycle_bin_path
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
     Ok(Json(AuthStatusResponse {
         setup_required: user_count == 0,
         onboarding_completed: onboarding.completed,
         local_login_enabled,
         base_path: proxy_snap.base_path.clone(),
+        read_only_mode,
+        read_only_env_locked,
+        recycle_bin_configured,
         providers: AuthProvidersStatus {
             oidc: OidcStatus {
                 enabled: oidc_cfg.enabled,
@@ -379,6 +422,17 @@ async fn setup(
         .begin()
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    // Re-check inside the transaction to prevent concurrent first-run setup races.
+    let txn_user_count = users::Entity::find()
+        .count(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    if txn_user_count > 0 {
+        return Err(AppError::Conflict(
+            "Initial setup has already been completed".to_string(),
+        ));
+    }
 
     let user_model = users::ActiveModel {
         id: Set(user_id.clone()),
@@ -637,8 +691,24 @@ async fn login(
 async fn logout(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
+    headers: axum::http::HeaderMap,
     jar: CookieJar,
 ) -> Result<impl IntoResponse, AppError> {
+    if headers.contains_key(crate::middleware::security::API_KEY_HEADER_NAME)
+        || headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.trim()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+            })
+    {
+        return Err(AppError::Forbidden(
+            "Session logout cannot be invoked with API key headers".to_string(),
+        ));
+    }
+
     let mut user_id = None;
     if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
         if let Ok(Some(sess)) = state.sessions.validate(&state.db, cookie.value()).await {
@@ -852,6 +922,9 @@ async fn update_preferences(
     if let Some(ref appearance) = patch.appearance {
         validate_appearance(appearance)?;
     }
+    if let Some(ref locale) = patch.locale {
+        validate_locale(locale)?;
+    }
 
     let mut current = parse_user_preferences(auth.user.preferences.as_deref());
     if let Some(incoming_appearance) = patch.appearance {
@@ -866,6 +939,9 @@ async fn update_preferences(
             merged.radius = incoming_appearance.radius;
         }
         current.appearance = Some(merged);
+    }
+    if patch.locale.is_some() {
+        current.locale = patch.locale;
     }
     if patch.dashboard.is_some() {
         current.dashboard = patch.dashboard;
@@ -1119,4 +1195,40 @@ pub(crate) fn build_removal_cookie(
         .secure(is_https)
         .max_age(time::Duration::ZERO)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_locale_accepts_auto_and_bcp47_tags() {
+        assert!(validate_locale("auto").is_ok());
+        assert!(validate_locale("en").is_ok());
+        assert!(validate_locale("es").is_ok());
+        assert!(validate_locale("pt-BR").is_ok());
+        assert!(validate_locale("zh-Hans-CN").is_ok());
+    }
+
+    #[test]
+    fn validate_locale_rejects_malformed_values() {
+        assert!(validate_locale("").is_err());
+        assert!(validate_locale("EN").is_err());
+        assert!(validate_locale("en_US").is_err());
+        assert!(validate_locale("en-").is_err());
+        assert!(validate_locale("../etc/passwd").is_err());
+        assert!(validate_locale("en; drop table users").is_err());
+    }
+
+    #[test]
+    fn parse_user_preferences_roundtrips_locale() {
+        let prefs = parse_user_preferences(Some(
+            r#"{"appearance":{"color_mode":"dark"},"locale":"pt-BR"}"#,
+        ));
+        assert_eq!(prefs.locale.as_deref(), Some("pt-BR"));
+        assert_eq!(
+            prefs.appearance.and_then(|a| a.color_mode).as_deref(),
+            Some("dark")
+        );
+    }
 }

@@ -8,6 +8,7 @@ import {
   HardDrive,
   Plus,
   Save,
+  ShieldAlert,
   Sparkles,
   Trash2,
 } from 'lucide-vue-next'
@@ -49,6 +50,7 @@ interface MediaManagementConfig {
   delete_empty_folders: boolean
   minimum_free_space_mb: number
   unmonitor_deleted_media: boolean
+  read_only_mode: boolean
 }
 
 interface NamingPreviewSet {
@@ -74,6 +76,7 @@ interface SettingsPayload {
   config: MediaManagementConfig
   previews: NamingPreviewSet
   ffprobe_available: boolean
+  read_only_env_locked?: boolean
   tokens: TokenDoc[]
   presets: {
     trash: MediaManagementConfig
@@ -122,6 +125,7 @@ const previews = ref<NamingPreviewSet | null>(null)
 const tokens = ref<TokenDoc[]>([])
 const presets = ref<SettingsPayload['presets'] | null>(null)
 const ffprobeAvailable = ref(false)
+const readOnlyEnvLocked = ref(false)
 const extraExtsText = ref('')
 const recyclePath = ref('')
 const showRecycleBrowser = ref(false)
@@ -230,8 +234,14 @@ async function load() {
     tokens.value = data.tokens
     presets.value = data.presets
     ffprobeAvailable.value = data.ffprobe_available
+    readOnlyEnvLocked.value = Boolean(data.read_only_env_locked)
     extraExtsText.value = data.config.extra_file_extensions.join(', ')
     recyclePath.value = data.config.recycle_bin_path ?? ''
+    auth.setSafetyState({
+      readOnlyMode: Boolean(data.read_only_env_locked || data.config.read_only_mode),
+      readOnlyEnvLocked: Boolean(data.read_only_env_locked),
+      recycleBinConfigured: Boolean(data.config.recycle_bin_path?.trim()),
+    })
     savedSnapshot.value = JSON.stringify(buildPayload())
     libraries.value = libs
     exclusions.value = excls
@@ -370,6 +380,12 @@ async function save() {
     previews.value = res.previews
     extraExtsText.value = res.config.extra_file_extensions.join(', ')
     recyclePath.value = res.config.recycle_bin_path ?? ''
+    readOnlyEnvLocked.value = Boolean(res.read_only_env_locked)
+    auth.setSafetyState({
+      readOnlyMode: Boolean(res.read_only_env_locked || res.config.read_only_mode),
+      readOnlyEnvLocked: Boolean(res.read_only_env_locked),
+      recycleBinConfigured: Boolean(res.config.recycle_bin_path?.trim()),
+    })
     savedSnapshot.value = JSON.stringify(buildPayload())
     notice.value = 'Media management settings saved.'
   } catch (err) {
@@ -472,7 +488,7 @@ onBeforeUnmount(() => {
   <div class="space-y-6">
     <div
       v-if="notice"
-      class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
+      class="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
     >
       <CircleCheck class="size-4 shrink-0" />
       {{ notice }}
@@ -514,7 +530,7 @@ onBeforeUnmount(() => {
               <Badge
                 v-if="isDirty"
                 variant="outline"
-                class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+                class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
               >
                 Unsaved changes
               </Badge>
@@ -676,19 +692,19 @@ onBeforeUnmount(() => {
             <div class="grid gap-1.5 font-mono text-[11px] text-muted-foreground">
               <div class="min-w-0 break-all">
                 <span class="text-foreground/70">Movie: </span>
-                <span class="text-emerald-300">{{ previews.movie_folder }}/{{ previews.movie_file }}</span>
+                <span class="text-emerald-700 dark:text-emerald-300">{{ previews.movie_folder }}/{{ previews.movie_file }}</span>
               </div>
               <div class="min-w-0 break-all">
                 <span class="text-foreground/70">TV Standard: </span>
-                <span class="text-sky-300">{{ previews.series_folder }}/{{ previews.season_folder }}/{{ previews.standard_episode }}</span>
+                <span class="text-sky-700 dark:text-sky-300">{{ previews.series_folder }}/{{ previews.season_folder }}/{{ previews.standard_episode }}</span>
               </div>
               <div class="min-w-0 break-all">
                 <span class="text-foreground/70">TV Multi-Ep: </span>
-                <span class="text-sky-300">{{ previews.multi_episode }}</span>
+                <span class="text-sky-700 dark:text-sky-300">{{ previews.multi_episode }}</span>
               </div>
               <div class="min-w-0 break-all">
                 <span class="text-foreground/70">TV Daily: </span>
-                <span class="text-sky-300">{{ previews.daily_episode }}</span>
+                <span class="text-sky-700 dark:text-sky-300">{{ previews.daily_episode }}</span>
               </div>
               <div class="min-w-0 break-all">
                 <span class="text-foreground/70">Anime: </span>
@@ -795,6 +811,35 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </label>
+
+            <label
+              class="flex items-start gap-2.5 rounded-md border p-3 text-sm sm:col-span-2"
+              :class="readOnlyEnvLocked || config.read_only_mode ? 'border-amber-500/50 bg-amber-500/10' : ''"
+            >
+              <input
+                :checked="readOnlyEnvLocked || config.read_only_mode"
+                type="checkbox"
+                :disabled="readOnlyEnvLocked"
+                class="mt-0.5 size-4 accent-amber-600"
+                @change="config.read_only_mode = ($event.target as HTMLInputElement).checked"
+              />
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2 font-medium">
+                  <ShieldAlert class="size-4 text-amber-700 dark:text-amber-300" />
+                  Read-Only Safe Mode
+                  <Badge
+                    v-if="readOnlyEnvLocked"
+                    variant="outline"
+                    class="border-amber-500/50 text-[10px] text-amber-800 dark:text-amber-300"
+                  >
+                    Locked via MARQUEE_READ_ONLY
+                  </Badge>
+                </div>
+                <div class="text-xs text-muted-foreground">
+                  Blocks all disk writes, imports, renames, recycle bin purges, and file deletions across Marquee while still allowing read-only library scanning and UI browsing. Ideal when testing against a large library.
+                </div>
+              </div>
+            </label>
           </div>
 
           <div class="grid gap-4 sm:grid-cols-2">
@@ -841,6 +886,16 @@ onBeforeUnmount(() => {
                 >
                   Browse
                 </Button>
+              </div>
+              <div
+                v-if="!recyclePath.trim()"
+                role="status"
+                class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+              >
+                <ShieldAlert class="mt-0.5 size-3.5 shrink-0" />
+                <span>
+                  <strong>Recycle Bin is not configured.</strong> Quality upgrades and disk deletions will permanently delete files with no recovery. Set a dedicated folder outside your library roots to enable safe recycling.
+                </span>
               </div>
             </div>
 
@@ -895,7 +950,7 @@ onBeforeUnmount(() => {
             <Badge
               v-if="isDirty"
               variant="outline"
-              class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+              class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
             >
               Unsaved changes
             </Badge>
@@ -990,7 +1045,7 @@ onBeforeUnmount(() => {
                     <Badge
                       v-if="plan.disambiguated"
                       variant="outline"
-                      class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300"
+                      class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
                     >
                       Auto-disambiguated
                     </Badge>
@@ -1005,7 +1060,7 @@ onBeforeUnmount(() => {
                 <div class="font-mono text-[11px] text-muted-foreground break-all">
                   {{ plan.current_relative_path }}
                 </div>
-                <div class="flex items-start gap-1.5 font-mono text-[11px] text-emerald-300 break-all">
+                <div class="flex items-start gap-1.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300 break-all">
                   <ArrowRight class="mt-0.5 size-3 shrink-0" />
                   <span>{{ plan.target_relative_path }}</span>
                 </div>
@@ -1015,7 +1070,7 @@ onBeforeUnmount(() => {
                 <div
                   v-if="plan.reason"
                   class="text-[11px]"
-                  :class="plan.status === 'ready' ? 'text-amber-300' : 'text-destructive'"
+                  :class="plan.status === 'ready' ? 'text-amber-700 dark:text-amber-300' : 'text-destructive'"
                 >
                   {{ plan.reason }}
                 </div>

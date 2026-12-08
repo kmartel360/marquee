@@ -9,16 +9,23 @@ import {
   EyeOff,
   KeyRound,
   Radio,
+  RefreshCw,
+  Sparkles,
   Trash2,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+import { formatNumber } from '@/lib/format'
+
+const { t, locale } = useI18n()
 
 interface MetadataSettingsView {
   tmdb_configured: boolean
@@ -28,6 +35,22 @@ interface MetadataSettingsView {
   tmdb_include_adult: boolean
   tmdb_base_url: string
   tvmaze_enabled: boolean
+  tvdb_configured: boolean
+  tvdb_pin_configured: boolean
+  tvdb_base_url: string
+}
+
+interface TvdbTestOutcome {
+  ok: boolean
+  mode: 'user_pin' | 'project_key'
+  latency_ms: number
+}
+
+interface AnimeMappingSyncSummary {
+  source: string
+  skipped_not_modified: boolean
+  total_parsed: number
+  upserted: number
 }
 
 interface TmdbTestOutcome {
@@ -90,6 +113,19 @@ const tvmazeEnabled = ref(true)
 const savingTvMaze = ref(false)
 const testingTvMaze = ref(false)
 
+// Anime mappings sync state
+const syncingAnimeMappings = ref(false)
+
+// TVDB v4 (Optional User-Supported PIN) state
+const tvdbConfigured = ref(false)
+const tvdbPinConfigured = ref(false)
+const tvdbApiKey = ref('')
+const tvdbPin = ref('')
+const tvdbBaseUrl = ref('')
+const showTvdbSecrets = ref(false)
+const savingTvdb = ref(false)
+const testingTvdb = ref(false)
+
 const savedSnapshot = ref({
   tmdb_language: 'en-US',
   tmdb_region: 'US',
@@ -109,7 +145,9 @@ const hasUnsavedTmdbChanges = computed(() => {
 })
 
 const advancedSummary = computed(() =>
-  tmdbBaseUrl.value.trim() ? 'Custom API Mirror' : 'Default (api.themoviedb.org)',
+  tmdbBaseUrl.value.trim()
+    ? t('settingsMetadata.customApiMirror')
+    : t('settingsMetadata.defaultApiMirror'),
 )
 
 function applyView(meta: MetadataSettingsView) {
@@ -120,6 +158,9 @@ function applyView(meta: MetadataSettingsView) {
   tmdbIncludeAdult.value = Boolean(meta.tmdb_include_adult)
   tmdbBaseUrl.value = meta.tmdb_base_url || ''
   tvmazeEnabled.value = Boolean(meta.tvmaze_enabled)
+  tvdbConfigured.value = Boolean(meta.tvdb_configured)
+  tvdbPinConfigured.value = Boolean(meta.tvdb_pin_configured)
+  tvdbBaseUrl.value = meta.tvdb_base_url || ''
   if (tmdbBaseUrl.value) {
     showAdvanced.value = true
   }
@@ -138,8 +179,7 @@ async function load() {
     const meta = await apiFetch<MetadataSettingsView>('/api/v1/settings/metadata')
     applyView(meta)
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to load metadata settings'
+    error.value = formatApiError(err, 'settingsMetadata.loadFailed')
   } finally {
     loading.value = false
   }
@@ -157,10 +197,13 @@ async function testTmdb() {
         base_url: tmdbBaseUrl.value.trim() || null,
       }),
     })
-    const kind = res.token_type === 'v4_bearer' ? 'v4 Bearer token' : 'v3 API key'
-    notice.value = `TMDB connection verified (${kind}, ${res.latency_ms}ms).`
+    const kind =
+      res.token_type === 'v4_bearer'
+        ? t('settingsMetadata.tmdbTokenV4')
+        : t('settingsMetadata.tmdbTokenV3')
+    notice.value = t('settingsMetadata.tmdbVerified', { kind, latency: res.latency_ms })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'TMDB test failed'
+    error.value = formatApiError(err, 'settingsMetadata.tmdbTestFailed')
   } finally {
     testingTmdb.value = false
   }
@@ -189,10 +232,10 @@ async function saveTmdbSettings() {
     confirmClearKey.value = false
     applyView(updated)
     notice.value = savedNewKey
-      ? 'TMDB settings and API key saved (encrypted at rest).'
-      : 'TMDB metadata settings saved.'
+      ? t('settingsMetadata.tmdbSavedWithKey')
+      : t('settingsMetadata.tmdbSaved')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save TMDB settings'
+    error.value = formatApiError(err, 'settingsMetadata.tmdbSaveFailed')
   } finally {
     savingTmdb.value = false
   }
@@ -212,10 +255,10 @@ async function clearTmdbKey() {
     applyView(updated)
     notice.value =
       updated.tmdb_key_source === 'env'
-        ? 'Database TMDB key cleared. Marquee is now using TMDB_API_KEY from environment.'
-        : 'TMDB API key cleared.'
+        ? t('settingsMetadata.tmdbClearedEnvFallback')
+        : t('settingsMetadata.tmdbCleared')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to clear TMDB key'
+    error.value = formatApiError(err, 'settingsMetadata.tmdbClearFailed')
   } finally {
     savingTmdb.value = false
   }
@@ -232,11 +275,10 @@ async function toggleTvMaze(nextVal: boolean) {
     })
     applyView(updated)
     notice.value = nextVal
-      ? 'TVMaze broadcast airtime enrichment enabled.'
-      : 'TVMaze broadcast airtime enrichment disabled.'
+      ? t('settingsMetadata.tvmazeEnabledNotice')
+      : t('settingsMetadata.tvmazeDisabledNotice')
   } catch (err) {
-    error.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to update TVMaze setting'
+    error.value = formatApiError(err, 'settingsMetadata.tvmazeUpdateFailed')
   } finally {
     savingTvMaze.value = false
   }
@@ -251,11 +293,112 @@ async function testTvMaze() {
       '/api/v1/settings/metadata/tvmaze/test',
       { method: 'POST' },
     )
-    notice.value = `TVMaze API is reachable (${res.latency_ms}ms).`
+    notice.value = t('settingsMetadata.tvmazeReachable', { latency: res.latency_ms })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'TVMaze connectivity test failed'
+    error.value = formatApiError(err, 'settingsMetadata.tvmazeTestFailed')
   } finally {
     testingTvMaze.value = false
+  }
+}
+
+async function syncAnimeMappings() {
+  syncingAnimeMappings.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<AnimeMappingSyncSummary>(
+      '/api/v1/settings/metadata/anime/sync-mappings',
+      {
+        method: 'POST',
+        body: JSON.stringify({ force: false }),
+      },
+    )
+    if (res.skipped_not_modified) {
+      notice.value = t('settingsMetadata.animeUpToDate')
+    } else {
+      notice.value = t('settingsMetadata.animeSyncedNotice', {
+        upserted: formatNumber(res.upserted, undefined, locale.value),
+        parsed: formatNumber(res.total_parsed, undefined, locale.value),
+      })
+    }
+  } catch (err) {
+    error.value = formatApiError(err, t('settingsMetadata.animeSyncFailed'))
+  } finally {
+    syncingAnimeMappings.value = false
+  }
+}
+
+async function testTvdb() {
+  testingTvdb.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const res = await apiFetch<TvdbTestOutcome>('/api/v1/settings/metadata/tvdb/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        api_key: tvdbApiKey.value.trim(),
+        pin: tvdbPin.value.trim() || null,
+        base_url: tvdbBaseUrl.value.trim() || null,
+      }),
+    })
+    const modeLabel =
+      res.mode === 'user_pin'
+        ? t('settingsMetadata.tvdbModeUserPin')
+        : t('settingsMetadata.tvdbModeProjectKey')
+    notice.value = t('settingsMetadata.tvdbVerified', { mode: modeLabel, latency: res.latency_ms })
+  } catch (err) {
+    error.value = formatApiError(err, t('settingsMetadata.tvdbTestFailed'))
+  } finally {
+    testingTvdb.value = false
+  }
+}
+
+async function saveTvdbSettings() {
+  savingTvdb.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const payload: Record<string, unknown> = {
+      tvdb_base_url: tvdbBaseUrl.value.trim(),
+    }
+    if (tvdbApiKey.value.trim()) {
+      payload.tvdb_api_key = tvdbApiKey.value.trim()
+    }
+    if (tvdbPin.value.trim()) {
+      payload.tvdb_pin = tvdbPin.value.trim()
+    }
+    const updated = await apiFetch<MetadataSettingsView>('/api/v1/settings/metadata', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+    applyView(updated)
+    tvdbApiKey.value = ''
+    tvdbPin.value = ''
+    notice.value = t('settingsMetadata.tvdbSaved')
+  } catch (err) {
+    error.value = formatApiError(err, t('settingsMetadata.tvdbSaveFailed'))
+  } finally {
+    savingTvdb.value = false
+  }
+}
+
+async function clearTvdbSettings() {
+  savingTvdb.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const updated = await apiFetch<MetadataSettingsView>('/api/v1/settings/metadata', {
+      method: 'PUT',
+      body: JSON.stringify({ tvdb_api_key: '', tvdb_pin: '' }),
+    })
+    applyView(updated)
+    tvdbApiKey.value = ''
+    tvdbPin.value = ''
+    notice.value = t('settingsMetadata.tvdbCleared')
+  } catch (err) {
+    error.value = formatApiError(err, t('settingsMetadata.tvdbClearFailed'))
+  } finally {
+    savingTvdb.value = false
   }
 }
 
@@ -283,37 +426,36 @@ onMounted(load)
       <CardHeader class="p-4 sm:p-6">
         <CardTitle class="flex flex-wrap items-center gap-2 text-base">
           <Database class="size-4" />
-          The Movie Database (TMDB)
-          <Badge v-if="tmdbKeySource === 'database'" variant="success">Configured</Badge>
+          {{ t('settingsMetadata.tmdbTitle') }}
+          <Badge v-if="tmdbKeySource === 'database'" variant="success">{{ t('settingsMetadata.configuredBadge') }}</Badge>
           <Badge
             v-else-if="tmdbKeySource === 'env'"
             variant="outline"
             class="border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
           >
-            Configured via Env
+            {{ t('settingsMetadata.configuredViaEnvBadge') }}
           </Badge>
-          <Badge v-else-if="!loading" variant="secondary">Not Configured</Badge>
+          <Badge v-else-if="!loading" variant="secondary">{{ t('settingsMetadata.notConfiguredBadge') }}</Badge>
           <Badge
             v-if="hasUnsavedTmdbChanges"
             variant="outline"
             class="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
           >
-            Unsaved changes
+            {{ t('settingsMetadata.unsavedChanges') }}
           </Badge>
         </CardTitle>
         <CardDescription>
-          Used to search titles, fetch posters and backdrops, enrich episode metadata, and unify
-          multi-version movies and shows across libraries.
+          {{ t('settingsMetadata.tmdbDesc') }}
         </CardDescription>
       </CardHeader>
       <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
-        <p v-if="loading" class="text-sm text-muted-foreground">Loading metadata settings…</p>
+        <p v-if="loading" class="text-sm text-muted-foreground">{{ t('settingsMetadata.loading') }}</p>
         <form v-else class="space-y-4" @submit.prevent="saveTmdbSettings">
           <!-- API Key -->
           <div class="space-y-1.5">
             <Label for="tmdb-api-key" class="flex items-center gap-1.5">
               <KeyRound class="size-3.5 text-muted-foreground" />
-              TMDB API Key or Read Access Token
+              {{ t('settingsMetadata.tmdbKeyLabel') }}
             </Label>
             <div class="flex items-center gap-1.5 sm:max-w-lg">
               <Input
@@ -323,10 +465,10 @@ onMounted(load)
                 class="min-w-0 flex-1 text-base sm:text-sm"
                 :placeholder="
                   tmdbKeySource === 'database'
-                    ? 'Saved in database (paste new key to replace)'
+                    ? t('settingsMetadata.tmdbPlaceholderDb')
                     : tmdbKeySource === 'env'
-                      ? 'Using TMDB_API_KEY env var (paste to override)'
-                      : 'Paste TMDB v3 API key or v4 Read Access Token'
+                      ? t('settingsMetadata.tmdbPlaceholderEnv')
+                      : t('settingsMetadata.tmdbPlaceholderNew')
                 "
               />
               <Button
@@ -334,7 +476,7 @@ onMounted(load)
                 variant="outline"
                 size="sm"
                 class="size-10 shrink-0 p-0 sm:size-9"
-                :aria-label="showTmdbKey ? 'Hide TMDB API key' : 'Show TMDB API key'"
+                :aria-label="showTmdbKey ? t('settingsMetadata.hideTmdbKeyAria') : t('settingsMetadata.showTmdbKeyAria')"
                 @click="showTmdbKey = !showTmdbKey"
               >
                 <EyeOff v-if="showTmdbKey" class="size-4" />
@@ -342,8 +484,8 @@ onMounted(load)
               </Button>
             </div>
             <p class="text-xs text-muted-foreground">
-              Stored encrypted at rest with ChaCha20-Poly1305 (supports v3 API keys, v4 Bearer
-              tokens, or <code class="font-mono">TMDB_API_KEY</code> env var). Need one?
+              {{ t('settingsMetadata.tmdbKeyHintPrefix') }}
+              <code class="font-mono">TMDB_API_KEY</code> {{ t('settingsMetadata.tmdbKeyHintSuffix') }}
               <a
                 href="https://www.themoviedb.org/settings/api"
                 target="_blank"
@@ -359,7 +501,7 @@ onMounted(load)
           <!-- Language, Region & Adult Filter -->
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="tmdb-lang">Metadata Language</Label>
+              <Label for="tmdb-lang">{{ t('settingsMetadata.metadataLanguage') }}</Label>
               <select
                 id="tmdb-lang"
                 v-model="tmdbLanguage"
@@ -371,7 +513,7 @@ onMounted(load)
               </select>
             </div>
             <div class="space-y-1.5">
-              <Label for="tmdb-region">Region (Certifications &amp; Release Dates)</Label>
+              <Label for="tmdb-region">{{ t('settingsMetadata.regionLabel') }}</Label>
               <select
                 id="tmdb-region"
                 v-model="tmdbRegion"
@@ -390,7 +532,7 @@ onMounted(load)
               type="checkbox"
               class="size-4 rounded border-input accent-primary"
             />
-            <span>Include adult titles in TMDB search results</span>
+            <span>{{ t('settingsMetadata.includeAdult') }}</span>
           </label>
 
           <!-- Collapsible Advanced Section -->
@@ -403,14 +545,14 @@ onMounted(load)
               <span class="flex items-center gap-2">
                 <ChevronDown v-if="showAdvanced" class="size-4 text-muted-foreground" />
                 <ChevronRight v-else class="size-4 text-muted-foreground" />
-                Advanced
+                {{ t('settingsMetadata.advanced') }}
               </span>
               <Badge variant="secondary" class="text-xs font-normal">
                 {{ advancedSummary }}
               </Badge>
             </button>
             <div v-if="showAdvanced" class="space-y-1.5 border-t px-3.5 py-3">
-              <Label for="tmdb-base-url">Custom TMDB API Base URL (Optional)</Label>
+              <Label for="tmdb-base-url">{{ t('settingsMetadata.customBaseUrlLabel') }}</Label>
               <Input
                 id="tmdb-base-url"
                 v-model="tmdbBaseUrl"
@@ -418,8 +560,7 @@ onMounted(load)
                 placeholder="https://api.themoviedb.org/3"
               />
               <p class="text-xs text-muted-foreground">
-                Leave blank to use the official TMDB v3 endpoint. Useful if routing through a
-                self-hosted reverse proxy or regional mirror.
+                {{ t('settingsMetadata.customBaseUrlHint') }}
               </p>
             </div>
           </div>
@@ -435,7 +576,7 @@ onMounted(load)
               @click="testTmdb"
             >
               <Radio class="size-3.5" />
-              {{ testingTmdb ? 'Testing…' : 'Test Key' }}
+              {{ testingTmdb ? t('settingsMetadata.testing') : t('settingsMetadata.testKey') }}
             </Button>
             <Button
               type="submit"
@@ -443,7 +584,7 @@ onMounted(load)
               class="h-10 sm:h-8"
               :disabled="savingTmdb || !hasUnsavedTmdbChanges"
             >
-              {{ savingTmdb ? 'Saving…' : 'Save Settings' }}
+              {{ savingTmdb ? t('common.saving') : t('settingsMetadata.saveSettings') }}
             </Button>
             <Button
               v-if="tmdbKeySource === 'database' && !confirmClearKey"
@@ -455,7 +596,7 @@ onMounted(load)
               @click="confirmClearKey = true"
             >
               <Trash2 class="size-3.5" />
-              Clear Saved Key
+              {{ t('settingsMetadata.clearSavedKey') }}
             </Button>
           </div>
 
@@ -465,8 +606,7 @@ onMounted(load)
             class="flex flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs sm:flex-row sm:items-center sm:justify-between"
           >
             <p class="text-destructive">
-              Remove the saved TMDB API key from Marquee's database? Discover search and new
-              metadata enrichment will stop working until a new key is provided.
+              {{ t('settingsMetadata.clearKeyConfirmText') }}
             </p>
             <div class="flex shrink-0 flex-wrap items-center gap-2">
               <Button
@@ -477,7 +617,7 @@ onMounted(load)
                 :disabled="savingTmdb"
                 @click="confirmClearKey = false"
               >
-                Cancel
+                {{ t('common.cancel') }}
               </Button>
               <Button
                 type="button"
@@ -488,7 +628,7 @@ onMounted(load)
                 @click="clearTmdbKey"
               >
                 <Trash2 class="size-3.5" />
-                Confirm Clear
+                {{ t('settingsMetadata.confirmClear') }}
               </Button>
             </div>
           </div>
@@ -504,19 +644,18 @@ onMounted(load)
         <div class="min-w-0 space-y-1">
           <CardTitle class="flex flex-wrap items-center gap-2 text-base">
             <Database class="size-4" />
-            TVMaze (Broadcast Airtimes)
-            <Badge v-if="tvmazeEnabled" variant="success">Enabled · No Key Required</Badge>
-            <Badge v-else variant="secondary">Disabled</Badge>
+            {{ t('settingsMetadata.tvmazeTitle') }}
+            <Badge v-if="tvmazeEnabled" variant="success">{{ t('settingsMetadata.tvmazeEnabledBadge') }}</Badge>
+            <Badge v-else variant="secondary">{{ t('settingsMetadata.tvmazeDisabledBadge') }}</Badge>
           </CardTitle>
           <CardDescription>
-            Enriches <strong>TMDB-matched TV shows</strong> via
-            <code class="font-mono">api.tvmaze.com</code> with exact broadcast airstamps used by the
-            Broadcast Pre-Air Guard in
+            {{ t('settingsMetadata.tvmazeDescPrefix') }} <strong>{{ t('settingsMetadata.tvmazeDescStrong') }}</strong> {{ t('settingsMetadata.tvmazeDescVia') }}
+            <code class="font-mono">api.tvmaze.com</code> {{ t('settingsMetadata.tvmazeDescMiddle') }}
             <RouterLink
               to="/settings/downloads"
               class="text-primary underline-offset-4 hover:underline"
             >
-              Download Clients → Delay Profiles
+              {{ t('settingsMetadata.tvmazeDescLink') }}
             </RouterLink>
             .
           </CardDescription>
@@ -531,7 +670,7 @@ onMounted(load)
             @click="testTvMaze"
           >
             <Radio class="size-3.5" />
-            {{ testingTvMaze ? 'Testing…' : 'Test TVMaze' }}
+            {{ testingTvMaze ? t('settingsMetadata.testing') : t('settingsMetadata.testTvmaze') }}
           </Button>
           <Button
             type="button"
@@ -541,10 +680,149 @@ onMounted(load)
             :disabled="savingTvMaze"
             @click="toggleTvMaze(!tvmazeEnabled)"
           >
-            {{ savingTvMaze ? 'Saving…' : tvmazeEnabled ? 'Disable' : 'Enable' }}
+            {{ savingTvMaze ? t('common.saving') : tvmazeEnabled ? t('settingsMetadata.disable') : t('settingsMetadata.enable') }}
           </Button>
         </div>
       </CardHeader>
+    </Card>
+
+    <!-- Anime Metadata & Mappings (AniList + Fribb + TheXEM + SeaDex) -->
+    <Card>
+      <CardHeader
+        class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0"
+      >
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+            <Sparkles class="size-4" />
+            {{ t('settingsMetadata.animeCardTitle') }}
+            <Badge variant="success">{{ t('settingsMetadata.tvmazeEnabledBadge') }}</Badge>
+          </CardTitle>
+          <CardDescription>
+            {{ t('settingsMetadata.animeCardDescPrefix') }}
+            <strong>AniList GraphQL</strong> {{ t('settingsMetadata.animeCardDescAnilist') }}
+            <strong>Fribb anime-lists</strong> {{ t('settingsMetadata.animeCardDescAnd') }}
+            <strong>TheXEM</strong> {{ t('settingsMetadata.animeCardDescXem') }}
+            <strong>SeaDex</strong> {{ t('settingsMetadata.animeCardDescSeadex') }}
+          </CardDescription>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            class="h-10 sm:h-8"
+            :disabled="syncingAnimeMappings"
+            @click="syncAnimeMappings"
+          >
+            <RefreshCw class="size-3.5" :class="{ 'animate-spin': syncingAnimeMappings }" />
+            {{ syncingAnimeMappings ? t('settingsMetadata.syncing') : t('settingsMetadata.syncMappings') }}
+          </Button>
+        </div>
+      </CardHeader>
+    </Card>
+
+    <!-- Optional TheTVDB v4 (User-Supported PIN) -->
+    <Card>
+      <CardHeader class="p-4 sm:p-6">
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+            <KeyRound class="size-4" />
+            {{ t('settingsMetadata.tvdbCardTitle') }}
+            <Badge v-if="tvdbConfigured && tvdbPinConfigured" variant="success">
+              {{ t('settingsMetadata.tvdbBadgeUserPin') }}
+            </Badge>
+            <Badge v-else-if="tvdbConfigured" variant="success">{{ t('settingsMetadata.tvdbBadgeProjectKey') }}</Badge>
+            <Badge v-else variant="secondary">{{ t('settingsMetadata.tvdbBadgeOptional') }}</Badge>
+          </CardTitle>
+          <CardDescription>
+            {{ t('settingsMetadata.tvdbCardDescPrefix') }}
+            <strong>{{ t('settingsMetadata.tvdbCardDescStrong') }}</strong>{{ t('settingsMetadata.tvdbCardDescSuffix') }}
+          </CardDescription>
+        </div>
+      </CardHeader>
+      <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
+        <form class="space-y-4" @submit.prevent="saveTvdbSettings">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label for="tvdb-api-key">{{ t('settingsMetadata.tvdbKeyLabel') }}</Label>
+              <div class="flex items-center gap-2">
+                <Input
+                  id="tvdb-api-key"
+                  v-model="tvdbApiKey"
+                  :type="showTvdbSecrets ? 'text' : 'password'"
+                  class="text-base sm:text-sm"
+                  autocomplete="off"
+                  :placeholder="
+                    tvdbConfigured
+                      ? t('settingsMetadata.tvdbKeyPlaceholderKeep')
+                      : t('settingsMetadata.tvdbKeyPlaceholderNew')
+                  "
+                />
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="outline"
+                  class="h-10 w-10 shrink-0 sm:h-9 sm:w-9"
+                  :aria-label="showTvdbSecrets ? t('settingsMetadata.hideTvdbAria') : t('settingsMetadata.showTvdbAria')"
+                  @click="showTvdbSecrets = !showTvdbSecrets"
+                >
+                  <EyeOff v-if="showTvdbSecrets" class="size-4" />
+                  <Eye v-else class="size-4" />
+                </Button>
+              </div>
+            </div>
+            <div class="space-y-1.5">
+              <Label for="tvdb-pin">{{ t('settingsMetadata.tvdbPinLabel') }}</Label>
+              <Input
+                id="tvdb-pin"
+                v-model="tvdbPin"
+                :type="showTvdbSecrets ? 'text' : 'password'"
+                class="text-base sm:text-sm"
+                autocomplete="off"
+                :placeholder="
+                  tvdbPinConfigured
+                    ? t('settingsMetadata.tvdbKeyPlaceholderKeep')
+                    : t('settingsMetadata.tvdbPinPlaceholderNew')
+                "
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              class="h-10 sm:h-8"
+              :disabled="testingTvdb || (!tvdbConfigured && !tvdbApiKey.trim())"
+              @click="testTvdb"
+            >
+              <Radio class="size-3.5" />
+              {{ testingTvdb ? t('settingsMetadata.testing') : t('settingsMetadata.testTvdb') }}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              class="h-10 sm:h-8"
+              :disabled="savingTvdb || (!tvdbApiKey.trim() && !tvdbPin.trim())"
+            >
+              {{ savingTvdb ? t('common.saving') : t('settingsMetadata.saveTvdb') }}
+            </Button>
+            <Button
+              v-if="tvdbConfigured || tvdbPinConfigured"
+              type="button"
+              size="sm"
+              variant="outline"
+              class="h-10 text-destructive hover:text-destructive sm:h-8"
+              :disabled="savingTvdb || testingTvdb"
+              @click="clearTvdbSettings"
+            >
+              <Trash2 class="size-3.5" />
+              {{ t('settingsMetadata.clearSavedTvdb') }}
+            </Button>
+          </div>
+        </form>
+      </CardContent>
     </Card>
   </div>
 </template>

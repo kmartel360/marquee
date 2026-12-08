@@ -22,6 +22,7 @@ Run these before finishing any code change that touches the corresponding layer:
 
 ```bash
 # Frontend (ui/)
+npm --prefix ui run i18n:check
 npm --prefix ui run typecheck
 npm --prefix ui test
 npm --prefix ui run build     # Required before `cargo build` / `cargo test` if ui/ changed
@@ -41,7 +42,7 @@ cargo test
 2. **Dual Database Compatibility:** Every migration in `migration/src/` and every SeaORM query must work identically on **SQLite** and **PostgreSQL**. Avoid SQLite-only or Postgres-only raw SQL without explicit backend branching.
 3. **Reverse Proxy & Security Hardening:**
    - Never trust `X-Forwarded-*` or Forward-Auth headers unless `proxy_context_middleware` verified the TCP peer against `TRUSTED_PROXIES`.
-   - Keep `csrf_guard_middleware` enforced on cookie-authenticated `/api/v1/*` mutations. API key (`X-Api-Key`) and `/api/v3/*` Arr shims handle auth separately.
+   - Keep `csrf_guard_middleware` enforced on cookie-authenticated `/api/v1/*` mutations. API key (`Authorization: Bearer` or `X-Api-Key`) and `/api/v3/*` Arr shims handle auth separately.
    - Encrypt all secrets stored in `settings` (or other DB tables) via `src/crypto.rs` (`ChaCha20-Poly1305`). Never log plaintext secrets, tokens, or API keys.
    - Enforce RBAC permissions (`src/auth/permissions.rs`) on all protected routes and preserve last-Admin lockout protection.
 4. **No External Runtime Dependencies:** Do not introduce Redis, separate Node servers, or external proxies as hard runtime requirements.
@@ -57,7 +58,7 @@ Whenever you **add, change, or delete** architecture, features, routes, migratio
 
 | What Changed | Update Required |
 | :--- | :--- |
-| New/removed/renamed backend module (`src/*`), route group (`src/routes/*`), API prefix, or data flow | Update [`ARCHITECTURE.md`](./ARCHITECTURE.md) (Module Map, API Surface, and/or Core Data Flows) |
+| New/removed/renamed backend module (`src/*`), route group (`src/routes/*`), API prefix, or data flow | Update [`ARCHITECTURE.md`](./ARCHITECTURE.md) (Module Map, API Surface, and/or Core Data Flows) and register public `/api/v1/*` routes in [`src/routes/openapi.rs`](./src/routes/openapi.rs) |
 | New/removed SeaORM migration (`migration/src/*`) or DB entity | Update [`ARCHITECTURE.md`](./ARCHITECTURE.md) (Database Migrations list & entity count) |
 | New/removed frontend route, view, store, or settings section (`ui/src/*`) | Update [`ARCHITECTURE.md`](./ARCHITECTURE.md) (Frontend table) |
 | New/changed environment variable, CLI subcommand, Docker config, or user-facing feature | Update [`README.md`](./README.md) (Current Capabilities, Environment Variables, CLI, or Quick Start) |

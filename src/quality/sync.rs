@@ -440,7 +440,8 @@ pub async fn import_catalog_profiles(
                         {
                             continue;
                         }
-                        let id = upsert_trash_cf(db, &cf).await?;
+                        let is_sonarr = section.eq_ignore_ascii_case("sonarr");
+                        let id = upsert_trash_cf(db, &cf, is_sonarr).await?;
                         trash_id_to_cf_id.insert(cf.trash_id.clone(), id.clone());
                         name_to_cf_id.insert(lower, id);
                         summary.formats_synced += 1;
@@ -643,7 +644,9 @@ async fn sync_trash_source(
         let text = fetch_text(client, &url).await?;
         match serde_json::from_str::<TrashCustomFormat>(&text) {
             Ok(cf) => {
-                let id = upsert_trash_cf(db, &cf).await?;
+                let is_sonarr = section.eq_ignore_ascii_case("sonarr")
+                    || source.media_type.eq_ignore_ascii_case("tv");
+                let id = upsert_trash_cf(db, &cf, is_sonarr).await?;
                 trash_id_to_cf_id.insert(cf.trash_id.clone(), id.clone());
                 name_to_cf_id.insert(cf.name.to_ascii_lowercase(), id);
                 summary.formats_synced += 1;
@@ -743,14 +746,24 @@ async fn list_github_dir(
     branch: &str,
     extensions: &[&str],
 ) -> Result<Vec<String>> {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/contents/{dir}?ref={branch}");
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        bail!("Invalid GitHub owner or repository name");
+    }
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/contents/{dir}");
     let res = client
         .get(&url)
+        .query(&[("ref", branch)])
         .header("User-Agent", "Marquee/0.1")
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .with_context(|| format!("GitHub API request failed for {url}"))?;
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("GitHub API request failed for {owner}/{repo}/{dir}"))?;
 
     if res.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(Vec::new());
@@ -846,7 +859,8 @@ pub async fn import_raw_payload(
             if let Ok(cf) = serde_json::from_str::<TrashCustomFormat>(payload)
                 && !cf.specifications.is_empty()
             {
-                let id = upsert_trash_cf(db, &cf).await?;
+                let is_sonarr = media_type.eq_ignore_ascii_case("tv");
+                let id = upsert_trash_cf(db, &cf, is_sonarr).await?;
                 trash_to_cf_id.insert(cf.trash_id.clone(), id.clone());
                 name_to_cf_id.insert(cf.name.to_ascii_lowercase(), id);
                 summary.formats_synced += 1;
@@ -907,15 +921,36 @@ async fn upsert_profilarr_cf(
     .await
 }
 
-async fn upsert_trash_cf(db: &DatabaseConnection, cf: &TrashCustomFormat) -> Result<String> {
+async fn upsert_trash_cf(
+    db: &DatabaseConnection,
+    cf: &TrashCustomFormat,
+    is_sonarr: bool,
+) -> Result<String> {
     let conditions: Vec<FormatCondition> = cf
         .specifications
         .iter()
         .filter_map(|spec| {
+            if spec.implementation.eq_ignore_ascii_case("SizeSpecification") {
+                let min = spec.fields.get("min").and_then(|v| v.as_f64());
+                let max = spec.fields.get("max").and_then(|v| v.as_f64());
+                if min.is_some() || max.is_some() {
+                    let min_v = min.unwrap_or(0.0);
+                    let max_v = max.unwrap_or(0.0);
+                    return Some(FormatCondition {
+                        name: spec.name.clone(),
+                        condition_type: "size".to_string(),
+                        pattern: format!("{min_v}..{max_v}"),
+                        negate: spec.negate,
+                        required: spec.required,
+                    });
+                }
+            }
             let val = spec.fields.get("value")?;
             let pattern = match val {
                 serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => map_trash_numeric_field(&spec.implementation, n)?,
+                serde_json::Value::Number(n) => {
+                    map_arr_numeric_field(&spec.implementation, n, is_sonarr)?
+                }
                 _ => return None,
             };
             Some(FormatCondition {
@@ -1007,15 +1042,35 @@ async fn upsert_profilarr_profile(
     name_to_cf_id: &BTreeMap<String, String>,
 ) -> Result<String> {
     let mut allowed_map: BTreeMap<String, QualityTierConfig> = BTreeMap::new();
+    let mut group_to_best: BTreeMap<String, String> = BTreeMap::new();
     fn collect_profilarr_qualities(
         entries: &[ProfilarrQualityEntry],
         parent_allowed: bool,
+        parent_group: Option<&str>,
         out: &mut BTreeMap<String, QualityTierConfig>,
+        group_to_best: &mut BTreeMap<String, String>,
     ) {
         for q in entries {
             let effective_allowed = parent_allowed && q.allowed;
             if q.qualities.is_empty() {
                 if let Some(canon) = normalize_external_quality(&q.name) {
+                    if let Some(grp) = parent_group {
+                        let key = grp.to_ascii_lowercase();
+                        let new_rank = CANONICAL_QUALITIES
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&canon))
+                            .unwrap_or(usize::MAX);
+                        let replace = group_to_best.get(&key).is_none_or(|prev| {
+                            let prev_rank = CANONICAL_QUALITIES
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(prev))
+                                .unwrap_or(usize::MAX);
+                            new_rank < prev_rank
+                        });
+                        if replace {
+                            group_to_best.insert(key, canon.clone());
+                        }
+                    }
                     out.insert(
                         canon.clone(),
                         QualityTierConfig {
@@ -1023,21 +1078,43 @@ async fn upsert_profilarr_profile(
                             allowed: effective_allowed,
                             min_mb_per_min: q.min_mb_per_min,
                             max_mb_per_min: q.max_mb_per_min,
+                            group: parent_group.map(str::to_string),
                         },
                     );
                 }
             } else {
-                collect_profilarr_qualities(&q.qualities, effective_allowed, out);
+                let grp_name = q.name.trim();
+                let next_group = if grp_name.is_empty() {
+                    parent_group
+                } else {
+                    Some(grp_name)
+                };
+                collect_profilarr_qualities(
+                    &q.qualities,
+                    effective_allowed,
+                    next_group,
+                    out,
+                    group_to_best,
+                );
             }
         }
     }
-    collect_profilarr_qualities(&prof.qualities, true, &mut allowed_map);
+    collect_profilarr_qualities(
+        &prof.qualities,
+        true,
+        None,
+        &mut allowed_map,
+        &mut group_to_best,
+    );
 
     let tiers = build_canonical_tiers(&allowed_map);
     let cutoff = prof
         .cutoff_quality
         .as_deref()
-        .and_then(normalize_external_quality)
+        .and_then(|c| {
+            normalize_external_quality(c)
+                .or_else(|| group_to_best.get(&c.trim().to_ascii_lowercase()).cloned())
+        })
         .or_else(|| tiers.iter().find(|t| t.allowed).map(|t| t.name.clone()))
         .unwrap_or_else(|| "Bluray-1080p".to_string());
 
@@ -1073,6 +1150,7 @@ async fn upsert_trash_profile(
     name_to_cf_id: &BTreeMap<String, String>,
 ) -> Result<String> {
     let mut allowed_map: BTreeMap<String, QualityTierConfig> = BTreeMap::new();
+    let mut group_to_best: BTreeMap<String, String> = BTreeMap::new();
     for item in &prof.items {
         if item.items.is_empty() {
             if let Some(canon) = normalize_external_quality(&item.name) {
@@ -1083,12 +1161,23 @@ async fn upsert_trash_profile(
                         allowed: item.allowed,
                         min_mb_per_min: None,
                         max_mb_per_min: None,
+                        group: None,
                     },
                 );
             }
         } else {
+            let group_name = item.name.trim();
+            let group_opt = (!group_name.is_empty()).then(|| group_name.to_string());
+            let mut best_in_group: Option<(usize, String)> = None;
             for sub in &item.items {
                 if let Some(canon) = normalize_external_quality(sub) {
+                    let rank = CANONICAL_QUALITIES
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(&canon))
+                        .unwrap_or(usize::MAX);
+                    if best_in_group.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        best_in_group = Some((rank, canon.clone()));
+                    }
                     allowed_map.insert(
                         canon.clone(),
                         QualityTierConfig {
@@ -1096,9 +1185,13 @@ async fn upsert_trash_profile(
                             allowed: item.allowed,
                             min_mb_per_min: None,
                             max_mb_per_min: None,
+                            group: group_opt.clone(),
                         },
                     );
                 }
+            }
+            if let (Some(g), Some((_, best))) = (group_opt, best_in_group) {
+                group_to_best.insert(g.to_ascii_lowercase(), best);
             }
         }
     }
@@ -1107,7 +1200,10 @@ async fn upsert_trash_profile(
     let cutoff = prof
         .cutoff
         .as_deref()
-        .and_then(normalize_external_quality)
+        .and_then(|c| {
+            normalize_external_quality(c)
+                .or_else(|| group_to_best.get(&c.trim().to_ascii_lowercase()).cloned())
+        })
         .or_else(|| tiers.iter().find(|t| t.allowed).map(|t| t.name.clone()))
         .unwrap_or_else(|| "Bluray-1080p".to_string());
 
@@ -1226,6 +1322,7 @@ pub(crate) fn build_canonical_tiers(map: &BTreeMap<String, QualityTierConfig>) -
                 allowed: false,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                group: None,
             })
         })
         .collect()
@@ -1305,12 +1402,21 @@ pub(crate) fn map_arr_numeric_field(
             21 => Some("Korean".to_string()),
             _ => None,
         },
+        "IndexerFlagSpecification" => match v {
+            1 => Some("G_Freeleech".to_string()),
+            2 => Some("G_Halfleech".to_string()),
+            4 => Some("G_DoubleUpload".to_string()),
+            8 => Some("PTP_Golden".to_string()),
+            16 => Some("PTP_Approved".to_string()),
+            32 => Some("G_Internal".to_string()),
+            64 => Some("G_Scene".to_string()),
+            128 => Some("G_Freeleech75".to_string()),
+            256 => Some("G_Freeleech25".to_string()),
+            512 => Some("G_Nuked".to_string()),
+            _ => Some(v.to_string()),
+        },
         _ => Some(v.to_string()),
     }
-}
-
-pub(crate) fn map_trash_numeric_field(impl_name: &str, n: &serde_json::Number) -> Option<String> {
-    map_arr_numeric_field(impl_name, n, false)
 }
 
 fn slug_from_url(url: &str, fallback_name: &str) -> String {

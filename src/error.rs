@@ -5,11 +5,15 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use utoipa::ToSchema;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("{0}")]
     BadRequest(String),
+
+    #[error("{message}")]
+    Validation { message: String, details: Value },
 
     #[error("{0}")]
     Unauthorized(String),
@@ -33,7 +37,16 @@ pub enum AppError {
     Internal(#[from] anyhow::Error),
 }
 
-#[derive(Debug, Serialize)]
+impl AppError {
+    pub fn validation(message: impl Into<String>, details: Value) -> Self {
+        Self::Validation {
+            message: message.into(),
+            details,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct ErrorEnvelope {
     pub error: String,
     pub code: &'static str,
@@ -45,6 +58,12 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message, details) = match self {
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg, None),
+            AppError::Validation { message, details } => (
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                message,
+                Some(details),
+            ),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg, None),
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg, None),
             AppError::NotFound => (

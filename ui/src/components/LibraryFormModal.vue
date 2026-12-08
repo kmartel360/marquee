@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, Folder, Plus, X } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import FolderBrowser from '@/components/FolderBrowser.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
 import {
   MINIMUM_AVAILABILITY_OPTIONS,
   MONITOR_PRESET_OPTIONS,
@@ -78,11 +80,23 @@ const emit = defineEmits<{
   'request-delete-root-folder': [libraryId: string, rf: LibraryModalRootFolder]
 }>()
 
-const MEDIA_TYPES = [
-  { value: 'movies', label: 'Movies' },
-  { value: 'tv', label: 'TV Shows' },
-  { value: 'anime', label: 'Anime' },
-] as const
+const { t, te } = useI18n()
+
+const mediaTypeOptions = computed(() => [
+  { value: 'movies', label: t('common.movies') },
+  { value: 'tv', label: t('common.tvShows') },
+  { value: 'anime', label: t('common.anime') },
+] as const)
+
+function translateMinimumAvailability(value: string, fallback: string): string {
+  const key = `common.minimumAvailability.${value}`
+  return te(key) ? t(key) : fallback
+}
+
+function translateMonitorPreset(value: string, fallback: string): string {
+  const key = `common.monitorPresets.${value}`
+  return te(key) ? t(key) : fallback
+}
 
 const formType = ref('movies')
 const formName = ref('')
@@ -147,20 +161,36 @@ const libScanSummary = computed(() => {
   const parts: string[] = []
   if (activeMediaType.value === 'movies') {
     const opt = MINIMUM_AVAILABILITY_OPTIONS.find((o) => o.value === formMinAvailability.value)
-    parts.push(`Min. availability: ${opt?.label ?? formMinAvailability.value}`)
+    const label = translateMinimumAvailability(
+      formMinAvailability.value,
+      opt?.label ?? formMinAvailability.value,
+    )
+    parts.push(t('libraryModal.summaryMinAvailability', { value: label }))
   } else {
     const opt = MONITOR_PRESET_OPTIONS.find((o) => o.value === formMonitorPreset.value)
-    parts.push(`Monitor: ${opt?.label ?? formMonitorPreset.value}`)
-    parts.push(formUseSeasonFolders.value ? 'Season folders on' : 'Flat folders')
+    const label = translateMonitorPreset(
+      formMonitorPreset.value,
+      opt?.label ?? formMonitorPreset.value,
+    )
+    parts.push(t('libraryModal.summaryMonitor', { value: label }))
+    parts.push(
+      formUseSeasonFolders.value
+        ? t('libraryModal.summarySeasonFoldersOn')
+        : t('libraryModal.summaryFlatFolders'),
+    )
   }
-  parts.push(formMonitorOnScan.value ? 'Monitor on scan' : 'Scan unmonitored')
+  parts.push(
+    formMonitorOnScan.value
+      ? t('libraryModal.summaryMonitorOnScan')
+      : t('libraryModal.summaryScanUnmonitored'),
+  )
   return parts.join(' · ')
 })
 
 const libTagsSummary = computed(() =>
   parsedFormTags.value.length > 0
-    ? parsedFormTags.value.map((t) => `#${t}`).join(', ')
-    : 'No default tags',
+    ? parsedFormTags.value.map((tag) => `#${tag}`).join(', ')
+    : t('libraryModal.noDefaultTags'),
 )
 
 function initForm() {
@@ -223,26 +253,26 @@ function folderStatus(health: LibraryModalRootFolderHealth): {
   badgeClass: string
 } {
   if (!health.exists || !health.readable) {
-    return { label: 'Missing', variant: 'destructive', badgeClass: '' }
+    return { label: t('libraryModal.folderStatus.missing'), variant: 'destructive', badgeClass: '' }
   }
   if (!health.writable) {
     return {
-      label: 'Read-Only',
+      label: t('libraryModal.folderStatus.readOnly'),
       variant: 'outline',
-      badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
+      badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
     }
   }
   if (health.free_bytes != null && health.total_bytes != null && health.total_bytes > 0) {
     const pct = Math.min(100, Math.round(((health.total_bytes - health.free_bytes) / health.total_bytes) * 100))
     if (pct >= 90) {
       return {
-        label: 'Low Space',
+        label: t('libraryModal.folderStatus.lowSpace'),
         variant: 'outline',
-        badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
+        badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
       }
     }
   }
-  return { label: 'Healthy', variant: 'success', badgeClass: '' }
+  return { label: t('libraryModal.folderStatus.healthy'), variant: 'success', badgeClass: '' }
 }
 
 function closeModal() {
@@ -259,7 +289,7 @@ async function handleAddFolder(pathOverride?: string) {
 
   if (props.mode === 'create') {
     if (stagedFolders.value.some((p) => normalizeFolderPath(p) === path)) {
-      modalError.value = `Folder '${path}' is already staged.`
+      modalError.value = t('libraryModal.folderAlreadyStaged', { path })
       return
     }
     stagedFolders.value = [...stagedFolders.value, path]
@@ -281,7 +311,7 @@ async function handleAddFolder(pathOverride?: string) {
       showFolderBrowser.value = false
       emit('folders-changed')
     } catch (err) {
-      modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to add folder'
+      modalError.value = formatApiError(err, 'libraryModal.addFolderFailed')
     }
   }
 }
@@ -297,7 +327,7 @@ function makeStagedDefault(path: string) {
 async function submitModal() {
   const name = formName.value.trim()
   if (!name) {
-    modalError.value = 'Library name is required.'
+    modalError.value = t('libraryModal.nameRequired')
     return
   }
 
@@ -327,7 +357,7 @@ async function submitModal() {
         }),
       })
       emit('saved', {
-        message: `Library '${name}' created with ${rootPaths.length} folder(s)`,
+        message: t('libraryModal.createdNotice', { name, count: rootPaths.length }, rootPaths.length),
         library: created,
       })
       emit('close')
@@ -361,13 +391,13 @@ async function submitModal() {
         }),
       })
       emit('saved', {
-        message: `Updated library '${name}'`,
+        message: t('libraryModal.updatedNotice', { name }),
         library: updated,
       })
       emit('close')
     }
   } catch (err) {
-    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save library'
+    modalError.value = formatApiError(err, 'libraryModal.saveFailed')
   } finally {
     savingModal.value = false
   }
@@ -382,13 +412,13 @@ async function submitModal() {
     <Card
       role="dialog"
       aria-modal="true"
-      :aria-label="mode === 'create' ? 'Add Library' : 'Edit Library'"
+      :aria-label="mode === 'create' ? t('libraryModal.addTitle') : t('libraryModal.editTitle')"
       class="flex max-h-[90dvh] w-full max-w-2xl flex-col shadow-2xl"
     >
       <CardHeader class="flex-row items-start justify-between gap-3 shrink-0 border-b p-4 sm:p-6">
         <div class="min-w-0">
           <CardTitle class="flex flex-wrap items-center gap-2 text-base">
-            <span>{{ mode === 'create' ? 'Add Library' : 'Edit Library' }}</span>
+            <span>{{ mode === 'create' ? t('libraryModal.addTitle') : t('libraryModal.editTitle') }}</span>
             <Badge
               v-if="mode === 'edit' && library"
               variant="secondary"
@@ -400,12 +430,12 @@ async function submitModal() {
           <CardDescription>
             {{
               mode === 'create'
-                ? 'Attach one or more root folders. Default Quality Profile is optional — leave unset to match existing files on scan.'
-                : 'Update library name, attached folders, scan defaults, and default tags.'
+                ? t('libraryModal.createDescription')
+                : t('libraryModal.editDescription')
             }}
           </CardDescription>
         </div>
-        <Button size="icon" variant="ghost" aria-label="Close modal" class="shrink-0" @click="closeModal">
+        <Button size="icon" variant="ghost" :aria-label="t('libraryModal.closeAria')" class="shrink-0" @click="closeModal">
           <X class="size-4" />
         </Button>
       </CardHeader>
@@ -414,11 +444,11 @@ async function submitModal() {
         <!-- Media Type Picker (Create only) -->
         <div v-if="mode === 'create'" class="space-y-1.5 rounded-lg border bg-muted/20 p-3">
           <Label class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Media Type
+            {{ t('libraryModal.mediaType') }}
           </Label>
           <div class="grid grid-cols-3 gap-2">
             <button
-              v-for="mt in MEDIA_TYPES"
+              v-for="mt in mediaTypeOptions"
               :key="mt.value"
               type="button"
               class="rounded-md border px-3 py-2 text-xs font-medium transition-colors cursor-pointer"
@@ -437,21 +467,21 @@ async function submitModal() {
         <!-- ALWAYS VISIBLE: Core Name & Default Profile -->
         <div class="grid gap-3 sm:grid-cols-2">
           <div class="space-y-1">
-            <Label class="text-xs">Library Name</Label>
+            <Label class="text-xs">{{ t('libraryModal.libraryName') }}</Label>
             <Input
               v-model="formName"
-              placeholder="e.g. Movies or 4K Movies"
+              :placeholder="t('libraryModal.libraryNamePlaceholder')"
               class="h-10 text-base sm:h-9 sm:text-sm"
             />
           </div>
 
           <div class="space-y-1">
-            <Label class="text-xs">Default Quality Profile (Optional)</Label>
+            <Label class="text-xs">{{ t('libraryModal.defaultQualityProfile') }}</Label>
             <select
               v-model="formProfileId"
               class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-9 sm:text-sm"
             >
-              <option value="">None (Match existing files on scan)</option>
+              <option value="">{{ t('libraryModal.noDefaultProfileOption') }}</option>
               <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
                 {{ p.name }}
               </option>
@@ -463,14 +493,14 @@ async function submitModal() {
         <div class="space-y-2.5 rounded-lg border bg-muted/20 p-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <Label class="text-xs">
-              Root Folders ({{
-                mode === 'create'
-                  ? stagedFolders.length
-                  : (library?.root_folders.length ?? 0)
-              }})
+              {{
+                t('libraryModal.rootFoldersCount', {
+                  count: mode === 'create' ? stagedFolders.length : (library?.root_folders.length ?? 0),
+                })
+              }}
             </Label>
             <span class="text-[11px] text-muted-foreground">
-              New imports go to the Default folder
+              {{ t('libraryModal.rootFoldersHint') }}
             </span>
           </div>
 
@@ -490,9 +520,9 @@ async function submitModal() {
                 <Badge
                   v-if="idx === 0"
                   variant="outline"
-                  class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-300"
+                  class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-700 dark:text-sky-300"
                 >
-                  Default
+                  {{ t('libraryModal.defaultBadge') }}
                 </Badge>
               </div>
               <div class="flex items-center gap-2 shrink-0 font-sans">
@@ -503,13 +533,13 @@ async function submitModal() {
                   class="h-6 px-2 text-[10px]"
                   @click="makeStagedDefault(path)"
                 >
-                  Set Default
+                  {{ t('libraryModal.setDefault') }}
                 </Button>
                 <button
                   type="button"
                   class="text-muted-foreground hover:text-destructive cursor-pointer"
-                  aria-label="Remove folder"
-                  title="Remove folder"
+                  :aria-label="t('libraryModal.removeFolder')"
+                  :title="t('libraryModal.removeFolder')"
                   @click="removeStagedFolder(path)"
                 >
                   <X class="size-3.5" />
@@ -534,9 +564,9 @@ async function submitModal() {
                 <Badge
                   v-if="rf.is_default"
                   variant="outline"
-                  class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-300"
+                  class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-700 dark:text-sky-300"
                 >
-                  Default
+                  {{ t('libraryModal.defaultBadge') }}
                 </Badge>
                 <Badge
                   v-if="rf.health"
@@ -551,7 +581,7 @@ async function submitModal() {
                   v-if="rf.health?.free_bytes != null"
                   class="font-mono text-[11px] text-muted-foreground"
                 >
-                  {{ formatBytes(rf.health.free_bytes) }} free
+                  {{ t('libraryModal.freeSpace', { free: formatBytes(rf.health.free_bytes) }) }}
                 </span>
                 <Button
                   v-if="!rf.is_default && library.root_folders.length > 1"
@@ -561,13 +591,13 @@ async function submitModal() {
                   :disabled="settingDefaultRfId === rf.id"
                   @click="emit('set-default-root-folder', library.id, rf.id)"
                 >
-                  Set Default
+                  {{ t('libraryModal.setDefault') }}
                 </Button>
                 <button
                   type="button"
                   class="text-muted-foreground hover:text-destructive cursor-pointer"
-                  aria-label="Remove folder"
-                  title="Remove folder"
+                  :aria-label="t('libraryModal.removeFolder')"
+                  :title="t('libraryModal.removeFolder')"
                   @click="emit('request-delete-root-folder', library.id, rf)"
                 >
                   <X class="size-3.5" />
@@ -578,7 +608,7 @@ async function submitModal() {
               v-if="library.root_folders.length === 0"
               class="p-3 text-center text-xs text-muted-foreground"
             >
-              No folders attached yet.
+              {{ t('libraryModal.noFoldersAttached') }}
             </p>
           </div>
 
@@ -590,7 +620,7 @@ async function submitModal() {
               @keyup.enter="handleAddFolder()"
             />
             <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" @click="showFolderBrowser = !showFolderBrowser">
-              Browse
+              {{ t('libraryModal.browse') }}
             </Button>
             <Button
               size="sm"
@@ -600,7 +630,7 @@ async function submitModal() {
               @click="handleAddFolder()"
             >
               <Plus class="size-3" />
-              Add Folder
+              {{ t('libraryModal.addFolder') }}
             </Button>
           </div>
 
@@ -620,7 +650,7 @@ async function submitModal() {
             @click="libOpenScan = !libOpenScan"
           >
             <div class="min-w-0">
-              <div class="text-xs font-medium">Scan &amp; Lifecycle Defaults</div>
+              <div class="text-xs font-medium">{{ t('libraryModal.scanDefaultsTitle') }}</div>
               <div class="truncate text-[11px] text-muted-foreground">{{ libScanSummary }}</div>
             </div>
             <ChevronDown v-if="libOpenScan" class="size-4 shrink-0 text-muted-foreground" />
@@ -629,32 +659,32 @@ async function submitModal() {
 
           <div v-if="libOpenScan" class="space-y-3 border-t p-3.5">
             <div v-if="activeMediaType === 'movies'" class="space-y-1">
-              <Label class="text-xs text-muted-foreground">Default Min. Availability</Label>
+              <Label class="text-xs text-muted-foreground">{{ t('libraryModal.defaultMinAvailability') }}</Label>
               <select
                 v-model="formMinAvailability"
                 class="flex h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
               >
                 <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
+                  {{ translateMinimumAvailability(opt.value, opt.label) }}
                 </option>
               </select>
             </div>
             <div v-else class="grid gap-3 sm:grid-cols-2">
               <div class="space-y-1">
-                <Label class="text-xs text-muted-foreground">Default Monitor Preset</Label>
+                <Label class="text-xs text-muted-foreground">{{ t('libraryModal.defaultMonitorPreset') }}</Label>
                 <select
                   v-model="formMonitorPreset"
                   class="flex h-10 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-xs"
                 >
                   <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
-                    {{ opt.label }}
+                    {{ translateMonitorPreset(opt.value, opt.label) }}
                   </option>
                 </select>
               </div>
               <div class="flex items-end pb-1">
                 <label class="flex items-center gap-2 text-xs cursor-pointer">
                   <input v-model="formUseSeasonFolders" type="checkbox" class="accent-primary" />
-                  Use Season Folders
+                  {{ t('libraryModal.useSeasonFolders') }}
                 </label>
               </div>
             </div>
@@ -662,11 +692,11 @@ async function submitModal() {
             <div class="flex flex-wrap gap-4 pt-1">
               <label class="flex items-center gap-2 text-xs cursor-pointer">
                 <input v-model="formMonitorOnScan" type="checkbox" class="accent-primary" />
-                Monitor newly scanned items
+                {{ t('libraryModal.monitorNewlyScanned') }}
               </label>
               <label v-if="mode === 'edit'" class="flex items-center gap-2 text-xs cursor-pointer">
                 <input v-model="formEnabled" type="checkbox" class="accent-primary" />
-                Library enabled
+                {{ t('libraryModal.libraryEnabled') }}
               </label>
             </div>
           </div>
@@ -680,7 +710,7 @@ async function submitModal() {
             @click="libOpenTags = !libOpenTags"
           >
             <div class="min-w-0">
-              <div class="text-xs font-medium">Default Tags &amp; Routing</div>
+              <div class="text-xs font-medium">{{ t('libraryModal.defaultTagsTitle') }}</div>
               <div class="truncate text-[11px] text-muted-foreground">{{ libTagsSummary }}</div>
             </div>
             <ChevronDown v-if="libOpenTags" class="size-4 shrink-0 text-muted-foreground" />
@@ -689,19 +719,19 @@ async function submitModal() {
 
           <div v-if="libOpenTags" class="space-y-2.5 border-t p-3.5">
             <div class="space-y-1">
-              <Label class="text-xs text-muted-foreground">Default Tags (comma-separated)</Label>
+              <Label class="text-xs text-muted-foreground">{{ t('libraryModal.defaultTagsLabel') }}</Label>
               <Input
                 v-model="formDefaultTags"
-                placeholder="e.g. 4k, hdr, private-tracker"
+                :placeholder="t('libraryModal.defaultTagsPlaceholder')"
                 class="h-10 text-base sm:h-8 sm:text-sm"
               />
               <p class="text-[11px] text-muted-foreground">
-                Automatically applied to titles added or scanned into this library — used for Download Client, Indexer, Delay Profile, and Virtual Library routing.
+                {{ t('libraryModal.defaultTagsHint') }}
               </p>
             </div>
             <div v-if="parsedFormTags.length > 0" class="flex flex-wrap gap-1.5">
-              <Badge v-for="t in parsedFormTags" :key="t" variant="secondary" class="text-[11px]">
-                #{{ t }}
+              <Badge v-for="tag in parsedFormTags" :key="tag" variant="secondary" class="text-[11px]">
+                #{{ tag }}
               </Badge>
             </div>
           </div>
@@ -716,14 +746,14 @@ async function submitModal() {
       </CardContent>
 
       <div class="flex justify-end gap-2 border-t p-4 shrink-0 sm:px-6">
-        <Button size="sm" variant="ghost" @click="closeModal">Cancel</Button>
+        <Button size="sm" variant="ghost" @click="closeModal">{{ t('common.cancel') }}</Button>
         <Button size="sm" :disabled="savingModal || !formName.trim()" @click="submitModal">
           {{
             savingModal
-              ? 'Saving…'
+              ? t('common.saving')
               : mode === 'create'
-                ? 'Add Library'
-                : 'Save Changes'
+                ? t('libraryModal.addTitle')
+                : t('common.saveChanges')
           }}
         </Button>
       </div>

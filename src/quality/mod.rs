@@ -1,4 +1,5 @@
 pub mod scorer;
+pub mod seadex;
 pub mod simple;
 pub mod sync;
 
@@ -158,6 +159,61 @@ pub struct QualityTierConfig {
     pub min_mb_per_min: Option<f64>,
     #[serde(default)]
     pub max_mb_per_min: Option<f64>,
+    /// Optional Quality Group name (e.g. `"WEB 1080p"`). All tiers sharing the same non-empty
+    /// group name share an equal quality rank so Custom Format / Simple scores break ties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Compute the effective quality rank (lower = higher priority) for the tier at `idx`.
+/// Tiers belonging to the same non-empty `group` share the rank of the highest-ranked
+/// (lowest-index) member of that group.
+pub fn effective_tier_rank(qualities: &[QualityTierConfig], idx: usize) -> usize {
+    if let Some(group_name) = qualities
+        .get(idx)
+        .and_then(|q| q.group.as_deref())
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+    {
+        qualities
+            .iter()
+            .position(|q| {
+                q.group
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|g| g.eq_ignore_ascii_case(group_name))
+            })
+            .unwrap_or(idx)
+    } else {
+        idx
+    }
+}
+
+/// Resolve the effective quality rank for either a canonical tier name (e.g. `"WEBDL-1080p"`)
+/// or a quality group name (e.g. `"WEB 1080p"`).
+pub fn effective_quality_rank(
+    qualities: &[QualityTierConfig],
+    quality_or_group: &str,
+) -> Option<usize> {
+    let target = quality_or_group.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(idx) = qualities
+        .iter()
+        .position(|q| q.name.eq_ignore_ascii_case(target))
+    {
+        return Some(effective_tier_rank(qualities, idx));
+    }
+    qualities
+        .iter()
+        .position(|q| {
+            q.group
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|g| g.eq_ignore_ascii_case(target))
+        })
+        .map(|idx| effective_tier_rank(qualities, idx))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -207,6 +263,7 @@ impl QualityProfile {
                     allowed: false,
                     min_mb_per_min: None,
                     max_mb_per_min: None,
+                    group: None,
                 });
             }
         }
@@ -840,6 +897,7 @@ pub fn default_all_tiers(allowed: bool) -> Vec<QualityTierConfig> {
             allowed,
             min_mb_per_min: None,
             max_mb_per_min: None,
+            group: None,
         })
         .collect()
 }
@@ -1016,6 +1074,7 @@ pub async fn seed_defaults(db: &DatabaseConnection) -> Result<()> {
                 allowed: allowed_names.contains(q),
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                group: None,
             })
             .collect()
     };
@@ -1126,6 +1185,7 @@ async fn seed_simple_defaults(db: &DatabaseConnection) -> Result<()> {
                 allowed: allowed_names.contains(q),
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                group: None,
             })
             .collect()
     };

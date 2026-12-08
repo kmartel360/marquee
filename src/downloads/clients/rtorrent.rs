@@ -82,7 +82,16 @@ fn build_xmlrpc_call_typed(method: &str, params: &[XmlParam<'_>]) -> String {
     xml
 }
 
+const MAX_XMLRPC_DEPTH: usize = 16;
+
 fn parse_xmlrpc_value(s: &str) -> Option<(XmlVal, &str)> {
+    parse_xmlrpc_value_depth(s, 0)
+}
+
+fn parse_xmlrpc_value_depth(s: &str, depth: usize) -> Option<(XmlVal, &str)> {
+    if depth >= MAX_XMLRPC_DEPTH {
+        return None;
+    }
     let open = s.find("<value>")?;
     let mut rest = &s[open + 7..];
     rest = rest.trim_start();
@@ -110,7 +119,7 @@ fn parse_xmlrpc_value(s: &str) -> Option<(XmlVal, &str)> {
                 return Some((XmlVal::Array(items), &after_array[val_end + 8..]));
             }
             if cursor.starts_with("<value>") {
-                let (item, next) = parse_xmlrpc_value(cursor)?;
+                let (item, next) = parse_xmlrpc_value_depth(cursor, depth + 1)?;
                 items.push(item);
                 cursor = next;
             } else {
@@ -190,7 +199,13 @@ async fn xmlrpc_call_typed(
         .map_err(|e| e.without_url())
         .context("Failed to read rTorrent XML-RPC response")?;
 
-    if body.contains("<fault>") {
+    // Check specifically for an XML-RPC top-level <methodResponse><fault> rather than
+    // matching `<fault>` anywhere inside a torrent name.
+    let is_xmlrpc_fault = body
+        .find("<methodResponse>")
+        .map(|pos| body[pos + 16..].trim_start().starts_with("<fault>"))
+        .unwrap_or(false);
+    if is_xmlrpc_fault {
         let detail = body
             .split("<string>")
             .nth(1)

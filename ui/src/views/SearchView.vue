@@ -10,11 +10,13 @@ import {
   Tv,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch } from '@/lib/api'
 import {
   type DiscoverSearchItem,
@@ -28,6 +30,7 @@ import { useShellStore } from '@/stores/shell'
 
 type FilterTab = 'all' | 'library' | 'movies' | 'tv'
 
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -43,12 +46,12 @@ const libraries = ref<SearchLibraryOption[]>([])
 
 const activeTab = ref<FilterTab>('all')
 
-const searchTabs: readonly PageTabItem<FilterTab>[] = [
-  { id: 'all', label: 'All' },
-  { id: 'library', label: 'In Library' },
-  { id: 'movies', label: 'Movies' },
-  { id: 'tv', label: 'TV Shows' },
-]
+const searchTabs = computed<readonly PageTabItem<FilterTab>[]>(() => [
+  { id: 'all', label: t('common.all') },
+  { id: 'library', label: t('search.tabInLibrary') },
+  { id: 'movies', label: t('common.movies') },
+  { id: 'tv', label: t('common.tvShows') },
+])
 
 // Quick-add modal state
 const addTarget = ref<AddMediaCandidate | null>(null)
@@ -182,7 +185,7 @@ async function runSearch() {
       return
     }
     if (reqId !== searchSeq) return
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Search failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'search.searchFailed') : t('search.searchFailed')
   } finally {
     if (!controller.signal.aborted && reqId === searchSeq) {
       loading.value = false
@@ -200,9 +203,9 @@ onMounted(async () => {
 })
 
 watch(
-  searchQuery,
-  (q) => {
-    shell.setTitle(q ? `Search: ${q}` : 'Search')
+  [searchQuery, locale],
+  ([q]) => {
+    shell.setTitle(q ? t('search.pageTitleWithQuery', { query: q }) : t('search.pageTitle'))
   },
   { immediate: true },
 )
@@ -231,21 +234,21 @@ watch(
         <div class="min-w-0">
           <h1 class="break-words text-xl font-semibold tracking-tight">
             <template v-if="searchQuery">
-              Results for “{{ searchQuery }}”
+              {{ t('search.resultsHeading', { query: searchQuery }) }}
             </template>
             <template v-else>
-              Search Movies &amp; TV Shows
+              {{ t('search.emptyHeading') }}
             </template>
           </h1>
-          <p v-if="searchQuery && !loading" class="mt-0.5 text-xs text-muted-foreground">
-            {{ libraryResults.length }} in library · {{ discoverResults.length }} from TMDB
+          <p v-if="searchQuery && !loading" class="mt-0.5 text-sm tabular-nums text-muted-foreground">
+            {{ t('search.summaryCounts', { library: libraryResults.length, discover: discoverResults.length }) }}
           </p>
         </div>
 
         <PageTabs
           v-model="activeTab"
           :tabs="searchTabs"
-          aria-label="Filter search results"
+          :aria-label="t('search.filterTabsAria')"
         />
       </div>
 
@@ -253,7 +256,7 @@ watch(
       <div
         v-if="error"
         role="alert"
-        class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+        class="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
       >
         {{ error }}
       </div>
@@ -262,12 +265,12 @@ watch(
         v-if="!tmdbConfigured && searchQuery"
         class="rounded-md border bg-card p-3 text-xs text-muted-foreground"
       >
-        TMDB API key is not configured — showing local library matches only.
+        {{ t('search.tmdbNotConfigured') }}
         <RouterLink
           to="/settings/metadata"
           class="ml-1 font-medium text-foreground underline underline-offset-2"
         >
-          Configure TMDB in Settings → Metadata Providers
+          {{ t('search.configureTmdbLink') }}
         </RouterLink>
       </div>
 
@@ -276,7 +279,7 @@ watch(
         role="status"
         class="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
       >
-        TMDB search unavailable: {{ tmdbError }}
+        {{ t('search.tmdbUnavailable', { error: tmdbError }) }}
       </div>
 
       <!-- Empty query prompt -->
@@ -285,9 +288,10 @@ watch(
         class="flex min-h-[45dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
       >
         <Search class="size-10 text-muted-foreground/60" />
-        <h2 class="mt-3 text-base font-medium">Search across Marquee</h2>
+        <h2 class="mt-3 text-base font-medium">{{ t('search.promptTitle') }}</h2>
         <p class="mt-1 max-w-sm text-sm text-muted-foreground">
-          Use the search bar at the top of the app (or press <kbd class="rounded border bg-muted px-1.5 py-0.5 font-mono text-xs">Ctrl K</kbd>) to find movies, TV shows, and anime.
+          {{ t('search.promptDescriptionPrefix') }}
+          <kbd class="rounded border bg-muted px-1.5 py-0.5 font-mono text-xs">Ctrl K</kbd>{{ t('search.promptDescriptionSuffix') }}
         </p>
       </div>
 
@@ -297,7 +301,7 @@ watch(
         class="flex min-h-[40dvh] items-center justify-center gap-2 text-sm text-muted-foreground"
       >
         <LoaderCircle class="size-4 animate-spin" />
-        Searching…
+        {{ t('search.searching') }}
       </div>
 
       <!-- No results -->
@@ -306,9 +310,9 @@ watch(
         class="flex min-h-[40dvh] flex-col items-center justify-center rounded-xl border border-dashed p-10 text-center"
       >
         <Film class="size-10 text-muted-foreground/60" />
-        <h2 class="mt-3 text-base font-medium">No matches found</h2>
+        <h2 class="mt-3 text-base font-medium">{{ t('search.noMatchesTitle') }}</h2>
         <p class="mt-1 max-w-sm text-sm text-muted-foreground">
-          Try a different title, year, or filter tab.
+          {{ t('search.noMatchesDescription') }}
         </p>
       </div>
 
@@ -316,7 +320,7 @@ watch(
         <!-- Library Section -->
         <section v-if="filteredLibrary.length > 0" class="space-y-3">
           <h2 class="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
-            In Your Library ({{ filteredLibrary.length }})
+            {{ t('search.sectionLibrary', { count: filteredLibrary.length }) }}
           </h2>
           <div class="grid grid-cols-2 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             <RouterLink
@@ -365,7 +369,7 @@ watch(
         <!-- Discover (TMDB) Section -->
         <section v-if="filteredDiscover.length > 0" class="space-y-3">
           <h2 class="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
-            Movies &amp; TV Shows ({{ filteredDiscover.length }})
+            {{ t('search.sectionDiscover', { count: filteredDiscover.length }) }}
           </h2>
           <div class="grid grid-cols-2 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             <div
@@ -429,7 +433,7 @@ watch(
                   >
                     <RouterLink :to="`/media/${item.library_item_id}`">
                       <Check class="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                      In Library
+                      {{ t('search.inLibrary') }}
                     </RouterLink>
                   </Button>
                   <Button
@@ -440,7 +444,7 @@ watch(
                     @click="openAddModal(item)"
                   >
                     <Plus class="size-3.5" />
-                    Add to Library
+                    {{ t('search.addToLibrary') }}
                   </Button>
                 </div>
               </div>

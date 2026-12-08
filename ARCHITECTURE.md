@@ -31,8 +31,9 @@ Incoming HTTP Request
   └─ Subpath nesting (optional base_path derived from PUBLIC_URL; /healthz always also at root)
   └─ Route Groups:
        ├─ GET  /healthz                  → unauthenticated DB health + version check
+       ├─ GET  /api/docs                 → self-contained interactive OpenAPI 3.1 explorer
        ├─ GET  /api/v1/events            → SSE stream (no 30s timeout)
-       ├─ /api/v1/*                      → CSRF guard + 30s TimeoutLayer + JSON 404 fallback
+       ├─ /api/v1/*                      → CSRF guard (bypassed for X-Api-Key & Bearer) + 30s TimeoutLayer + JSON 404 fallback + /openapi.json
        ├─ /api/v3/*, /radarr/api/v3/*, /sonarr/api/v3/*
        │                                 → Arr v3 compatibility API (X-Api-Key or ?apikey=, 30s timeout)
        └─ /* fallback                    → rust-embed static assets or SPA index.html
@@ -41,7 +42,7 @@ Incoming HTTP Request
 
 ### Security Invariants
 - **Trusted Proxy Boundary (`src/middleware/proxy.rs`):** `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and Forward-Auth headers are honored **only** when the TCP peer IP matches `TRUSTED_PROXIES`.
-- **CSRF Guard (`src/middleware/security.rs`):** Cookie-authenticated state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) require `X-Requested-With: Marquee` and valid `Origin` checks. `X-Api-Key` requests bypass cookie CSRF.
+- **CSRF Guard (`src/middleware/security.rs`):** Cookie-authenticated state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) require `X-Requested-With: Marquee` and valid `Origin` checks. `X-Api-Key` and `Authorization: Bearer` API key requests bypass cookie CSRF.
 - **Secrets at Rest (`src/crypto.rs`, `src/db/settings_store.rs`):** Sensitive settings (OIDC secret, Plex tokens, API credentials, etc.) are encrypted with ChaCha20-Poly1305 using `MARQUEE_SECRET_KEY` or `$CONFIG_DIR/secret.key`.
 - **RBAC (`src/auth/permissions.rs`, `src/auth/extractor.rs`):** 9 active canonical permissions across 3 buckets (`library.*` & `calendar.view`, `queue.*`, `system.*`), computed as the union of a user's roles plus explicit per-user grant/deny overrides.
 
@@ -62,14 +63,15 @@ Incoming HTTP Request
 | `src/http_client.rs` | Shared `reqwest` (`rustls`) client factory with outbound HTTP/SOCKS5 proxy + `$CONFIG_DIR/certs/` custom CA loading |
 | `src/logging.rs` | `tracing` setup (pretty/JSON), rolling log files, and runtime log-level reload handle |
 | `src/events.rs` | `EventBus` (`AppEvent` broadcast) and `ScanJobStore` (in-memory scan progress tracking) |
-| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`, `profile_sync`, `prowlarr_sync`, `recycle_bin_cleanup`) with `TaskDeps` & concurrency guard + full v2 config backup bundle export/restore (settings, users/roles, libraries, clients, indexers, media servers, notifications, quality/delay profiles) |
+| `src/tasks.rs` | `TaskRegistry` background scheduler (`session_cleanup`, `config_backup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep`, `profile_sync`, `prowlarr_sync`, `anime_mapping_sync`, `metadata_refresh`, `library_rescan`, `recycle_bin_cleanup`) with `TaskDeps` & concurrency guard + full v2 config backup bundle export/restore + atomic SQLite `VACUUM INTO` DB snapshots |
+| `src/health.rs` | Centralized system health check engine (`RootFolderCheck`, `MountCheck`, `DownloadClientCheck`, `DownloadClientRootFolderCheck`, `IndexerStatusCheck`, `MediaServerCheck`, `FfprobeCheck`, `ReadOnlyModeCheck`) powering `/api/v1/system/health` and Arr v3 `/health` |
 | `src/automation/` | Autonomous media pipeline: `config.rs` (`automation.config` + encrypted Cross-Seed key), `delay.rs` (Delay Profiles, Paid NZB priority, Usenet propagation buffer, TVMaze pre-air guard, due-grab processor), `hygiene.rs` (malware/blocked-extension & `.rar`-safe archive inspection), `cdh.rs` (Completed/Failed Download Handling, mid-download malware kill, stalled cleanup, optional Cache → Array torrent relocation, hardlink-first import, post-seed cleanup, Cross-Seed webhook, 1× fallback search), `rss.rs` (RSS Sync with high-water cursors & Delay Profiles), and `sweep.rs` (bounded opt-in Missing/Upgrade Sweep with queue backpressure) |
 | `src/diagnostics.rs` | Live proxy & auth diagnostic payload |
 | `src/auth/` | `extractor.rs`, `permissions.rs`, `session.rs`, `oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`, `provisioning.rs`, `audit.rs`, `recovery.rs` |
 | `src/middleware/` | `proxy.rs`, `security.rs`, `rate_limit.rs`, `request_id.rs` |
-| `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/default delay profile), `settings_store.rs`, `entities/` (31 SeaORM entity modules) |
-| `src/library/` | `scanner.rs`, `parser.rs`, `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs`, `tvmaze.rs`, `fs.rs` |
-| `src/quality/` | `mod.rs`, `scorer.rs` (custom format & quality scoring), `simple.rs` (Simple Lifecycle Mode rules & auto-updating TRaSH/Dictionarry/custom bad-groups feed), `sync.rs` (TRaSH/Profilarr profile & format sync) |
+| `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/default delay profile), `settings_store.rs`, `entities/` (32 SeaORM entity modules) |
+| `src/library/` | `anime.rs` (AniList GraphQL client, Fribb `anime-lists` ETag-cached mapping sync, TheXEM scene-number mapping, TMDB Episode Group application), `scanner.rs`, `parser.rs` (including fansub/batch/CRC32/Dual Audio/10-bit/NCOP/NCED parsing), `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs` (including TMDB Episode Groups), `tvdb.rs` (optional TVDB v4 User-Supported PIN client), `tvmaze.rs`, `fs.rs` |
+| `src/quality/` | `mod.rs`, `scorer.rs` (custom format & quality scoring), `seadex.rs` (native SeaDex PocketBase API client & 6h `moka` cache), `simple.rs` (Simple Lifecycle Mode rules, curated anime presets, & auto-updating TRaSH/Dictionarry/custom bad-groups feed), `sync.rs` (TRaSH/Profilarr profile & format sync) |
 | `src/indexers/` | `client.rs` (Newznab/Torznab), `prowlarr.rs`, `search.rs`, `ReleaseTokenStore` |
 | `src/downloads/` | `manager.rs` + `clients/` (`qbittorrent.rs` (cookie + v5.2+ API key), `transmission.rs`, `deluge.rs`, `rtorrent.rs`, `blackhole.rs`, `sabnzbd.rs`, `nzbget.rs`) |
 | `src/media_servers/` | Media server integration client (`client.rs`) for library refresh / connectivity, plus `plex_discovery.rs` (`PlexDiscoveryStore`) for Plex.tv PIN OAuth & server discovery |
@@ -99,6 +101,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 17. `m20260117_000001_media_server_triggers` — `media_servers` (`notify_on_rename`, `notify_on_delete`)
 18. `m20260118_000001_notification_events` — `notification_channels` (`on_rename`, `on_delete`, `on_download_failed`)
 19. `m20260119_000001_media_unique_indexes` — unique indexes on `seasons(media_item_id, season_number)`, `episodes(media_item_id, season_number, episode_number)`, and `media_files(version_target_id, relative_path)`
+20. `m20260120_000001_anime_foundation` — anime cross-IDs (`anilist_id`, `anidb_id`, `mal_id`), `episode_ordering`, `tmdb_episode_group_id`, and `aliases_json` on `media_items`; `scene_season_number`/`scene_episode_number`/`scene_absolute_number` on `episodes`; and cached `anime_id_mappings` table
 
 ### Frontend (`ui/src/`)
 
@@ -106,9 +109,10 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 | :--- | :--- |
 | `ui/src/main.ts`, `App.vue` | Vue 3 app bootstrap, Pinia, Vue Router |
 | `ui/src/router/index.ts` | Client-side routes (`/`, `/queue`, `/calendar`, `/library/:libraryId`, `/virtual-library/:virtualLibraryId`, `/media/:id`, `/search`, `/account/*`, `/settings/*`, `/setup`, `/login`) and auth/setup navigation guards |
-| `ui/src/stores/` | Pinia stores: `auth.ts`, `dashboard.ts`, `appearance.ts`, `shell.ts` (+ Vitest specs) |
-| `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `clipboard.ts` (HTTPS + plain-HTTP clipboard fallback), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
-| `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `DownloadClientFormModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `IndexerFormModal.vue`, `LibraryFormModal.vue`, `LibraryScrubber.vue`, `MediaServerFormModal.vue`, `PageTabs.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
+| `ui/src/i18n/` | `vue-i18n` v11 bootstrap (`index.ts`), locale registry & browser-language resolver (`locales.ts`), and canonical English catalog (`locales/en.json`) with lazy-loaded non-default locale support |
+| `ui/src/stores/` | Pinia stores: `auth.ts`, `dashboard.ts`, `appearance.ts`, `locale.ts`, `shell.ts` (+ Vitest specs) |
+| `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `clipboard.ts` (HTTPS + plain-HTTP clipboard fallback), `format.ts` (locale-aware `Intl` date/number/relative-time helpers), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
+| `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `AnimeMetadataPanel.vue`, `DownloadClientFormModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `IndexerFormModal.vue`, `LibraryFormModal.vue`, `LibraryScrubber.vue`, `MediaServerFormModal.vue`, `PageTabs.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
 | `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `CalendarView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
 | `ui/vite.config.ts` | Custom Vite plugins (`lucideDirectImports`, `rekaDirectImports`) to avoid Rollup traversing unused barrel modules, plus dev proxy to `127.0.0.1:9898` |
 
@@ -117,7 +121,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 End-to-end Rust integration tests are consolidated into a single test binary (`tests/integration/main.rs`) that boots the real Axum router against temporary SQLite databases (with `wiremock` for external HTTP services) via `tests/integration/common/mod.rs`:
 - `smoke.rs`, `milestone2_auth_proxy.rs`, `milestone3_providers.rs`, `milestone4_settings_ops.rs`, `security_hardening.rs`
 - `phase1a_library.rs`, `option_a_scanner_seasons.rs`, `option_b_quality_profiles.rs`, `option_c_indexers.rs`, `option_d_download_clients.rs`
-- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `notifications.rs`, `calendar.rs`, `autonomous_loop.rs`, `calendar.rs`
+- `media_lifecycle.rs`, `media_management.rs`, `media_servers.rs`, `native_api_foundation.rs`, `notifications.rs`, `calendar.rs`, `autonomous_loop.rs`, `anime_foundation.rs`
 
 ---
 
@@ -127,22 +131,23 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 
 | Prefix | Module | Purpose |
 | :--- | :--- | :--- |
-| `/healthz`, `/api/v1/health` | `routes/mod.rs` | Health check + DB engine status |
+| `/healthz`, `/api/v1/health`, `/api/v1/openapi.json`, `/api/docs` | `routes/mod.rs`, `routes/openapi.rs` | Health check + DB engine status, auto-generated OpenAPI 3.1 spec (`utoipa` covering Health, System, Library, Wanted, Tags, Calendar, Quality, Indexers, Downloads, Media Servers & Notifications), and self-contained interactive API explorer |
 | `/api/v1/events` | `routes/system.rs` | SSE stream (`scan_started`, `scan_progress`, `scan_completed`, `scan_failed`, `media_updated`, `queue_updated`, `download_imported`, `download_failed`) |
 | `/api/v1/auth/*` | `routes/auth.rs`, `routes/providers.rs` | Setup (Quick/Full first-run wizard + pre-auth backup restore), persisted onboarding state & checklist (`/onboarding`), login/logout, session bootstrap, self-service profile, OIDC, Plex PIN, Jellyfin/Emby, Forward-Auth, user preferences |
 | `/api/v1/iam/*` | `routes/iam.rs` | Users, roles, permissions, policy overrides |
 | `/api/v1/security/*` | `routes/security.rs` | Active sessions, API keys, audit logs |
-| `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), delay profiles (`/settings/delay-profiles`), metadata (TMDB) settings |
-| `/api/v1/system/*`, `/api/v1/logs/*` | `routes/system.rs`, `routes/logs.rs` | Tasks, backups, diagnostics, live logs & client log ingestion |
-| `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, media items/seasons/episodes/files (including manual episode matching and file deletion) |
+| `/api/v1/settings/*` | `routes/settings.rs`, `routes/libraries.rs` | General/proxy settings, auth provider config, automation & seeding config (`/settings/automation`), delay profiles (`/settings/delay-profiles`), metadata (TMDB, TVMaze, optional TVDB v4 User PIN `/settings/metadata/tvdb/test`, and `/settings/metadata/anime/sync-mappings`) settings |
+| `/api/v1/system/*`, `/api/v1/logs/*` | `routes/system.rs`, `routes/logs.rs` | System status (`/status`), unified dashboard summary (`/summary`), root folder disk space (`/diskspace`), tasks, backups, diagnostics, live logs & client log ingestion |
+| `/api/v1/libraries/*`, `/api/v1/library/*` | `routes/libraries.rs`, `routes/native_api.rs` | Libraries, virtual libraries, root folders, filesystem browse, scan triggers, paginated/filterable media items (`tmdb_id`/`tvdb_id`/`imdb_id`/`tag`/`monitored`/`has_file`), unified `/lookup`, paginated `/files` with absolute paths & track languages, episode listings & bulk monitoring (`/items/{id}/episodes`, `/episodes/monitoring`), TMDB Episode Groups (`/items/{id}/episode-groups`, `/episode-ordering`), anime enrichment (`/items/{id}/anime-enrich`), franchise relations (`/items/{id}/anime-relations`), and SeaDex lookup (`/items/{id}/seadex`) |
+| `/api/v1/wanted/*`, `/api/v1/tags/*` | `routes/native_api.rs` | Paginated missing media (`/wanted/missing`), cutoff-unmet targets (`/wanted/cutoff`), and first-class tag registry (`/tags`) |
 | `/api/v1/calendar/*` | `routes/calendar.rs` | Unified release & episode air-date calendar (`GET /api/v1/calendar`) and iCal subscription feed (`GET /api/v1/calendar/feed.ics`) |
 | `/api/v1/media-management/*` | `routes/media_management.rs` | Naming templates, file management, import exclusions, mediainfo/re-scan |
-| `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles (Simple Lifecycle Mode + TRaSH/Profilarr advanced), custom formats, community bad-groups feed (`/bad-groups`), profile sync sources, global size limits, live simulator |
-| `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD, Prowlarr sync & removal, release search & grab |
-| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD, queue inspection, tracked downloads (`/tracked`, `/candidates`, `/retry-import`, `/manual-import`, `/dismiss`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
-| `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections, Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |
-| `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & test delivery |
-| `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs`, `routes/arr_v3_read.rs`, `routes/arr_v3_write.rs` | Sonarr/Radarr v3 compatibility layer for external apps (Recyclarr, Profilarr, Seerr/Overseerr/Jellyseerr, Bazarr, Homepage/Homarr): profiles, custom formats, delay profiles, movies/moviefiles, series/episodes/episodefiles, tags, commands, queue, calendar, wanted/missing/cutoff, diskspace, language/languageprofile, naming/media management, parse, health, history + `/api` version discovery |
+| `/api/v1/quality/*` | `routes/quality.rs` | Quality profiles (`GET/POST /profiles`, `GET/PUT/DELETE /profiles/{id}`, Simple Lifecycle Mode + curated anime presets `/anime-presets` + TRaSH/Profilarr advanced), custom formats (`GET/POST /formats`, `GET/PUT/DELETE /formats/{id}`), community bad-groups feed (`/bad-groups`), profile sync sources, global size limits, live simulator |
+| `/api/v1/indexers/*` | `routes/indexers.rs` | Indexer CRUD (`GET/POST /`, `GET/PUT/DELETE /{id}`), presets (`/presets` including AnimeTosho & Nyaa.si), Prowlarr sync & removal, release search (with dual-format anime search & alias/scene matching) & grab |
+| `/api/v1/downloads/*` | `routes/downloads.rs` | Download client CRUD (`GET/POST /clients`, `GET/PUT/DELETE /clients/{id}`), queue inspection, tracked downloads (`/tracked`, `/candidates`, `/retry-import`, `/manual-import`, `/dismiss`), delayed grabs (`/delayed`, `/grab-now`), activity history (`/history`), remote path mappings, blocklist |
+| `/api/v1/media-servers/*` | `routes/media_servers.rs` | Media server connections (`GET/POST /`, `GET/PUT/DELETE /{id}`), Plex PIN OAuth server discovery (`/plex/pin`), test & library refresh |
+| `/api/v1/notifications/*` | `routes/notifications.rs` | Notification channels & HMAC-SHA256 signed webhooks (`GET/POST /`, `GET/PUT/DELETE /{id}`) & test delivery |
+| `/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*` | `routes/arr_v3.rs`, `routes/arr_v3_read.rs`, `routes/arr_v3_write.rs` | Legacy Sonarr/Radarr v3 compatibility bridge (Recyclarr, Profilarr, Seerr/Overseerr/Jellyseerr, Bazarr, Maintainerr, Homepage/Homarr): profiles, custom formats, delay profiles, movies (`PUT /movie` + `/{id}`, `DELETE` with `library.delete` & exclusions), `moviefile` (`GET`/`DELETE`), series (`PUT /series` + `/{id}`), episodes/`episodefile` (`GET`/`DELETE`), tags, commands (`*Search`, `Rescan*`, `Refresh*`, `RssSync`), `queue`/`queue/details`/`queue/status`, calendar, wanted/missing/cutoff, diskspace, language/languageprofile, naming/media management, parse, health, history + `/api` version discovery |
 
 ---
 
@@ -151,7 +156,7 @@ All native endpoints live under `/api/v1` (relative to `PUBLIC_URL` base path if
 ### A. Authentication & Session Lifecycle
 1. Client sends credentials (local, OIDC callback, Plex PIN poll, Jellyfin/Emby, or trusted Forward-Auth headers).
 2. Backend verifies identity, provisions/maps roles (`src/auth/provisioning.rs`), records an audit log (`src/auth/audit.rs`), creates a session token, stores its SHA-256 hash in `sessions`, caches it in `SessionStore` (`moka`), and sets an `HttpOnly`, `SameSite=Lax` (`Secure` on HTTPS) cookie.
-3. Subsequent requests resolve `AuthUser` via `src/auth/extractor.rs` (session cookie or `X-Api-Key`), checking cached permissions before handler execution.
+3. Subsequent requests resolve `AuthUser` via `src/auth/extractor.rs` (session cookie, `Authorization: Bearer`, or `X-Api-Key` with 5-minute debounced `last_used_at` writes), checking cached permissions before handler execution.
 
 ### B. Media Discovery → Grab → Import → Notify
 1. **Library Scan (`src/library/scanner.rs`):** Walks root folders, parses filenames (`parser.rs`), probes media metadata (`mediainfo.rs` via `ffprobe`), enriches via TMDB (`tmdb.rs`), upserts `media_items`/`seasons`/`episodes`/`media_files`, and broadcasts `AppEvent::Scan*` events over `EventBus`.

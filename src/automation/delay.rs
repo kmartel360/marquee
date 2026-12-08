@@ -6,13 +6,19 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, Qu
 use uuid::Uuid;
 
 use crate::{
-    automation::config::AutomationConfig,
+    automation::{BlocklistIndex, config::AutomationConfig},
     crypto::SecretKey,
     db::entities::{
-        delay_profiles, download_blocklist, media_items, pending_delayed_grabs, tracked_downloads,
+        custom_formats, delay_profiles, download_blocklist, media_files, media_items,
+        pending_delayed_grabs, quality_profiles, tracked_downloads, version_targets,
     },
     downloads::manager::{GrabReleaseRequest, grab_release},
     events::AppEvent,
+    quality::{
+        CustomFormat, QualityProfile, effective_quality_rank, load_global_size_limits,
+        preset_size_limits,
+        scorer::{ScoreContext, is_upgrade, score_release_with_context},
+    },
     tasks::TaskDeps,
 };
 
@@ -217,16 +223,37 @@ pub async fn upsert_pending_delayed_grab(
         .all(db)
         .await?;
 
+    // Resolve the target's QualityProfile so pending grabs are ranked using the profile's
+    // custom tier order and Quality Groups (falling back to global canonical rank if unset).
+    let target_profile_tiers: Option<Vec<crate::quality::QualityTierConfig>> =
+        if let Some(vt) = version_targets::Entity::find_by_id(&input.version_target_id)
+            .one(db)
+            .await?
+            && let Some(pid) = vt.quality_profile_id
+            && let Some(pm) = quality_profiles::Entity::find_by_id(&pid).one(db).await?
+        {
+            Some(QualityProfile::from_model(pm).qualities)
+        } else {
+            None
+        };
+    let rank_quality = |q: Option<&str>| -> usize {
+        let Some(name) = q else {
+            return usize::MAX;
+        };
+        if let Some(tiers) = &target_profile_tiers {
+            effective_quality_rank(tiers, name)
+                .unwrap_or_else(|| crate::library::lifecycle::quality_rank(name))
+        } else {
+            crate::library::lifecycle::quality_rank(name)
+        }
+    };
+
     let now = Utc::now().fixed_offset();
     let new_proto = canonical_protocol(&input.protocol);
     let pref_proto = canonical_protocol(&input.preferred_protocol);
     let new_is_pref = new_proto == pref_proto;
     let new_cf = input.custom_format_score.unwrap_or(0);
-    let new_q_rank = input
-        .quality
-        .as_deref()
-        .map(crate::library::lifecycle::quality_rank)
-        .unwrap_or(usize::MAX);
+    let new_q_rank = rank_quality(input.quality.as_deref());
 
     for row in &existing {
         if row
@@ -237,11 +264,7 @@ pub async fn upsert_pending_delayed_grab(
             return Ok(false);
         }
         let cur_is_pref = canonical_protocol(&row.protocol) == pref_proto;
-        let cur_q_rank = row
-            .quality
-            .as_deref()
-            .map(crate::library::lifecycle::quality_rank)
-            .unwrap_or(usize::MAX);
+        let cur_q_rank = rank_quality(row.quality.as_deref());
         let cur_cf = row.custom_format_score.unwrap_or(0);
         // Keep existing pending grab if it is strictly better on preferred protocol,
         // or same protocol with strictly higher quality tier (lower rank index),
@@ -337,6 +360,17 @@ pub async fn supersede_pending_for_slot(
 /// Process all `pending_delayed_grabs` whose `grab_after_at <= now`.
 /// Invoked on every 60s CDH tick.
 pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
+    if crate::library::media_management::is_read_only_effective(
+        &deps.db,
+        &deps.secret_key,
+        deps.config.read_only_mode,
+    )
+    .await
+    {
+        tracing::info!("skipping due delayed grabs because Read-Only Safe Mode is active");
+        return Ok(0);
+    }
+
     let now = Utc::now().fixed_offset();
     let due = pending_delayed_grabs::Entity::find()
         .filter(pending_delayed_grabs::Column::State.eq("pending"))
@@ -352,12 +386,9 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         .await
         .unwrap_or_default();
 
-    let blocklisted: HashSet<String> = download_blocklist::Entity::find()
-        .all(&deps.db)
-        .await?
-        .into_iter()
-        .map(|b| b.release_title.trim().to_ascii_lowercase())
-        .collect();
+    let blocklist = BlocklistIndex::from_models(
+        download_blocklist::Entity::find().all(&deps.db).await?,
+    );
 
     let active_tracked = tracked_downloads::Entity::find()
         .filter(tracked_downloads::Column::State.is_in([
@@ -377,27 +408,78 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         .await?
         .len();
 
-    // Track active slots per individual episode_id (or "" for movies/whole-target) so an active
-    // season pack ["ep1","ep2"] properly suppresses a due single-episode delayed grab ["ep1"].
-    let mut active_slots: HashSet<(String, String)> = HashSet::new();
+    // Track active queued downloads per individual episode_id (or "" for movies/whole-target)
+    // so QueueSpecification can compare overlapping active downloads against due delayed grabs.
+    let mut active_by_slot: HashMap<(String, String), Vec<tracked_downloads::Model>> =
+        HashMap::new();
     for t in active_tracked {
-        if let Some(vt) = t.version_target_id {
+        if let Some(vt) = t.version_target_id.clone() {
             let eps: Vec<String> = serde_json::from_str(&t.episode_ids_json).unwrap_or_default();
             if eps.is_empty() {
-                active_slots.insert((vt, String::new()));
+                active_by_slot
+                    .entry((vt, String::new()))
+                    .or_default()
+                    .push(t);
             } else {
                 for ep in eps {
-                    active_slots.insert((vt.clone(), ep));
+                    active_by_slot
+                        .entry((vt.clone(), ep))
+                        .or_default()
+                        .push(t.clone());
                 }
             }
         }
     }
 
-    let media_types: HashMap<String, String> = media_items::Entity::find()
+    let items_map: HashMap<String, media_items::Model> = media_items::Entity::find()
         .all(&deps.db)
         .await?
         .into_iter()
-        .map(|m| (m.id, m.media_type))
+        .map(|m| (m.id.clone(), m))
+        .collect();
+    let targets_map: HashMap<String, version_targets::Model> = version_targets::Entity::find()
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|t| (t.id.clone(), t))
+        .collect();
+    let mut files_by_slot: HashMap<(String, Option<String>), media_files::Model> = HashMap::new();
+    for f in media_files::Entity::find().all(&deps.db).await? {
+        files_by_slot.insert((f.version_target_id.clone(), f.episode_id.clone()), f);
+    }
+
+    let global_limits = load_global_size_limits(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_else(|_| preset_size_limits("trash"));
+    let simple_map =
+        crate::quality::simple::load_simple_profile_configs(&deps.db, &deps.secret_key)
+            .await
+            .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(&deps.db, &deps.secret_key)
+        .await
+        .unwrap_or_default();
+    let profiles_map: HashMap<String, QualityProfile> = quality_profiles::Entity::find()
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(|m| {
+            let id = m.id.clone();
+            let mut p = QualityProfile::from_model(m).with_global_size_limits(&global_limits);
+            let sc = simple_map.get(&p.id).cloned().unwrap_or_else(|| {
+                crate::quality::simple::SimpleProfileConfig::for_profile(
+                    &p.source,
+                    !p.format_scores.is_empty(),
+                )
+            });
+            p.simple_config = Some(sc);
+            (id, p)
+        })
+        .collect();
+    let formats: Vec<CustomFormat> = custom_formats::Entity::find()
+        .all(&deps.db)
+        .await?
+        .into_iter()
+        .map(CustomFormat::from_model)
         .collect();
 
     let mut grabbed_count = 0usize;
@@ -406,22 +488,6 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         if active_count >= cfg.max_active_downloads || recent_grabs >= cfg.max_auto_grabs_per_hour {
             break;
         }
-        let row_eps: Vec<String> = serde_json::from_str(&row.episode_ids_json).unwrap_or_default();
-        let slot_busy = if row_eps.is_empty() {
-            active_slots.contains(&(row.version_target_id.clone(), String::new()))
-        } else {
-            row_eps
-                .iter()
-                .any(|ep| active_slots.contains(&(row.version_target_id.clone(), ep.clone())))
-        };
-        if blocklisted.contains(&row.release_title.trim().to_ascii_lowercase()) || slot_busy {
-            let mut active: pending_delayed_grabs::ActiveModel = row.into();
-            active.state = Set("cancelled".to_string());
-            active.updated_at = Set(Utc::now().fixed_offset());
-            let _ = active.update(&deps.db).await;
-            continue;
-        }
-
         let Ok(raw_url) = deps.secret_key.decrypt(&row.download_url_enc) else {
             tracing::warn!(
                 delayed_id = %row.id,
@@ -433,6 +499,141 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
             let _ = active.update(&deps.db).await;
             continue;
         };
+
+        if blocklist.is_blocked(&row.release_title, None, Some(&raw_url)) {
+            let mut active: pending_delayed_grabs::ActiveModel = row.into();
+            active.state = Set("cancelled".to_string());
+            active.updated_at = Set(Utc::now().fixed_offset());
+            let _ = active.update(&deps.db).await;
+            continue;
+        }
+
+        let row_eps: Vec<String> = serde_json::from_str(&row.episode_ids_json).unwrap_or_default();
+        let item_opt = items_map.get(&row.media_item_id);
+        let profile_opt = targets_map
+            .get(&row.version_target_id)
+            .and_then(|vt| vt.quality_profile_id.as_deref())
+            .and_then(|pid| profiles_map.get(pid));
+        let item_orig_lang = item_opt.and_then(|i| i.original_language.as_deref());
+        let item_runtime = item_opt.and_then(|i| i.runtime_mins);
+        let effective_runtime = if row_eps.len() > 1 {
+            item_runtime.map(|r| r.saturating_mul(row_eps.len() as i32))
+        } else {
+            item_runtime
+        };
+
+        // Collect overlapping active queued downloads
+        let mut overlapping_queued: Vec<&tracked_downloads::Model> = Vec::new();
+        if row_eps.is_empty() {
+            if let Some(list) = active_by_slot.get(&(row.version_target_id.clone(), String::new()))
+            {
+                overlapping_queued.extend(list.iter());
+            }
+        } else {
+            for ep in &row_eps {
+                if let Some(list) = active_by_slot.get(&(row.version_target_id.clone(), ep.clone()))
+                {
+                    for td in list {
+                        if !overlapping_queued.iter().any(|e| e.id == td.id) {
+                            overlapping_queued.push(td);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-evaluate against active queue AND on-disk files in case the slot was filled/upgraded
+        // while this grab was waiting in the delay window.
+        let still_needed = if let Some(prof) = profile_opt {
+            let cand_ctx = ScoreContext {
+                size_bytes: row.size_bytes.map(|s| s.max(0) as u64),
+                runtime_mins: effective_runtime,
+                indexer_flags: &[],
+                original_language: item_orig_lang,
+                community_bad_groups: &bad_groups.groups,
+                seadex_match: None,
+            };
+            let cand_eval =
+                score_release_with_context(&row.release_title, prof, &formats, &cand_ctx);
+
+            let blocked_by_queue = overlapping_queued.iter().any(|queued| {
+                let q_ctx = ScoreContext {
+                    size_bytes: queued.size_bytes.map(|s| s.max(0) as u64),
+                    runtime_mins: effective_runtime,
+                    indexer_flags: &[],
+                    original_language: item_orig_lang,
+                    community_bad_groups: &bad_groups.groups,
+                seadex_match: None,
+                };
+                let q_eval =
+                    score_release_with_context(&queued.release_title, prof, &formats, &q_ctx);
+                !is_upgrade(&q_eval, &cand_eval, prof).should_upgrade
+            });
+
+            if blocked_by_queue || !cand_eval.accepted {
+                false
+            } else if row_eps.is_empty() {
+                match files_by_slot.get(&(row.version_target_id.clone(), None)) {
+                    None => true,
+                    Some(existing_file) => {
+                        let fname = existing_file
+                            .original_filename
+                            .as_deref()
+                            .unwrap_or(&existing_file.relative_path);
+                        let cur_ctx = ScoreContext {
+                            size_bytes: Some(existing_file.size_bytes.max(0) as u64),
+                            runtime_mins: effective_runtime,
+                            indexer_flags: &[],
+                            original_language: item_orig_lang,
+                            community_bad_groups: &bad_groups.groups,
+                seadex_match: None,
+                        };
+                        let cur_eval =
+                            score_release_with_context(fname, prof, &formats, &cur_ctx);
+                        is_upgrade(&cur_eval, &cand_eval, prof).should_upgrade
+                    }
+                }
+            } else {
+                row_eps.iter().any(|ep_id| {
+                    match files_by_slot.get(&(row.version_target_id.clone(), Some(ep_id.clone()))) {
+                        None => true,
+                        Some(existing_file) => {
+                            let fname = existing_file
+                                .original_filename
+                                .as_deref()
+                                .unwrap_or(&existing_file.relative_path);
+                            let cur_ctx = ScoreContext {
+                                size_bytes: Some(existing_file.size_bytes.max(0) as u64),
+                                runtime_mins: item_runtime,
+                                indexer_flags: &[],
+                                original_language: item_orig_lang,
+                                community_bad_groups: &bad_groups.groups,
+                seadex_match: None,
+                            };
+                            let cur_eval =
+                                score_release_with_context(fname, prof, &formats, &cur_ctx);
+                            is_upgrade(&cur_eval, &cand_eval, prof).should_upgrade
+                        }
+                    }
+                })
+            }
+        } else if !overlapping_queued.is_empty() {
+            false
+        } else if row_eps.is_empty() {
+            !files_by_slot.contains_key(&(row.version_target_id.clone(), None))
+        } else {
+            row_eps.iter().any(|ep_id| {
+                !files_by_slot.contains_key(&(row.version_target_id.clone(), Some(ep_id.clone())))
+            })
+        };
+
+        if !still_needed {
+            let mut active: pending_delayed_grabs::ActiveModel = row.into();
+            active.state = Set("superseded".to_string());
+            active.updated_at = Set(Utc::now().fixed_offset());
+            let _ = active.update(&deps.db).await;
+            continue;
+        }
 
         // Atomically claim this pending row so a concurrent `grab_delayed_now` or tick cannot double-grab it.
         let claimed = pending_delayed_grabs::Entity::update_many()
@@ -452,11 +653,9 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
             continue;
         }
 
-        let episode_ids: Vec<String> =
-            serde_json::from_str(&row.episode_ids_json).unwrap_or_default();
-        let media_type = media_types
-            .get(&row.media_item_id)
-            .cloned()
+        let episode_ids = row_eps.clone();
+        let media_type = item_opt
+            .map(|i| i.media_type.clone())
             .unwrap_or_else(|| "movies".to_string());
 
         match grab_release(
@@ -483,8 +682,33 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
         )
         .await
         {
-            Ok(_) => {
+            Ok(grabbed_res) => {
                 let vt_id = row.version_target_id.clone();
+                let tracked_stub = tracked_downloads::Model {
+                    id: grabbed_res.tracked_download_id,
+                    client_id: grabbed_res.client_id,
+                    external_id: grabbed_res.external_id,
+                    protocol: row.protocol.clone(),
+                    category: None,
+                    release_title: row.release_title.clone(),
+                    indexer_id: row.indexer_id.clone(),
+                    indexer_name: row.indexer_name.clone(),
+                    media_item_id: Some(row.media_item_id.clone()),
+                    version_target_id: Some(vt_id.clone()),
+                    episode_ids_json: row.episode_ids_json.clone(),
+                    quality: row.quality.clone(),
+                    custom_format_score: row.custom_format_score,
+                    size_bytes: row.size_bytes,
+                    state: "queued".to_string(),
+                    status_message: None,
+                    retry_count: 0,
+                    fallback_triggered: false,
+                    files_checked: false,
+                    stalled_since: None,
+                    grabbed_at: Utc::now().fixed_offset(),
+                    imported_at: None,
+                    updated_at: Utc::now().fixed_offset(),
+                };
                 let mut active: pending_delayed_grabs::ActiveModel = row.into();
                 active.state = Set("grabbed".to_string());
                 active_count += 1;
@@ -492,10 +716,16 @@ pub async fn process_due_delayed_grabs(deps: &TaskDeps) -> Result<usize> {
                 active.updated_at = Set(Utc::now().fixed_offset());
                 let _ = active.update(&deps.db).await;
                 if row_eps.is_empty() {
-                    active_slots.insert((vt_id, String::new()));
+                    active_by_slot
+                        .entry((vt_id, String::new()))
+                        .or_default()
+                        .push(tracked_stub);
                 } else {
                     for ep in row_eps {
-                        active_slots.insert((vt_id.clone(), ep));
+                        active_by_slot
+                            .entry((vt_id.clone(), ep))
+                            .or_default()
+                            .push(tracked_stub.clone());
                     }
                 }
                 grabbed_count += 1;

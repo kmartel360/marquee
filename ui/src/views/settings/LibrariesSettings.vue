@@ -238,7 +238,7 @@ function folderStatus(health: RootFolderHealth): {
     return {
       label: 'Read-Only',
       variant: 'outline',
-      badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
+      badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
       barClass: 'bg-amber-400',
     }
   }
@@ -247,7 +247,7 @@ function folderStatus(health: RootFolderHealth): {
     return {
       label: 'Low Space',
       variant: 'outline',
-      badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
+      badgeClass: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
       barClass: 'bg-amber-400',
     }
   }
@@ -663,7 +663,7 @@ async function scanAllLibraries() {
   <div class="space-y-6">
     <div
       v-if="notice"
-      class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300"
+      class="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
     >
       <CircleCheck class="size-4 shrink-0" />
       <span>{{ notice }}</span>
@@ -691,7 +691,7 @@ async function scanAllLibraries() {
             Scanning {{ job.library_name }}<span v-if="job.current_title"> — {{ job.current_title }}</span>…
           </span>
         </div>
-        <span class="shrink-0 font-mono text-sky-300">
+        <span class="shrink-0 font-mono text-sky-700 dark:text-sky-300">
           {{
             job.total > 0
               ? `${job.processed} / ${job.total} items`
@@ -707,7 +707,7 @@ async function scanAllLibraries() {
       class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm"
     >
       <div class="flex min-w-0 items-center gap-2.5">
-        <Database class="size-4 shrink-0 text-amber-300" />
+        <Database class="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
         <p class="text-xs text-amber-200">
           <span class="font-medium">TMDB API key not configured.</span>
           Add a TMDB key under <span class="font-medium">Integrations → Metadata Providers</span> to fetch posters, overviews, and unify multi-version titles.
@@ -723,7 +723,7 @@ async function scanAllLibraries() {
 
     <!-- Configured Libraries -->
     <Card>
-      <CardHeader class="flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+      <CardHeader class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between space-y-0">
         <div>
           <CardTitle class="flex items-center gap-2">
             <Library class="size-4" />
@@ -848,7 +848,7 @@ async function scanAllLibraries() {
                     <Badge
                       v-if="rf.is_default"
                       variant="outline"
-                      class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-300"
+                      class="shrink-0 border-sky-500/40 bg-sky-500/10 font-sans text-[10px] text-sky-700 dark:text-sky-300"
                     >
                       Default
                     </Badge>
@@ -891,7 +891,7 @@ async function scanAllLibraries() {
                   />
                 </div>
               </div>
-              <p v-if="lib.root_folders.length === 0" class="text-xs text-amber-400">
+              <p v-if="lib.root_folders.length === 0" class="text-xs text-amber-700 dark:text-amber-400">
                 No folders attached yet. Click Edit to add one.
               </p>
             </div>
@@ -917,7 +917,7 @@ async function scanAllLibraries() {
 
     <!-- Virtual Libraries -->
     <Card>
-      <CardHeader class="flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+      <CardHeader class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between space-y-0">
         <div>
           <CardTitle class="flex items-center gap-2">
             <Layers class="size-4" />

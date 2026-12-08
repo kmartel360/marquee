@@ -2503,3 +2503,153 @@ async fn backup_endpoints_require_system_users_and_support_delete() {
             .all(|b| b["filename"] != filename)
     );
 }
+
+#[tokio::test]
+async fn iam_cannot_escalate_by_clearing_deny_overrides() {
+    let app = TestApp::new().await;
+    let admin_cookie = setup_admin(&app).await;
+
+    // 1. Admin creates a role with system.users + library.delete
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "UserMgrWithDelete",
+                        "description": "Can manage users and delete library files",
+                        "permissions": ["system.users", "library.delete"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // 2. Admin creates a delegated user with that role, then denies `library.delete` via policy_overrides
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "username": "delegated_mgr",
+                        "password": "StrongPassword123!",
+                        "role_names": ["UserMgrWithDelete"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let mgr_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{mgr_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::from(
+                    json!({
+                        "policy_overrides": {
+                            "grant_permissions": [],
+                            "deny_permissions": ["library.delete"]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 3. Log in as delegated_mgr (has system.users, does NOT have library.delete)
+    let login_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .body(Body::from(
+                    json!({
+                        "username": "delegated_mgr",
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let mgr_cookie = extract_cookie_pair(&login_res);
+
+    // 4. delegated_mgr tries to clear their own policy_overrides to null -> must be 403 Forbidden
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{mgr_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(json!({ "policy_overrides": null }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 5. delegated_mgr tries to overwrite deny_permissions with [] -> must also be 403 Forbidden
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/iam/users/{mgr_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &mgr_cookie)
+                .body(Body::from(
+                    json!({
+                        "policy_overrides": {
+                            "grant_permissions": [],
+                            "deny_permissions": []
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}

@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
@@ -27,7 +27,7 @@ use crate::{
             test_connection,
         },
     },
-    error::AppError,
+    error::{AppError, ErrorEnvelope},
     events::AppEvent,
     library::{
         importer::{ImportFileRequest, ImportFileResult, ImportMode, import_downloaded_file},
@@ -133,7 +133,10 @@ struct RemoveQueueQuery {
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/clients", get(list_clients).post(create_client))
-        .route("/clients/{id}", put(update_client).delete(delete_client))
+        .route(
+            "/clients/{id}",
+            get(get_client).put(update_client).delete(delete_client),
+        )
         .route("/clients/test", post(test_client))
         .route("/mappings", get(list_mappings).post(create_mapping))
         .route("/mappings/{id}", delete(delete_mapping))
@@ -153,7 +156,18 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/blocklist/{id}", delete(delete_blocklist_entry))
 }
 
-async fn list_clients(
+/// List configured download clients.
+#[utoipa::path(
+    get,
+    path = "/api/v1/downloads/clients",
+    tag = "Downloads",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Configured download clients", body = serde_json::Value),
+        (status = 403, description = "Requires queue.view", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_clients(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<DownloadClientView>>, AppError> {
@@ -175,13 +189,41 @@ async fn list_clients(
     ))
 }
 
+/// Get a single download client by ID.
+#[utoipa::path(
+    get,
+    path = "/api/v1/downloads/clients/{id}",
+    tag = "Downloads",
+    params(("id" = String, Path, description = "Download client UUID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Download client details", body = serde_json::Value),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_client(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<DownloadClientView>, AppError> {
+    auth.require_permission("queue.view")?;
+    let can_manage = auth.has_permission("system.settings");
+    let row = download_clients::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    let v = DownloadClientView::from_model(row);
+    Ok(Json(if can_manage { v } else { v.redacted() }))
+}
+
 async fn create_client(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Json(body): Json<UpsertClientRequest>,
 ) -> Result<(StatusCode, Json<DownloadClientView>), AppError> {
     auth.require_permission("system.settings")?;
-    let client_type = validate_client_input(&body, &state.config.config_dir)?;
+    let client_type = validate_client_input(&state.db, &body, &state.config.config_dir).await?;
 
     let secret_enc = match body.secret.as_deref().filter(|s| !s.is_empty()) {
         Some(raw) => Some(state.secret_key.encrypt(raw).map_err(AppError::Internal)?),
@@ -245,7 +287,7 @@ async fn update_client(
     Json(body): Json<UpsertClientRequest>,
 ) -> Result<Json<DownloadClientView>, AppError> {
     auth.require_permission("system.settings")?;
-    let client_type = validate_client_input(&body, &state.config.config_dir)?;
+    let client_type = validate_client_input(&state.db, &body, &state.config.config_dir).await?;
 
     let Some(existing) = download_clients::Entity::find_by_id(&id)
         .one(&state.db)
@@ -356,7 +398,13 @@ async fn test_client(
                 "Download client type cannot be changed after creation".to_string(),
             ));
         }
+        let mut origin_changed = false;
         if let Some(url) = body.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !saved.client_type.is_blackhole()
+                && !crate::http_client::same_url_origin(url, &saved.base_url)
+            {
+                origin_changed = true;
+            }
             saved.base_url = url.to_string();
         }
         if let Some(u) = body.username {
@@ -369,6 +417,8 @@ async fn test_client(
         }
         if let Some(sec) = body.secret.as_deref().filter(|s| !s.is_empty()) {
             saved.secret = Some(sec.to_string());
+        } else if origin_changed {
+            saved.secret = None;
         }
         if body.base_url.is_some() || body.client_type.is_some() {
             saved.ignore_tls_errors = body.ignore_tls_errors;
@@ -493,7 +543,18 @@ async fn delete_mapping(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_queue(
+/// Aggregated live download queue across all enabled download clients.
+#[utoipa::path(
+    get,
+    path = "/api/v1/downloads/queue",
+    tag = "Downloads",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Aggregated download queue", body = serde_json::Value),
+        (status = 403, description = "Requires queue.view", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_queue(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<AggregatedQueueResponse>, AppError> {
@@ -549,6 +610,19 @@ async fn delete_queue_item(
     Query(q): Query<RemoveQueueQuery>,
 ) -> Result<StatusCode, AppError> {
     auth.require_permission("queue.manage")?;
+    if q.delete_files
+        && crate::library::media_management::is_read_only_effective(
+            &state.db,
+            &state.secret_key,
+            state.config.read_only_mode,
+        )
+        .await
+    {
+        return Err(AppError::Forbidden(
+            "Read-Only Safe Mode is enabled: deleting download files from disk is blocked."
+                .to_string(),
+        ));
+    }
     remove_queue_item(
         &state.db,
         &state.secret_key,
@@ -566,7 +640,18 @@ async fn delete_queue_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_blocklist(
+/// List blocklisted releases.
+#[utoipa::path(
+    get,
+    path = "/api/v1/downloads/blocklist",
+    tag = "Downloads",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Blocklisted releases", body = serde_json::Value),
+        (status = 403, description = "Requires queue.view", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_blocklist(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<download_blocklist::Model>>, AppError> {
@@ -639,7 +724,7 @@ struct ManualImportTrackedRequest {
 }
 
 #[derive(Deserialize)]
-struct HistoryQuery {
+pub(crate) struct HistoryQuery {
     #[serde(default)]
     event_type: Option<String>,
     #[serde(default)]
@@ -647,7 +732,7 @@ struct HistoryQuery {
 }
 
 #[derive(Serialize)]
-struct ActivityHistoryView {
+pub(crate) struct ActivityHistoryView {
     id: String,
     event_type: String,
     media_item_id: Option<String>,
@@ -1055,6 +1140,17 @@ async fn manual_import_tracked(
     Json(body): Json<ManualImportTrackedRequest>,
 ) -> Result<Json<ImportFileResult>, AppError> {
     auth.require_permission("queue.manage")?;
+    if media_management::is_read_only_effective(
+        &state.db,
+        &state.secret_key,
+        state.config.read_only_mode,
+    )
+    .await
+    {
+        return Err(AppError::Forbidden(
+            "Read-Only Safe Mode is enabled: importing files onto disk is blocked.".to_string(),
+        ));
+    }
     crate::routes::media_management::validate_import_source_path(
         &body.source_path,
         &state.config.config_dir,
@@ -1243,7 +1339,18 @@ async fn manual_import_tracked(
     Ok(Json(result))
 }
 
-async fn list_history(
+/// Recent grab, import, upgrade, and failure activity history.
+#[utoipa::path(
+    get,
+    path = "/api/v1/downloads/history",
+    tag = "Downloads",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Activity history entries", body = serde_json::Value),
+        (status = 403, description = "Requires queue.view", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_history(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Query(q): Query<HistoryQuery>,
@@ -1541,7 +1648,8 @@ async fn cancel_delayed_grab(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn validate_client_input(
+async fn validate_client_input(
+    db: &sea_orm::DatabaseConnection,
     body: &UpsertClientRequest,
     config_dir: &std::path::Path,
 ) -> Result<ClientType, AppError> {
@@ -1558,6 +1666,12 @@ fn validate_client_input(
     let url = body.base_url.trim();
     if ct.is_blackhole() {
         crate::routes::media_management::validate_import_source_path(url, config_dir)?;
+        crate::routes::media_management::ensure_path_not_overlapping_root_folders(
+            db,
+            url,
+            "Blackhole watch folder",
+        )
+        .await?;
         if let Some(cp) = body
             .seed_relocate_path
             .as_deref()
@@ -1565,6 +1679,12 @@ fn validate_client_input(
             .filter(|s| !s.is_empty())
         {
             crate::routes::media_management::validate_import_source_path(cp, config_dir)?;
+            crate::routes::media_management::ensure_path_not_overlapping_root_folders(
+                db,
+                cp,
+                "Blackhole completed folder",
+            )
+            .await?;
         }
     } else {
         if !(url.starts_with("http://") || url.starts_with("https://")) {

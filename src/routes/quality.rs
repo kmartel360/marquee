@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     auth::extractor::AuthUser,
     db::entities::{custom_formats, profile_sync_sources, quality_profiles, version_targets},
-    error::AppError,
+    error::{AppError, ErrorEnvelope},
     quality::{
         CANONICAL_QUALITIES, CustomFormat, FormatCondition, GlobalSizeLimits, QualityProfile,
         QualityTierConfig, SimulationResponse, default_all_tiers, load_global_size_limits,
@@ -192,10 +192,17 @@ fn default_movies() -> String {
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/tiers", get(list_canonical_tiers))
+        .route("/anime-presets", get(list_anime_simple_presets))
         .route("/profiles", get(list_profiles).post(create_profile))
-        .route("/profiles/{id}", put(update_profile).delete(delete_profile))
+        .route(
+            "/profiles/{id}",
+            get(get_profile).put(update_profile).delete(delete_profile),
+        )
         .route("/formats", get(list_formats).post(create_format))
-        .route("/formats/{id}", put(update_format).delete(delete_format))
+        .route(
+            "/formats/{id}",
+            get(get_format).put(update_format).delete(delete_format),
+        )
         .route(
             "/size-limits",
             get(get_size_limits).put(update_size_limits),
@@ -228,7 +235,25 @@ async fn list_canonical_tiers(auth: AuthUser) -> Result<Json<Vec<&'static str>>,
     Ok(Json(CANONICAL_QUALITIES.to_vec()))
 }
 
-async fn list_profiles(
+async fn list_anime_simple_presets(
+    auth: AuthUser,
+) -> Result<Json<Vec<crate::quality::simple::AnimeSimplePreset>>, AppError> {
+    auth.require_permission("library.view")?;
+    Ok(Json(crate::quality::simple::anime_simple_presets()))
+}
+
+/// List all configured quality profiles.
+#[utoipa::path(
+    get,
+    path = "/api/v1/quality/profiles",
+    tag = "Quality",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Quality profiles", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_profiles(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<QualityProfile>>, AppError> {
@@ -256,6 +281,40 @@ async fn list_profiles(
             })
             .collect(),
     ))
+}
+
+/// Get a single quality profile by ID.
+#[utoipa::path(
+    get,
+    path = "/api/v1/quality/profiles/{id}",
+    tag = "Quality",
+    params(("id" = String, Path, description = "Quality profile UUID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Quality profile details", body = serde_json::Value),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<QualityProfile>, AppError> {
+    auth.require_permission("library.view")?;
+    let row = quality_profiles::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    let simple_map = load_simple_profile_configs(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let mut p = QualityProfile::from_model(row);
+    let cfg = simple_map.get(&p.id).cloned().unwrap_or_else(|| {
+        SimpleProfileConfig::for_profile(&p.source, !p.format_scores.is_empty())
+    });
+    p.simple_config = Some(cfg);
+    Ok(Json(p))
 }
 
 async fn create_profile(
@@ -412,7 +471,18 @@ async fn delete_profile(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_formats(
+/// List all configured custom formats.
+#[utoipa::path(
+    get,
+    path = "/api/v1/quality/formats",
+    tag = "Quality",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Custom formats", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn list_formats(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<CustomFormat>>, AppError> {
@@ -423,6 +493,32 @@ async fn list_formats(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(Json(rows.into_iter().map(CustomFormat::from_model).collect()))
+}
+
+/// Get a single custom format by ID.
+#[utoipa::path(
+    get,
+    path = "/api/v1/quality/formats/{id}",
+    tag = "Quality",
+    params(("id" = String, Path, description = "Custom format UUID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Custom format details", body = serde_json::Value),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_format(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<CustomFormat>, AppError> {
+    auth.require_permission("library.view")?;
+    let row = custom_formats::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(CustomFormat::from_model(row)))
 }
 
 async fn create_format(

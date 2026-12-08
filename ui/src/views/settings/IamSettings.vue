@@ -13,13 +13,17 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 
 type IamTabId = 'users' | 'roles'
 
@@ -47,75 +51,73 @@ interface RoleItem {
   permissions: string[]
 }
 
+type PermissionGroupKey = 'library' | 'downloads' | 'system'
+
 interface PermissionMeta {
   key: string
   label: string
   description: string
-  group: 'Library & Calendar' | 'Downloads & Queue' | 'System & Security'
+  group: PermissionGroupKey
 }
 
-const PERMISSION_META: Record<string, PermissionMeta> = {
+const permissionMetaMap = computed<Record<string, PermissionMeta>>(() => ({
   'library.view': {
     key: 'library.view',
-    label: 'Browse Library',
-    description: 'View movies, TV shows, anime, search results, and read-only Arr v3 data.',
-    group: 'Library & Calendar',
+    label: t('settingsIam.permissions.libraryViewLabel'),
+    description: t('settingsIam.permissions.libraryViewDesc'),
+    group: 'library',
   },
   'library.manage': {
     key: 'library.manage',
-    label: 'Manage Library',
-    description: 'Add, edit, monitor, rename, and manually match library items.',
-    group: 'Library & Calendar',
+    label: t('settingsIam.permissions.libraryManageLabel'),
+    description: t('settingsIam.permissions.libraryManageDesc'),
+    group: 'library',
   },
   'library.delete': {
     key: 'library.delete',
-    label: 'Delete Media',
-    description: 'Remove movies/series from Marquee and delete media files from disk.',
-    group: 'Library & Calendar',
+    label: t('settingsIam.permissions.libraryDeleteLabel'),
+    description: t('settingsIam.permissions.libraryDeleteDesc'),
+    group: 'library',
   },
   'calendar.view': {
     key: 'calendar.view',
-    label: 'View Calendar',
-    description: 'View upcoming releases, episodes, and Arr v3 calendar feeds.',
-    group: 'Library & Calendar',
+    label: t('settingsIam.permissions.calendarViewLabel'),
+    description: t('settingsIam.permissions.calendarViewDesc'),
+    group: 'library',
   },
   'queue.view': {
     key: 'queue.view',
-    label: 'View Queue & History',
-    description: 'Inspect active downloads, history, blocklist, and health status.',
-    group: 'Downloads & Queue',
+    label: t('settingsIam.permissions.queueViewLabel'),
+    description: t('settingsIam.permissions.queueViewDesc'),
+    group: 'downloads',
   },
   'queue.manage': {
     key: 'queue.manage',
-    label: 'Manage Queue & Search',
-    description: 'Trigger interactive grabs, retry/remove downloads, and manage blocklist.',
-    group: 'Downloads & Queue',
+    label: t('settingsIam.permissions.queueManageLabel'),
+    description: t('settingsIam.permissions.queueManageDesc'),
+    group: 'downloads',
   },
   'system.settings': {
     key: 'system.settings',
-    label: 'System Settings',
-    description: 'Configure libraries, indexers, download clients, auth providers, and network.',
-    group: 'System & Security',
+    label: t('settingsIam.permissions.systemSettingsLabel'),
+    description: t('settingsIam.permissions.systemSettingsDesc'),
+    group: 'system',
   },
   'system.users': {
     key: 'system.users',
-    label: 'Users & Roles',
-    description: 'Create, edit, disable, or delete users, roles, and permission overrides.',
-    group: 'System & Security',
+    label: t('settingsIam.permissions.systemUsersLabel'),
+    description: t('settingsIam.permissions.systemUsersDesc'),
+    group: 'system',
   },
   'system.audit': {
     key: 'system.audit',
-    label: 'Audit Logs',
-    description: 'View authentication and administrative audit history.',
-    group: 'System & Security',
+    label: t('settingsIam.permissions.systemAuditLabel'),
+    description: t('settingsIam.permissions.systemAuditDesc'),
+    group: 'system',
   },
-}
+}))
 
-const PERMISSION_GROUP_ORDER = [
-  'Library & Calendar',
-  'Downloads & Queue',
-  'System & Security',
-] as const
+const PERMISSION_GROUP_ORDER: PermissionGroupKey[] = ['library', 'downloads', 'system']
 
 const activeTab = ref<IamTabId>('users')
 const loading = ref(true)
@@ -158,21 +160,22 @@ const draftRolePerms = ref<string[]>([])
 const savingRole = ref(false)
 
 const tabs = computed<PageTabItem<IamTabId>[]>(() => [
-  { id: 'users', label: 'Users', icon: Users, count: users.value.length },
-  { id: 'roles', label: 'Roles & Permissions', icon: Shield, count: roles.value.length },
+  { id: 'users', label: t('settingsIam.tabUsers'), icon: Users, count: users.value.length },
+  { id: 'roles', label: t('settingsIam.tabRoles'), icon: Shield, count: roles.value.length },
 ])
 
 const groupedPermissions = computed(() => {
-  const groups = new Map<string, PermissionMeta[]>()
+  const groups = new Map<PermissionGroupKey, PermissionMeta[]>()
   for (const g of PERMISSION_GROUP_ORDER) {
     groups.set(g, [])
   }
+  const metaMap = permissionMetaMap.value
   for (const key of allPermissions.value) {
-    const meta: PermissionMeta = PERMISSION_META[key] ?? {
+    const meta: PermissionMeta = metaMap[key] ?? {
       key,
       label: key,
       description: '',
-      group: 'System & Security',
+      group: 'system',
     }
     const list = groups.get(meta.group) ?? []
     list.push(meta)
@@ -180,14 +183,14 @@ const groupedPermissions = computed(() => {
   }
   return Array.from(groups.entries())
     .filter(([, items]) => items.length > 0)
-    .map(([group, items]) => ({ group, items }))
+    .map(([groupKey, items]) => ({ group: t(`settingsIam.groups.${groupKey}`), items }))
 })
 
 const editingUserIsSystemAdmin = computed(() => draftUserRoles.value.includes('Admin'))
 
 function permissionLabel(key: string): string {
-  if (key === '*') return 'All permissions (*)'
-  return PERMISSION_META[key]?.label ?? key
+  if (key === '*') return t('settingsIam.permissions.all')
+  return permissionMetaMap.value[key]?.label ?? key
 }
 
 function flash(msg: string) {
@@ -211,7 +214,7 @@ async function load() {
     allPermissions.value = r.all_permissions
     loadedOnce.value = true
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load IAM data'
+    error.value = formatApiError(err, t('settingsIam.loadFailed'))
   } finally {
     loading.value = false
   }
@@ -237,10 +240,10 @@ async function createUser() {
     newEmail.value = ''
     newPassword.value = ''
     showNewPassword.value = false
-    flash('User created.')
+    flash(t('settingsIam.userCreated'))
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to create user'
+    error.value = formatApiError(err, t('settingsIam.createUserFailed'))
   } finally {
     creatingUser.value = false
   }
@@ -324,12 +327,12 @@ async function saveUserAccess() {
     closeUserModal()
     flash(
       resetPw
-        ? `Updated ${username} and revoked their active sessions.`
-        : `Updated access for ${username}.`,
+        ? t('settingsIam.userUpdatedWithReset', { username })
+        : t('settingsIam.userUpdated', { username }),
     )
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update user access'
+    error.value = formatApiError(err, t('settingsIam.updateUserFailed'))
   } finally {
     savingUser.value = false
   }
@@ -343,10 +346,14 @@ async function toggleUserDisabled(user: UserItem) {
       method: 'PATCH',
       body: JSON.stringify({ disabled: !user.disabled }),
     })
-    flash(user.disabled ? `Enabled ${user.username}.` : `Disabled ${user.username}.`)
+    flash(
+      user.disabled
+        ? t('settingsIam.userEnabled', { username: user.username })
+        : t('settingsIam.userDisabled', { username: user.username }),
+    )
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to toggle user'
+    error.value = formatApiError(err, t('settingsIam.toggleUserFailed'))
   }
 }
 
@@ -356,10 +363,10 @@ async function removeUser(user: UserItem) {
   try {
     await apiFetch(`/api/v1/iam/users/${user.id}`, { method: 'DELETE' })
     confirmDeleteUserId.value = null
-    flash(`Deleted user ${user.username}.`)
+    flash(t('settingsIam.userDeleted', { username: user.username }))
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete user'
+    error.value = formatApiError(err, t('settingsIam.deleteUserFailed'))
   }
 }
 
@@ -374,15 +381,15 @@ async function cloneRole() {
       method: 'POST',
       body: JSON.stringify({
         name: cloneName.value.trim(),
-        description: `Cloned from ${source.name}`,
+        description: t('settingsIam.clonedFromDesc', { name: source.name }),
         permissions: source.permissions.includes('*') ? allPermissions.value : source.permissions,
       }),
     })
     cloneName.value = ''
-    flash('Custom role created.')
+    flash(t('settingsIam.roleCreated'))
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to clone role'
+    error.value = formatApiError(err, t('settingsIam.cloneRoleFailed'))
   } finally {
     cloningRole.value = false
   }
@@ -428,10 +435,10 @@ async function saveRoleEdit() {
     })
     const roleName = editingRole.value.name
     closeRoleModal()
-    flash(`Updated role ${roleName}.`)
+    flash(t('settingsIam.roleUpdated', { name: roleName }))
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to update role'
+    error.value = formatApiError(err, t('settingsIam.updateRoleFailed'))
   } finally {
     savingRole.value = false
   }
@@ -443,10 +450,10 @@ async function deleteRole(role: RoleItem) {
   try {
     await apiFetch(`/api/v1/iam/roles/${role.id}`, { method: 'DELETE' })
     confirmDeleteRoleId.value = null
-    flash(`Deleted role ${role.name}.`)
+    flash(t('settingsIam.roleDeleted', { name: role.name }))
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete role'
+    error.value = formatApiError(err, t('settingsIam.deleteRoleFailed'))
   }
 }
 
@@ -465,7 +472,7 @@ function overrideCount(user: UserItem): number {
       class="flex items-center gap-2 rounded-lg border bg-card p-6 text-sm text-muted-foreground"
     >
       <RefreshCw class="size-4 animate-spin" />
-      Loading users and roles…
+      {{ t('settingsIam.loading') }}
     </div>
 
     <div
@@ -475,12 +482,12 @@ function overrideCount(user: UserItem): number {
       <span>{{ error }}</span>
       <Button size="sm" variant="outline" class="h-10 shrink-0 sm:h-8" @click="load">
         <RefreshCw class="size-3.5" />
-        Retry
+        {{ t('settingsIam.retry') }}
       </Button>
     </div>
 
     <template v-if="loadedOnce">
-      <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Users and roles tabs" />
+      <PageTabs v-model="activeTab" :tabs="tabs" :aria-label="t('settingsIam.tabsAria')" />
 
       <div
         v-if="error"
@@ -501,10 +508,10 @@ function overrideCount(user: UserItem): number {
         <CardHeader class="p-4 sm:p-6">
           <CardTitle class="flex items-center gap-2 text-base">
             <Users class="size-4 text-muted-foreground" />
-            Users
+            {{ t('settingsIam.usersTitle') }}
           </CardTitle>
           <CardDescription>
-            Manage local and SSO-provisioned accounts, roles, password resets, and per-user permission overrides. Last-admin protection prevents locking yourself out.
+            {{ t('settingsIam.usersDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -525,7 +532,7 @@ function overrideCount(user: UserItem): number {
                   class="shrink-0 text-[10px]"
                   :class="u.disabled ? '' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'"
                 >
-                  {{ u.disabled ? 'Disabled' : 'Active' }}
+                  {{ u.disabled ? t('settingsIam.statusDisabled') : t('settingsIam.statusActive') }}
                 </Badge>
               </div>
               <div class="flex flex-wrap gap-1.5">
@@ -533,33 +540,33 @@ function overrideCount(user: UserItem): number {
                   {{ r }}
                 </Badge>
                 <Badge v-if="overrideCount(u) > 0" variant="outline" class="text-xs">
-                  {{ overrideCount(u) }} override{{ overrideCount(u) === 1 ? '' : 's' }}
+                  {{ t('settingsIam.overrideCount', { count: overrideCount(u) }) }}
                 </Badge>
               </div>
               <div v-if="confirmDeleteUserId === u.id" class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs">
-                <span class="font-medium text-destructive">Delete {{ u.username }}?</span>
+                <span class="font-medium text-destructive">{{ t('settingsIam.deleteUserConfirm', { username: u.username }) }}</span>
                 <div class="flex gap-2">
                   <Button size="sm" variant="ghost" class="h-9" @click="confirmDeleteUserId = null">
-                    Cancel
+                    {{ t('common.cancel') }}
                   </Button>
                   <Button size="sm" variant="destructive" class="h-9" @click="removeUser(u)">
-                    Confirm Delete
+                    {{ t('settingsIam.confirmDelete') }}
                   </Button>
                 </div>
               </div>
               <div v-else class="flex flex-wrap items-center gap-2 pt-1">
                 <Button size="sm" variant="outline" class="h-10" @click="openUserModal(u)">
                   <Shield class="size-3.5" />
-                  Manage
+                  {{ t('settingsIam.manage') }}
                 </Button>
                 <Button size="sm" variant="outline" class="h-10" @click="toggleUserDisabled(u)">
-                  {{ u.disabled ? 'Enable' : 'Disable' }}
+                  {{ u.disabled ? t('settingsIam.enable') : t('settingsIam.disable') }}
                 </Button>
                 <Button
                   size="icon"
                   variant="ghost"
                   class="size-10"
-                  :aria-label="`Delete user ${u.username}`"
+                  :aria-label="t('settingsIam.deleteUserAria', { username: u.username })"
                   @click="confirmDeleteUserId = u.id"
                 >
                   <Trash2 class="size-4 text-destructive" />
@@ -573,10 +580,10 @@ function overrideCount(user: UserItem): number {
             <table class="w-full text-sm">
               <thead>
                 <tr class="border-b text-left text-xs text-muted-foreground">
-                  <th class="pb-2 pr-3">User</th>
-                  <th class="pb-2 pr-3">Roles &amp; Overrides</th>
-                  <th class="pb-2 pr-3">Status</th>
-                  <th class="pb-2 text-right">Actions</th>
+                  <th class="pb-2 pr-3">{{ t('settingsIam.colUser') }}</th>
+                  <th class="pb-2 pr-3">{{ t('settingsIam.colRolesOverrides') }}</th>
+                  <th class="pb-2 pr-3">{{ t('settingsIam.colStatus') }}</th>
+                  <th class="pb-2 text-right">{{ t('settingsIam.colActions') }}</th>
                 </tr>
               </thead>
               <tbody class="divide-y">
@@ -591,7 +598,7 @@ function overrideCount(user: UserItem): number {
                         {{ r }}
                       </Badge>
                       <Badge v-if="overrideCount(u) > 0" variant="outline" class="text-xs">
-                        {{ overrideCount(u) }} override{{ overrideCount(u) === 1 ? '' : 's' }}
+                        {{ t('settingsIam.overrideCount', { count: overrideCount(u) }) }}
                       </Badge>
                     </div>
                   </td>
@@ -601,28 +608,28 @@ function overrideCount(user: UserItem): number {
                       class="text-xs"
                       :class="u.disabled ? '' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'"
                     >
-                      {{ u.disabled ? 'Disabled' : 'Active' }}
+                      {{ u.disabled ? t('settingsIam.statusDisabled') : t('settingsIam.statusActive') }}
                     </Badge>
                   </td>
                   <td class="py-2.5 text-right whitespace-nowrap">
                     <div v-if="confirmDeleteUserId === u.id" class="inline-flex items-center gap-2">
-                      <span class="text-xs font-medium text-destructive">Delete?</span>
-                      <Button size="sm" variant="ghost" @click="confirmDeleteUserId = null">Cancel</Button>
-                      <Button size="sm" variant="destructive" @click="removeUser(u)">Confirm</Button>
+                      <span class="text-xs font-medium text-destructive">{{ t('settingsIam.deleteShortConfirm') }}</span>
+                      <Button size="sm" variant="ghost" @click="confirmDeleteUserId = null">{{ t('common.cancel') }}</Button>
+                      <Button size="sm" variant="destructive" @click="removeUser(u)">{{ t('settingsIam.confirm') }}</Button>
                     </div>
                     <div v-else class="inline-flex items-center gap-2">
                       <Button size="sm" variant="outline" @click="openUserModal(u)">
                         <Shield class="size-3.5" />
-                        Manage
+                        {{ t('settingsIam.manage') }}
                       </Button>
                       <Button size="sm" variant="outline" @click="toggleUserDisabled(u)">
-                        {{ u.disabled ? 'Enable' : 'Disable' }}
+                        {{ u.disabled ? t('settingsIam.enable') : t('settingsIam.disable') }}
                       </Button>
                       <Button
                         size="icon"
                         variant="ghost"
                         class="size-8"
-                        :aria-label="`Delete user ${u.username}`"
+                        :aria-label="t('settingsIam.deleteUserAria', { username: u.username })"
                         @click="confirmDeleteUserId = u.id"
                       >
                         <Trash2 class="size-3.5 text-destructive" />
@@ -640,21 +647,21 @@ function overrideCount(user: UserItem): number {
           >
             <Input
               v-model="newUsername"
-              placeholder="Username"
+              :placeholder="t('settingsIam.usernamePlaceholder')"
               class="text-base sm:text-sm"
               required
             />
             <Input
               v-model="newEmail"
               type="email"
-              placeholder="Email (optional)"
+              :placeholder="t('settingsIam.emailPlaceholder')"
               class="text-base sm:text-sm"
             />
             <div class="relative">
               <Input
                 v-model="newPassword"
                 :type="showNewPassword ? 'text' : 'password'"
-                placeholder="Password (min 8)"
+                :placeholder="t('settingsIam.passwordPlaceholder')"
                 class="pr-10 text-base sm:text-sm"
                 minlength="8"
                 required
@@ -662,7 +669,7 @@ function overrideCount(user: UserItem): number {
               <button
                 type="button"
                 class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer"
-                :aria-label="showNewPassword ? 'Hide password' : 'Show password'"
+                :aria-label="showNewPassword ? t('settingsIam.hidePasswordAria') : t('settingsIam.showPasswordAria')"
                 @click="showNewPassword = !showNewPassword"
               >
                 <EyeOff v-if="showNewPassword" class="size-4" />
@@ -671,14 +678,14 @@ function overrideCount(user: UserItem): number {
             </div>
             <select
               v-model="newRole"
-              aria-label="Role for new user"
+              :aria-label="t('settingsIam.newRoleAria')"
               class="h-10 rounded-md border border-input bg-background px-2 text-base sm:h-9 sm:text-sm"
             >
               <option v-for="r in roles" :key="r.id" :value="r.name">{{ r.name }}</option>
             </select>
             <Button type="submit" size="sm" class="h-10 sm:h-9" :disabled="creatingUser">
               <Plus class="size-3.5" />
-              {{ creatingUser ? 'Adding…' : 'Add User' }}
+              {{ creatingUser ? t('settingsIam.adding') : t('settingsIam.addUser') }}
             </Button>
           </form>
         </CardContent>
@@ -689,10 +696,10 @@ function overrideCount(user: UserItem): number {
         <CardHeader class="p-4 sm:p-6">
           <CardTitle class="flex items-center gap-2 text-base">
             <Shield class="size-4 text-muted-foreground" />
-            Roles &amp; Presets
+            {{ t('settingsIam.rolesTitle') }}
           </CardTitle>
           <CardDescription>
-            Built-in Admin, Moderator, User, and Viewer roles plus custom roles. Click Edit to customize permissions on any non-system role.
+            {{ t('settingsIam.rolesDesc') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -701,15 +708,15 @@ function overrideCount(user: UserItem): number {
               <div class="flex items-center justify-between gap-2">
                 <div class="flex min-w-0 flex-wrap items-center gap-2">
                   <span class="truncate font-medium">{{ r.name }}</span>
-                  <Badge v-if="r.is_system" variant="secondary" class="text-[10px]">Locked</Badge>
-                  <Badge v-else-if="r.is_builtin" variant="outline" class="text-[10px]">Built-in</Badge>
+                  <Badge v-if="r.is_system" variant="secondary" class="text-[10px]">{{ t('settingsIam.lockedBadge') }}</Badge>
+                  <Badge v-else-if="r.is_builtin" variant="outline" class="text-[10px]">{{ t('settingsIam.builtinBadge') }}</Badge>
                 </div>
                 <div v-if="confirmDeleteRoleId === r.id" class="flex items-center gap-1.5 shrink-0">
                   <Button size="sm" variant="ghost" class="h-8" @click="confirmDeleteRoleId = null">
-                    Cancel
+                    {{ t('common.cancel') }}
                   </Button>
                   <Button size="sm" variant="destructive" class="h-8" @click="deleteRole(r)">
-                    Delete
+                    {{ t('common.delete') }}
                   </Button>
                 </div>
                 <div v-else class="flex shrink-0 items-center gap-1">
@@ -718,18 +725,18 @@ function overrideCount(user: UserItem): number {
                     size="sm"
                     variant="ghost"
                     class="h-10 sm:h-8"
-                    :aria-label="`Edit role ${r.name}`"
+                    :aria-label="t('settingsIam.editRoleAria', { name: r.name })"
                     @click="openRoleModal(r)"
                   >
                     <Pencil class="size-3.5" />
-                    <span class="sr-only sm:not-sr-only">Edit</span>
+                    <span class="sr-only sm:not-sr-only">{{ t('common.edit') }}</span>
                   </Button>
                   <Button
                     v-if="!r.is_builtin"
                     size="icon"
                     variant="ghost"
                     class="size-10 sm:size-8"
-                    :aria-label="`Delete role ${r.name}`"
+                    :aria-label="t('settingsIam.deleteRoleAria', { name: r.name })"
                     @click="confirmDeleteRoleId = r.id"
                   >
                     <Trash2 class="size-3.5 text-destructive" />
@@ -753,17 +760,17 @@ function overrideCount(user: UserItem): number {
 
           <form class="flex flex-wrap items-end gap-3 border-t pt-4" @submit.prevent="cloneRole">
             <div class="min-w-[180px] flex-1 space-y-1">
-              <Label for="clone-role-name">New Custom Role Name</Label>
+              <Label for="clone-role-name">{{ t('settingsIam.cloneRoleNameLabel') }}</Label>
               <Input
                 id="clone-role-name"
                 v-model="cloneName"
-                placeholder="e.g. Library Operator"
+                :placeholder="t('settingsIam.cloneRoleNamePlaceholder')"
                 class="text-base sm:text-sm"
                 required
               />
             </div>
             <div class="min-w-[160px] space-y-1">
-              <Label for="clone-role-from">Clone From Preset</Label>
+              <Label for="clone-role-from">{{ t('settingsIam.cloneFromLabel') }}</Label>
               <select
                 id="clone-role-from"
                 v-model="cloneFrom"
@@ -774,7 +781,7 @@ function overrideCount(user: UserItem): number {
             </div>
             <Button type="submit" size="sm" class="h-10 sm:h-9" :disabled="cloningRole">
               <Copy class="size-3.5" />
-              {{ cloningRole ? 'Cloning…' : 'Clone Role' }}
+              {{ cloningRole ? t('settingsIam.cloning') : t('settingsIam.cloneRole') }}
             </Button>
           </form>
         </CardContent>
@@ -789,12 +796,12 @@ function overrideCount(user: UserItem): number {
       <div class="flex max-h-[90dvh] w-full max-w-xl flex-col rounded-lg border bg-card shadow-lg">
         <div class="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-3">
           <div class="min-w-0">
-            <h3 class="truncate font-semibold">Manage User — {{ editingUser.username }}</h3>
+            <h3 class="truncate font-semibold">{{ t('settingsIam.manageUserTitle', { username: editingUser.username }) }}</h3>
             <p class="text-xs text-muted-foreground">
-              Update account details, assigned roles, and per-user permission overrides.
+              {{ t('settingsIam.manageUserDesc') }}
             </p>
           </div>
-          <Button size="icon" variant="ghost" class="size-10 sm:size-8" aria-label="Close modal" @click="closeUserModal">
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8" :aria-label="t('settingsIam.closeModalAria')" @click="closeUserModal">
             <X class="size-4" />
           </Button>
         </div>
@@ -803,7 +810,7 @@ function overrideCount(user: UserItem): number {
           <!-- Account Details (Email & Password Reset) -->
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label for="edit-user-email">Email</Label>
+              <Label for="edit-user-email">{{ t('settingsIam.emailLabel') }}</Label>
               <Input
                 id="edit-user-email"
                 v-model="draftUserEmail"
@@ -813,19 +820,19 @@ function overrideCount(user: UserItem): number {
               />
             </div>
             <div class="space-y-1.5">
-              <Label for="edit-user-password">Reset Local Password</Label>
+              <Label for="edit-user-password">{{ t('settingsIam.resetPasswordLabel') }}</Label>
               <div class="relative">
                 <Input
                   id="edit-user-password"
                   v-model="draftUserNewPassword"
                   :type="showDraftPassword ? 'text' : 'password'"
-                  placeholder="Leave blank to keep unchanged"
+                  :placeholder="t('settingsIam.resetPasswordPlaceholder')"
                   class="pr-10 text-base sm:text-sm"
                 />
                 <button
                   type="button"
                   class="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer"
-                  :aria-label="showDraftPassword ? 'Hide password' : 'Show password'"
+                  :aria-label="showDraftPassword ? t('settingsIam.hidePasswordAria') : t('settingsIam.showPasswordAria')"
                   @click="showDraftPassword = !showDraftPassword"
                 >
                   <EyeOff v-if="showDraftPassword" class="size-4" />
@@ -833,14 +840,14 @@ function overrideCount(user: UserItem): number {
                 </button>
               </div>
               <p class="text-[11px] text-muted-foreground">
-                Minimum 8 characters. Resetting revokes the user's active sessions.
+                {{ t('settingsIam.resetPasswordHint') }}
               </p>
             </div>
           </div>
 
           <!-- Assigned Roles -->
           <div class="space-y-2 border-t pt-4">
-            <Label>Assigned Roles (at least one required)</Label>
+            <Label>{{ t('settingsIam.assignedRolesLabel') }}</Label>
             <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label
                 v-for="r in roles"
@@ -862,11 +869,11 @@ function overrideCount(user: UserItem): number {
           <!-- Per-User Permission Overrides -->
           <div class="space-y-3 border-t pt-4">
             <div class="space-y-0.5">
-              <Label>Permission Overrides</Label>
+              <Label>{{ t('settingsIam.overridesLabel') }}</Label>
               <p class="text-xs text-muted-foreground">
-                Explicitly grant or deny individual permissions on top of assigned roles.
+                {{ t('settingsIam.overridesDesc') }}
                 <span v-if="editingUserIsSystemAdmin">
-                  System Admin permissions cannot be stripped via Deny overrides.
+                  {{ t('settingsIam.overridesAdminNote') }}
                 </span>
               </p>
             </div>
@@ -884,13 +891,13 @@ function overrideCount(user: UserItem): number {
                   </div>
                   <select
                     :value="getOverrideState(perm.key)"
-                    :aria-label="`Override for ${perm.key}`"
+                    :aria-label="t('settingsIam.overrideAria', { key: perm.key })"
                     class="h-10 rounded-md border border-input bg-background px-2 text-base sm:h-8 sm:text-xs"
                     @change="setOverrideState(perm.key, ($event.target as HTMLSelectElement).value as 'inherit' | 'grant' | 'deny')"
                   >
-                    <option value="inherit">Inherit</option>
-                    <option value="grant">Grant</option>
-                    <option value="deny" :disabled="editingUserIsSystemAdmin">Deny</option>
+                    <option value="inherit">{{ t('settingsIam.overrideInherit') }}</option>
+                    <option value="grant">{{ t('settingsIam.overrideGrant') }}</option>
+                    <option value="deny" :disabled="editingUserIsSystemAdmin">{{ t('settingsIam.overrideDeny') }}</option>
                   </select>
                 </div>
               </div>
@@ -899,14 +906,14 @@ function overrideCount(user: UserItem): number {
         </div>
 
         <div class="flex shrink-0 items-center justify-end gap-2 border-t px-4 py-3">
-          <Button variant="outline" size="sm" class="h-10 sm:h-8" @click="closeUserModal">Cancel</Button>
+          <Button variant="outline" size="sm" class="h-10 sm:h-8" @click="closeUserModal">{{ t('common.cancel') }}</Button>
           <Button
             size="sm"
             class="h-10 sm:h-8"
             :disabled="savingUser || draftUserRoles.length === 0"
             @click="saveUserAccess"
           >
-            {{ savingUser ? 'Saving…' : 'Save Changes' }}
+            {{ savingUser ? t('common.saving') : t('settingsIam.saveChanges') }}
           </Button>
         </div>
       </div>
@@ -920,24 +927,24 @@ function overrideCount(user: UserItem): number {
       <div class="flex max-h-[90dvh] w-full max-w-xl flex-col rounded-lg border bg-card shadow-lg">
         <div class="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-3">
           <div class="min-w-0">
-            <h3 class="truncate font-semibold">Edit Role — {{ editingRole.name }}</h3>
+            <h3 class="truncate font-semibold">{{ t('settingsIam.editRoleTitle', { name: editingRole.name }) }}</h3>
             <p class="text-xs text-muted-foreground">
-              Update role description and granted permissions.
+              {{ t('settingsIam.editRoleDesc') }}
             </p>
           </div>
-          <Button size="icon" variant="ghost" class="size-10 sm:size-8" aria-label="Close modal" @click="closeRoleModal">
+          <Button size="icon" variant="ghost" class="size-10 sm:size-8" :aria-label="t('settingsIam.closeModalAria')" @click="closeRoleModal">
             <X class="size-4" />
           </Button>
         </div>
 
         <div class="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
           <div class="space-y-1.5">
-            <Label for="edit-role-desc">Description</Label>
+            <Label for="edit-role-desc">{{ t('settingsIam.descriptionLabel') }}</Label>
             <Input id="edit-role-desc" v-model="draftRoleDescription" class="text-base sm:text-sm" />
           </div>
 
           <div class="space-y-3">
-            <Label>Permissions ({{ draftRolePerms.length }} of {{ allPermissions.length }} selected)</Label>
+            <Label>{{ t('settingsIam.permissionsSelectedLabel', { selected: draftRolePerms.length, total: allPermissions.length }) }}</Label>
             <div v-for="section in groupedPermissions" :key="section.group" class="space-y-1.5">
               <div class="text-xs font-medium text-muted-foreground">{{ section.group }}</div>
               <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -965,9 +972,9 @@ function overrideCount(user: UserItem): number {
         </div>
 
         <div class="flex shrink-0 items-center justify-end gap-2 border-t px-4 py-3">
-          <Button variant="outline" size="sm" class="h-10 sm:h-8" @click="closeRoleModal">Cancel</Button>
+          <Button variant="outline" size="sm" class="h-10 sm:h-8" @click="closeRoleModal">{{ t('common.cancel') }}</Button>
           <Button size="sm" class="h-10 sm:h-8" :disabled="savingRole" @click="saveRoleEdit">
-            {{ savingRole ? 'Saving…' : 'Save Role' }}
+            {{ savingRole ? t('common.saving') : t('settingsIam.saveRole') }}
           </Button>
         </div>
       </div>

@@ -153,6 +153,8 @@ async fn run_server(config: Config, log_reload: LogReloadHandle) -> Result<()> {
         events,
         scan_jobs: ScanJobStore::new(),
         release_tokens,
+        started_at: chrono::Utc::now(),
+        api_key_touch_cache: routes::new_api_key_touch_cache(),
     });
 
     let app = routes::build_router(state);

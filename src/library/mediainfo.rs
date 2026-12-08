@@ -17,6 +17,8 @@ fn ffprobe_semaphore() -> &'static Arc<Semaphore> {
 pub struct ProbedMediaInfo {
     pub resolution: Option<String>,
     pub video_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_bit_depth: Option<u8>,
     pub hdr_format: Option<String>,
     pub audio_codec: Option<String>,
     pub audio_channels: Option<String>,
@@ -108,6 +110,10 @@ struct FfprobeFormat {
 struct FfprobeDisposition {
     #[serde(default)]
     attached_pic: Option<i32>,
+    #[serde(default)]
+    default: Option<i32>,
+    #[serde(default)]
+    comment: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +123,8 @@ struct FfprobeStream {
     profile: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    bits_per_raw_sample: Option<String>,
+    pix_fmt: Option<String>,
     channels: Option<u32>,
     channel_layout: Option<String>,
     color_transfer: Option<String>,
@@ -143,6 +151,8 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
         info.runtime_secs = Some(dur.round() as u64);
     }
 
+    let mut best_audio_score: Option<i32> = None;
+
     for stream in &parsed.streams {
         match stream.codec_type.as_deref() {
             Some("video") if info.video_codec.is_none() => {
@@ -158,16 +168,21 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
                 }
                 info.resolution = classify_resolution(stream.width, stream.height);
                 info.video_codec = classify_video_codec(stream.codec_name.as_deref());
+                info.video_bit_depth = classify_video_bit_depth(stream);
                 info.hdr_format = classify_hdr(stream);
             }
             Some("audio") => {
-                if info.audio_codec.is_none() {
-                    info.audio_codec = classify_audio_codec(
-                        stream.codec_name.as_deref(),
-                        stream.profile.as_deref(),
-                    );
-                    info.audio_channels =
-                        classify_audio_channels(stream.channels, stream.channel_layout.as_deref());
+                let codec = classify_audio_codec(
+                    stream.codec_name.as_deref(),
+                    stream.profile.as_deref(),
+                );
+                let channels =
+                    classify_audio_channels(stream.channels, stream.channel_layout.as_deref());
+                let score = score_audio_stream(stream, codec.as_deref());
+                if best_audio_score.is_none_or(|best| score > best) {
+                    best_audio_score = Some(score);
+                    info.audio_codec = codec;
+                    info.audio_channels = channels;
                 }
                 if let Some(lang) = stream
                     .tags
@@ -199,6 +214,76 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
     }
 
     Some(info)
+}
+
+fn classify_video_bit_depth(stream: &FfprobeStream) -> Option<u8> {
+    if let Some(bits) = stream
+        .bits_per_raw_sample
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        && (8..=16).contains(&bits)
+    {
+        return Some(bits);
+    }
+    let pix = stream.pix_fmt.as_deref()?.to_ascii_lowercase();
+    if pix.contains("12le") || pix.contains("12be") || pix.contains("p12") {
+        Some(12)
+    } else if pix.contains("10le") || pix.contains("10be") || pix.contains("p10") {
+        Some(10)
+    } else if !pix.is_empty() {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+fn score_audio_stream(stream: &FfprobeStream, codec: Option<&str>) -> i32 {
+    let mut score = 0i32;
+
+    let is_comment_disp = stream
+        .disposition
+        .as_ref()
+        .and_then(|d| d.comment)
+        == Some(1);
+    let title_lower = stream
+        .tags
+        .as_ref()
+        .and_then(|t| t.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_comment_title = title_lower.contains("commentary")
+        || title_lower.contains("audio description")
+        || title_lower.contains("descriptive");
+
+    if is_comment_disp || is_comment_title {
+        score -= 500;
+    }
+
+    if stream
+        .disposition
+        .as_ref()
+        .and_then(|d| d.default)
+        == Some(1)
+        && !(is_comment_disp || is_comment_title)
+    {
+        score += 40;
+    }
+
+    score += match codec.unwrap_or("") {
+        "TrueHD Atmos" => 100,
+        "DTS-X" => 95,
+        "TrueHD" | "DTS-HD MA" => 85,
+        "DDP Atmos" => 80,
+        "DTS-HD HRA" | "FLAC" | "PCM" => 70,
+        "DDP" | "DTS" => 55,
+        "AC3" => 40,
+        "AAC" | "Opus" => 30,
+        _ => 10,
+    };
+
+    score += (stream.channels.unwrap_or(0).min(12) as i32) * 5;
+    score
 }
 
 fn classify_resolution(width: Option<u32>, height: Option<u32>) -> Option<String> {
@@ -358,5 +443,51 @@ mod tests {
         assert_eq!(info.audio_channels.as_deref(), Some("7.1"));
         assert_eq!(info.runtime_secs, Some(9960));
         assert_eq!(info.subtitle_languages, vec!["eng"]);
+    }
+
+    #[test]
+    fn prefers_best_non_commentary_audio_track_and_extracts_bit_depth() {
+        let json = r#"{
+            "format": { "duration": "7200.0" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 1920,
+                    "height": 1080,
+                    "pix_fmt": "yuv420p10le"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "ac3",
+                    "channels": 2,
+                    "channel_layout": "stereo",
+                    "disposition": { "comment": 1 },
+                    "tags": { "language": "eng", "title": "Director Commentary" }
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "truehd",
+                    "profile": "Dolby TrueHD + Dolby Atmos",
+                    "channels": 8,
+                    "channel_layout": "7.1",
+                    "disposition": { "default": 1 },
+                    "tags": { "language": "eng" }
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "eac3",
+                    "channels": 6,
+                    "channel_layout": "5.1",
+                    "tags": { "language": "jpn" }
+                }
+            ]
+        }"#;
+
+        let info = parse_ffprobe_json(json.as_bytes()).expect("should parse");
+        assert_eq!(info.video_bit_depth, Some(10));
+        assert_eq!(info.audio_codec.as_deref(), Some("TrueHD Atmos"));
+        assert_eq!(info.audio_channels.as_deref(), Some("7.1"));
+        assert_eq!(info.audio_languages, vec!["eng", "jpn"]);
     }
 }

@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { ArrowRightLeft, Pencil, Search, Trash2 } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { formatApiError } from '@/i18n/errors'
 import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 import {
   type QualityProfile,
   defaultSimpleProfileConfig,
@@ -48,26 +52,26 @@ const filtered = computed(() => {
 function sourceBadgeLabel(src: string): string {
   if (src === 'trash') return 'TRaSH'
   if (src === 'profilarr') return 'Profilarr'
-  if (src === 'builtin' || src === 'simple') return 'Built-in'
-  return 'Custom'
+  if (src === 'builtin' || src === 'simple') return t('qualitySaved.sourceBuiltin')
+  return t('qualitySaved.sourceCustom')
 }
 
 function formatMediaType(mt: string): string {
   switch (mt.toLowerCase()) {
     case 'tv':
-      return 'TV'
+      return t('common.mediaTypes.tv')
     case 'movies':
-      return 'Movies'
+      return t('common.movies')
     case 'anime':
-      return 'Anime'
+      return t('common.anime')
     default:
-      return 'Movies & TV'
+      return t('qualitySaved.mediaMoviesAndTv')
   }
 }
 
 function targetSummary(p: QualityProfile): string {
   const allowed = p.qualities.filter((q) => q.allowed)
-  if (!allowed.length) return 'No qualities allowed'
+  if (!allowed.length) return t('qualitySaved.noQualitiesAllowed')
   const lowest = qualityDisplayLabel(allowed[allowed.length - 1].name)
   const target = qualityDisplayLabel(p.cutoff_quality)
   if (lowest === target) return target
@@ -99,11 +103,14 @@ async function toggleProfileMode(p: QualityProfile) {
     })
     emit(
       'notify',
-      `Moved '${p.name}' to ${nextEnabled ? 'Simple' : 'TRaSH / Profilarr'} mode.`,
+      t('qualitySaved.movedNotice', {
+        name: p.name,
+        mode: nextEnabled ? t('qualitySaved.modeSimple') : t('qualitySaved.modeAdvanced'),
+      }),
     )
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to update profile mode')
+    emit('error', formatApiError(err, 'qualitySaved.updateModeFailed'))
   } finally {
     busyId.value = null
   }
@@ -113,10 +120,10 @@ async function deleteProfile(p: QualityProfile) {
   busyId.value = p.id
   try {
     await apiFetch(`/api/v1/quality/profiles/${p.id}`, { method: 'DELETE' })
-    emit('notify', `Deleted profile '${p.name}'.`)
+    emit('notify', t('qualitySaved.deletedNotice', { name: p.name }))
     emit('reload')
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : 'Failed to delete profile')
+    emit('error', formatApiError(err, 'qualitySaved.deleteFailed'))
   } finally {
     busyId.value = null
   }
@@ -128,16 +135,16 @@ async function deleteProfile(p: QualityProfile) {
     <CardHeader class="p-4 pb-3 sm:p-6 sm:pb-3">
       <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle class="text-base">All Saved Profiles ({{ profiles.length }})</CardTitle>
+          <CardTitle class="text-base">{{ t('qualitySaved.title', { count: profiles.length }) }}</CardTitle>
           <CardDescription class="text-xs">
-            Every Simple, Built-in, TRaSH, and Profilarr profile stored on this server. Click <strong>Edit</strong> to open it in its dedicated tab.
+            {{ t('qualitySaved.descriptionPrefix') }} <strong>{{ t('qualitySaved.descriptionAction') }}</strong> {{ t('qualitySaved.descriptionSuffix') }}
           </CardDescription>
         </div>
         <div class="relative w-full sm:w-64">
           <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2.5 size-3.5 text-muted-foreground" />
           <Input
             v-model="search"
-            placeholder="Search saved profiles..."
+            :placeholder="t('qualitySaved.searchPlaceholder')"
             class="h-10 sm:h-8 pl-8 text-base sm:text-xs"
           />
         </div>
@@ -146,9 +153,9 @@ async function deleteProfile(p: QualityProfile) {
       <div class="mt-3 flex flex-wrap items-center gap-1.5">
         <button
           v-for="pill in ([
-            { key: 'all', label: `All (${profiles.length})` },
-            { key: 'simple', label: `Simple (${simpleCount})` },
-            { key: 'advanced', label: `TRaSH / Profilarr (${advancedCount})` },
+            { key: 'all', label: t('qualitySaved.filterAll', { count: profiles.length }) },
+            { key: 'simple', label: t('qualitySaved.filterSimple', { count: simpleCount }) },
+            { key: 'advanced', label: t('qualitySaved.filterAdvanced', { count: advancedCount }) },
           ] as const)"
           :key="pill.key"
           type="button"
@@ -170,7 +177,7 @@ async function deleteProfile(p: QualityProfile) {
         v-if="!filtered.length"
         class="rounded-lg border border-dashed bg-muted/20 p-8 text-center text-sm text-muted-foreground"
       >
-        No saved profiles match this filter.
+        {{ t('qualitySaved.emptyFiltered') }}
       </div>
 
       <div v-else class="divide-y divide-border rounded-lg border border-border">
@@ -187,14 +194,14 @@ async function deleteProfile(p: QualityProfile) {
                 variant="outline"
                 class="text-[10px] border-emerald-500/40 text-emerald-700 dark:text-emerald-400"
               >
-                Simple
+                {{ t('qualitySaved.modeSimple') }}
               </Badge>
               <Badge
                 v-else
                 variant="outline"
                 class="text-[10px] border-primary/40 text-primary"
               >
-                TRaSH / Profilarr
+                {{ t('qualitySaved.modeAdvanced') }}
               </Badge>
               <Badge variant="secondary" class="text-[10px]">
                 {{ sourceBadgeLabel(p.source) }}
@@ -205,7 +212,7 @@ async function deleteProfile(p: QualityProfile) {
             </div>
             <div class="text-xs text-muted-foreground">
               {{ targetSummary(p) }}
-              <span v-if="!p.upgrade_allowed"> · No upgrades</span>
+              <span v-if="!p.upgrade_allowed"> · {{ t('qualitySaved.noUpgrades') }}</span>
             </div>
           </div>
 
@@ -218,7 +225,7 @@ async function deleteProfile(p: QualityProfile) {
               @click="emit('edit', p)"
             >
               <Pencil class="mr-1.5 size-3.5" />
-              Edit
+              {{ t('qualitySaved.edit') }}
             </Button>
             <Button
               size="sm"
@@ -227,19 +234,19 @@ async function deleteProfile(p: QualityProfile) {
               :disabled="busyId === p.id"
               :title="
                 p.simple_config?.enabled
-                  ? 'Switch to TRaSH / Profilarr scoring'
-                  : 'Switch to Simple Lifecycle mode'
+                  ? t('qualitySaved.switchToAdvancedTitle')
+                  : t('qualitySaved.switchToSimpleTitle')
               "
               @click="toggleProfileMode(p)"
             >
               <ArrowRightLeft class="mr-1.5 size-3.5" />
-              {{ p.simple_config?.enabled ? 'To TRaSH' : 'To Simple' }}
+              {{ p.simple_config?.enabled ? t('qualitySaved.toTrash') : t('qualitySaved.toSimple') }}
             </Button>
             <Button
               size="icon"
               variant="ghost"
               class="size-10 sm:size-8 text-destructive hover:text-destructive"
-              :aria-label="`Delete ${p.name}`"
+              :aria-label="t('qualitySaved.deleteAria', { name: p.name })"
               :disabled="busyId === p.id"
               @click="deleteProfile(p)"
             >

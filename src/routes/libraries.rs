@@ -19,8 +19,9 @@ use uuid::Uuid;
 use crate::{
     auth::extractor::AuthUser,
     db::entities::{
-        episodes, import_exclusions, libraries, media_files, media_items, quality_profiles,
-        root_folders, seasons, version_target_episodes, version_targets, virtual_libraries,
+        custom_formats, episodes, import_exclusions, libraries, media_files, media_items,
+        quality_profiles, root_folders, seasons, version_target_episodes, version_targets,
+        virtual_libraries,
     },
     error::AppError,
     events::{AppEvent, ScanJobStatus},
@@ -30,12 +31,11 @@ use crate::{
         fs::{PathHealth, inspect_path_async, normalize_root_path},
         importer::recycle_or_remove,
         lifecycle::{
-            VirtualLibraryRules, apply_monitor_preset_to_target, compute_target_cutoff_met,
-            derive_version_label, extract_audio_languages, init_new_episodes_for_target,
-            language_aliases,
-            normalize_min_availability, normalize_monitor_preset, normalize_series_type,
-            normalize_tags, parse_tags_json, prune_orphaned_media_items, render_target_folder_path,
-            resolve_quality_profile_id,
+            VirtualLibraryRules, apply_monitor_preset_to_target,
+            compute_target_cutoff_met_with_formats, derive_version_label, extract_audio_languages,
+            init_new_episodes_for_target, language_aliases, normalize_min_availability,
+            normalize_monitor_preset, normalize_series_type, normalize_tags, parse_tags_json,
+            prune_orphaned_media_items, render_target_folder_path, resolve_quality_profile_id,
         },
         media_management::load_config as load_media_management_config,
         scanner::{self, ScanProgressCtx, ScanSummary},
@@ -153,6 +153,9 @@ struct MetadataSettingsView {
     tmdb_include_adult: bool,
     tmdb_base_url: String,
     tvmaze_enabled: bool,
+    tvdb_configured: bool,
+    tvdb_pin_configured: bool,
+    tvdb_base_url: String,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +172,22 @@ struct SaveMetadataSettingsRequest {
     tmdb_base_url: Option<String>,
     #[serde(default)]
     tvmaze_enabled: Option<bool>,
+    #[serde(default)]
+    tvdb_api_key: Option<String>,
+    #[serde(default)]
+    tvdb_pin: Option<String>,
+    #[serde(default)]
+    tvdb_base_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TestTvdbRequest {
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    pin: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -359,6 +378,16 @@ struct LibraryItemsQuery {
     virtual_library_id: Option<String>,
     media_type: Option<String>,
     q: Option<String>,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    imdb_id: Option<String>,
+    tag: Option<String>,
+    monitored: Option<bool>,
+    has_file: Option<bool>,
+    sort: Option<String>,
+    order: Option<String>,
+    page: Option<usize>,
+    page_size: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -464,6 +493,12 @@ struct MediaItemView {
     broadcast_type: Option<String>,
     network_name: Option<String>,
     tvmaze_id: Option<i64>,
+    anilist_id: Option<i32>,
+    anidb_id: Option<i32>,
+    mal_id: Option<i32>,
+    episode_ordering: String,
+    tmdb_episode_group_id: Option<String>,
+    aliases: Vec<String>,
     tags: Vec<String>,
     last_metadata_sync_at: Option<String>,
     created_at: String,
@@ -509,6 +544,11 @@ pub fn library_items_router() -> Router<Arc<AppState>> {
         .route("/items/{id}/match", post(fix_match_media_item))
         .route("/items/{id}/refresh", post(refresh_media_item))
         .route("/items/{id}/rescan", post(rescan_media_item))
+        .route("/items/{id}/episode-groups", get(list_media_episode_groups))
+        .route("/items/{id}/episode-ordering", post(update_media_episode_ordering))
+        .route("/items/{id}/anime-enrich", post(enrich_media_anime))
+        .route("/items/{id}/anime-relations", get(get_media_anime_relations))
+        .route("/items/{id}/seadex", get(get_media_seadex))
         .route("/items/{id}/versions", post(add_version_target))
         .route(
             "/items/{id}/versions/{vt_id}",
@@ -529,6 +569,8 @@ pub fn metadata_router() -> Router<Arc<AppState>> {
         .route("/", get(get_metadata_settings).put(save_metadata_settings))
         .route("/tmdb/test", post(test_tmdb_key))
         .route("/tvmaze/test", post(test_tvmaze))
+        .route("/tvdb/test", post(test_tvdb_key))
+        .route("/anime/sync-mappings", post(sync_anime_mappings))
 }
 
 async fn list_scan_jobs(
@@ -735,6 +777,8 @@ async fn create_library(
             &p,
         )
         .await?;
+        crate::routes::media_management::ensure_root_not_overlapping_blackhole(&state.db, &p)
+            .await?;
         let rf = root_folders::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
             library_id: Set(lib_id.clone()),
@@ -972,6 +1016,8 @@ async fn add_root_folder(
         &path,
     )
     .await?;
+    crate::routes::media_management::ensure_root_not_overlapping_blackhole(&state.db, &path)
+        .await?;
 
     let txn = state
         .db
@@ -1440,6 +1486,15 @@ async fn build_metadata_settings_view(state: &AppState) -> Result<MetadataSettin
         .await
         .unwrap_or_default();
     let tvmaze_enabled = crate::library::tvmaze::load_enabled(&state.db, &state.secret_key).await;
+    let tvdb_key = crate::library::tvdb::load_api_key(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let tvdb_pin = crate::library::tvdb::load_pin(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let tvdb_custom_base = crate::library::tvdb::load_custom_base_url(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
 
     Ok(MetadataSettingsView {
         tmdb_configured: key.is_some(),
@@ -1449,6 +1504,9 @@ async fn build_metadata_settings_view(state: &AppState) -> Result<MetadataSettin
         tmdb_include_adult: prefs.include_adult,
         tmdb_base_url: custom_base,
         tvmaze_enabled,
+        tvdb_configured: tvdb_key.is_some(),
+        tvdb_pin_configured: tvdb_pin.is_some(),
+        tvdb_base_url: tvdb_custom_base,
     })
 }
 
@@ -1490,6 +1548,21 @@ async fn save_metadata_settings(
             .await
             .map_err(AppError::Internal)?;
     }
+    if let Some(ref tvdb_key) = body.tvdb_api_key {
+        crate::library::tvdb::save_api_key(&state.db, &state.secret_key, tvdb_key)
+            .await
+            .map_err(AppError::Internal)?;
+    }
+    if let Some(ref tvdb_pin) = body.tvdb_pin {
+        crate::library::tvdb::save_pin(&state.db, &state.secret_key, tvdb_pin)
+            .await
+            .map_err(AppError::Internal)?;
+    }
+    if let Some(ref tvdb_base) = body.tvdb_base_url {
+        crate::library::tvdb::save_base_url(&state.db, &state.secret_key, tvdb_base)
+            .await
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
 
     crate::auth::audit::record_audit(
         &state.db,
@@ -1513,14 +1586,7 @@ async fn test_tmdb_key(
     Json(body): Json<TestTmdbRequest>,
 ) -> Result<Json<tmdb::TmdbTestOutcome>, AppError> {
     auth.require_permission("system.settings")?;
-    let key = if !body.api_key.trim().is_empty() {
-        body.api_key.trim().to_string()
-    } else {
-        tmdb::load_api_key(&state.db, &state.secret_key)
-            .await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::BadRequest("TMDB API key is not configured".to_string()))?
-    };
+    let stored_base = tmdb::load_base_url(&state.db, &state.secret_key).await;
     let base = match body
         .base_url
         .as_deref()
@@ -1528,7 +1594,20 @@ async fn test_tmdb_key(
         .filter(|s| !s.is_empty())
     {
         Some(custom) => custom.to_string(),
-        None => tmdb::load_base_url(&state.db, &state.secret_key).await,
+        None => stored_base.clone(),
+    };
+    let key = if !body.api_key.trim().is_empty() {
+        body.api_key.trim().to_string()
+    } else {
+        if !crate::http_client::same_url_origin(&base, &stored_base) {
+            return Err(AppError::BadRequest(
+                "Provide a TMDB API key explicitly when testing a different base URL".to_string(),
+            ));
+        }
+        tmdb::load_api_key(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::BadRequest("TMDB API key is not configured".to_string()))?
     };
     let outcome = tmdb::test_api_key(&state.http_client, &base, &key)
         .await
@@ -1548,6 +1627,46 @@ async fn test_tvmaze(
         "ok": true,
         "latency_ms": latency_ms
     })))
+}
+
+async fn test_tvdb_key(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(body): Json<TestTvdbRequest>,
+) -> Result<Json<crate::library::tvdb::TvdbTestOutcome>, AppError> {
+    auth.require_permission("system.settings")?;
+    let key = if !body.api_key.trim().is_empty() {
+        body.api_key.trim().to_string()
+    } else {
+        crate::library::tvdb::load_api_key(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::BadRequest("TVDB API key is not configured".to_string()))?
+    };
+    let pin = match body.pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(p.to_string()),
+        None => crate::library::tvdb::load_pin(&state.db, &state.secret_key)
+            .await
+            .map_err(AppError::Internal)?,
+    };
+    let base = match body
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => custom.to_string(),
+        None => crate::library::tvdb::load_base_url(&state.db, &state.secret_key).await,
+    };
+    let outcome = crate::library::tvdb::test_connection(
+        &state.http_client,
+        &base,
+        &key,
+        pin.as_deref(),
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(outcome))
 }
 
 async fn search_tmdb(
@@ -2189,6 +2308,12 @@ async fn add_media_item(
                 broadcast_type: Set(None),
                 network_name: Set(None),
                 tvmaze_id: Set(None),
+                anilist_id: Set(None),
+                anidb_id: Set(None),
+                mal_id: Set(None),
+                episode_ordering: Set(crate::library::anime::ORDERING_TMDB_AIRED.to_string()),
+                tmdb_episode_group_id: Set(None),
+                aliases_json: Set("[]".to_string()),
                 tags_json: Set(tags_json),
                 last_metadata_sync_at: Set(None),
                 created_at: Set(now),
@@ -2788,6 +2913,17 @@ async fn delete_media_item(
 
     let mut deleted_paths: Vec<String> = Vec::new();
     if query.delete_files {
+        if crate::library::media_management::is_read_only_effective(
+            &state.db,
+            &state.secret_key,
+            state.config.read_only_mode,
+        )
+        .await
+        {
+            return Err(AppError::Forbidden(
+                "Read-Only Safe Mode is enabled: deleting files on disk is blocked.".to_string(),
+            ));
+        }
         let targets = version_targets::Entity::find()
             .filter(version_targets::Column::MediaItemId.eq(&item.id))
             .all(&state.db)
@@ -2878,7 +3014,7 @@ async fn delete_media_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_target_files_on_disk(
+pub(crate) async fn delete_target_files_on_disk(
     db: &sea_orm::DatabaseConnection,
     secret_key: &crate::crypto::SecretKey,
     target: &version_targets::Model,
@@ -2911,11 +3047,47 @@ async fn delete_target_files_on_disk(
             return;
         };
 
+        let is_safe_rel = |p: &FsPath| -> bool {
+            let mut has_normal = false;
+            !p.is_absolute()
+                && p.components().all(|c| match c {
+                    std::path::Component::Normal(_) => {
+                        has_normal = true;
+                        true
+                    }
+                    std::path::Component::CurDir => true,
+                    _ => false,
+                })
+                && has_normal
+        };
+
         let mut deleted_file_parents: Vec<std::path::PathBuf> = Vec::new();
         for rel in rel_paths {
-            let full = FsPath::new(&rf_path).join(&rel);
+            let rel_path = FsPath::new(&rel);
+            if !is_safe_rel(rel_path) {
+                continue;
+            }
+            let full = root.join(rel_path);
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                if let Some(parent) = full.parent()
+                    && let Ok(parent_canon) = std::fs::canonicalize(parent)
+                    && parent_canon.starts_with(&root)
+                {
+                    deleted_file_parents.push(parent_canon);
+                    let _ = std::fs::remove_file(&full);
+                }
+                continue;
+            }
             if let Ok(target_canon) = std::fs::canonicalize(&full)
                 && target_canon.starts_with(&root)
+                && target_canon != root
+                && target_canon.is_file()
             {
                 if let Some(parent) = target_canon.parent() {
                     deleted_file_parents.push(parent.to_path_buf());
@@ -2925,8 +3097,14 @@ async fn delete_target_files_on_disk(
                         &target_canon,
                         &mm_cfg.extra_file_extensions,
                     ) {
-                        if let Ok(sc_canon) = std::fs::canonicalize(&sidecar)
+                        if let Ok(sc_meta) = std::fs::symlink_metadata(&sidecar)
+                            && sc_meta.file_type().is_symlink()
+                        {
+                            let _ = std::fs::remove_file(&sidecar);
+                        } else if let Ok(sc_canon) = std::fs::canonicalize(&sidecar)
                             && sc_canon.starts_with(&root)
+                            && sc_canon != root
+                            && sc_canon.is_file()
                         {
                             let _ = crate::library::importer::recycle_or_remove(&sc_canon, &mm_cfg);
                         }
@@ -2940,7 +3118,10 @@ async fn delete_target_files_on_disk(
             return;
         }
 
-        if let Ok(folder_canon) = std::fs::canonicalize(&folder_path)
+        let folder_rel = FsPath::new(folder_path.trim());
+        if !folder_path.trim().is_empty()
+            && is_safe_rel(folder_rel)
+            && let Ok(folder_canon) = std::fs::canonicalize(root.join(folder_rel))
             && folder_canon != root
             && folder_canon.starts_with(&root)
         {
@@ -3316,6 +3497,17 @@ async fn delete_version_target(
 
     let mut deleted_path: Option<String> = None;
     if query.delete_files {
+        if crate::library::media_management::is_read_only_effective(
+            &state.db,
+            &state.secret_key,
+            state.config.read_only_mode,
+        )
+        .await
+        {
+            return Err(AppError::Forbidden(
+                "Read-Only Safe Mode is enabled: deleting files on disk is blocked.".to_string(),
+            ));
+        }
         if let Ok(Some(rf)) = root_folders::Entity::find_by_id(&target.root_folder_id)
             .one(&state.db)
             .await
@@ -3476,6 +3668,17 @@ async fn delete_media_file(
     Path((item_id, file_id)): Path<(String, String)>,
 ) -> Result<Json<MediaItemView>, AppError> {
     auth.require_permission("library.delete")?;
+    if crate::library::media_management::is_read_only_effective(
+        &state.db,
+        &state.secret_key,
+        state.config.read_only_mode,
+    )
+    .await
+    {
+        return Err(AppError::Forbidden(
+            "Read-Only Safe Mode is enabled: deleting files on disk is blocked.".to_string(),
+        ));
+    }
 
     let Some(item) = media_items::Entity::find_by_id(&item_id)
         .one(&state.db)
@@ -3518,14 +3721,41 @@ async fn delete_media_file(
         let full_owned = full.clone();
         let cfg_clone = mm_config.clone();
         tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            if !full_owned.exists() {
-                return Ok(());
-            }
             let root_canon =
                 std::fs::canonicalize(&rf_path).map_err(|e| AppError::Internal(e.into()))?;
+            let lmeta = match std::fs::symlink_metadata(&full_owned) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(AppError::Internal(e.into())),
+            };
+            if lmeta.file_type().is_dir() {
+                return Err(AppError::BadRequest(
+                    "Refusing to delete a directory as a media file".to_string(),
+                ));
+            }
+            if lmeta.file_type().is_symlink() {
+                let parent_canon = full_owned
+                    .parent()
+                    .ok_or_else(|| {
+                        AppError::BadRequest("File path escapes library root folder".to_string())
+                    })
+                    .and_then(|p| {
+                        std::fs::canonicalize(p).map_err(|e| AppError::Internal(e.into()))
+                    })?;
+                if !parent_canon.starts_with(&root_canon) {
+                    return Err(AppError::BadRequest(
+                        "File path escapes library root folder".to_string(),
+                    ));
+                }
+                std::fs::remove_file(&full_owned).map_err(|e| AppError::Internal(e.into()))?;
+                if cfg_clone.delete_empty_folders {
+                    crate::library::importer::cleanup_empty_parents(&parent_canon, &root_canon);
+                }
+                return Ok(());
+            }
             let target_canon =
                 std::fs::canonicalize(&full_owned).map_err(|e| AppError::Internal(e.into()))?;
-            if !target_canon.starts_with(&root_canon) {
+            if !target_canon.starts_with(&root_canon) || target_canon == root_canon {
                 return Err(AppError::BadRequest(
                     "File path escapes library root folder".to_string(),
                 ));
@@ -4221,7 +4451,9 @@ async fn list_media_items(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Query(query): Query<LibraryItemsQuery>,
-) -> Result<Json<Vec<MediaItemView>>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    use axum::response::IntoResponse;
+
     auth.require_permission("library.view")?;
 
     let virtual_lib = if let Some(vl_id) = query
@@ -4255,6 +4487,21 @@ async fn list_media_items(
         items_query = items_query.filter(media_items::Column::MediaType.eq(vl_mt.as_str()));
     }
 
+    if let Some(tmdb_id) = query.tmdb_id {
+        items_query = items_query.filter(media_items::Column::TmdbId.eq(tmdb_id));
+    }
+    if let Some(tvdb_id) = query.tvdb_id {
+        items_query = items_query.filter(media_items::Column::TvdbId.eq(tvdb_id));
+    }
+    if let Some(imdb_id) = query
+        .imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        items_query = items_query.filter(media_items::Column::ImdbId.eq(imdb_id));
+    }
+
     let items = items_query
         .all(&state.db)
         .await
@@ -4277,17 +4524,64 @@ async fn list_media_items(
         .collect();
 
     if filtered_items.is_empty() {
-        return Ok(Json(Vec::new()));
+        let mut res = Json(Vec::<MediaItemView>::new()).into_response();
+        res.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-total-count"),
+            axum::http::HeaderValue::from_static("0"),
+        );
+        if query.page.is_some() || query.page_size.is_some() {
+            let page = query.page.unwrap_or(1).max(1);
+            let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+            if let Ok(v) = axum::http::HeaderValue::from_str(&page.to_string()) {
+                res.headers_mut()
+                    .insert(axum::http::HeaderName::from_static("x-page"), v);
+            }
+            if let Ok(v) = axum::http::HeaderValue::from_str(&page_size.to_string()) {
+                res.headers_mut()
+                    .insert(axum::http::HeaderName::from_static("x-page-size"), v);
+            }
+            res.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-has-more"),
+                axum::http::HeaderValue::from_static("false"),
+            );
+        }
+        return Ok(res);
     }
 
-    // Batch-load quality profiles, version targets, media files, and episode summaries
-    // once for the entire listing instead of issuing N+1 queries per media item.
+    // Batch-load quality profiles (with Simple Mode configs), custom formats, version targets,
+    // media files, and episode summaries once for the entire listing instead of N+1 queries.
+    let simple_cfgs =
+        crate::quality::simple::load_simple_profile_configs(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .into_iter()
+        .map(crate::quality::CustomFormat::from_model)
+        .collect();
     let profiles = quality_profiles::Entity::find()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let profile_map: HashMap<String, quality_profiles::Model> =
-        profiles.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let profile_map: HashMap<String, crate::quality::QualityProfile> = profiles
+        .into_iter()
+        .map(|p| {
+            let mut qp = crate::quality::QualityProfile::from_model(p);
+            let sc = simple_cfgs.get(&qp.id).cloned().unwrap_or_else(|| {
+                crate::quality::simple::SimpleProfileConfig::for_profile(
+                    &qp.source,
+                    !qp.format_scores.is_empty(),
+                )
+            });
+            qp.simple_config = Some(sc);
+            (qp.id.clone(), qp)
+        })
+        .collect();
 
     let item_ids: Vec<String> = filtered_items.iter().map(|i| i.id.clone()).collect();
     let mut targets_by_item: HashMap<String, Vec<version_targets::Model>> = HashMap::new();
@@ -4360,7 +4654,14 @@ async fn list_media_items(
                 .quality_profile_id
                 .as_ref()
                 .and_then(|pid| profile_map.get(pid));
-            let cutoff_met = compute_target_cutoff_met(profile_ref, &files);
+            let cutoff_met = compute_target_cutoff_met_with_formats(
+                profile_ref,
+                &files,
+                &formats,
+                &bad_groups.groups,
+                item.original_language.as_deref(),
+                item.runtime_mins,
+            );
             let total_size_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
 
             let mut file_views = Vec::with_capacity(files.len());
@@ -4456,6 +4757,12 @@ async fn list_media_items(
             broadcast_type: item.broadcast_type,
             network_name: item.network_name,
             tvmaze_id: item.tvmaze_id,
+            anilist_id: item.anilist_id,
+            anidb_id: item.anidb_id,
+            mal_id: item.mal_id,
+            episode_ordering: item.episode_ordering,
+            tmdb_episode_group_id: item.tmdb_episode_group_id,
+            aliases: crate::library::anime::parse_aliases_json(&item.aliases_json),
             tags: parse_tags_json(&item.tags_json),
             last_metadata_sync_at: item.last_metadata_sync_at.map(|d| d.to_rfc3339()),
             created_at: item.created_at.to_rfc3339(),
@@ -4472,10 +4779,99 @@ async fn list_media_items(
         {
             continue;
         }
+        if let Some(tag_filter) = query
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let tag_match = view.tags.iter().any(|t| t.eq_ignore_ascii_case(tag_filter))
+                || view
+                    .versions
+                    .iter()
+                    .any(|v| v.tags.iter().any(|t| t.eq_ignore_ascii_case(tag_filter)));
+            if !tag_match {
+                continue;
+            }
+        }
+        if let Some(wanted_mon) = query.monitored {
+            let is_mon = view.versions.iter().any(|v| v.monitored);
+            if is_mon != wanted_mon {
+                continue;
+            }
+        }
+        if let Some(wanted_file) = query.has_file {
+            let item_has_file = view.versions.iter().any(|v| !v.files.is_empty());
+            if item_has_file != wanted_file {
+                continue;
+            }
+        }
         out.push(view);
     }
 
-    Ok(Json(out))
+    // Optional sorting (honor `order=desc` even when `sort` is omitted)
+    if query.sort.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || query.order.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        let sort_key = query.sort.as_deref().map(str::trim).unwrap_or("title");
+        let desc = query
+            .order
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+        out.sort_by(|a, b| {
+            let ord = match sort_key.to_ascii_lowercase().as_str() {
+                "year" => a.year.cmp(&b.year).then_with(|| a.sort_title.cmp(&b.sort_title)),
+                "created_at" => {
+                    let ta = chrono::DateTime::parse_from_rfc3339(&a.created_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .ok();
+                    let tb = chrono::DateTime::parse_from_rfc3339(&b.created_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .ok();
+                    ta.cmp(&tb).then_with(|| a.sort_title.cmp(&b.sort_title))
+                }
+                _ => a.sort_title.cmp(&b.sort_title),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+    }
+
+    let total = out.len();
+    let (sliced, page_meta) = if query.page.is_some() || query.page_size.is_some() {
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+        let start = (page - 1).saturating_mul(page_size);
+        let items = if start >= total {
+            Vec::new()
+        } else {
+            out.into_iter().skip(start).take(page_size).collect()
+        };
+        let has_more = start.saturating_add(page_size) < total;
+        (items, Some((page, page_size, has_more)))
+    } else {
+        (out, None)
+    };
+
+    let mut res = Json(sliced).into_response();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&total.to_string()) {
+        res.headers_mut()
+            .insert(axum::http::HeaderName::from_static("x-total-count"), val);
+    }
+    if let Some((page, page_size, has_more)) = page_meta {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&page.to_string()) {
+            res.headers_mut()
+                .insert(axum::http::HeaderName::from_static("x-page"), v);
+        }
+        if let Ok(v) = axum::http::HeaderValue::from_str(&page_size.to_string()) {
+            res.headers_mut()
+                .insert(axum::http::HeaderName::from_static("x-page-size"), v);
+        }
+        res.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-has-more"),
+            axum::http::HeaderValue::from_static(if has_more { "true" } else { "false" }),
+        );
+    }
+    Ok(res)
 }
 
 async fn get_media_item(
@@ -4506,12 +4902,38 @@ async fn build_media_item_view(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    let simple_cfgs =
+        crate::quality::simple::load_simple_profile_configs(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .into_iter()
+        .map(crate::quality::CustomFormat::from_model)
+        .collect();
     let profiles = quality_profiles::Entity::find()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let profile_map: HashMap<String, quality_profiles::Model> =
-        profiles.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let profile_map: HashMap<String, crate::quality::QualityProfile> = profiles
+        .into_iter()
+        .map(|p| {
+            let mut qp = crate::quality::QualityProfile::from_model(p);
+            let sc = simple_cfgs.get(&qp.id).cloned().unwrap_or_else(|| {
+                crate::quality::simple::SimpleProfileConfig::for_profile(
+                    &qp.source,
+                    !qp.format_scores.is_empty(),
+                )
+            });
+            qp.simple_config = Some(sc);
+            (qp.id.clone(), qp)
+        })
+        .collect();
 
     let mut versions = Vec::with_capacity(targets.len());
     let mut owned_episode_ids: HashSet<String> = HashSet::new();
@@ -4532,7 +4954,14 @@ async fn build_media_item_view(
             .quality_profile_id
             .as_ref()
             .and_then(|pid| profile_map.get(pid));
-        let cutoff_met = compute_target_cutoff_met(profile_ref, &files);
+        let cutoff_met = compute_target_cutoff_met_with_formats(
+            profile_ref,
+            &files,
+            &formats,
+            &bad_groups.groups,
+            item.original_language.as_deref(),
+            item.runtime_mins,
+        );
         let total_size_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
 
         if include_seasons {
@@ -4732,6 +5161,12 @@ async fn build_media_item_view(
         broadcast_type: item.broadcast_type,
         network_name: item.network_name,
         tvmaze_id: item.tvmaze_id,
+        anilist_id: item.anilist_id,
+        anidb_id: item.anidb_id,
+        mal_id: item.mal_id,
+        episode_ordering: item.episode_ordering,
+        tmdb_episode_group_id: item.tmdb_episode_group_id,
+        aliases: crate::library::anime::parse_aliases_json(&item.aliases_json),
         tags: parse_tags_json(&item.tags_json),
         last_metadata_sync_at: item.last_metadata_sync_at.map(|d| d.to_rfc3339()),
         created_at: item.created_at.to_rfc3339(),
@@ -4742,4 +5177,233 @@ async fn build_media_item_view(
         seasons: season_views,
         recycle_bin_path,
     })
+}
+
+async fn list_media_episode_groups(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<tmdb::TmdbEpisodeGroupSummary>>, AppError> {
+    auth.require_permission("library.view")?;
+    let Some(item) = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    let Some(tmdb_id) = item.tmdb_id else {
+        return Ok(Json(Vec::new()));
+    };
+    let base_url = tmdb::load_base_url(&state.db, &state.secret_key).await;
+    let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?
+    else {
+        return Err(AppError::BadRequest(
+            "TMDB API key is not configured".to_string(),
+        ));
+    };
+    let groups = tmdb::tv_episode_groups(&state.http_client, &base_url, &api_key, tmdb_id)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(groups))
+}
+
+#[derive(Deserialize)]
+struct UpdateEpisodeOrderingRequest {
+    episode_ordering: String,
+    #[serde(default)]
+    tmdb_episode_group_id: Option<String>,
+}
+
+async fn update_media_episode_ordering(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateEpisodeOrderingRequest>,
+) -> Result<Json<MediaItemView>, AppError> {
+    auth.require_permission("library.manage")?;
+    let Some(item) = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+
+    let ordering = crate::library::anime::normalize_episode_ordering(&body.episode_ordering);
+    if ordering == crate::library::anime::ORDERING_TMDB_EPISODE_GROUP {
+        let group_id = body
+            .tmdb_episode_group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::BadRequest(
+                    "tmdb_episode_group_id is required for tmdb_episode_group ordering".to_string(),
+                )
+            })?;
+        crate::library::anime::apply_tmdb_episode_group(
+            &state.db,
+            &state.secret_key,
+            &state.http_client,
+            &id,
+            group_id,
+        )
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    } else {
+        let mut am: media_items::ActiveModel = item.into();
+        am.episode_ordering = Set(ordering.to_string());
+        am.tmdb_episode_group_id = Set(None);
+        am.updated_at = Set(Utc::now().fixed_offset());
+        am.update(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+
+    let updated = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+    let view = build_media_item_view(&state, updated, true).await?;
+    Ok(Json(view))
+}
+
+async fn enrich_media_anime(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<crate::library::anime::AnimeEnrichSummary>, AppError> {
+    auth.require_permission("library.manage")?;
+    let summary = crate::library::anime::enrich_anime_media_item(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        &id,
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(summary))
+}
+
+#[derive(Serialize)]
+struct MediaAnimeRelationView {
+    relation_type: String,
+    anilist_id: i32,
+    title: String,
+    format: Option<String>,
+    local_media_item_id: Option<String>,
+}
+
+async fn get_media_anime_relations(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<MediaAnimeRelationView>>, AppError> {
+    auth.require_permission("library.view")?;
+    let Some(item) = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    let Some(al_id) = item.anilist_id else {
+        return Ok(Json(Vec::new()));
+    };
+    let anilist_url = crate::library::anime::load_anilist_url(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+    let Some(info) =
+        crate::library::anime::fetch_anilist_by_id(&state.http_client, &anilist_url, al_id)
+            .await
+            .map_err(|e| AppError::BadRequest(e.to_string()))?
+    else {
+        return Ok(Json(Vec::new()));
+    };
+
+    let rel_ids: Vec<i32> = info.relations.iter().map(|r| r.anilist_id).collect();
+    let local_by_al: HashMap<i32, String> = if rel_ids.is_empty() {
+        HashMap::new()
+    } else {
+        media_items::Entity::find()
+            .filter(media_items::Column::AnilistId.is_in(rel_ids))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .filter_map(|m| m.anilist_id.map(|a| (a, m.id)))
+            .collect()
+    };
+
+    let views = info
+        .relations
+        .into_iter()
+        .map(|r| {
+            let local_media_item_id = local_by_al.get(&r.anilist_id).cloned();
+            MediaAnimeRelationView {
+                relation_type: r.relation_type,
+                anilist_id: r.anilist_id,
+                title: r.title,
+                format: r.format,
+                local_media_item_id,
+            }
+        })
+        .collect();
+
+    Ok(Json(views))
+}
+
+async fn get_media_seadex(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Option<crate::quality::seadex::SeaDexEntry>>, AppError> {
+    auth.require_permission("library.view")?;
+    let Some(item) = media_items::Entity::find_by_id(&id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+    else {
+        return Err(AppError::NotFound);
+    };
+    let Some(al_id) = item.anilist_id else {
+        return Ok(Json(None));
+    };
+    let entry = crate::quality::seadex::fetch_seadex_entry(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        al_id,
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(entry))
+}
+
+#[derive(Deserialize, Default)]
+struct SyncAnimeMappingsRequest {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn sync_anime_mappings(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    body: Option<Json<SyncAnimeMappingsRequest>>,
+) -> Result<Json<crate::library::anime::AnimeMappingSyncSummary>, AppError> {
+    auth.require_permission("system.settings")?;
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    let summary = crate::library::anime::sync_fribb_mappings(
+        &state.db,
+        &state.secret_key,
+        &state.http_client,
+        force,
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(Json(summary))
 }

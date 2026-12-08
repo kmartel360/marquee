@@ -12,9 +12,10 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
-import { ApiError } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
 import {
   type DiscoverSearchItem,
   mediaTypeLabel,
@@ -24,6 +25,7 @@ import {
 
 import { useAuthStore } from '@/stores/auth'
 
+const { t, te } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -77,6 +79,11 @@ const showDropdown = computed(
   () => isOpen.value && trimmedQuery.value.length >= 2,
 )
 
+function translateMediaType(mediaType: string): string {
+  const key = `common.mediaTypes.${mediaType}`
+  return te(key) ? t(key) : mediaTypeLabel(mediaType)
+}
+
 function iconForMediaType(mediaType: string) {
   switch (mediaType) {
     case 'tv':
@@ -112,7 +119,7 @@ async function runSearch(q: string) {
     if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       return
     }
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Search failed'
+    error.value = formatApiError(err, 'globalSearch.searchFailed')
   } finally {
     if (!controller.signal.aborted && trimmedQuery.value === q) {
       loading.value = false
@@ -290,10 +297,10 @@ onBeforeUnmount(() => {
         v-model="query"
         type="search"
         role="combobox"
-        aria-label="Search movies, TV shows, and your library"
+        :aria-label="t('globalSearch.inputAria')"
         :aria-expanded="showDropdown"
         aria-autocomplete="list"
-        placeholder="Search movies, TV shows…"
+        :placeholder="t('globalSearch.inputPlaceholder')"
         class="h-10 sm:h-9 w-full rounded-md border border-input bg-background/80 pl-9 pr-14 text-base sm:text-sm text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 [&::-webkit-search-cancel-button]:hidden"
         @focus="isOpen = true"
         @keydown="onKeydown"
@@ -302,7 +309,7 @@ onBeforeUnmount(() => {
       <button
         v-if="query.length > 0"
         type="button"
-        aria-label="Clear search"
+        :aria-label="t('globalSearch.clearSearchAria')"
         class="absolute right-1.5 flex size-8 sm:size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
         @click="clearSearch"
       >
@@ -330,7 +337,7 @@ onBeforeUnmount(() => {
         <!-- Library Matches -->
         <div v-if="visibleLibrary.length > 0" class="p-1.5">
           <div class="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            In Your Library
+            {{ t('globalSearch.inYourLibrary') }}
           </div>
           <button
             v-for="(item, idx) in visibleLibrary"
@@ -370,7 +377,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="mt-0.5 flex flex-wrap items-center gap-1">
                 <Badge variant="outline" class="px-1.5 py-0 text-[10px]">
-                  {{ mediaTypeLabel(item.media_type) }}
+                  {{ translateMediaType(item.media_type) }}
                 </Badge>
                 <Badge
                   v-for="v in item.versions.slice(0, 3)"
@@ -394,7 +401,7 @@ onBeforeUnmount(() => {
         <!-- Discover (TMDB) Matches -->
         <div v-if="visibleDiscover.length > 0" class="p-1.5">
           <div class="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Movies &amp; TV Shows
+            {{ t('globalSearch.moviesAndTv') }}
           </div>
           <button
             v-for="(item, dIdx) in visibleDiscover"
@@ -438,7 +445,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Badge variant="outline" class="px-1.5 py-0 text-[10px]">
-                  {{ mediaTypeLabel(item.media_type) }}
+                  {{ translateMediaType(item.media_type) }}
                 </Badge>
                 <span
                   v-if="item.vote_average"
@@ -457,17 +464,17 @@ onBeforeUnmount(() => {
               <Badge
                 v-if="item.library_item_id"
                 variant="secondary"
-                class="gap-1 bg-emerald-500/15 text-[10px] text-emerald-400"
+                class="gap-1 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400"
               >
                 <Check class="size-3" />
-                In Library
+                {{ t('globalSearch.inLibrary') }}
               </Badge>
               <span
                 v-else-if="canManageLibrary"
                 class="inline-flex items-center gap-0.5 rounded-md border bg-background px-2 py-1 text-[11px] font-medium text-foreground"
               >
                 <Plus class="size-3" />
-                Add
+                {{ t('globalSearch.add') }}
               </span>
             </div>
           </button>
@@ -478,7 +485,7 @@ onBeforeUnmount(() => {
           v-if="!loading && !hasAnyResults"
           class="px-4 py-6 text-center text-sm text-muted-foreground"
         >
-          No results found for “{{ trimmedQuery }}”
+          {{ t('globalSearch.noResults', { query: trimmedQuery }) }}
         </div>
 
         <!-- TMDB not configured hint -->
@@ -486,23 +493,23 @@ onBeforeUnmount(() => {
           v-if="!loading && !tmdbConfigured"
           class="border-t bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
         >
-          Configure a TMDB API key in
+          {{ t('globalSearch.tmdbNotConfiguredPrefix') }}
           <RouterLink
             to="/settings/metadata"
             class="font-medium text-foreground underline underline-offset-2"
             @click="closeDropdown"
           >
-            Settings → Metadata Providers
+            {{ t('globalSearch.tmdbNotConfiguredLink') }}
           </RouterLink>
-          to search all movies &amp; TV shows.
+          {{ t('globalSearch.tmdbNotConfiguredSuffix') }}
         </div>
 
         <!-- TMDB transient warning -->
         <div
           v-else-if="!loading && tmdbError"
-          class="border-t bg-muted/30 px-3 py-2 text-xs text-amber-400"
+          class="border-t bg-muted/30 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
         >
-          TMDB unavailable: {{ tmdbError }}
+          {{ t('globalSearch.tmdbUnavailable', { error: tmdbError }) }}
         </div>
 
         <!-- Footer: View all results -->
@@ -520,7 +527,7 @@ onBeforeUnmount(() => {
             @mouseenter="activeIndex = flatItems.length - 1"
             @click="goToSearchPage()"
           >
-            <span class="truncate">View all results for “{{ trimmedQuery }}”</span>
+            <span class="truncate">{{ t('globalSearch.viewAllResults', { query: trimmedQuery }) }}</span>
             <ArrowRight class="size-3.5 shrink-0" />
           </button>
         </div>

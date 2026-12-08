@@ -12,15 +12,20 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
+import { formatDate, formatDateTime } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth'
+
+const { t, locale } = useI18n()
 
 type SecurityTabId = 'api_keys' | 'sessions' | 'audit'
 type AuditCategory = '' | 'auth.' | 'iam.' | 'security.' | 'settings.'
@@ -55,40 +60,40 @@ interface AuditItem {
   created_at: string
 }
 
-const AUDIT_CATEGORIES: { id: AuditCategory; label: string }[] = [
-  { id: '', label: 'All' },
-  { id: 'auth.', label: 'Auth' },
-  { id: 'iam.', label: 'Users & Roles' },
-  { id: 'security.', label: 'Security' },
-  { id: 'settings.', label: 'Settings' },
-]
+const auditCategories = computed<{ id: AuditCategory; label: string }[]>(() => [
+  { id: '', label: t('settingsSecurity.auditCategories.all') },
+  { id: 'auth.', label: t('settingsSecurity.auditCategories.auth') },
+  { id: 'iam.', label: t('settingsSecurity.auditCategories.iam') },
+  { id: 'security.', label: t('settingsSecurity.auditCategories.security') },
+  { id: 'settings.', label: t('settingsSecurity.auditCategories.settings') },
+])
 
-const API_KEY_PRESETS = [
+const apiKeyPresets = computed(() => [
   {
     id: 'bazarr',
-    label: 'Bazarr',
+    label: t('settingsSecurity.presets.bazarr'),
     defaultName: 'Bazarr',
     scopes: ['library.view'],
   },
   {
     id: 'homepage',
-    label: 'Homepage / Homarr',
+    label: t('settingsSecurity.presets.homepage'),
     defaultName: 'Homepage Widget',
     scopes: ['library.view', 'queue.view', 'calendar.view'],
   },
   {
     id: 'recyclarr',
-    label: 'Recyclarr / Profilarr',
+    label: t('settingsSecurity.presets.recyclarr'),
     defaultName: 'Recyclarr',
     scopes: ['library.view', 'system.settings'],
   },
   {
     id: 'seerr',
-    label: 'Seerr / Requests',
+    label: t('settingsSecurity.presets.seerr'),
     defaultName: 'Seerr',
     scopes: ['library.view', 'library.manage', 'queue.manage'],
   },
-] as const
+])
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -116,11 +121,11 @@ const confirmLogoutAll = ref(false)
 const error = ref<string | null>(null)
 
 const tabs = computed<PageTabItem<SecurityTabId>[]>(() => [
-  { id: 'api_keys', label: 'API Keys', icon: Key, count: apiKeys.value.length },
-  { id: 'sessions', label: 'Active Sessions', icon: Shield, count: sessions.value.length },
+  { id: 'api_keys', label: t('settingsSecurity.tabApiKeys'), icon: Key, count: apiKeys.value.length },
+  { id: 'sessions', label: t('settingsSecurity.tabSessions'), icon: Shield, count: sessions.value.length },
   {
     id: 'audit',
-    label: 'Audit Log',
+    label: t('settingsSecurity.tabAudit'),
     icon: FileText,
     count: auditError.value ? undefined : auditLogs.value.length,
   },
@@ -179,7 +184,7 @@ function toggleScope(perm: string) {
 
 function applyPreset(presetId: string) {
   const normalized = presetId === 'profilarr' ? 'recyclarr' : presetId
-  const preset = API_KEY_PRESETS.find((p) => p.id === normalized)
+  const preset = apiKeyPresets.value.find((p) => p.id === normalized)
   if (!preset) return
   activeTab.value = 'api_keys'
   keyScopeMode.value = 'restricted'
@@ -202,10 +207,8 @@ async function fetchAuditLogs() {
   } catch (err) {
     auditError.value =
       err instanceof ApiError && err.status === 403
-        ? 'Viewing the security audit log requires the system.audit permission.'
-        : err instanceof ApiError
-          ? err.displayMessage()
-          : 'Failed to load audit logs.'
+        ? t('settingsSecurity.auditForbidden')
+        : formatApiError(err, t('settingsSecurity.auditLoadFailed'))
     auditLogs.value = []
   }
 }
@@ -237,7 +240,7 @@ async function load() {
     apiKeys.value = k
     loadedOnce.value = true
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load security data'
+    error.value = formatApiError(err, t('settingsSecurity.loadFailed'))
   } finally {
     loading.value = false
   }
@@ -262,7 +265,7 @@ async function revokeSession(session: SessionItem) {
     }
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to revoke session'
+    error.value = formatApiError(err, t('settingsSecurity.revokeSessionFailed'))
   }
 }
 
@@ -274,7 +277,7 @@ async function logoutAllDevices() {
     auth.user = null
     await router.replace({ name: 'login' })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to log out all devices'
+    error.value = formatApiError(err, t('settingsSecurity.logoutAllFailed'))
   }
 }
 
@@ -282,7 +285,7 @@ async function createKey() {
   error.value = null
   if (!newKeyName.value.trim()) return
   if (keyScopeMode.value === 'restricted' && selectedScopes.value.length === 0) {
-    error.value = 'Select at least one permission scope, or switch to Full access.'
+    error.value = t('settingsSecurity.selectScopeError')
     return
   }
   creatingKey.value = true
@@ -299,7 +302,7 @@ async function createKey() {
     selectedScopes.value = []
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to create API key'
+    error.value = formatApiError(err, t('settingsSecurity.createKeyFailed'))
   } finally {
     creatingKey.value = false
   }
@@ -312,7 +315,7 @@ async function deleteKey(id: string) {
     confirmDeleteKeyId.value = null
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to delete API key'
+    error.value = formatApiError(err, t('settingsSecurity.deleteKeyFailed'))
   }
 }
 
@@ -325,7 +328,7 @@ async function copyRawKey() {
       copiedRawKey.value = false
     }, 2000)
   } else {
-    error.value = 'Could not copy to clipboard — please select and copy the key manually.'
+    error.value = t('settingsSecurity.copyKeyFailed')
   }
 }
 </script>
@@ -338,7 +341,7 @@ async function copyRawKey() {
       class="flex items-center gap-2 rounded-lg border bg-card p-6 text-sm text-muted-foreground"
     >
       <RefreshCw class="size-4 animate-spin" />
-      Loading security &amp; audit data…
+      {{ t('settingsSecurity.loading') }}
     </div>
 
     <div
@@ -348,12 +351,12 @@ async function copyRawKey() {
       <span>{{ error }}</span>
       <Button size="sm" variant="outline" class="h-10 shrink-0 sm:h-8" @click="load">
         <RefreshCw class="size-3.5" />
-        Retry
+        {{ t('settingsSecurity.retry') }}
       </Button>
     </div>
 
     <template v-if="loadedOnce">
-      <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Security and audit sections" />
+      <PageTabs v-model="activeTab" :tabs="tabs" :aria-label="t('settingsSecurity.tabsAria')" />
 
       <div
         v-if="error"
@@ -367,10 +370,12 @@ async function copyRawKey() {
         <CardHeader class="p-4 sm:p-6">
           <CardTitle class="flex items-center gap-2 text-base">
             <Key class="size-4 text-muted-foreground" />
-            API Keys
+            {{ t('settingsSecurity.apiKeysTitle') }}
           </CardTitle>
           <CardDescription>
-            Send via <code class="font-mono">X-Api-Key</code> header for widgets, scripts, and external integrations.
+            {{ t('settingsSecurity.apiKeysDescPrefix') }}
+            <code class="font-mono">X-Api-Key</code>
+            {{ t('settingsSecurity.apiKeysDescSuffix') }}
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -380,7 +385,7 @@ async function copyRawKey() {
           >
             <div class="min-w-0 flex-1">
               <p class="font-medium text-emerald-700 dark:text-emerald-300">
-                Copy your new API key now — it will not be shown again:
+                {{ t('settingsSecurity.newKeyBannerTitle') }}
               </p>
               <code class="mt-1 block break-all font-mono text-foreground">{{ createdRawKey }}</code>
             </div>
@@ -388,13 +393,13 @@ async function copyRawKey() {
               <Button size="sm" variant="outline" class="h-9 sm:h-8" @click="copyRawKey">
                 <Check v-if="copiedRawKey" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
                 <Copy v-else class="size-3.5" />
-                {{ copiedRawKey ? 'Copied' : 'Copy' }}
+                {{ copiedRawKey ? t('settingsSecurity.copied') : t('settingsSecurity.copy') }}
               </Button>
               <Button
                 size="icon"
                 variant="ghost"
                 class="size-9 sm:size-8"
-                aria-label="Dismiss API key banner"
+                :aria-label="t('settingsSecurity.dismissBannerAria')"
                 @click="createdRawKey = null"
               >
                 <X class="size-4" />
@@ -407,11 +412,11 @@ async function copyRawKey() {
               <Input
                 v-model="newKeyName"
                 class="min-w-0 flex-1 text-base sm:text-sm"
-                placeholder="Key name (e.g. Homepage Widget)"
+                :placeholder="t('settingsSecurity.keyNamePlaceholder')"
                 required
               />
               <Button type="submit" size="sm" class="h-10 shrink-0 sm:h-9" :disabled="creatingKey">
-                {{ creatingKey ? 'Creating…' : 'Create Key' }}
+                {{ creatingKey ? t('settingsSecurity.creating') : t('settingsSecurity.createKey') }}
               </Button>
             </div>
 
@@ -420,17 +425,17 @@ async function copyRawKey() {
                 <div class="flex flex-wrap items-center gap-3 text-xs">
                   <label class="flex min-h-10 cursor-pointer items-center gap-1.5 sm:min-h-0">
                     <input v-model="keyScopeMode" type="radio" value="full" class="accent-primary" />
-                    <span>Full access (all my permissions)</span>
+                    <span>{{ t('settingsSecurity.fullAccessRadio') }}</span>
                   </label>
                   <label class="flex min-h-10 cursor-pointer items-center gap-1.5 sm:min-h-0">
                     <input v-model="keyScopeMode" type="radio" value="restricted" class="accent-primary" />
-                    <span>Restricted scopes</span>
+                    <span>{{ t('settingsSecurity.restrictedScopesRadio') }}</span>
                   </label>
                 </div>
                 <div v-if="availableScopes.length > 0" class="flex flex-wrap items-center gap-1.5">
-                  <span class="text-[11px] text-muted-foreground">Presets:</span>
+                  <span class="text-[11px] text-muted-foreground">{{ t('settingsSecurity.presetsLabel') }}</span>
                   <Button
-                    v-for="preset in API_KEY_PRESETS"
+                    v-for="preset in apiKeyPresets"
                     :key="preset.id"
                     type="button"
                     size="sm"
@@ -445,7 +450,7 @@ async function copyRawKey() {
 
               <div v-if="keyScopeMode === 'restricted'" class="space-y-2.5 border-t pt-2.5">
                 <p class="text-[11px] text-muted-foreground">
-                  Select the specific permissions this API key is allowed to exercise.
+                  {{ t('settingsSecurity.restrictedScopesHint') }}
                 </p>
                 <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   <div v-for="grp in groupedScopes" :key="grp.group" class="space-y-1">
@@ -472,7 +477,7 @@ async function copyRawKey() {
           </form>
 
           <div v-if="apiKeys.length === 0" class="rounded-md border border-dashed p-6 text-center text-xs text-muted-foreground">
-            No API keys created yet. Use a preset above to generate a scoped key for Bazarr, Seerr, Recyclarr, or Homepage.
+            {{ t('settingsSecurity.emptyKeys') }}
           </div>
 
           <div v-else class="divide-y text-sm">
@@ -481,12 +486,12 @@ async function copyRawKey() {
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="truncate font-medium">{{ k.name }}</span>
                   <Badge v-if="!k.scopes" variant="secondary" class="text-[10px]">
-                    Full access
+                    {{ t('settingsSecurity.fullAccessBadge') }}
                   </Badge>
                 </div>
                 <div class="break-all font-mono text-xs text-muted-foreground">
-                  {{ k.key_prefix }}•••••••• · Created {{ new Date(k.created_at).toLocaleDateString() }}
-                  · {{ k.last_used_at ? `Last used ${new Date(k.last_used_at).toLocaleDateString()}` : 'Never used' }}
+                  {{ k.key_prefix }}•••••••• · {{ t('settingsSecurity.createdOn', { date: formatDate(k.created_at, undefined, locale) }) }}
+                  · {{ k.last_used_at ? t('settingsSecurity.lastUsedOn', { date: formatDate(k.last_used_at, undefined, locale) }) : t('settingsSecurity.neverUsed') }}
                 </div>
                 <div v-if="k.scopes && k.scopes.length > 0" class="flex flex-wrap gap-1 pt-0.5">
                   <Badge
@@ -501,12 +506,12 @@ async function copyRawKey() {
               </div>
 
               <div v-if="confirmDeleteKeyId === k.id" class="flex shrink-0 items-center gap-2">
-                <span class="text-xs font-medium text-destructive">Revoke key?</span>
+                <span class="text-xs font-medium text-destructive">{{ t('settingsSecurity.revokeKeyPrompt') }}</span>
                 <Button size="sm" variant="ghost" class="h-9 sm:h-8" @click="confirmDeleteKeyId = null">
-                  Cancel
+                  {{ t('common.cancel') }}
                 </Button>
                 <Button size="sm" variant="destructive" class="h-9 sm:h-8" @click="deleteKey(k.id)">
-                  Confirm
+                  {{ t('settingsSecurity.confirm') }}
                 </Button>
               </div>
               <Button
@@ -514,7 +519,7 @@ async function copyRawKey() {
                 size="icon"
                 variant="ghost"
                 class="size-10 shrink-0 sm:size-8"
-                :aria-label="`Delete API key ${k.name}`"
+                :aria-label="t('settingsSecurity.deleteKeyAria', { name: k.name })"
                 @click="confirmDeleteKeyId = k.id"
               >
                 <Trash2 class="size-4 text-destructive" />
@@ -530,16 +535,16 @@ async function copyRawKey() {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2 text-base">
               <Shield class="size-4 text-muted-foreground" />
-              Active Sessions
+              {{ t('settingsSecurity.sessionsTitle') }}
             </CardTitle>
-            <CardDescription>Devices currently signed in to your account.</CardDescription>
+            <CardDescription>{{ t('settingsSecurity.sessionsDesc') }}</CardDescription>
           </div>
           <div v-if="confirmLogoutAll" class="flex flex-wrap items-center gap-2 shrink-0">
             <Button size="sm" variant="ghost" class="h-10 sm:h-8" @click="confirmLogoutAll = false">
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
             <Button size="sm" variant="destructive" class="h-10 sm:h-8" @click="logoutAllDevices">
-              Confirm Log Out All
+              {{ t('settingsSecurity.confirmLogoutAll') }}
             </Button>
           </div>
           <Button
@@ -551,7 +556,7 @@ async function copyRawKey() {
             @click="confirmLogoutAll = true"
           >
             <LogOut class="size-3.5" />
-            Log Out All Devices
+            {{ t('settingsSecurity.logoutAllDevices') }}
           </Button>
         </CardHeader>
         <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
@@ -563,17 +568,17 @@ async function copyRawKey() {
             >
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="break-all font-mono text-xs">{{ s.ip_address || 'unknown IP' }}</span>
+                  <span class="break-all font-mono text-xs">{{ s.ip_address || t('settingsSecurity.unknownIp') }}</span>
                   <Badge
                     v-if="s.is_current"
                     variant="secondary"
                     class="bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400"
                   >
-                    Current
+                    {{ t('settingsSecurity.currentBadge') }}
                   </Badge>
                 </div>
                 <p class="truncate text-xs text-muted-foreground">
-                  {{ s.user_agent || 'Unknown browser' }} · {{ new Date(s.created_at).toLocaleString() }}
+                  {{ s.user_agent || t('settingsSecurity.unknownBrowser') }} · {{ formatDateTime(s.created_at, undefined, locale) }}
                 </p>
               </div>
               <Button
@@ -582,11 +587,11 @@ async function copyRawKey() {
                 class="h-10 shrink-0 sm:h-8"
                 @click="revokeSession(s)"
               >
-                {{ s.is_current ? 'Revoke (Sign Out)' : 'Revoke' }}
+                {{ s.is_current ? t('settingsSecurity.revokeSignOut') : t('settingsSecurity.revoke') }}
               </Button>
             </div>
             <p v-if="sessions.length === 0" class="py-6 text-center text-xs text-muted-foreground">
-              No active cookie sessions (authenticated via Forward-Auth or API key).
+              {{ t('settingsSecurity.emptySessions') }}
             </p>
           </div>
         </CardContent>
@@ -598,10 +603,10 @@ async function copyRawKey() {
           <div class="min-w-0 space-y-1">
             <CardTitle class="flex items-center gap-2 text-base">
               <FileText class="size-4 text-muted-foreground" />
-              Security Audit Log
+              {{ t('settingsSecurity.auditTitle') }}
             </CardTitle>
             <CardDescription>
-              Recent authentication, IAM, API key, and configuration events.
+              {{ t('settingsSecurity.auditDesc') }}
             </CardDescription>
           </div>
           <Button
@@ -614,7 +619,7 @@ async function copyRawKey() {
             @click="refreshAudit"
           >
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingAudit }" />
-            Refresh
+            {{ t('settingsSecurity.refresh') }}
           </Button>
         </CardHeader>
         <CardContent class="space-y-3 p-4 pt-0 sm:p-6 sm:pt-0">
@@ -625,8 +630,8 @@ async function copyRawKey() {
             <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <div class="flex flex-wrap items-center gap-1.5">
                 <Button
-                  v-for="cat in AUDIT_CATEGORIES"
-                  :key="cat.label"
+                  v-for="cat in auditCategories"
+                  :key="cat.id"
                   type="button"
                   size="sm"
                   :variant="auditCategory === cat.id ? 'default' : 'outline'"
@@ -640,14 +645,14 @@ async function copyRawKey() {
                 <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   v-model="auditSearch"
-                  placeholder="Filter events, users, IPs…"
+                  :placeholder="t('settingsSecurity.filterPlaceholder')"
                   class="h-10 pl-8 text-base sm:h-8 sm:text-xs"
                 />
               </div>
             </div>
 
             <p v-if="filteredAuditLogs.length === 0" class="py-6 text-center text-xs text-muted-foreground">
-              No matching audit events found.
+              {{ t('settingsSecurity.emptyAudit') }}
             </p>
             <div v-else class="max-h-[28rem] divide-y overflow-y-auto text-xs">
               <div v-for="a in filteredAuditLogs" :key="a.id" class="space-y-1 py-2.5">
@@ -668,7 +673,7 @@ async function copyRawKey() {
                       class="font-mono text-[11px] text-muted-foreground"
                       :title="a.user_id"
                     >
-                      user:{{ a.user_id.slice(0, 8) }}
+                      {{ t('settingsSecurity.userPrefix', { id: a.user_id.slice(0, 8) }) }}
                     </span>
                     <span v-if="a.provider" class="text-muted-foreground">{{ a.provider }}</span>
                     <span v-if="a.ip_address" class="break-all font-mono text-muted-foreground">
@@ -676,14 +681,14 @@ async function copyRawKey() {
                     </span>
                   </div>
                   <span class="shrink-0 text-muted-foreground">
-                    {{ new Date(a.created_at).toLocaleString() }}
+                    {{ formatDateTime(a.created_at, undefined, locale) }}
                   </span>
                 </div>
                 <div v-if="a.details" class="break-all font-mono text-[11px] text-muted-foreground">
                   {{ JSON.stringify(a.details) }}
                 </div>
                 <div v-if="a.user_agent" class="truncate text-[11px] text-muted-foreground/80" :title="a.user_agent">
-                  UA: {{ a.user_agent }}
+                  {{ t('settingsSecurity.uaPrefix', { ua: a.user_agent }) }}
                 </div>
               </div>
             </div>

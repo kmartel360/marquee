@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod downloads;
 pub mod error;
 pub mod events;
+pub mod health;
 pub mod http_client;
 pub mod indexers;
 pub mod library;

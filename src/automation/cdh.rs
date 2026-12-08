@@ -76,6 +76,18 @@ pub async fn run_completed_download_handling(deps: &TaskDeps) -> Result<CdhSumma
 
     let mut summary = CdhSummary::default();
 
+    if media_management::is_read_only_effective(
+        &deps.db,
+        &deps.secret_key,
+        deps.config.read_only_mode,
+    )
+    .await
+    {
+        tracing::info!("skipping completed download handling and delayed grabs because Read-Only Safe Mode is active");
+        summary.disabled = true;
+        return Ok(summary);
+    }
+
     // 0. Grab any pending delayed releases whose wait window has expired
     // (runs even if completed-download importing is disabled so RSS delayed grabs never freeze)
     match process_due_delayed_grabs(deps).await {
@@ -1428,7 +1440,115 @@ async fn handle_failed_download_with_reason(
     Ok(false)
 }
 
-async fn build_import_plan(
+fn is_anime_extra_dir_component(comp: &str) -> bool {
+    matches!(
+        comp.trim().to_ascii_lowercase().as_str(),
+        "ncop"
+            | "nced"
+            | "ncop & nced"
+            | "ncop_nced"
+            | "extras"
+            | "extra"
+            | "bonus"
+            | "menu"
+            | "menus"
+            | "bdmenu"
+            | "pv"
+            | "cm"
+            | "fonts"
+            | "scans"
+            | "cds"
+            | "ost"
+            | "creditless"
+            | "op"
+            | "ed"
+            | "oped"
+    )
+}
+
+fn is_in_anime_extra_subdir(path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent
+        .components()
+        .rev()
+        .take(2)
+        .any(|c| is_anime_extra_dir_component(&c.as_os_str().to_string_lossy()))
+}
+
+fn is_movie_extra_dir_component(comp: &str) -> bool {
+    matches!(
+        comp.trim().to_ascii_lowercase().as_str(),
+        "extras"
+            | "extra"
+            | "featurettes"
+            | "featurette"
+            | "bonus"
+            | "deleted scenes"
+            | "deleted_scenes"
+            | "behind the scenes"
+            | "behind_the_scenes"
+            | "interviews"
+            | "trailers"
+            | "trailer"
+            | "sample"
+            | "samples"
+            | "shorts"
+            | "other"
+    )
+}
+
+fn is_movie_extra_file(path: &std::path::Path) -> bool {
+    if let Some(parent) = path.parent()
+        && parent
+            .components()
+            .rev()
+            .take(2)
+            .any(|c| is_movie_extra_dir_component(&c.as_os_str().to_string_lossy()))
+    {
+        return true;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "featurette" | "featurettes" | "trailer" | "trailers" | "deleted" | "extras"
+        )
+    })
+}
+
+fn looks_like_multipart_movie(path: &std::path::Path) -> bool {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for tok in stem.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok
+            .strip_prefix("disc")
+            .or_else(|| tok.strip_prefix("disk"))
+            .or_else(|| tok.strip_prefix("cd"))
+            .or_else(|| tok.strip_prefix("part"))
+            .or_else(|| tok.strip_prefix("pt"))
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub async fn build_import_plan(
     db: &DatabaseConnection,
     media_item: &media_items::Model,
     video_files: &[PathBuf],
@@ -1437,6 +1557,35 @@ async fn build_import_plan(
     if media_item.media_type == "movies" {
         if video_files.len() == 1 {
             return Ok(Ok(vec![(video_files[0].clone(), None)]));
+        }
+        // Filter out extras/featurettes/trailers/samples in subdirectories or filenames.
+        let main_candidates: Vec<PathBuf> = video_files
+            .iter()
+            .filter(|p| !is_movie_extra_file(p))
+            .cloned()
+            .collect();
+        if main_candidates.len() == 1 {
+            return Ok(Ok(vec![(main_candidates[0].clone(), None)]));
+        }
+        // If multiple non-extra files exist, never auto-pick multi-part splits (disc1/cd1/part1);
+        // otherwise auto-pick the main feature only when it is >= 100 MB and >= 10x larger than
+        // every other video file (e.g. a 12 GB feature alongside a 200 MB unflagged bonus clip).
+        let any_multipart = main_candidates.iter().any(|p| looks_like_multipart_movie(p));
+        if !any_multipart && main_candidates.len() > 1 {
+            let mut sized: Vec<(u64, PathBuf)> = main_candidates
+                .iter()
+                .map(|p| {
+                    let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    (sz, p.clone())
+                })
+                .collect();
+            sized.sort_by_key(|b| std::cmp::Reverse(b.0));
+            const MIN_DOMINANT_MOVIE_BYTES: u64 = 100 * 1024 * 1024;
+            if sized[0].0 >= MIN_DOMINANT_MOVIE_BYTES
+                && sized[0].0 >= sized[1].0.saturating_mul(10)
+            {
+                return Ok(Ok(vec![(sized[0].1.clone(), None)]));
+            }
         }
         return Ok(Err(format!(
             "Found {} video files for movie '{}'; manual import required.",
@@ -1451,6 +1600,9 @@ async fn build_import_plan(
         .all(db)
         .await?;
 
+    let is_anime = media_item.media_type.eq_ignore_ascii_case("anime")
+        || media_item.series_type.eq_ignore_ascii_case("anime");
+
     let release_season = release_title
         .map(parse_release_name)
         .and_then(|p| p.season);
@@ -1464,25 +1616,54 @@ async fn build_import_plan(
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         let parsed = parse_release_name(fname);
+
+        // Skip anime Blu-ray extras (`NCOP`, `NCED`, `PV`, `CM`, `Menu`, `Extras/`, `Fonts/`)
+        if is_anime && (parsed.is_extra || is_in_anime_extra_subdir(path)) {
+            continue;
+        }
+
         let parent_season = path
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .and_then(|dir| parse_release_name(dir).season);
+            .and_then(|dir| {
+                crate::library::parser::extract_season_from_folder(dir)
+                    .or_else(|| parse_release_name(dir).season)
+            });
         let effective_season = parsed.season.or(parent_season).or(release_season);
-        let effective_ep = parsed.episode.or(parsed.absolute_episode);
+        let bare_ep = if parsed.episode.is_none() && parsed.absolute_episode.is_none() {
+            crate::library::parser::extract_bare_episode_number(fname)
+        } else {
+            None
+        };
+        let effective_ep = parsed.episode.or(parsed.absolute_episode).or(bare_ep);
 
         let matched = if let (Some(s), Some(e)) = (effective_season, parsed.episode) {
             eps.iter()
                 .find(|ep| ep.season_number == s && ep.episode_number == e)
+                .or_else(|| {
+                    eps.iter().find(|ep| {
+                        ep.scene_season_number == Some(s) && ep.scene_episode_number == Some(e)
+                    })
+                })
         } else if let Some(abs) = parsed.absolute_episode {
             eps.iter()
                 .find(|ep| ep.absolute_number == Some(abs))
+                .or_else(|| {
+                    eps.iter().find(|ep| ep.scene_absolute_number == Some(abs))
+                })
                 .or_else(|| {
                     effective_season.and_then(|s| {
                         eps.iter()
                             .find(|ep| ep.season_number == s && ep.episode_number == abs)
                     })
+                })
+                .or_else(|| {
+                    if is_anime {
+                        eps.iter().find(|ep| ep.scene_episode_number == Some(abs))
+                    } else {
+                        None
+                    }
                 })
         } else if let Some(air_date) = extract_air_date_str(fname) {
             eps.iter()
@@ -1490,6 +1671,14 @@ async fn build_import_plan(
         } else if let (Some(s), Some(e)) = (effective_season, effective_ep) {
             eps.iter()
                 .find(|ep| ep.season_number == s && ep.episode_number == e)
+                .or_else(|| {
+                    eps.iter().find(|ep| {
+                        ep.scene_season_number == Some(s) && ep.scene_episode_number == Some(e)
+                    })
+                })
+        } else if let Some(e) = bare_ep {
+            eps.iter()
+                .find(|ep| ep.absolute_number == Some(e) || (ep.season_number == 1 && ep.episode_number == e))
         } else {
             None
         };
@@ -1509,6 +1698,13 @@ async fn build_import_plan(
         }
 
         pairs.push((path.clone(), Some(ep_row.id.clone())));
+    }
+
+    if pairs.is_empty() {
+        return Ok(Err(format!(
+            "No importable episode video files found for '{}'; manual import required.",
+            media_item.title
+        )));
     }
 
     Ok(Ok(pairs))

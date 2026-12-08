@@ -17,14 +17,17 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch } from '@/lib/api'
-import { formatBytes, formatRelativeDate } from '@/lib/libraryView'
+import { formatRelativeTime } from '@/lib/format'
+import { formatBytes } from '@/lib/libraryView'
 import { useAuthStore } from '@/stores/auth'
 
 interface QueueClientStatus {
@@ -128,6 +131,7 @@ interface PendingDelayedGrabItem {
   state: string
 }
 
+const { t, locale } = useI18n()
 const auth = useAuthStore()
 const canManageQueue = computed(() => auth.hasPermission('queue.manage'))
 const canManageSettings = computed(() => auth.hasPermission('system.settings'))
@@ -221,9 +225,9 @@ function isCompletedItem(item: QueueItem): boolean {
 }
 
 function shouldShowTrackedBadge(item: QueueItem): boolean {
-  const t = trackedForItem(item)
-  if (!t) return false
-  const ts = t.state.toLowerCase()
+  const td = trackedForItem(item)
+  if (!td) return false
+  const ts = td.state.toLowerCase()
   // Only show the secondary Marquee lifecycle pill when it conveys distinct workflow state
   // (never duplicate Downloading+Downloading, Downloading+Queued, or Completed+Downloading).
   return (
@@ -274,16 +278,16 @@ const visibleHistory = computed(() => {
 
 const trackedByQueueKey = computed(() => {
   const map = new Map<string, TrackedDownloadItem>()
-  for (const t of tracked.value) {
-    if (t.external_id) {
-      map.set(`${t.client_id}:${t.external_id}`, t)
+  for (const td of tracked.value) {
+    if (td.external_id) {
+      map.set(`${td.client_id}:${td.external_id}`, td)
     }
   }
   return map
 })
 
 const manualAttentionItems = computed(() =>
-  tracked.value.filter((t) => t.state === 'needs_manual_import'),
+  tracked.value.filter((td) => td.state === 'needs_manual_import'),
 )
 
 function trackedForItem(item: QueueItem): TrackedDownloadItem | undefined {
@@ -293,21 +297,21 @@ function trackedForItem(item: QueueItem): TrackedDownloadItem | undefined {
 function trackedStateLabel(state: string): string {
   switch (state) {
     case 'queued':
-      return 'Queued'
+      return t('queue.trackedStates.queued')
     case 'downloading':
-      return 'Downloading'
+      return t('queue.trackedStates.downloading')
     case 'relocating':
-      return 'Relocating'
+      return t('queue.trackedStates.relocating')
     case 'importing':
-      return 'Importing'
+      return t('queue.trackedStates.importing')
     case 'imported_seeding':
-      return 'Imported (Seeding)'
+      return t('queue.trackedStates.importedSeeding')
     case 'imported':
-      return 'Imported'
+      return t('queue.trackedStates.imported')
     case 'needs_manual_import':
-      return 'Needs Manual Import'
+      return t('queue.trackedStates.needsManualImport')
     case 'failed':
-      return 'Failed'
+      return t('queue.trackedStates.failed')
     default:
       return state
   }
@@ -317,14 +321,14 @@ function trackedStateClass(state: string): string {
   switch (state) {
     case 'imported':
     case 'imported_seeding':
-      return 'bg-emerald-500/15 text-emerald-400'
+      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
     case 'needs_manual_import':
-      return 'bg-amber-500/15 text-amber-300'
+      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
     case 'failed':
       return 'bg-destructive/15 text-destructive'
     case 'relocating':
     case 'importing':
-      return 'bg-sky-500/15 text-sky-400'
+      return 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
     default:
       return 'bg-primary/15 text-primary'
   }
@@ -333,11 +337,11 @@ function trackedStateClass(state: string): string {
 function historyBadgeClass(eventType: string): string {
   switch (eventType) {
     case 'imported':
-      return 'bg-emerald-500/15 text-emerald-400'
+      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
     case 'upgraded':
       return 'bg-violet-500/15 text-violet-300'
     case 'relocated':
-      return 'bg-sky-500/15 text-sky-400'
+      return 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
     case 'failed':
     case 'import_failed':
     case 'blocklisted':
@@ -368,19 +372,21 @@ function formatEta(secs: number | null): string {
 function statusBadgeClass(status: string): string {
   const s = status.toLowerCase()
   if (s === 'failed' || s === 'error') return 'bg-destructive/15 text-destructive'
-  if (s === 'completed' || s === 'seeding' || s === 'complete') return 'bg-emerald-500/15 text-emerald-400'
-  if (s === 'paused' || s === 'queued') return 'bg-amber-500/15 text-amber-400'
+  if (s === 'completed' || s === 'seeding' || s === 'complete') return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+  if (s === 'paused' || s === 'queued') return 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
   return 'bg-primary/15 text-primary'
 }
 
 function formatCountdown(iso: string): string {
   const diffMs = new Date(iso).getTime() - Date.now()
-  if (diffMs <= 0) return 'Due now'
+  if (diffMs <= 0) return t('queue.countdown.dueNow')
   const mins = Math.ceil(diffMs / 60000)
-  if (mins < 60) return `in ${mins}m`
+  if (mins < 60) return t('queue.countdown.inMinutes', { mins })
   const hrs = Math.floor(mins / 60)
   const rem = mins % 60
-  return rem > 0 ? `in ${hrs}h ${rem}m` : `in ${hrs}h`
+  return rem > 0
+    ? t('queue.countdown.inHoursMinutes', { hours: hrs, mins: rem })
+    : t('queue.countdown.inHours', { hours: hrs })
 }
 
 async function grabDelayedNow(item: PendingDelayedGrabItem) {
@@ -392,10 +398,10 @@ async function grabDelayedNow(item: PendingDelayedGrabItem) {
     await apiFetch(`/api/v1/downloads/delayed/${encodeURIComponent(item.id)}/grab-now`, {
       method: 'POST',
     })
-    notice.value = `Grabbed "${item.release_title}" immediately.`
+    notice.value = t('queue.delayed.grabbedNotice', { title: item.release_title })
     await loadAll(true)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to grab delayed release'
+    error.value = err instanceof ApiError ? formatApiError(err, 'queue.delayed.grabFailed') : t('queue.delayed.grabFailed')
   } finally {
     setBusy(item.id, false)
   }
@@ -411,9 +417,9 @@ async function cancelDelayed(item: PendingDelayedGrabItem) {
       method: 'DELETE',
     })
     delayed.value = delayed.value.filter((d) => d.id !== item.id)
-    notice.value = `Cancelled delayed grab "${item.release_title}".`
+    notice.value = t('queue.delayed.cancelledNotice', { title: item.release_title })
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to cancel delayed release'
+    error.value = err instanceof ApiError ? formatApiError(err, 'queue.delayed.cancelFailed') : t('queue.delayed.cancelFailed')
   } finally {
     setBusy(item.id, false)
   }
@@ -444,7 +450,7 @@ async function loadAll(silent = false) {
   } catch (err) {
     if (seq !== loadSeq) return
     if (!silent) {
-      error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load download queue'
+      error.value = err instanceof ApiError ? formatApiError(err, 'queue.loadFailed') : t('queue.loadFailed')
     }
   } finally {
     pollInFlight = false
@@ -461,10 +467,10 @@ async function dismissTrackedDownload(item: TrackedDownloadItem) {
     await apiFetch(`/api/v1/downloads/tracked/${encodeURIComponent(item.id)}/dismiss`, {
       method: 'POST',
     })
-    notice.value = `Dismissed "${item.release_title}".`
+    notice.value = t('queue.manualAttention.dismissedNotice', { title: item.release_title })
     await loadAll(true)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to dismiss item'
+    error.value = err instanceof ApiError ? formatApiError(err, 'queue.manualAttention.dismissFailed') : t('queue.manualAttention.dismissFailed')
   } finally {
     setBusy(item.id, false)
   }
@@ -480,10 +486,10 @@ async function retryTrackedImport(item: TrackedDownloadItem) {
       `/api/v1/downloads/tracked/${encodeURIComponent(item.id)}/retry-import`,
       { method: 'POST' },
     )
-    notice.value = res.message || `Retried import for "${item.release_title}".`
+    notice.value = res.message || t('queue.manualAttention.retriedNotice', { title: item.release_title })
     await loadAll(true)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to retry import'
+    error.value = err instanceof ApiError ? formatApiError(err, 'queue.manualAttention.retryFailed') : t('queue.manualAttention.retryFailed')
   } finally {
     setBusy(item.id, false)
   }
@@ -543,12 +549,15 @@ async function submitManualImport() {
         }),
       },
     )
-    notice.value = `Manually imported via ${res.transfer_method} → ${res.relative_path}`
+    notice.value = t('queue.manualModal.importedNotice', {
+      method: res.transfer_method,
+      path: res.relative_path,
+    })
     manualTarget.value = null
     manualError.value = null
     await loadAll(true)
   } catch (err) {
-    manualError.value = err instanceof ApiError ? err.displayMessage() : 'Manual import failed'
+    manualError.value = err instanceof ApiError ? formatApiError(err, 'queue.manualModal.importFailed') : t('queue.manualModal.importFailed')
   } finally {
     manualSubmitting.value = false
   }
@@ -571,7 +580,7 @@ async function researchFromHistory(entry: ActivityHistoryItem) {
     notice.value = res.message
     await loadAll(true)
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Re-search failed'
+    error.value = err instanceof ApiError ? formatApiError(err, 'queue.researchFailed') : t('queue.researchFailed')
   } finally {
     setBusy(entry.id, false)
   }
@@ -613,13 +622,13 @@ async function confirmRemoveQueueItem() {
       { method: 'DELETE' },
     )
     notice.value = removeModalBlocklist.value
-      ? `Removed & blocklisted "${item.title}".`
-      : `Removed "${item.title}" from ${item.client_name}.`
+      ? t('queue.removeModal.removedBlocklistedNotice', { title: item.title })
+      : t('queue.removeModal.removedNotice', { title: item.title, client: item.client_name })
     removeModalTarget.value = null
     await loadAll(true)
   } catch (err) {
     removeModalError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to remove queue item'
+      err instanceof ApiError ? formatApiError(err, 'queue.removeModal.removeFailed') : t('queue.removeModal.removeFailed')
   } finally {
     removeModalSubmitting.value = false
     setBusy(key, false)
@@ -641,7 +650,7 @@ async function confirmRemoveBlocklistEntry() {
     blocklist.value = blocklist.value.filter((b) => b.id !== entry.id)
     blocklistDeleteTarget.value = null
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to remove blocklist entry'
+    error.value = err instanceof ApiError ? formatApiError(err, 'queue.blocklistDeleteModal.removeFailed') : t('queue.blocklistDeleteModal.removeFailed')
   } finally {
     blocklistDeleteSubmitting.value = false
     setBusy(entry.id, false)
@@ -675,10 +684,10 @@ onMounted(() => {
 })
 
 const queueTabs = computed<PageTabItem<'active' | 'completed' | 'history' | 'blocklist'>[]>(() => [
-  { id: 'active', label: 'Downloading & Queued', icon: Download, count: activeItems.value.length },
-  { id: 'completed', label: 'Completed', icon: CircleCheck, count: completedItems.value.length },
-  { id: 'history', label: 'Activity History', icon: History, count: history.value.length },
-  { id: 'blocklist', label: 'Blocklist', icon: Ban, count: blocklist.value.length },
+  { id: 'active', label: t('queue.tabs.active'), icon: Download, count: activeItems.value.length },
+  { id: 'completed', label: t('queue.tabs.completed'), icon: CircleCheck, count: completedItems.value.length },
+  { id: 'history', label: t('queue.tabs.history'), icon: History, count: history.value.length },
+  { id: 'blocklist', label: t('queue.tabs.blocklist'), icon: Ban, count: blocklist.value.length },
 ])
 
 onBeforeUnmount(() => {
@@ -688,37 +697,37 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="w-full space-y-5">
+  <div class="w-full space-y-6">
       <!-- Top Header & Live Stats -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div class="flex items-center gap-2">
-            <h1 class="text-lg font-semibold tracking-tight">Downloads &amp; Queue</h1>
-            <Badge variant="secondary" class="font-mono text-xs">
-              {{ activeItems.length }} active
+      <div class="flex flex-col gap-3 border-b pb-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h1 class="text-xl font-semibold tracking-tight">{{ t('queue.title') }}</h1>
+            <Badge variant="secondary" class="font-mono text-xs tabular-nums">
+              {{ t('queue.activeCount', { count: activeItems.length }) }}
             </Badge>
-            <Badge v-if="totalSpeedBps > 0" variant="secondary" class="font-mono text-xs text-emerald-400">
+            <Badge v-if="totalSpeedBps > 0" variant="secondary" class="font-mono text-xs tabular-nums text-emerald-700 dark:text-emerald-400">
               ↓ {{ formatSpeed(totalSpeedBps) }}
             </Badge>
           </div>
-          <p class="text-xs text-muted-foreground">
-            Live queue across all configured download clients, completed transfers, and release blocklist.
+          <p class="mt-0.5 text-sm text-muted-foreground">
+            {{ t('queue.subtitle') }}
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
           <label class="flex h-10 sm:h-8 cursor-pointer items-center gap-1.5 rounded-md border bg-card px-2.5 text-xs">
-            <input v-model="autoRefresh" type="checkbox" class="accent-primary" />
-            <span>Auto-refresh (5s)</span>
+            <input v-model="autoRefresh" type="checkbox" class="size-4 accent-primary" />
+            <span>{{ t('queue.autoRefresh') }}</span>
           </label>
           <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="loading" @click="loadAll()">
             <RefreshCw class="size-3.5" :class="{ 'animate-spin': loading }" />
-            Refresh
+            {{ t('common.refresh') }}
           </Button>
           <Button v-if="canManageSettings" as-child size="sm" variant="secondary" class="h-10 sm:h-8 text-xs">
             <RouterLink to="/settings/downloads">
               <Settings class="size-3.5" />
-              Download Clients
+              {{ t('queue.downloadClients') }}
             </RouterLink>
           </Button>
         </div>
@@ -729,33 +738,33 @@ onBeforeUnmount(() => {
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="min-h-9 sm:min-h-0 cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors"
+            class="min-h-10 sm:min-h-8 cursor-pointer rounded-md border px-2.5 py-1 text-xs tabular-nums transition-colors"
             :class="clientFilter === '' ? 'border-primary bg-primary text-primary-foreground font-medium' : 'bg-card hover:bg-accent'"
             @click="clientFilter = ''"
           >
-            All Clients ({{ allItems.length }})
+            {{ t('queue.allClients', { count: allItems.length }) }}
           </button>
           <button
             v-for="c in queue.clients"
             :key="c.client_id"
             type="button"
-            class="flex min-h-9 sm:min-h-0 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors"
+            class="flex min-h-10 sm:min-h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs tabular-nums transition-colors"
             :class="clientFilter === c.client_id ? 'border-primary bg-accent font-medium' : 'bg-card hover:bg-accent/60'"
-            :title="c.error || `${c.client_name}: ${c.items_count} item(s)`"
             @click="clientFilter = clientFilter === c.client_id ? '' : c.client_id"
           >
-            <span class="size-2 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
+            <span class="size-2 shrink-0 rounded-full" :class="c.ok ? 'bg-emerald-400' : 'bg-destructive'" />
             <span>{{ c.client_name }}</span>
             <span class="font-mono text-muted-foreground">({{ c.items_count }})</span>
           </button>
         </div>
         <div
           v-if="unhealthyClients.length > 0"
-          class="space-y-1 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          role="alert"
+          class="space-y-1 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-xs text-destructive"
         >
           <div v-for="c in unhealthyClients" :key="c.client_id" class="flex items-start gap-1.5">
             <TriangleAlert class="mt-0.5 size-3.5 shrink-0" />
-            <span class="min-w-0 break-all"><span class="font-medium">{{ c.client_name }}:</span> {{ c.error }}</span>
+            <span class="min-w-0 break-words"><span class="font-medium">{{ c.client_name }}:</span> {{ c.error }}</span>
           </div>
         </div>
       </div>
@@ -764,26 +773,36 @@ onBeforeUnmount(() => {
       <PageTabs
         v-model="activeTab"
         :tabs="queueTabs"
-        aria-label="Queue sections"
+        :aria-label="t('queue.tabsAria')"
       >
         <template #actions>
           <div class="relative w-full sm:w-72">
-            <Search class="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
-            <Input v-model="search" placeholder="Filter queue or release…" class="h-10 pl-8 text-base sm:h-8 sm:text-xs" />
+            <Search class="pointer-events-none absolute left-2.5 top-3 sm:top-2.5 size-3.5 text-muted-foreground" />
+            <Input v-model="search" :placeholder="t('queue.filterPlaceholder')" class="h-10 pl-8 text-base sm:h-8 sm:text-xs" />
           </div>
         </template>
       </PageTabs>
 
       <div
         v-if="error"
-        class="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        role="alert"
+        class="flex items-start justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
       >
-        {{ error }}
+        <span class="min-w-0 break-words">{{ error }}</span>
+        <button
+          type="button"
+          class="shrink-0 cursor-pointer rounded p-1 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
+          :aria-label="t('common.dismissError')"
+          @click="error = null"
+        >
+          <X class="size-4" />
+        </button>
       </div>
 
       <div
         v-if="notice"
-        class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+        role="status"
+        class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-400"
       >
         {{ notice }}
       </div>
@@ -793,9 +812,9 @@ onBeforeUnmount(() => {
         v-if="delayed.length > 0 && activeTab === 'active'"
         class="space-y-2 rounded-lg border border-sky-500/35 bg-sky-500/5 p-3.5 text-xs"
       >
-        <div class="flex items-center gap-2 font-medium text-sky-400">
+        <div class="flex items-center gap-2 font-medium text-sky-700 dark:text-sky-400">
           <Clock class="size-4" />
-          {{ delayed.length }} release(s) delayed by Delay Profile
+          {{ t('queue.delayed.header', delayed.length) }}
         </div>
         <div
           v-for="d in delayed"
@@ -804,8 +823,8 @@ onBeforeUnmount(() => {
         >
           <div class="min-w-0 flex-1 space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
-              <Badge variant="secondary" class="bg-sky-500/15 text-[10px] text-sky-400">
-                Delayed · Waiting
+              <Badge variant="secondary" class="bg-sky-500/15 text-[10px] text-sky-700 dark:text-sky-400">
+                {{ t('queue.delayed.badge') }}
               </Badge>
               <span class="break-all font-medium">{{ d.release_title }}</span>
               <Badge variant="outline" class="text-[10px] uppercase">{{ d.protocol }}</Badge>
@@ -814,12 +833,12 @@ onBeforeUnmount(() => {
                 :to="`/media/${d.media_item_id}`"
                 class="inline-flex items-center gap-1 text-primary hover:underline"
               >
-                {{ d.media_title || 'View Media' }}
+                {{ d.media_title || t('queue.viewMedia') }}
                 <ExternalLink class="size-3" />
               </RouterLink>
             </div>
             <p class="text-muted-foreground">
-              {{ d.reason }} · Grabs {{ formatCountdown(d.grab_after_at) }}
+              {{ d.reason }} · {{ t('queue.delayed.grabsCountdown', { countdown: formatCountdown(d.grab_after_at) }) }}
               <span v-if="d.indexer_name"> · {{ d.indexer_name }}</span>
             </p>
           </div>
@@ -831,7 +850,7 @@ onBeforeUnmount(() => {
               @click="grabDelayedNow(d)"
             >
               <Play class="size-3" />
-              Grab Now
+              {{ t('queue.delayed.grabNow') }}
             </Button>
             <Button
               size="sm"
@@ -840,7 +859,7 @@ onBeforeUnmount(() => {
               :disabled="isBusy(d.id)"
               @click="cancelDelayed(d)"
             >
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
           </div>
         </div>
@@ -851,68 +870,82 @@ onBeforeUnmount(() => {
         v-if="manualAttentionItems.length > 0 && (activeTab === 'active' || activeTab === 'completed')"
         class="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs"
       >
-        <div class="flex items-center gap-2 font-medium text-amber-300">
+        <div class="flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
           <TriangleAlert class="size-4" />
-          {{ manualAttentionItems.length }} download(s) need manual import
+          {{ t('queue.manualAttention.header', manualAttentionItems.length) }}
         </div>
         <div
-          v-for="t in manualAttentionItems"
-          :key="t.id"
+          v-for="td in manualAttentionItems"
+          :key="td.id"
           class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/60 px-3 py-2"
         >
           <div class="min-w-0 flex-1 space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="break-all font-medium">{{ t.release_title }}</span>
+              <span class="break-all font-medium">{{ td.release_title }}</span>
               <RouterLink
-                v-if="t.media_item_id"
-                :to="`/media/${t.media_item_id}`"
+                v-if="td.media_item_id"
+                :to="`/media/${td.media_item_id}`"
                 class="inline-flex items-center gap-1 text-primary hover:underline"
               >
-                {{ t.media_title || 'View Media' }}
+                {{ td.media_title || t('queue.viewMedia') }}
                 <ExternalLink class="size-3" />
               </RouterLink>
             </div>
-            <p v-if="t.status_message" class="break-all text-amber-300/90">{{ t.status_message }}</p>
+            <p v-if="td.status_message" class="break-words text-amber-700 dark:text-amber-300/90">{{ td.status_message }}</p>
           </div>
           <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
             <Button
               size="sm"
               variant="outline"
               class="h-10 text-xs sm:h-7 sm:text-[11px]"
-              :disabled="isBusy(t.id)"
-              @click="retryTrackedImport(t)"
+              :disabled="isBusy(td.id)"
+              @click="retryTrackedImport(td)"
             >
               <RotateCcw class="size-3" />
-              Retry Import
+              {{ t('queue.manualAttention.retryImport') }}
             </Button>
-            <Button size="sm" class="h-10 text-xs sm:h-7 sm:text-[11px]" @click="openManualImport(t)">
+            <Button size="sm" class="h-10 text-xs sm:h-7 sm:text-[11px]" @click="openManualImport(td)">
               <FolderInput class="size-3" />
-              Manual Import
+              {{ t('queue.manualAttention.manualImport') }}
             </Button>
             <Button
               size="sm"
               variant="ghost"
               class="h-10 text-xs text-muted-foreground hover:text-foreground sm:h-7 sm:text-[11px]"
-              :disabled="isBusy(t.id)"
-              @click="dismissTrackedDownload(t)"
+              :disabled="isBusy(td.id)"
+              @click="dismissTrackedDownload(td)"
             >
               <X class="size-3" />
-              Dismiss
+              {{ t('queue.manualAttention.dismiss') }}
             </Button>
           </div>
         </div>
       </div>
 
+      <!-- Initial Loading Skeleton -->
+      <div
+        v-if="loading && !queue && (activeTab === 'active' || activeTab === 'completed')"
+        aria-busy="true"
+        class="space-y-2.5"
+      >
+        <span class="sr-only">{{ t('queue.loadingQueue') }}</span>
+        <div v-for="n in 3" :key="n" class="space-y-2.5 rounded-lg border bg-card p-3.5">
+          <div class="h-4 w-2/3 animate-pulse rounded bg-muted" />
+          <div class="h-3 w-1/3 animate-pulse rounded bg-muted" />
+          <div class="h-1.5 w-full animate-pulse rounded-full bg-muted" />
+        </div>
+      </div>
+
       <!-- No Clients Configured -->
-      <Card v-if="!loading && queue && queue.clients.length === 0 && activeTab !== 'blocklist' && activeTab !== 'history'">
+      <Card v-else-if="!loading && queue && queue.clients.length === 0 && activeTab !== 'blocklist' && activeTab !== 'history'">
         <CardContent class="flex flex-col items-center justify-center py-14 text-center">
           <Download class="size-9 text-muted-foreground/50" />
-          <h2 class="mt-3 text-sm font-medium">No download clients configured</h2>
+          <h2 class="mt-3 text-sm font-medium">{{ t('queue.noClientsTitle') }}</h2>
           <p class="mt-1 max-w-sm text-xs text-muted-foreground">
-            Connect qBittorrent, Transmission, Deluge, SABnzbd, or NZBGet in Settings to monitor live downloads and completed transfers here.
+            {{ t('queue.noClientsDescription') }}
           </p>
           <Button v-if="canManageSettings" as-child size="sm" class="mt-4">
-            <RouterLink to="/settings/downloads">Configure Download Clients</RouterLink>
+            <RouterLink to="/settings/downloads">{{ t('queue.configureClients') }}</RouterLink>
           </Button>
         </CardContent>
       </Card>
@@ -926,10 +959,10 @@ onBeforeUnmount(() => {
           <CircleCheck v-if="activeTab === 'active'" class="size-8 text-muted-foreground/50" />
           <Download v-else class="size-8 text-muted-foreground/50" />
           <p class="mt-2.5 text-sm font-medium">
-            {{ activeTab === 'active' ? 'Queue is empty' : 'No completed transfers' }}
+            {{ activeTab === 'active' ? t('queue.emptyActiveTitle') : t('queue.emptyCompletedTitle') }}
           </p>
           <p class="mt-1 text-xs text-muted-foreground">
-            {{ activeTab === 'active' ? 'All downloads have finished or nothing is currently queued.' : 'Completed and seeding items from your clients will appear here.' }}
+            {{ activeTab === 'active' ? t('queue.emptyActiveDescription') : t('queue.emptyCompletedDescription') }}
           </p>
         </div>
 
@@ -959,7 +992,7 @@ onBeforeUnmount(() => {
                     :to="`/media/${trackedForItem(item)!.media_item_id}`"
                     class="inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
                   >
-                    {{ trackedForItem(item)!.media_title || 'View Media' }}
+                    {{ trackedForItem(item)!.media_title || t('queue.viewMedia') }}
                     <ExternalLink class="size-3" />
                   </RouterLink>
                   <Badge variant="outline" class="text-[10px]">{{ item.client_name }}</Badge>
@@ -973,7 +1006,7 @@ onBeforeUnmount(() => {
                 </p>
                 <p
                   v-else-if="trackedForItem(item)?.status_message"
-                  class="flex items-center gap-1.5 text-amber-300"
+                  class="flex items-center gap-1.5 text-amber-700 dark:text-amber-300"
                 >
                   <TriangleAlert class="size-3.5 shrink-0" />
                   <span>{{ trackedForItem(item)!.status_message }}</span>
@@ -984,10 +1017,10 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="flex shrink-0 flex-wrap items-center gap-2">
-                <div class="mr-2 text-right font-mono text-[11px] text-muted-foreground">
+                <div class="mr-2 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
                   <div>{{ formatBytes(item.size_bytes - item.remaining_bytes) }} / {{ formatBytes(item.size_bytes) }}</div>
                   <div v-if="!isCompletedItem(item)">
-                    {{ formatSpeed(item.download_speed_bps) }} · ETA {{ formatEta(item.eta_seconds) }}
+                    {{ formatSpeed(item.download_speed_bps) }} · {{ t('queue.etaLabel', { eta: formatEta(item.eta_seconds) }) }}
                   </div>
                 </div>
                 <Button
@@ -998,7 +1031,7 @@ onBeforeUnmount(() => {
                   @click="openManualImport(trackedForItem(item)!, item.mapped_output_path || item.remote_output_path)"
                 >
                   <FolderInput class="size-3" />
-                  Manual Import
+                  {{ t('queue.manualAttention.manualImport') }}
                 </Button>
                 <Button
                   v-if="canManageQueue"
@@ -1006,11 +1039,11 @@ onBeforeUnmount(() => {
                   variant="outline"
                   class="h-10 text-xs sm:h-7 sm:text-[11px]"
                   :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
-                  title="Remove from client & blocklist release"
+                  :title="t('queue.blocklistTitle')"
                   @click="openRemoveModal(item, { blocklist: true })"
                 >
                   <Ban class="size-3" />
-                  Blocklist
+                  {{ t('queue.blocklistAction') }}
                 </Button>
                 <Button
                   v-if="canManageQueue"
@@ -1018,8 +1051,8 @@ onBeforeUnmount(() => {
                   variant="ghost"
                   class="size-10 sm:size-7 text-destructive hover:text-destructive"
                   :disabled="isBusy(`${item.client_id}:${item.external_id}`)"
-                  title="Remove from queue"
-                  :aria-label="`Remove ${item.title} from queue`"
+                  :title="t('queue.removeTitle')"
+                  :aria-label="t('queue.removeAria', { title: item.title })"
                   @click="openRemoveModal(item, { blocklist: false })"
                 >
                   <Trash2 class="size-3.5" />
@@ -1041,7 +1074,7 @@ onBeforeUnmount(() => {
                   :style="{ width: `${Math.min(100, Math.max(0, item.progress_pct))}%` }"
                 />
               </div>
-              <span class="w-11 text-right font-mono text-[11px] text-muted-foreground">
+              <span class="w-11 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
                 {{ Math.round(item.progress_pct) }}%
               </span>
             </div>
@@ -1056,9 +1089,9 @@ onBeforeUnmount(() => {
           class="flex flex-col items-center justify-center rounded-lg border border-dashed py-14 text-center"
         >
           <History class="size-8 text-muted-foreground/50" />
-          <p class="mt-2.5 text-sm font-medium">No activity history yet</p>
+          <p class="mt-2.5 text-sm font-medium">{{ t('queue.historyEmptyTitle') }}</p>
           <p class="mt-1 text-xs text-muted-foreground">
-            Grabs, imports, upgrades, relocations, and failures will appear here as Marquee automates your library.
+            {{ t('queue.historyEmptyDescription') }}
           </p>
         </div>
 
@@ -1084,14 +1117,14 @@ onBeforeUnmount(() => {
                   :to="`/media/${entry.media_item_id}`"
                   class="inline-flex items-center gap-1 text-primary hover:underline"
                 >
-                  {{ entry.media_title || 'View Media' }}
+                  {{ entry.media_title || t('queue.viewMedia') }}
                   <ExternalLink class="size-3" />
                 </RouterLink>
               </div>
               <p class="text-muted-foreground">
                 <span v-if="entry.indexer_name">{{ entry.indexer_name }} · </span>
                 <span v-if="entry.download_client_name">{{ entry.download_client_name }} · </span>
-                <span>{{ formatRelativeDate(entry.created_at) }}</span>
+                <span>{{ formatRelativeTime(entry.created_at, Date.now(), locale) }}</span>
               </p>
             </div>
             <div v-if="canManageQueue" class="flex shrink-0 items-center gap-1.5">
@@ -1104,7 +1137,7 @@ onBeforeUnmount(() => {
                 @click="researchFromHistory(entry)"
               >
                 <Search class="size-3" />
-                Re-search
+                {{ t('queue.researchAction') }}
               </Button>
             </div>
           </div>
@@ -1118,9 +1151,9 @@ onBeforeUnmount(() => {
           class="flex flex-col items-center justify-center rounded-lg border border-dashed py-14 text-center"
         >
           <Ban class="size-8 text-muted-foreground/50" />
-          <p class="mt-2.5 text-sm font-medium">Blocklist is empty</p>
+          <p class="mt-2.5 text-sm font-medium">{{ t('queue.blocklistEmptyTitle') }}</p>
           <p class="mt-1 text-xs text-muted-foreground">
-            Rejected or failed releases you blocklist will appear here so they are skipped in future searches.
+            {{ t('queue.blocklistEmptyDescription') }}
           </p>
         </div>
 
@@ -1136,7 +1169,7 @@ onBeforeUnmount(() => {
                 <Badge variant="outline" class="text-[10px] uppercase">{{ entry.protocol }}</Badge>
               </div>
               <p class="text-muted-foreground">
-                {{ entry.reason }} · {{ formatRelativeDate(entry.created_at) }}
+                {{ entry.reason }} · {{ formatRelativeTime(entry.created_at, Date.now(), locale) }}
               </p>
             </div>
             <Button
@@ -1147,7 +1180,7 @@ onBeforeUnmount(() => {
               :disabled="isBusy(entry.id)"
               @click="openBlocklistDeleteModal(entry)"
             >
-              Remove
+              {{ t('queue.removeAction') }}
             </Button>
           </div>
         </div>
@@ -1157,14 +1190,14 @@ onBeforeUnmount(() => {
         v-if="removeModalTarget"
         role="dialog"
         aria-modal="true"
-        :aria-label="removeModalBlocklist ? 'Remove and blocklist release' : 'Remove download from queue'"
+        :aria-label="removeModalBlocklist ? t('queue.removeModal.ariaBlocklist') : t('queue.removeModal.ariaRemove')"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
             <div class="min-w-0">
               <CardTitle class="text-base text-destructive">
-                {{ removeModalBlocklist ? 'Remove & Blocklist Release?' : 'Remove from Queue?' }}
+                {{ removeModalBlocklist ? t('queue.removeModal.titleBlocklist') : t('queue.removeModal.titleRemove') }}
               </CardTitle>
               <CardDescription class="break-all">{{ removeModalTarget.title }}</CardDescription>
             </div>
@@ -1172,7 +1205,7 @@ onBeforeUnmount(() => {
               size="icon"
               variant="ghost"
               class="size-9 sm:size-8 shrink-0"
-              aria-label="Close confirmation dialog"
+              :aria-label="t('queue.removeModal.closeAria')"
               :disabled="removeModalSubmitting"
               @click="closeRemoveModal"
             >
@@ -1187,15 +1220,23 @@ onBeforeUnmount(() => {
               {{ removeModalError }}
             </div>
             <p class="text-muted-foreground">
-              This will remove the transfer from <span class="font-medium text-foreground">{{ removeModalTarget.client_name }}</span>.
+              {{ t('queue.removeModal.descriptionPrefix') }} <span class="font-medium text-foreground">{{ removeModalTarget.client_name }}</span>.
             </p>
             <label class="flex cursor-pointer items-center gap-2 text-sm">
               <input v-model="removeModalBlocklist" type="checkbox" class="size-4 accent-primary" />
-              <span>Add release to Blocklist (prevent re-grabbing)</span>
+              <span>{{ t('queue.removeModal.addBlocklist') }}</span>
             </label>
-            <label class="flex cursor-pointer items-center gap-2 text-sm text-destructive">
-              <input v-model="removeModalDeleteFiles" type="checkbox" class="size-4 accent-destructive" />
-              <span>Also delete downloaded files from disk</span>
+            <label
+              class="flex items-center gap-2 text-sm text-destructive"
+              :class="auth.readOnlyMode ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'"
+            >
+              <input
+                v-model="removeModalDeleteFiles"
+                type="checkbox"
+                :disabled="auth.readOnlyMode"
+                class="size-4 accent-destructive"
+              />
+              <span>{{ t('queue.removeModal.deleteFiles') }}</span>
             </label>
           </CardContent>
           <div class="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
@@ -1206,7 +1247,7 @@ onBeforeUnmount(() => {
               :disabled="removeModalSubmitting"
               @click="closeRemoveModal"
             >
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
             <Button
               size="sm"
@@ -1217,10 +1258,10 @@ onBeforeUnmount(() => {
             >
               {{
                 removeModalSubmitting
-                  ? 'Removing…'
+                  ? t('queue.removeModal.removing')
                   : removeModalBlocklist
-                    ? 'Remove & Blocklist'
-                    : 'Remove'
+                    ? t('queue.removeModal.confirmBlocklist')
+                    : t('queue.removeAction')
               }}
             </Button>
           </div>
@@ -1232,16 +1273,16 @@ onBeforeUnmount(() => {
         v-if="blocklistDeleteTarget"
         role="dialog"
         aria-modal="true"
-        aria-label="Remove blocklist entry"
+        :aria-label="t('queue.blocklistDeleteModal.aria')"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0">
-            <CardTitle class="text-base">Remove from Blocklist?</CardTitle>
+            <CardTitle class="text-base">{{ t('queue.blocklistDeleteModal.title') }}</CardTitle>
             <CardDescription class="break-all">{{ blocklistDeleteTarget.release_title }}</CardDescription>
           </CardHeader>
           <CardContent class="text-xs text-muted-foreground">
-            Removing this entry allows Marquee to grab this release again during future searches.
+            {{ t('queue.blocklistDeleteModal.description') }}
           </CardContent>
           <div class="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
             <Button
@@ -1251,7 +1292,7 @@ onBeforeUnmount(() => {
               :disabled="blocklistDeleteSubmitting"
               @click="blocklistDeleteTarget = null"
             >
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
             <Button
               size="sm"
@@ -1260,7 +1301,7 @@ onBeforeUnmount(() => {
               :disabled="blocklistDeleteSubmitting"
               @click="confirmRemoveBlocklistEntry"
             >
-              {{ blocklistDeleteSubmitting ? 'Removing…' : 'Remove Entry' }}
+              {{ blocklistDeleteSubmitting ? t('queue.removeModal.removing') : t('queue.blocklistDeleteModal.confirm') }}
             </Button>
           </div>
         </Card>
@@ -1271,20 +1312,20 @@ onBeforeUnmount(() => {
         v-if="manualTarget"
         role="dialog"
         aria-modal="true"
-        aria-label="Manual Import"
+        :aria-label="t('queue.manualModal.title')"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
       >
         <Card class="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden shadow-2xl">
           <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
             <div class="min-w-0">
-              <CardTitle class="text-base">Manual Import</CardTitle>
+              <CardTitle class="text-base">{{ t('queue.manualModal.title') }}</CardTitle>
               <CardDescription class="break-all">{{ manualTarget.release_title }}</CardDescription>
             </div>
             <Button
               size="icon"
               variant="ghost"
               class="size-9 sm:size-8 shrink-0"
-              aria-label="Close manual import modal"
+              :aria-label="t('queue.manualModal.closeAria')"
               :disabled="manualSubmitting"
               @click="closeManualImport"
             >
@@ -1301,25 +1342,25 @@ onBeforeUnmount(() => {
 
             <!-- Target summary -->
             <div v-if="manualCandidates?.target_label" class="rounded-md border bg-muted/30 px-3 py-2 space-y-0.5">
-              <div class="text-[11px] text-muted-foreground">Import Destination Target</div>
+              <div class="text-[11px] text-muted-foreground">{{ t('queue.manualModal.destinationTarget') }}</div>
               <div class="font-medium text-foreground">{{ manualCandidates.target_label }}</div>
             </div>
             <div v-else class="space-y-1.5">
-              <Label for="manual-version-target">Version Target ID</Label>
+              <Label for="manual-version-target">{{ t('queue.manualModal.versionTargetId') }}</Label>
               <Input
                 id="manual-version-target"
                 v-model="manualVersionTargetId"
                 class="h-10 sm:h-9 text-base sm:text-sm font-mono"
-                placeholder="UUID of target library version"
+                :placeholder="t('queue.manualModal.versionTargetPlaceholder')"
               />
             </div>
 
             <!-- Discovered video candidates -->
             <div v-if="manualLoadingCandidates" class="text-muted-foreground">
-              Scanning download folder for video files…
+              {{ t('queue.manualModal.scanningCandidates') }}
             </div>
             <div v-else-if="manualCandidates && manualCandidates.candidate_files.length > 0" class="space-y-1.5">
-              <Label>Detected Video Files</Label>
+              <Label>{{ t('queue.manualModal.detectedFiles') }}</Label>
               <div class="space-y-1.5 max-h-44 overflow-y-auto">
                 <button
                   v-for="cand in manualCandidates.candidate_files"
@@ -1340,27 +1381,27 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="space-y-1.5">
-              <Label for="manual-source-path">Source Video File Path</Label>
+              <Label for="manual-source-path">{{ t('queue.manualModal.sourcePath') }}</Label>
               <Input
                 id="manual-source-path"
                 v-model="manualSourcePath"
                 class="h-10 sm:h-9 text-base sm:text-sm font-mono"
-                placeholder="/data/torrents/Release/Movie.mkv"
+                :placeholder="t('queue.manualModal.sourcePathPlaceholder')"
               />
               <p class="text-[11px] text-muted-foreground">
-                The destination folder and filename in your library are generated automatically from your Media Management naming template.
+                {{ t('queue.manualModal.sourcePathHint') }}
               </p>
             </div>
 
             <div class="grid gap-3" :class="manualCandidates?.episodes?.length ? 'sm:grid-cols-2' : 'grid-cols-1'">
               <div v-if="manualCandidates?.episodes?.length" class="space-y-1.5">
-                <Label for="manual-episode-select">Episode</Label>
+                <Label for="manual-episode-select">{{ t('queue.manualModal.episode') }}</Label>
                 <select
                   id="manual-episode-select"
                   v-model="manualEpisodeId"
                   class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                 >
-                  <option value="">Select episode…</option>
+                  <option value="">{{ t('queue.manualModal.selectEpisode') }}</option>
                   <option
                     v-for="ep in manualCandidates.episodes"
                     :key="ep.id"
@@ -1371,15 +1412,15 @@ onBeforeUnmount(() => {
                 </select>
               </div>
               <div class="space-y-1.5">
-                <Label for="manual-transfer-mode">Transfer Mode</Label>
+                <Label for="manual-transfer-mode">{{ t('queue.manualModal.transferMode') }}</Label>
                 <select
                   id="manual-transfer-mode"
                   v-model="manualMode"
                   class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-sm"
                 >
-                  <option value="hardlink_or_copy">Hardlink (fallback to Copy)</option>
-                  <option value="move">Move</option>
-                  <option value="copy">Copy</option>
+                  <option value="hardlink_or_copy">{{ t('queue.manualModal.modeHardlink') }}</option>
+                  <option value="move">{{ t('queue.manualModal.modeMove') }}</option>
+                  <option value="copy">{{ t('queue.manualModal.modeCopy') }}</option>
                 </select>
               </div>
             </div>
@@ -1392,7 +1433,7 @@ onBeforeUnmount(() => {
               :disabled="manualSubmitting"
               @click="closeManualImport"
             >
-              Cancel
+              {{ t('common.cancel') }}
             </Button>
             <Button
               size="sm"
@@ -1400,7 +1441,7 @@ onBeforeUnmount(() => {
               :disabled="manualSubmitting || !manualSourcePath.trim() || !manualVersionTargetId.trim()"
               @click="submitManualImport"
             >
-              {{ manualSubmitting ? 'Importing…' : 'Import File' }}
+              {{ manualSubmitting ? t('queue.manualModal.importing') : t('queue.manualModal.importFile') }}
             </Button>
           </div>
         </Card>

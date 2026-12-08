@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, X } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, apiFetch } from '@/lib/api'
+import { formatApiError } from '@/i18n/errors'
+import { apiFetch } from '@/lib/api'
+
+const { t } = useI18n()
 
 export type DownloadClientKind =
   | 'qbittorrent'
@@ -62,7 +66,7 @@ interface ClientPresetInfo {
   needsUser: boolean
   needsSecret: boolean
   defaultUser: string
-  secretLabel: string
+  secretLabelKey: string
   isBlackhole?: boolean
   supportsRelocate?: boolean
 }
@@ -75,7 +79,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: true,
     needsSecret: true,
     defaultUser: 'admin',
-    secretLabel: 'Password',
+    secretLabelKey: 'downloadClientModal.secretLabels.password',
     supportsRelocate: true,
   },
   transmission: {
@@ -85,7 +89,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: true,
     needsSecret: true,
     defaultUser: 'admin',
-    secretLabel: 'Password',
+    secretLabelKey: 'downloadClientModal.secretLabels.password',
     supportsRelocate: true,
   },
   deluge: {
@@ -95,7 +99,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: false,
     needsSecret: true,
     defaultUser: '',
-    secretLabel: 'Web UI Password',
+    secretLabelKey: 'downloadClientModal.secretLabels.webUiPassword',
     supportsRelocate: true,
   },
   rtorrent: {
@@ -105,7 +109,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: true,
     needsSecret: true,
     defaultUser: '',
-    secretLabel: 'HTTP Password (Optional)',
+    secretLabelKey: 'downloadClientModal.secretLabels.httpPasswordOptional',
     supportsRelocate: true,
   },
   torrent_blackhole: {
@@ -115,7 +119,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: false,
     needsSecret: false,
     defaultUser: '',
-    secretLabel: '',
+    secretLabelKey: '',
     isBlackhole: true,
   },
   sabnzbd: {
@@ -125,7 +129,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: false,
     needsSecret: true,
     defaultUser: '',
-    secretLabel: 'API Key',
+    secretLabelKey: 'downloadClientModal.secretLabels.apiKey',
   },
   nzbget: {
     label: 'NZBGet',
@@ -134,7 +138,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: true,
     needsSecret: true,
     defaultUser: 'nzbget',
-    secretLabel: 'Control Password',
+    secretLabelKey: 'downloadClientModal.secretLabels.controlPassword',
   },
   usenet_blackhole: {
     label: 'Usenet Blackhole',
@@ -143,7 +147,7 @@ const presets: Record<DownloadClientKind, ClientPresetInfo> = {
     needsUser: false,
     needsSecret: false,
     defaultUser: '',
-    secretLabel: '',
+    secretLabelKey: '',
     isBlackhole: true,
   },
 }
@@ -194,9 +198,9 @@ const showUsernameField = computed(() => {
 })
 const activeSecretLabel = computed(() => {
   if (clientType.value === 'qbittorrent' && qbitAuthMode.value === 'api_key') {
-    return 'API Key'
+    return t('downloadClientModal.apiKey')
   }
-  return activePreset.value.secretLabel
+  return activePreset.value.secretLabelKey ? t(activePreset.value.secretLabelKey) : ''
 })
 const parsedTagsCount = computed(
   () =>
@@ -207,25 +211,25 @@ const parsedTagsCount = computed(
 )
 const categoriesSummary = computed(() => {
   const m = catMovies.value.trim() || '—'
-  const t = catTv.value.trim() || '—'
+  const tv = catTv.value.trim() || '—'
   const a = catAnime.value.trim() || '—'
-  return `${m} · ${t} · ${a}`
+  return `${m} · ${tv} · ${a}`
 })
 const advancedSummary = computed(() => {
   const parts: string[] = []
   if (removeCompleted.value && removeFailed.value) {
-    parts.push('Auto-remove completed & failed')
+    parts.push(t('downloadClientModal.summaryAutoRemoveBoth'))
   } else if (removeCompleted.value) {
-    parts.push('Auto-remove completed')
+    parts.push(t('downloadClientModal.summaryAutoRemoveCompleted'))
   } else if (removeFailed.value) {
-    parts.push('Auto-remove failed')
+    parts.push(t('downloadClientModal.summaryAutoRemoveFailed'))
   }
-  if (!isBlackholeClient.value && addPaused.value) parts.push('Add paused')
-  if (!isBlackholeClient.value && ignoreTls.value) parts.push('Self-signed TLS')
+  if (!isBlackholeClient.value && addPaused.value) parts.push(t('downloadClientModal.summaryAddPaused'))
+  if (!isBlackholeClient.value && ignoreTls.value) parts.push(t('downloadClientModal.summarySelfSignedTls'))
   if (activePreset.value.supportsRelocate && seedRelocatePath.value.trim()) {
-    parts.push('Seed relocation')
+    parts.push(t('downloadClientModal.summarySeedRelocation'))
   }
-  return parts.length > 0 ? parts.join(' · ') : 'Default behavior'
+  return parts.length > 0 ? parts.join(' · ') : t('downloadClientModal.summaryDefaultBehavior')
 })
 
 function setQbitAuthMode(mode: 'api_key' | 'login') {
@@ -355,7 +359,7 @@ async function testFormClient() {
     })
     modalNotice.value = res.message
   } catch (err) {
-    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Connection test failed'
+    modalError.value = formatApiError(err, 'downloadClientModal.testFailed')
   } finally {
     testing.value = false
   }
@@ -399,12 +403,12 @@ async function saveClient() {
     emit(
       'saved',
       isEdit
-        ? 'Download client updated.'
-        : 'Download client saved (credentials encrypted at rest).',
+        ? t('downloadClientModal.updatedNotice')
+        : t('downloadClientModal.savedNotice'),
     )
     emit('close')
   } catch (err) {
-    modalError.value = err instanceof ApiError ? err.displayMessage() : 'Failed to save client'
+    modalError.value = formatApiError(err, 'downloadClientModal.saveFailed')
   } finally {
     saving.value = false
   }
@@ -416,24 +420,24 @@ async function saveClient() {
     v-if="open"
     role="dialog"
     aria-modal="true"
-    :aria-label="editingClientId ? 'Edit Download Client' : 'Add Download Client'"
+    :aria-label="editingClientId ? t('downloadClientModal.editTitle') : t('downloadClientModal.addTitle')"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
   >
     <Card class="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden shadow-2xl">
       <CardHeader class="shrink-0 flex-row items-start justify-between gap-3 space-y-0 border-b">
         <div class="min-w-0">
           <CardTitle class="text-base">
-            {{ editingClientId ? 'Edit Download Client' : 'Add Download Client' }}
+            {{ editingClientId ? t('downloadClientModal.editTitle') : t('downloadClientModal.addTitle') }}
           </CardTitle>
           <CardDescription>
             {{
               editingClientId
-                ? 'Update client connection, credentials, or priority.'
-                : 'Choose a Torrent or Usenet download client. Credentials are encrypted at rest.'
+                ? t('downloadClientModal.editDescription')
+                : t('downloadClientModal.addDescription')
             }}
           </CardDescription>
         </div>
-        <Button size="icon" variant="ghost" class="size-9 sm:size-8 shrink-0" aria-label="Close modal" @click="closeModal">
+        <Button size="icon" variant="ghost" class="size-9 sm:size-8 shrink-0" :aria-label="t('downloadClientModal.closeAria')" @click="closeModal">
           <X class="size-4" />
         </Button>
       </CardHeader>
@@ -446,7 +450,7 @@ async function saveClient() {
         </div>
         <div
           v-if="modalNotice"
-          class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400"
+          class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
         >
           {{ modalNotice }}
         </div>
@@ -455,7 +459,7 @@ async function saveClient() {
         <div v-if="!editingClientId" class="space-y-3 rounded-lg border bg-muted/20 p-3">
           <div class="space-y-1.5">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Torrents
+              {{ t('downloadClientModal.torrents') }}
             </div>
             <div class="flex flex-wrap gap-1.5">
               <Button
@@ -472,7 +476,7 @@ async function saveClient() {
           </div>
           <div class="space-y-1.5 border-t pt-2.5">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Usenet
+              {{ t('downloadClientModal.usenet') }}
             </div>
             <div class="flex flex-wrap gap-1.5">
               <Button
@@ -489,22 +493,22 @@ async function saveClient() {
           </div>
         </div>
         <div v-else class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span>Client Type:</span>
+          <span>{{ t('downloadClientModal.clientTypeLabel') }}</span>
           <Badge variant="secondary" class="text-xs">
             {{ activePreset.label }} · {{ activePreset.protocol }}
           </Badge>
-          <span class="text-[11px]">(locked after creation)</span>
+          <span class="text-[11px]">{{ t('downloadClientModal.lockedAfterCreation') }}</span>
         </div>
 
         <!-- ALWAYS VISIBLE: Core Connection, Auth & Priority -->
         <div class="space-y-4">
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="space-y-1.5">
-              <Label>Name</Label>
+              <Label>{{ t('downloadClientModal.name') }}</Label>
               <Input v-model="name" class="text-base sm:text-sm" />
             </div>
             <div class="space-y-1.5">
-              <Label>{{ isBlackholeClient ? 'Watch Folder' : 'Base URL' }}</Label>
+              <Label>{{ isBlackholeClient ? t('downloadClientModal.watchFolder') : t('downloadClientModal.baseUrl') }}</Label>
               <Input
                 v-model="baseUrl"
                 class="font-mono text-base sm:text-sm"
@@ -515,7 +519,7 @@ async function saveClient() {
 
           <!-- Blackhole Completed Folder -->
           <div v-if="isBlackholeClient" class="space-y-1.5">
-            <Label>Completed Downloads Folder (Optional)</Label>
+            <Label>{{ t('downloadClientModal.completedDownloadsFolder') }}</Label>
             <Input
               v-model="seedRelocatePath"
               class="font-mono text-base sm:text-sm"
@@ -526,7 +530,11 @@ async function saveClient() {
               "
             />
             <p class="text-[11px] text-muted-foreground">
-              Marquee drops {{ clientType === 'torrent_blackhole' ? '.torrent / .magnet' : '.nzb' }} files into the Watch Folder and scans this folder for finished downloads to import.
+              {{
+                t('downloadClientModal.blackholeHint', {
+                  fileTypes: clientType === 'torrent_blackhole' ? '.torrent / .magnet' : '.nzb',
+                })
+              }}
             </p>
           </div>
 
@@ -536,12 +544,12 @@ async function saveClient() {
             class="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2.5"
           >
             <div class="min-w-0">
-              <div class="text-xs font-medium">Authentication Method</div>
+              <div class="text-xs font-medium">{{ t('downloadClientModal.authMethod') }}</div>
               <div class="text-[11px] text-muted-foreground">
                 {{
                   qbitAuthMode === 'api_key'
-                    ? 'qBittorrent v5.2+ WebUI API key (stateless Bearer header — no login cookie).'
-                    : 'Classic qBittorrent WebUI username & password login.'
+                    ? t('downloadClientModal.qbitApiKeyHint')
+                    : t('downloadClientModal.qbitLoginHint')
                 }}
               </div>
             </div>
@@ -556,7 +564,7 @@ async function saveClient() {
                 "
                 @click="setQbitAuthMode('api_key')"
               >
-                API Key
+                {{ t('downloadClientModal.apiKey') }}
               </button>
               <button
                 type="button"
@@ -568,7 +576,7 @@ async function saveClient() {
                 "
                 @click="setQbitAuthMode('login')"
               >
-                Username &amp; Password
+                {{ t('downloadClientModal.usernameAndPassword') }}
               </button>
             </div>
           </div>
@@ -576,7 +584,7 @@ async function saveClient() {
           <!-- Credentials Row -->
           <div v-if="activePreset.needsSecret" class="grid gap-4 sm:grid-cols-2">
             <div v-if="showUsernameField" class="space-y-1.5">
-              <Label>Username</Label>
+              <Label>{{ t('downloadClientModal.username') }}</Label>
               <Input v-model="username" class="text-base sm:text-sm" />
             </div>
             <div class="space-y-1.5" :class="{ 'sm:col-span-2': !showUsernameField }">
@@ -588,12 +596,12 @@ async function saveClient() {
                   class="text-base sm:text-sm"
                   :placeholder="
                     clearSecret
-                      ? 'Will be cleared on save'
+                      ? t('downloadClientModal.secretPlaceholderClear')
                       : editingClientId && editingHasSecret
-                        ? 'Leave blank to keep existing secret'
+                        ? t('downloadClientModal.secretPlaceholderKeep')
                         : clientType === 'qbittorrent' && qbitAuthMode === 'api_key'
-                          ? 'qbt_... (encrypted at rest)'
-                          : 'Encrypted at rest'
+                          ? t('downloadClientModal.secretPlaceholderQbitKey')
+                          : t('downloadClientModal.secretPlaceholderEncrypted')
                   "
                   @input="clearSecret = false"
                 />
@@ -608,7 +616,7 @@ async function saveClient() {
                     if (clearSecret) secret = ''
                   "
                 >
-                  {{ clearSecret ? 'Undo Clear' : 'Clear' }}
+                  {{ clearSecret ? t('downloadClientModal.undoClear') : t('downloadClientModal.clear') }}
                 </Button>
               </div>
             </div>
@@ -617,11 +625,11 @@ async function saveClient() {
           <!-- Priority + Enabled -->
           <div class="grid gap-4 sm:grid-cols-2 items-end">
             <div class="space-y-1.5">
-              <Label>Priority (1 = highest)</Label>
+              <Label>{{ t('downloadClientModal.priority') }}</Label>
               <Input v-model.number="priority" type="number" min="1" max="50" class="text-base sm:text-sm" />
             </div>
             <label class="flex cursor-pointer items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
-              <span class="font-medium text-xs">Client Enabled</span>
+              <span class="font-medium text-xs">{{ t('downloadClientModal.clientEnabled') }}</span>
               <input v-model="enabled" type="checkbox" class="size-4 accent-primary" />
             </label>
           </div>
@@ -636,16 +644,16 @@ async function saveClient() {
           >
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-semibold">Categories &amp; Tags</span>
+                <span class="text-xs font-semibold">{{ t('downloadClientModal.categoriesAndTags') }}</span>
                 <Badge variant="outline" class="font-mono text-[10px] font-normal">
                   {{ categoriesSummary }}
                 </Badge>
                 <Badge v-if="parsedTagsCount > 0" variant="secondary" class="text-[10px]">
-                  {{ parsedTagsCount }} {{ parsedTagsCount === 1 ? 'tag' : 'tags' }}
+                  {{ t('downloadClientModal.tagCount', { count: parsedTagsCount }, parsedTagsCount) }}
                 </Badge>
               </div>
               <p class="mt-0.5 text-[11px] text-muted-foreground">
-                Media-type categories and optional grab tags/labels.
+                {{ t('downloadClientModal.categoriesDescription') }}
               </p>
             </div>
             <ChevronDown v-if="categoriesExpanded" class="size-4 shrink-0 text-muted-foreground" />
@@ -655,35 +663,35 @@ async function saveClient() {
           <div v-if="categoriesExpanded" class="space-y-4 border-t p-3.5">
             <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div class="space-y-1.5">
-                <Label class="text-xs">Movies Category</Label>
+                <Label class="text-xs">{{ t('downloadClientModal.moviesCategory') }}</Label>
                 <Input v-model="catMovies" class="font-mono text-base sm:text-xs" />
               </div>
               <div class="space-y-1.5">
-                <Label class="text-xs">TV Category</Label>
+                <Label class="text-xs">{{ t('downloadClientModal.tvCategory') }}</Label>
                 <Input v-model="catTv" class="font-mono text-base sm:text-xs" />
               </div>
               <div class="space-y-1.5">
-                <Label class="text-xs">Anime Category</Label>
+                <Label class="text-xs">{{ t('downloadClientModal.animeCategory') }}</Label>
                 <Input v-model="catAnime" class="font-mono text-base sm:text-xs" />
               </div>
             </div>
 
             <div class="space-y-1.5 border-t pt-3">
-              <Label class="text-xs">Tags (Optional, comma-separated)</Label>
+              <Label class="text-xs">{{ t('downloadClientModal.tagsLabel') }}</Label>
               <Input
                 v-model="tagsText"
                 class="text-base sm:text-sm"
-                placeholder="e.g. marquee, 4k, private"
+                :placeholder="t('downloadClientModal.tagsPlaceholder')"
               />
               <p class="text-[11px] text-muted-foreground">
                 <template v-if="clientType === 'qbittorrent'">
-                  Applied as qBittorrent torrent tags on every grab alongside the media category.
+                  {{ t('downloadClientModal.tagsHintQbit') }}
                 </template>
                 <template v-else-if="clientType === 'transmission'">
-                  Applied as Transmission torrent labels alongside the media category.
+                  {{ t('downloadClientModal.tagsHintTransmission') }}
                 </template>
                 <template v-else>
-                  Stored for reference &amp; Prowlarr sync ({{ activePreset.label }} only supports a single category per download).
+                  {{ t('downloadClientModal.tagsHintGeneric', { client: activePreset.label }) }}
                 </template>
               </p>
             </div>
@@ -699,13 +707,19 @@ async function saveClient() {
           >
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-semibold">Behavior &amp; Advanced</span>
+                <span class="text-xs font-semibold">{{ t('downloadClientModal.behaviorAndAdvanced') }}</span>
                 <Badge variant="outline" class="text-[10px] font-normal">
                   {{ advancedSummary }}
                 </Badge>
               </div>
               <p class="mt-0.5 text-[11px] text-muted-foreground">
-                Cleanup rules{{ isBlackholeClient ? '.' : ', paused grabs, self-signed TLS' }}{{ activePreset.supportsRelocate ? ', and seed relocation.' : isBlackholeClient ? '' : '.' }}
+                {{
+                  isBlackholeClient
+                    ? t('downloadClientModal.behaviorDescBlackhole')
+                    : activePreset.supportsRelocate
+                      ? t('downloadClientModal.behaviorDescRelocate')
+                      : t('downloadClientModal.behaviorDescStandard')
+                }}
               </p>
             </div>
             <ChevronDown v-if="advancedExpanded" class="size-4 shrink-0 text-muted-foreground" />
@@ -716,37 +730,37 @@ async function saveClient() {
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-sm">
               <label class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2">
                 <input v-model="removeCompleted" type="checkbox" class="size-4 accent-primary" />
-                <span class="text-xs">Auto-remove completed (after import/seed)</span>
+                <span class="text-xs">{{ t('downloadClientModal.autoRemoveCompleted') }}</span>
               </label>
               <label class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2">
                 <input v-model="removeFailed" type="checkbox" class="size-4 accent-primary" />
-                <span class="text-xs">Auto-remove failed downloads</span>
+                <span class="text-xs">{{ t('downloadClientModal.autoRemoveFailed') }}</span>
               </label>
               <label
                 v-if="!isBlackholeClient"
                 class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2"
               >
                 <input v-model="addPaused" type="checkbox" class="size-4 accent-primary" />
-                <span class="text-xs">Add downloads paused</span>
+                <span class="text-xs">{{ t('downloadClientModal.addPaused') }}</span>
               </label>
               <label
                 v-if="!isBlackholeClient"
                 class="flex cursor-pointer items-center gap-2 rounded-md border bg-background px-3 py-2"
               >
                 <input v-model="ignoreTls" type="checkbox" class="size-4 accent-primary" />
-                <span class="text-xs">Allow self-signed HTTPS certificate</span>
+                <span class="text-xs">{{ t('downloadClientModal.allowSelfSignedTls') }}</span>
               </label>
             </div>
 
             <div v-if="activePreset.supportsRelocate" class="space-y-1.5 border-t pt-3">
-              <Label class="text-xs">Seed Relocation Path (Optional — Cache → Array)</Label>
+              <Label class="text-xs">{{ t('downloadClientModal.seedRelocatePath') }}</Label>
               <Input
                 v-model="seedRelocatePath"
                 class="font-mono text-base sm:text-sm"
-                placeholder="e.g. /data/torrents-seed (leave empty to import in-place)"
+                :placeholder="t('downloadClientModal.seedRelocatePlaceholder')"
               />
               <p class="text-[11px] text-muted-foreground">
-                When set, Marquee asks the client to relocate completed torrents here before hardlinking into your library.
+                {{ t('downloadClientModal.seedRelocateHint') }}
               </p>
             </div>
           </div>
@@ -761,11 +775,11 @@ async function saveClient() {
           :disabled="testing || saving || !baseUrl.trim()"
           @click="testFormClient"
         >
-          {{ testing ? 'Testing…' : 'Test Connection' }}
+          {{ testing ? t('downloadClientModal.testing') : t('downloadClientModal.testConnection') }}
         </Button>
         <div class="flex items-center gap-2">
           <Button size="sm" variant="ghost" class="min-h-10 sm:min-h-9" :disabled="saving" @click="closeModal">
-            Cancel
+            {{ t('common.cancel') }}
           </Button>
           <Button
             size="sm"
@@ -773,7 +787,7 @@ async function saveClient() {
             :disabled="saving || testing || !name.trim() || !baseUrl.trim()"
             @click="saveClient"
           >
-            {{ saving ? 'Saving…' : editingClientId ? 'Save Changes' : 'Save Client' }}
+            {{ saving ? t('common.saving') : editingClientId ? t('common.saveChanges') : t('downloadClientModal.saveClient') }}
           </Button>
         </div>
       </div>

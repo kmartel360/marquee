@@ -13,6 +13,7 @@ import {
   Tv,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import MediaServerFormModal, {
   type MediaServerPathMapping,
   type MediaServerType,
@@ -20,7 +21,11 @@ import MediaServerFormModal, {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch } from '@/lib/api'
+import { formatRelativeTime as formatIntlRelativeTime } from '@/lib/format'
+
+const { t, locale } = useI18n()
 
 interface MediaServer {
   id: string
@@ -114,7 +119,7 @@ async function load() {
   try {
     servers.value = await apiFetch<MediaServer[]>('/api/v1/media-servers')
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to load media servers'
+    error.value = formatApiError(err, 'settingsMediaServers.loadFailed')
   } finally {
     loading.value = false
   }
@@ -150,11 +155,22 @@ async function testSavedServer(srv: MediaServer) {
       method: 'POST',
       body: JSON.stringify({ id: srv.id }),
     })
-    notice.value = `${srv.name}: Connected to ${res.server_name} (v${res.server_version}) — ${res.libraries.length} library section(s).`
+    notice.value = t(
+      'settingsMediaServers.testConnectedNotice',
+      {
+        name: srv.name,
+        serverName: res.server_name,
+        version: res.server_version,
+        count: res.libraries.length,
+      },
+      res.libraries.length,
+    )
     await load()
   } catch (err) {
     error.value =
-      err instanceof ApiError ? err.displayMessage() : `Connection test failed for ${srv.name}`
+      err instanceof ApiError
+        ? err.displayMessage()
+        : t('settingsMediaServers.testFailedFor', { name: srv.name })
     await load()
   } finally {
     const next = { ...testingCardIds.value }
@@ -185,11 +201,15 @@ async function toggleEnabled(srv: MediaServer) {
         path_mappings: srv.path_mappings,
       }),
     })
-    notice.value = `${srv.name} ${srv.enabled ? 'disabled' : 'enabled'}.`
+    notice.value = srv.enabled
+      ? t('settingsMediaServers.toggledDisabled', { name: srv.name })
+      : t('settingsMediaServers.toggledEnabled', { name: srv.name })
     await load()
   } catch (err) {
     error.value =
-      err instanceof ApiError ? err.displayMessage() : `Failed to update ${srv.name}`
+      err instanceof ApiError
+        ? err.displayMessage()
+        : t('settingsMediaServers.updateFailedFor', { name: srv.name })
   } finally {
     const next = { ...togglingIds.value }
     delete next[srv.id]
@@ -206,11 +226,10 @@ async function confirmDeleteServer() {
   try {
     await apiFetch(`/api/v1/media-servers/${target.id}`, { method: 'DELETE' })
     deleteTarget.value = null
-    notice.value = `Removed "${target.name}".`
+    notice.value = t('settingsMediaServers.removedNotice', { name: target.name })
     await load()
   } catch (err) {
-    deleteError.value =
-      err instanceof ApiError ? err.displayMessage() : 'Failed to delete media server'
+    deleteError.value = formatApiError(err, 'settingsMediaServers.deleteFailed')
   } finally {
     deleting.value = false
   }
@@ -230,7 +249,9 @@ async function refreshNow(srv: MediaServer) {
     await load()
   } catch (err) {
     error.value =
-      err instanceof ApiError ? err.displayMessage() : `Refresh failed for ${srv.name}`
+      err instanceof ApiError
+        ? err.displayMessage()
+        : t('settingsMediaServers.refreshFailedFor', { name: srv.name })
     await load()
   } finally {
     const next = { ...refreshingIds.value }
@@ -250,40 +271,30 @@ async function refreshAllNow() {
     const okCount = results.filter((r) => r.status === 'ok').length
     const errCount = results.length - okCount
     if (results.length === 0) {
-      notice.value = 'No enabled media servers to refresh.'
+      notice.value = t('settingsMediaServers.noEnabledToRefresh')
     } else if (errCount === 0) {
-      notice.value = `Triggered refresh on ${okCount} media server${okCount === 1 ? '' : 's'}.`
+      notice.value = t('settingsMediaServers.refreshedAllNotice', { count: okCount }, okCount)
     } else {
-      error.value = `Refreshed ${okCount} server(s), but ${errCount} failed. Check server cards for details.`
+      error.value = t('settingsMediaServers.refreshedPartialError', { ok: okCount, failed: errCount })
     }
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.displayMessage() : 'Failed to refresh media servers'
+    error.value = formatApiError(err, 'settingsMediaServers.refreshAllFailed')
   } finally {
     refreshingAll.value = false
   }
 }
 
-function serverLabel(t: string): string {
-  if (t === 'plex') return 'Plex'
-  if (t === 'jellyfin') return 'Jellyfin'
-  if (t === 'emby') return 'Emby'
-  return t
+function serverLabel(type: string): string {
+  if (type === 'plex') return 'Plex'
+  if (type === 'jellyfin') return 'Jellyfin'
+  if (type === 'emby') return 'Emby'
+  return type
 }
 
-function formatRelativeTime(iso: string | null): string {
-  if (!iso) return 'Never synced'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return 'Unknown'
-  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000))
-  if (diffSec < 60) return 'Just now'
-  const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) return `${diffMin}m ago`
-  const diffHr = Math.floor(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}h ago`
-  const diffDays = Math.floor(diffHr / 24)
-  if (diffDays < 30) return `${diffDays}d ago`
-  return date.toLocaleDateString()
+function formatLastSynced(iso: string | null): string {
+  if (!iso) return t('settingsMediaServers.neverSynced')
+  return formatIntlRelativeTime(iso, Date.now(), locale.value) || t('settingsMediaServers.neverSynced')
 }
 
 onMounted(() => {
@@ -300,8 +311,7 @@ onMounted(() => {
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div class="min-w-0">
         <p class="text-sm text-muted-foreground">
-          Connect Plex, Jellyfin, or Emby to automatically trigger targeted library scans after
-          imports, upgrades, renames, and deletions.
+          {{ t('settingsMediaServers.headerDesc') }}
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -314,11 +324,11 @@ onMounted(() => {
           @click="refreshAllNow"
         >
           <RefreshCw class="size-4" :class="{ 'animate-spin': refreshingAll }" />
-          {{ refreshingAll ? 'Refreshing…' : 'Refresh All' }}
+          {{ refreshingAll ? t('settingsMediaServers.refreshing') : t('settingsMediaServers.refreshAll') }}
         </Button>
         <Button size="sm" class="h-10 sm:h-8" @click="openCreate">
           <Plus class="size-4" />
-          Add Media Server
+          {{ t('settingsMediaServers.addMediaServer') }}
         </Button>
       </div>
     </div>
@@ -340,29 +350,27 @@ onMounted(() => {
     <!-- Configured Servers List -->
     <Card>
       <CardHeader class="p-4 sm:p-6">
-        <CardTitle class="text-base">Connected Media Servers</CardTitle>
+        <CardTitle class="text-base">{{ t('settingsMediaServers.cardTitle') }}</CardTitle>
         <CardDescription>
-          When media is imported, upgraded, renamed, or deleted, Marquee notifies enabled servers in
-          the background.
+          {{ t('settingsMediaServers.cardDesc') }}
         </CardDescription>
       </CardHeader>
       <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
-        <p v-if="loading" class="text-sm text-muted-foreground">Loading media servers…</p>
+        <p v-if="loading" class="text-sm text-muted-foreground">{{ t('settingsMediaServers.loading') }}</p>
         <div
           v-else-if="servers.length === 0"
           class="flex flex-col items-center justify-center gap-3 rounded-md border border-dashed py-10 px-4 text-center"
         >
           <Tv class="size-8 text-muted-foreground/60" />
           <div class="space-y-1">
-            <p class="text-sm font-medium">No media servers connected yet</p>
+            <p class="text-sm font-medium">{{ t('settingsMediaServers.emptyTitle') }}</p>
             <p class="max-w-md text-xs text-muted-foreground">
-              Add your Plex, Jellyfin, or Emby server so newly imported movies and episodes appear
-              instantly.
+              {{ t('settingsMediaServers.emptyDesc') }}
             </p>
           </div>
           <Button size="sm" class="h-10 sm:h-8" @click="openCreate">
             <Plus class="size-4" />
-            Add Media Server
+            {{ t('settingsMediaServers.addMediaServer') }}
           </Button>
         </div>
         <div v-else class="divide-y rounded-md border">
@@ -376,22 +384,22 @@ onMounted(() => {
               <div class="flex flex-wrap items-center gap-2">
                 <span class="max-w-full truncate text-sm font-medium">{{ srv.name }}</span>
                 <Badge variant="outline">{{ serverLabel(srv.server_type) }}</Badge>
-                <Badge v-if="!srv.enabled" variant="secondary">Disabled</Badge>
+                <Badge v-if="!srv.enabled" variant="secondary">{{ t('settingsMediaServers.disabledBadge') }}</Badge>
                 <Badge v-else-if="srv.last_status === 'ok'" variant="success">
                   <CircleCheck class="mr-1 size-3" />
-                  Healthy
+                  {{ t('settingsMediaServers.healthyBadge') }}
                 </Badge>
                 <Badge v-else-if="srv.last_status === 'error'" variant="destructive">
                   <CircleX class="mr-1 size-3" />
-                  Error
+                  {{ t('settingsMediaServers.errorBadge') }}
                 </Badge>
-                <Badge v-else variant="outline">Untested</Badge>
+                <Badge v-else variant="outline">{{ t('settingsMediaServers.untestedBadge') }}</Badge>
                 <Badge
                   v-if="srv.allow_insecure_tls"
                   variant="outline"
                   class="border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300"
                 >
-                  Self-Signed TLS
+                  {{ t('settingsMediaServers.selfSignedTlsBadge') }}
                 </Badge>
               </div>
 
@@ -404,12 +412,10 @@ onMounted(() => {
                 </span>
                 <span class="inline-flex items-center gap-1">
                   <Clock class="size-3 shrink-0" />
-                  {{ formatRelativeTime(srv.last_synced_at) }}
+                  {{ formatLastSynced(srv.last_synced_at) }}
                 </span>
                 <span v-if="srv.path_mappings.length > 0">
-                  {{ srv.path_mappings.length }} path mapping{{
-                    srv.path_mappings.length === 1 ? '' : 's'
-                  }}
+                  {{ t('settingsMediaServers.pathMappingsCount', { count: srv.path_mappings.length }, srv.path_mappings.length) }}
                 </span>
               </div>
 
@@ -419,28 +425,28 @@ onMounted(() => {
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Import
+                  {{ t('settingsMediaServers.triggerImport') }}
                 </Badge>
                 <Badge
                   v-if="srv.notify_on_upgrade"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Upgrade
+                  {{ t('settingsMediaServers.triggerUpgrade') }}
                 </Badge>
                 <Badge
                   v-if="srv.notify_on_rename"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Rename
+                  {{ t('settingsMediaServers.triggerRename') }}
                 </Badge>
                 <Badge
                   v-if="srv.notify_on_delete"
                   variant="secondary"
                   class="px-1.5 py-0 text-[11px] font-normal"
                 >
-                  Delete
+                  {{ t('settingsMediaServers.triggerDelete') }}
                 </Badge>
               </div>
 
@@ -461,7 +467,7 @@ onMounted(() => {
                   class="size-3.5"
                   :class="{ 'animate-pulse': Boolean(testingCardIds[srv.id]) }"
                 />
-                {{ testingCardIds[srv.id] ? 'Testing…' : 'Test' }}
+                {{ testingCardIds[srv.id] ? t('settingsMediaServers.testing') : t('settingsMediaServers.test') }}
               </Button>
               <Button
                 size="sm"
@@ -474,14 +480,14 @@ onMounted(() => {
                   class="size-3.5"
                   :class="{ 'animate-spin': Boolean(refreshingIds[srv.id]) }"
                 />
-                Refresh
+                {{ t('common.refresh') }}
               </Button>
               <Button
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
                 :disabled="Boolean(togglingIds[srv.id])"
-                :aria-label="`${srv.enabled ? 'Disable' : 'Enable'} ${srv.name}`"
+                :aria-label="srv.enabled ? t('settingsMediaServers.disableAria', { name: srv.name }) : t('settingsMediaServers.enableAria', { name: srv.name })"
                 @click="toggleEnabled(srv)"
               >
                 <Power
@@ -493,7 +499,7 @@ onMounted(() => {
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
-                :aria-label="`Edit ${srv.name}`"
+                :aria-label="t('settingsMediaServers.editAria', { name: srv.name })"
                 @click="openEdit(srv)"
               >
                 <Pencil class="size-4 sm:size-3.5" />
@@ -502,7 +508,7 @@ onMounted(() => {
                 size="sm"
                 variant="ghost"
                 class="size-10 p-0 sm:size-8"
-                :aria-label="`Delete ${srv.name}`"
+                :aria-label="t('settingsMediaServers.deleteAria', { name: srv.name })"
                 @click="deleteError = null; deleteTarget = srv"
               >
                 <Trash2 class="size-4 text-destructive sm:size-3.5" />
@@ -528,7 +534,7 @@ onMounted(() => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-xs sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Delete Media Server"
+      :aria-label="t('settingsMediaServers.deleteModalAria')"
     >
       <div
         class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
@@ -536,9 +542,9 @@ onMounted(() => {
         <div class="flex items-start gap-3 border-b px-4 py-3.5 sm:px-5">
           <ShieldAlert class="mt-0.5 size-5 shrink-0 text-destructive" />
           <div class="min-w-0">
-            <h2 class="text-base font-semibold">Remove Media Server</h2>
+            <h2 class="text-base font-semibold">{{ t('settingsMediaServers.removeTitle') }}</h2>
             <p class="mt-0.5 text-xs text-muted-foreground">
-              Marquee will stop sending library refresh notifications to this server.
+              {{ t('settingsMediaServers.removeSubtitle') }}
             </p>
           </div>
         </div>
@@ -550,9 +556,8 @@ onMounted(() => {
             {{ deleteError }}
           </div>
           <p>
-            Are you sure you want to remove
-            <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>? This deletes its
-            stored credentials and path mappings.
+            {{ t('settingsMediaServers.removeConfirmPrefix') }}
+            <span class="font-semibold break-words">"{{ deleteTarget.name }}"</span>{{ t('settingsMediaServers.removeConfirmSuffix') }}
           </p>
         </div>
         <div class="flex items-center justify-end gap-2 border-t bg-muted/20 px-4 py-3 sm:px-5">
@@ -564,7 +569,7 @@ onMounted(() => {
             :disabled="deleting"
             @click="deleteTarget = null"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </Button>
           <Button
             type="button"
@@ -574,7 +579,7 @@ onMounted(() => {
             :disabled="deleting"
             @click="confirmDeleteServer"
           >
-            {{ deleting ? 'Removing…' : 'Remove Server' }}
+            {{ deleting ? t('settingsMediaServers.removing') : t('settingsMediaServers.removeServer') }}
           </Button>
         </div>
       </div>
