@@ -82,7 +82,7 @@ pub async fn collect_health_issues(
                 source: "DownloadClientCheck".to_string(),
                 severity: "error".to_string(),
                 message: format!("Download client '{}' error: {err}", dc.name),
-                action_url: Some("/settings/download-clients".to_string()),
+                action_url: Some("/settings/downloads".to_string()),
             });
         }
         if let Some(reloc) = dc
@@ -107,7 +107,7 @@ pub async fn collect_health_issues(
                         "Download client '{}' seed relocate path ({reloc}) overlaps a library root folder",
                         dc.name
                     ),
-                    action_url: Some("/settings/download-clients".to_string()),
+                    action_url: Some("/settings/downloads".to_string()),
                 });
             }
         }

@@ -70,12 +70,52 @@ const shell = useShellStore()
 const route = useRoute()
 const router = useRouter()
 
+interface HealthIssueSummary {
+  id: string
+  severity: string
+  message: string
+  action_url?: string | null
+}
+
 const activeQueueCount = ref(0)
 const isActivelyDownloading = ref(false)
 const hasFailedQueueItem = ref(false)
 const healthErrorCount = ref(0)
 const healthWarningCount = ref(0)
+const healthIssues = ref<HealthIssueSummary[]>([])
 const healthTotalCount = computed(() => healthErrorCount.value + healthWarningCount.value)
+
+const knownSettingsPaths = new Set(
+  SETTINGS_NAV_GROUPS.flatMap((g) => g.items.map((item) => item.to)),
+)
+
+const healthBySettingsPath = computed(() => {
+  const map = new Map<string, { errors: number; warnings: number; total: number; messages: string[] }>()
+  for (const issue of healthIssues.value) {
+    let target = (issue.action_url || '').trim()
+    if (target === '/settings/download-clients') target = '/settings/downloads'
+    if (!knownSettingsPaths.has(target)) {
+      target = '/settings/system'
+    }
+    const bucket = map.get(target) ?? { errors: 0, warnings: 0, total: 0, messages: [] }
+    if (issue.severity === 'error') bucket.errors += 1
+    else bucket.warnings += 1
+    bucket.total += 1
+    if (issue.message) bucket.messages.push(issue.message)
+    map.set(target, bucket)
+  }
+  return map
+})
+
+function settingsItemHealth(to: string) {
+  return healthBySettingsPath.value.get(to) ?? null
+}
+
+function settingsItemTitle(item: { to: string; label: string }): string {
+  const h = settingsItemHealth(item.to)
+  if (!h || h.messages.length === 0) return item.label
+  return `${item.label} — ${h.messages.join(' · ')}`
+}
 const mobileNavOpen = ref(false)
 const userMenuOpen = ref(false)
 const userMenuRef = ref<HTMLElement | null>(null)
@@ -126,12 +166,18 @@ async function refreshHealthBadge() {
   if (auth.user && !auth.hasPermission('library.view')) {
     healthErrorCount.value = 0
     healthWarningCount.value = 0
+    healthIssues.value = []
     return
   }
   try {
-    const res = await apiFetch<{ error_count: number; warning_count: number }>('/api/v1/system/health')
+    const res = await apiFetch<{
+      issues?: HealthIssueSummary[]
+      error_count: number
+      warning_count: number
+    }>('/api/v1/system/health')
     healthErrorCount.value = res?.error_count ?? 0
     healthWarningCount.value = res?.warning_count ?? 0
+    healthIssues.value = Array.isArray(res?.issues) ? res.issues : []
   } catch {
     // Gracefully degrade if endpoint is unavailable
   }
@@ -374,9 +420,9 @@ async function handleLogout() {
                   v-for="item in group.items"
                   :key="item.to"
                   :to="item.to"
-                  :title="item.label"
+                  :title="settingsItemTitle(item)"
                   :aria-label="item.label"
-                  class="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm transition-colors"
+                  class="relative flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm transition-colors"
                   :class="[
                     route.path === item.to
                       ? 'bg-primary font-medium text-primary-foreground'
@@ -388,6 +434,28 @@ async function handleLogout() {
                   <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
                     {{ item.label }}
                   </span>
+                  <span
+                    v-if="settingsItemHealth(item.to)"
+                    class="ml-auto inline-flex min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                    :class="[
+                      route.path === item.to
+                        ? settingsItemHealth(item.to)!.errors > 0
+                          ? 'bg-destructive text-destructive-foreground'
+                          : 'bg-amber-500 text-black'
+                        : settingsItemHealth(item.to)!.errors > 0
+                          ? 'bg-destructive/15 text-destructive'
+                          : 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+                      shell.sidebarCollapsed ? 'md:hidden' : '',
+                    ]"
+                    :aria-label="`${settingsItemHealth(item.to)!.total} health issue(s) in ${item.label}`"
+                  >
+                    {{ settingsItemHealth(item.to)!.total }}
+                  </span>
+                  <span
+                    v-if="settingsItemHealth(item.to) && shell.sidebarCollapsed"
+                    class="absolute right-1.5 top-1.5 hidden size-2 rounded-full md:block"
+                    :class="settingsItemHealth(item.to)!.errors > 0 ? 'bg-destructive' : 'bg-amber-500'"
+                  />
                 </RouterLink>
               </div>
             </div>
