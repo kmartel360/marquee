@@ -67,6 +67,7 @@ interface AutomationConfig {
 
 interface BackupItem {
   filename: string
+  kind?: string
   size_bytes: number
   created_at: string
 }
@@ -794,10 +795,25 @@ async function copyText(key: string, text: string) {
             <div class="divide-y">
               <div v-for="b in backups" :key="b.filename" class="space-y-2 py-3">
                 <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div class="min-w-0 flex-1">
-                    <div class="break-all font-mono text-xs">{{ b.filename }}</div>
-                    <div class="text-xs text-muted-foreground">
+                  <div class="min-w-0 flex-1 space-y-0.5">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="break-all font-mono text-xs">{{ b.filename }}</span>
+                      <Badge
+                        v-if="b.kind === 'sqlite' || b.filename.endsWith('.sqlite')"
+                        variant="outline"
+                        class="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-400"
+                      >
+                        SQLite DB
+                      </Badge>
+                      <Badge v-else variant="secondary" class="text-[10px]">
+                        Config JSON
+                      </Badge>
+                    </div>
+                    <div class="text-xs text-muted-foreground tabular-nums">
                       {{ formatBytes(b.size_bytes) }} · {{ formatDateTime(b.created_at, undefined, locale) }}
+                      <template v-if="b.kind === 'sqlite' || b.filename.endsWith('.sqlite')">
+                        · Full database snapshot (download for offline restore)
+                      </template>
                     </div>
                   </div>
                   <div v-if="canManageBackups && confirmDeleteBackup === b.filename" class="flex shrink-0 items-center gap-2">
@@ -833,6 +849,7 @@ async function copyText(key: string, text: string) {
                       {{ t('settingsSystem.download') }}
                     </Button>
                     <Button
+                      v-if="b.kind !== 'sqlite' && !b.filename.endsWith('.sqlite')"
                       size="sm"
                       variant="outline"
                       class="h-10 sm:h-8"

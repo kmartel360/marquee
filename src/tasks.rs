@@ -47,6 +47,8 @@ pub struct TaskInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupFileInfo {
     pub filename: String,
+    /// `"config"` (`.json`) or `"sqlite"` (`.sqlite` full database snapshot).
+    pub kind: String,
     pub size_bytes: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -655,14 +657,15 @@ pub async fn create_backup(db: &DatabaseConnection, config: &Config) -> Result<B
         }
     }
 
-    // Prune older JSON config backups, keeping the newest 20.
+    // Prune older JSON config backups, keeping the newest 20 (SQLite snapshots are pruned separately above).
     let existing = list_backups(config);
-    for stale in existing.into_iter().skip(20) {
+    for stale in existing.into_iter().filter(|b| b.kind == "config").skip(20) {
         let _ = std::fs::remove_file(dir.join(stale.filename));
     }
 
     Ok(BackupFileInfo {
         filename,
+        kind: "config".to_string(),
         size_bytes: payload.len() as u64,
         created_at: bundle.created_at,
     })
@@ -876,9 +879,12 @@ pub fn list_backups(config: &Config) -> Vec<BackupFileInfo> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
+        let ext = path.extension().and_then(|e| e.to_str());
+        let kind = match ext {
+            Some("json") => "config",
+            Some("sqlite") => "sqlite",
+            _ => continue,
+        };
         if let (Some(name), Ok(meta)) = (
             path.file_name().and_then(|n| n.to_str()),
             entry.metadata(),
@@ -889,6 +895,7 @@ pub fn list_backups(config: &Config) -> Vec<BackupFileInfo> {
                 .unwrap_or_else(|_| Utc::now());
             out.push(BackupFileInfo {
                 filename: name.to_string(),
+                kind: kind.to_string(),
                 size_bytes: meta.len(),
                 created_at,
             });
@@ -902,7 +909,7 @@ pub fn safe_backup_path(config: &Config, filename: &str) -> Result<PathBuf> {
     if filename.is_empty()
         || filename.starts_with('.')
         || filename.contains("..")
-        || !filename.ends_with(".json")
+        || (!filename.ends_with(".json") && !filename.ends_with(".sqlite"))
         || !filename
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -923,6 +930,11 @@ pub async fn restore_backup(
     secret_key: &SecretKey,
     path: &Path,
 ) -> Result<BackupRestoreSummary> {
+    if path.extension().and_then(|e| e.to_str()) == Some("sqlite") {
+        bail!(
+            "In-app restore only supports .json config backups. To restore a .sqlite snapshot, stop Marquee and replace marquee.db in your config directory."
+        );
+    }
     let raw = tokio::fs::read(path)
         .await
         .with_context(|| format!("Failed to read backup file {}", path.display()))?;

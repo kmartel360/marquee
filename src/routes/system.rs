@@ -643,10 +643,15 @@ async fn download_backup(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Backup read task failed: {e}")))?
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    let content_type = if filename.ends_with(".sqlite") {
+        "application/x-sqlite3"
+    } else {
+        "application/json"
+    };
     let mut res = (StatusCode::OK, bytes).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
+        HeaderValue::from_static(content_type),
     );
     if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
