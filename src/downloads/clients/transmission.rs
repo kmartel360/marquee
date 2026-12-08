@@ -198,7 +198,9 @@ pub async fn fetch_queue(
                 .map(str::to_string);
             let status_num = t.get("status").and_then(Value::as_i64).unwrap_or(0);
             let pct = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
-            let status = if err_code > 0 {
+            // Transmission error codes: 0 = OK, 1 = tracker warning, 2 = tracker error, 3 = local error.
+            // Only local errors (3) are fatal; transient tracker warnings/errors must not fail or blocklist a torrent.
+            let status = if err_code >= 3 && pct < 1.0 {
                 "failed"
             } else {
                 match status_num {
@@ -265,7 +267,7 @@ pub async fn fetch_queue(
                 seeder_count,
                 remote_output_path: download_dir,
                 mapped_output_path: None,
-                error_message: err_str,
+                error_message: if status == "failed" { err_str } else { None },
             }
         })
         .collect())

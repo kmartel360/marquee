@@ -6,6 +6,8 @@ pub mod rtorrent;
 pub mod sabnzbd;
 pub mod transmission;
 
+use std::time::Duration;
+
 use anyhow::Result;
 use reqwest::header::LOCATION;
 use url::Url;
@@ -14,6 +16,7 @@ use crate::http_client::HttpClientFactory;
 
 const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub enum ResolvedTorrentPayload {
@@ -55,14 +58,16 @@ pub async fn resolve_torrent_payload(
         let mut res = match client
             .get(&current_url)
             .header("User-Agent", "Marquee/0.1")
+            .timeout(PREFETCH_TIMEOUT)
             .send()
             .await
         {
             Ok(r) => r,
             Err(err) => {
+                let err_detail = format!("{:#}", anyhow::Error::from(err.without_url()));
                 tracing::warn!(
                     url = %crate::indexers::client::redact_url_secrets(&current_url),
-                    error = %err.without_url(),
+                    error = %err_detail,
                     "failed to pre-fetch torrent payload from indexer; falling back to passing URL to client"
                 );
                 return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));

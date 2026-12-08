@@ -361,7 +361,7 @@ pub async fn fetch_queue(
             0.0
         };
 
-        let status = if !message.is_empty() && message.to_ascii_lowercase().contains("error") {
+        let status = if is_fatal_rtorrent_message(&message, complete, is_active) {
             "failed"
         } else if complete && is_active {
             "seeding"
@@ -469,9 +469,48 @@ pub async fn relocate_download(
     Ok(())
 }
 
+/// Returns true only for fatal local rTorrent errors (e.g. disk full / storage / hash errors),
+/// ignoring transient `Tracker:` announce warnings and already-completed torrents.
+fn is_fatal_rtorrent_message(message: &str, complete: bool, is_active: bool) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty() || complete {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("tracker:") {
+        return false;
+    }
+    !is_active
+        && (lower.contains("storage error")
+            || lower.contains("no space")
+            || lower.contains("disk full")
+            || lower.contains("permission denied")
+            || lower.contains("hash check")
+            || lower.contains("error"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_tracker_warnings_and_completed_torrents_in_rtorrent_message() {
+        assert!(!is_fatal_rtorrent_message(
+            "Tracker: [v4 : network error: ETIMEDOUT | v6 : network error: ENETUNREACH]",
+            true,
+            true
+        ));
+        assert!(!is_fatal_rtorrent_message(
+            "Tracker: [v4 : network error: ETIMEDOUT | v6 : network error: ENETUNREACH]",
+            false,
+            false
+        ));
+        assert!(is_fatal_rtorrent_message(
+            "Storage error: [No space left on device]",
+            false,
+            false
+        ));
+    }
 
     #[test]
     fn parses_nested_multicall_xmlrpc_response() {
