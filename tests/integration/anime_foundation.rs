@@ -1311,3 +1311,133 @@ async fn anime_phase3_tvdb_user_pin_and_anilist_relations() {
     assert_eq!(rels[1]["relation_type"], "SIDE_STORY");
     assert!(rels[1]["local_media_item_id"].is_null());
 }
+
+#[tokio::test]
+async fn creating_anime_library_auto_seeds_anime_simple_profiles_idempotently() {
+    let app = TestApp::new().await;
+    let cookie = setup_admin(&app).await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let movies_dir = temp_dir.path().join("movies");
+    let anime_dir_1 = temp_dir.path().join("anime1");
+    let anime_dir_2 = temp_dir.path().join("anime2");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+    std::fs::create_dir_all(&anime_dir_1).unwrap();
+    std::fs::create_dir_all(&anime_dir_2).unwrap();
+
+    // 1. Creating a Movies library must NOT pre-seed Anime Simple profiles
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "root_paths": [movies_dir.to_string_lossy().to_string()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let list_profiles = |router: axum::Router, cookie: String| async move {
+        let r = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/quality/profiles")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        serde_json::from_value::<Vec<Value>>(body_json(r).await).unwrap()
+    };
+
+    let before = list_profiles(app.router.clone(), cookie.clone()).await;
+    assert!(
+        !before.iter().any(|p| p["media_type"] == "anime"),
+        "Anime Simple profiles should not be seeded before an anime library exists"
+    );
+
+    // 2. Creating an Anime library automatically pre-seeds all 3 Anime Simple profiles
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Anime",
+                        "media_type": "anime",
+                        "root_paths": [anime_dir_1.to_string_lossy().to_string()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let after_first = list_profiles(app.router.clone(), cookie.clone()).await;
+    let anime_profiles: Vec<&Value> = after_first
+        .iter()
+        .filter(|p| p["media_type"] == "anime" && p["source"] == "simple")
+        .collect();
+    assert_eq!(anime_profiles.len(), 3);
+    for p in &anime_profiles {
+        assert_eq!(p["cutoff_format_score"], 0);
+        assert_eq!(p["simple_config"]["enabled"], true);
+        assert!(p["simple_config"]["anime_preset"].is_string());
+    }
+
+    // 3. Creating a second Anime library is idempotent (no duplicate profiles)
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header(header::COOKIE, &cookie)
+                .header("x-requested-with", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Anime Movies",
+                        "media_type": "anime",
+                        "root_paths": [anime_dir_2.to_string_lossy().to_string()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let after_second = list_profiles(app.router.clone(), cookie.clone()).await;
+    let anime_count = after_second
+        .iter()
+        .filter(|p| p["media_type"] == "anime" && p["source"] == "simple")
+        .count();
+    assert_eq!(anime_count, 3);
+}

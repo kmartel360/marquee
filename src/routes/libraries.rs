@@ -859,6 +859,13 @@ async fn create_library(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    if media_type == MediaType::Anime
+        && let Err(e) =
+            crate::quality::ensure_anime_simple_defaults(&state.db, &state.secret_key).await
+    {
+        tracing::warn!(error = ?e, "failed to seed default anime simple quality profiles");
+    }
+
     Ok((
         StatusCode::CREATED,
         Json(LibraryView {

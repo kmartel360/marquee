@@ -55,10 +55,29 @@ pub fn preset_size_limits(preset: &str) -> GlobalSizeLimits {
     let normalized = match preset.to_ascii_lowercase().as_str() {
         "balanced" => "balanced",
         "compact" | "space_saver" => "compact",
+        "relaxed" | "dictionarry" | "permissive" => "relaxed",
         _ => "trash",
     };
 
     let spec: &[(&str, f64, Option<f64>)] = match normalized {
+        "relaxed" => &[
+            ("Remux-2160p", 60.0, None),
+            ("Bluray-2160p", 10.0, None),
+            ("WEBDL-2160p", 8.0, None),
+            ("WEBRip-2160p", 8.0, None),
+            ("Remux-1080p", 40.0, None),
+            ("Bluray-1080p", 5.0, None),
+            ("WEBDL-1080p", 4.0, None),
+            ("WEBRip-1080p", 4.0, None),
+            ("Bluray-720p", 3.0, None),
+            ("WEBDL-720p", 2.0, None),
+            ("WEBRip-720p", 2.0, None),
+            ("HDTV-1080p", 3.0, None),
+            ("HDTV-720p", 2.0, None),
+            ("SD", 1.0, None),
+            ("Telesync", 0.5, None),
+            ("CAM", 0.5, None),
+        ],
         "balanced" => &[
             ("Remux-2160p", 180.0, Some(520.0)),
             ("Bluray-2160p", 80.0, Some(260.0)),
@@ -1304,4 +1323,92 @@ async fn seed_simple_defaults(db: &DatabaseConnection) -> Result<()> {
     .await;
 
     Ok(())
+}
+
+/// One-time idempotent seed of Anime Simple Lifecycle profiles, triggered automatically
+/// the first time a user creates an `anime` library.
+pub async fn ensure_anime_simple_defaults(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Result<usize> {
+    const ANIME_SIMPLE_SEEDED_KEY: &str = "quality.anime_simple_defaults_seeded";
+    if crate::db::entities::settings::Entity::find_by_id(ANIME_SIMPLE_SEEDED_KEY)
+        .one(db)
+        .await?
+        .is_some()
+    {
+        return Ok(0);
+    }
+
+    let now = Utc::now().fixed_offset();
+    let allowed_names = [
+        "Bluray-1080p",
+        "WEBDL-1080p",
+        "WEBRip-1080p",
+        "Bluray-720p",
+        "WEBDL-720p",
+        "WEBRip-720p",
+    ];
+    let tiers: Vec<QualityTierConfig> = CANONICAL_QUALITIES
+        .iter()
+        .map(|q| QualityTierConfig {
+            name: (*q).to_string(),
+            allowed: allowed_names.contains(q),
+            min_mb_per_min: None,
+            max_mb_per_min: None,
+            group: None,
+        })
+        .collect();
+    let tiers_json = serde_json::to_string(&tiers)?;
+
+    let mut created_count = 0usize;
+    for preset in simple::anime_simple_presets() {
+        let ext_id = format!("simple:anime:{}", preset.id);
+        let exists = quality_profiles::Entity::find()
+            .filter(
+                sea_orm::Condition::any()
+                    .add(quality_profiles::Column::ExternalId.eq(ext_id.clone()))
+                    .add(quality_profiles::Column::Name.eq(preset.name)),
+            )
+            .one(db)
+            .await?
+            .is_some();
+        if exists {
+            continue;
+        }
+
+        let id = Uuid::new_v4().to_string();
+        quality_profiles::ActiveModel {
+            id: Set(id.clone()),
+            name: Set(preset.name.to_string()),
+            media_type: Set("anime".to_string()),
+            upgrade_allowed: Set(true),
+            cutoff_quality: Set(preset.recommended_cutoff.to_string()),
+            min_format_score: Set(0),
+            cutoff_format_score: Set(0),
+            min_upgrade_increment: Set(1),
+            qualities_json: Set(tiers_json.clone()),
+            format_scores_json: Set("{}".to_string()),
+            source: Set("simple".to_string()),
+            external_id: Set(Some(ext_id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await?;
+
+        simple::save_simple_profile_config(db, secret_key, &id, &preset.config).await?;
+        created_count += 1;
+    }
+
+    let _ = crate::db::entities::settings::ActiveModel {
+        key: Set(ANIME_SIMPLE_SEEDED_KEY.to_string()),
+        value: Set("true".to_string()),
+        encrypted: Set(false),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await;
+
+    Ok(created_count)
 }

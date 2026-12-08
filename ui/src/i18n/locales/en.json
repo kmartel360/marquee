@@ -1555,7 +1555,10 @@
     "savedNotice": "File size limits saved.",
     "saveFailed": "Failed to save file size limits",
     "strategyTitle": "1. Storage Strategy",
-    "strategyDescription": "Pick a one-click preset instead of tuning 25 MB/min sliders. Applied globally unless overridden per profile.",
+    "strategyDescription": "Pick a one-click preset or switch to Custom for exact per-tier MB/min control. Applied globally unless overridden per profile.",
+    "activeStrategyLabel": "Active: {name}",
+    "activeBadge": "Active",
+    "unsavedBadge": "Unsaved",
     "showRawMbMin": "Show Raw MB/min",
     "presets": {
       "trashName": "TRaSH Recommended",
@@ -1566,8 +1569,22 @@
       "balancedTagline": "Great quality with sensible size caps so one movie never eats 90 GB.",
       "compactName": "Space Saver",
       "compactBadge": "Low Disk",
-      "compactTagline": "Allows efficient x265/AV1 encodes and caps large files tightly."
+      "compactTagline": "Allows efficient x265/AV1 encodes and caps large files tightly.",
+      "relaxedName": "Dictionarry / CF-Driven",
+      "relaxedBadge": "Relaxed",
+      "relaxedTagline": "Minimal safety floors with unlimited caps so Custom Formats & group scoring decide.",
+      "customName": "Custom (Power User)",
+      "customBadge": "Manual",
+      "customTagline": "Set your own exact min/max MB/min metrics per tier using direct numeric inputs."
     },
+    "customEditorTitle": "Power User: Exact MB/min Table",
+    "customEditorDescription": "Edit exact decimal MB/min thresholds across every tier. Leave Max blank for Unlimited.",
+    "customEditorShow": "Edit All Tiers",
+    "customEditorHide": "Hide All Tiers",
+    "minMbMinInput": "Min (MB/min)",
+    "maxMbMinInput": "Max (MB/min)",
+    "unlimitedPlaceholder": "Unlimited",
+    "discardChanges": "Discard",
     "showSizesAsTitle": "2. Show Sizes As",
     "showSizesAsDescription": "Translate MB/min into real GB for movies or episodes.",
     "runtimes": {
@@ -3477,13 +3494,7 @@
     "sizesDesc": "Configure minimum, preferred, and maximum GB/hr limits per quality tier across your library.",
     "syncTitle": "Sync & Profilarr",
     "syncDesc": "Connect external Profilarr or sync TRaSH Guides community profiles and custom formats.",
-    "loadFailed": "Failed to load quality configuration",
-    "animePresetCreated": "Created anime preset profile \"{name}\".",
-    "animePresetFailed": "Failed to create anime preset",
-    "quickAddAnimeTitle": "Quick-Add Anime Presets",
-    "quickAddAnimeDesc": "One-click anime profiles with trusted simulcast groups, Dual Audio auto-upgrades, and native SeaDex scoring.",
-    "creating": "Creating…",
-    "createProfile": "Create Profile"
+    "loadFailed": "Failed to load quality configuration"
   },
   "pageTabs": {
     "defaultAriaLabel": "Section tabs"

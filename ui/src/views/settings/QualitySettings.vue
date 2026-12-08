@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { HardDrive, Layers, ListFilter, Plus, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-vue-next'
+import { HardDrive, Layers, ListFilter, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import PageTabs, { type PageTabItem } from '@/components/PageTabs.vue'
@@ -14,19 +14,10 @@ import type {
   CustomFormat,
   GlobalSizeLimits,
   QualityProfile,
-  SimpleProfileConfig,
   SyncSource,
 } from '@/lib/quality'
 
 const { t } = useI18n()
-
-interface AnimeSimplePreset {
-  id: string
-  name: string
-  description: string
-  recommended_cutoff: string
-  config: SimpleProfileConfig
-}
 
 type QualityTabId = 'simple' | 'advanced' | 'saved' | 'sizes' | 'sync'
 
@@ -37,8 +28,6 @@ const profiles = ref<QualityProfile[]>([])
 const formats = ref<CustomFormat[]>([])
 const syncSources = ref<SyncSource[]>([])
 const sizeLimits = ref<GlobalSizeLimits>({ preset: 'trash', tiers: [] })
-const animePresets = ref<AnimeSimplePreset[]>([])
-const creatingPresetId = ref<string | null>(null)
 const loading = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
@@ -103,55 +92,20 @@ async function loadAll() {
   loading.value = true
   error.value = null
   try {
-    const [p, f, s, lim, ap] = await Promise.all([
+    const [p, f, s, lim] = await Promise.all([
       apiFetch<QualityProfile[]>('/api/v1/quality/profiles'),
       apiFetch<CustomFormat[]>('/api/v1/quality/formats'),
       apiFetch<SyncSource[]>('/api/v1/quality/sync/sources'),
       apiFetch<GlobalSizeLimits>('/api/v1/quality/size-limits'),
-      apiFetch<AnimeSimplePreset[]>('/api/v1/quality/anime-presets').catch(() => []),
     ])
     profiles.value = p
     formats.value = f
     syncSources.value = s
     sizeLimits.value = lim
-    animePresets.value = ap
   } catch (err) {
     error.value = formatApiError(err, t('settingsQuality.loadFailed'))
   } finally {
     loading.value = false
-  }
-}
-
-async function createAnimePresetProfile(preset: AnimeSimplePreset) {
-  creatingPresetId.value = preset.id
-  error.value = null
-  notice.value = null
-  try {
-    const created = await apiFetch<QualityProfile>('/api/v1/quality/profiles', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: preset.name,
-        media_type: 'anime',
-        upgrade_allowed: true,
-        cutoff_quality: preset.recommended_cutoff,
-        qualities: [
-          { name: 'Bluray-1080p', allowed: true },
-          { name: 'WEBDL-1080p', allowed: true },
-          { name: 'WEBRip-1080p', allowed: true },
-          { name: 'Bluray-720p', allowed: true },
-          { name: 'WEBDL-720p', allowed: true },
-          { name: 'WEBRip-720p', allowed: true },
-        ],
-        simple_config: JSON.parse(JSON.stringify(preset.config)),
-      }),
-    })
-    await loadAll()
-    focusProfileId.value = created.id
-    showNotice(t('settingsQuality.animePresetCreated', { name: created.name }))
-  } catch (err) {
-    showError(formatApiError(err, t('settingsQuality.animePresetFailed')))
-  } finally {
-    creatingPresetId.value = null
   }
 }
 
@@ -196,49 +150,6 @@ onMounted(loadAll)
       <p class="text-xs text-muted-foreground">
         {{ activeTabMeta.description }}
       </p>
-    </div>
-
-    <!-- 1-Click Anime Simple Presets -->
-    <div
-      v-if="activeTab === 'simple' && animePresets.length > 0"
-      class="rounded-lg border bg-card p-3 sm:p-4 space-y-2.5"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="min-w-0">
-          <div class="flex items-center gap-1.5 text-xs font-semibold">
-            <Sparkles class="size-3.5 text-primary" />
-            {{ t('settingsQuality.quickAddAnimeTitle') }}
-          </div>
-          <p class="text-xs text-muted-foreground">
-            {{ t('settingsQuality.quickAddAnimeDesc') }}
-          </p>
-        </div>
-      </div>
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-        <div
-          v-for="preset in animePresets"
-          :key="preset.id"
-          class="flex flex-col justify-between gap-2 rounded-md border bg-muted/20 p-3"
-        >
-          <div class="min-w-0 space-y-1">
-            <p class="truncate text-xs font-semibold">{{ preset.name }}</p>
-            <p class="line-clamp-2 text-[11px] text-muted-foreground break-words">
-              {{ preset.description }}
-            </p>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            class="h-10 w-full sm:h-8"
-            :disabled="creatingPresetId !== null"
-            @click="createAnimePresetProfile(preset)"
-          >
-            <Plus class="size-3.5" />
-            {{ creatingPresetId === preset.id ? t('settingsQuality.creating') : t('settingsQuality.createProfile') }}
-          </Button>
-        </div>
-      </div>
     </div>
 
     <QualityProfilesTab

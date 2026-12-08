@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { Check, HardDrive, Save } from 'lucide-vue-next'
+import { Check, HardDrive, Save, SlidersHorizontal } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
 import { formatApiError } from '@/i18n/errors'
 import { apiFetch } from '@/lib/api'
 
@@ -205,6 +206,18 @@ const presetOptions = computed(() => [
     badge: t('qualitySizeLimits.presets.compactBadge'),
     tagline: t('qualitySizeLimits.presets.compactTagline'),
   },
+  {
+    key: 'relaxed',
+    name: t('qualitySizeLimits.presets.relaxedName'),
+    badge: t('qualitySizeLimits.presets.relaxedBadge'),
+    tagline: t('qualitySizeLimits.presets.relaxedTagline'),
+  },
+  {
+    key: 'custom',
+    name: t('qualitySizeLimits.presets.customName'),
+    badge: t('qualitySizeLimits.presets.customBadge'),
+    tagline: t('qualitySizeLimits.presets.customTagline'),
+  },
 ] as const)
 
 function cloneLimits(val: GlobalSizeLimits): GlobalSizeLimits {
@@ -216,13 +229,22 @@ const dirty = ref(false)
 const saving = ref(false)
 const runtimeId = ref<'movie' | 'drama' | 'sitcom'>('movie')
 const selectedTierId = ref<string>('Bluray-1080p')
-const showMbMin = ref(false)
+const showMbMin = ref(props.sizeLimits.preset === 'custom')
+const showCustomTable = ref(props.sizeLimits.preset === 'custom')
+
+const activePresetName = computed(() => {
+  const match = presetOptions.value.find((p) => p.key === draft.value.preset)
+  return match?.name ?? t('qualitySizeLimits.presets.customName')
+})
 
 watch(
   () => props.sizeLimits,
   (val) => {
     draft.value = cloneLimits(val)
     dirty.value = false
+    if (val.preset === 'custom') {
+      showMbMin.value = true
+    }
   },
   { deep: true },
 )
@@ -257,13 +279,17 @@ const selectedMeta = computed(
 )
 const selectedLimit = computed(() => getTierLimit(selectedTierId.value))
 
+function formatMbMin(val: number): string {
+  return Number.isInteger(val) ? String(val) : val.toFixed(1)
+}
+
 function formatRange(lim: TierSizeLimit): string {
   const mins = activeRuntime.value.mins
   const minStr = formatSizeFromMbMin(lim.min_mb_per_min, mins)
   const maxStr = formatSizeFromMbMin(lim.max_mb_per_min, mins)
   if (showMbMin.value) {
-    const rawMax = lim.max_mb_per_min === null ? '∞' : Math.round(lim.max_mb_per_min).toString()
-    return `${minStr} – ${maxStr} (${Math.round(lim.min_mb_per_min)}–${rawMax} MB/m)`
+    const rawMax = lim.max_mb_per_min === null ? '∞' : formatMbMin(lim.max_mb_per_min)
+    return `${minStr} – ${maxStr} (${formatMbMin(lim.min_mb_per_min)}–${rawMax} MB/m)`
   }
   return `${minStr} – ${maxStr}`
 }
@@ -280,31 +306,83 @@ function barStyle(meta: TierMeta) {
   }
 }
 
+function ensureDraftTier(tierName: string): TierSizeLimit {
+  let tier = draft.value.tiers.find((item) => item.name === tierName)
+  if (!tier) {
+    tier = { name: tierName, min_mb_per_min: 0, max_mb_per_min: null }
+    draft.value.tiers.push(tier)
+  }
+  return tier
+}
+
 function updateSelectedMin(val: number) {
-  const tier = draft.value.tiers.find((item) => item.name === selectedTierId.value)
-  if (!tier) return
-  tier.min_mb_per_min = val
-  if (tier.max_mb_per_min !== null && tier.max_mb_per_min < val + 5) {
-    tier.max_mb_per_min = val + 5
+  const tier = ensureDraftTier(selectedTierId.value)
+  tier.min_mb_per_min = Math.max(0, val)
+  if (tier.max_mb_per_min !== null && tier.max_mb_per_min < tier.min_mb_per_min + 5) {
+    tier.max_mb_per_min = tier.min_mb_per_min + 5
   }
   draft.value.preset = 'custom'
   dirty.value = true
 }
 
 function updateSelectedMax(val: number) {
-  const tier = draft.value.tiers.find((item) => item.name === selectedTierId.value)
-  if (!tier) return
+  const tier = ensureDraftTier(selectedTierId.value)
   tier.max_mb_per_min = Math.max(val, tier.min_mb_per_min + 5)
   draft.value.preset = 'custom'
   dirty.value = true
 }
 
-function toggleUnlimited(checked: boolean) {
-  const tier = draft.value.tiers.find((item) => item.name === selectedTierId.value)
-  if (!tier) return
-  tier.max_mb_per_min = checked ? null : Math.round(selectedMeta.value.scaleMaxMbMin * 0.75)
+function updateTierExactMin(tierName: string, raw: string) {
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 0) return
+  const tier = ensureDraftTier(tierName)
+  tier.min_mb_per_min = Math.round(parsed * 10) / 10
+  if (tier.max_mb_per_min !== null && tier.max_mb_per_min < tier.min_mb_per_min) {
+    tier.max_mb_per_min = tier.min_mb_per_min
+  }
   draft.value.preset = 'custom'
   dirty.value = true
+}
+
+function updateTierExactMax(tierName: string, raw: string) {
+  const trimmed = raw.trim()
+  const tier = ensureDraftTier(tierName)
+  if (!trimmed) {
+    tier.max_mb_per_min = null
+    draft.value.preset = 'custom'
+    dirty.value = true
+    return
+  }
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed < 0) return
+  tier.max_mb_per_min = Math.max(Math.round(parsed * 10) / 10, tier.min_mb_per_min)
+  draft.value.preset = 'custom'
+  dirty.value = true
+}
+
+function toggleUnlimited(checked: boolean) {
+  const tier = ensureDraftTier(selectedTierId.value)
+  tier.max_mb_per_min = checked ? null : Math.max(Math.round(selectedMeta.value.scaleMaxMbMin * 0.75), tier.min_mb_per_min + 5)
+  draft.value.preset = 'custom'
+  dirty.value = true
+}
+
+function discardCustomChanges() {
+  draft.value = cloneLimits(props.sizeLimits)
+  dirty.value = false
+}
+
+function selectStrategy(presetKey: string) {
+  if (presetKey === 'custom') {
+    showMbMin.value = true
+    showCustomTable.value = true
+    if (draft.value.preset !== 'custom') {
+      draft.value.preset = 'custom'
+      dirty.value = true
+    }
+    return
+  }
+  void applyPreset(presetKey)
 }
 
 const storageEstimate = computed(() => {
@@ -342,7 +420,9 @@ async function applyPreset(presetKey: string) {
     draft.value = res
     dirty.value = false
     emit('updated', res)
-    emit('notify', t('qualitySizeLimits.presetApplied', { preset: presetKey }))
+    const displayName =
+      presetOptions.value.find((p) => p.key === res.preset)?.name ?? presetKey
+    emit('notify', t('qualitySizeLimits.presetApplied', { preset: displayName }))
   } catch (err) {
     emit('error', formatApiError(err, 'qualitySizeLimits.presetFailed'))
   } finally {
@@ -375,42 +455,163 @@ async function saveLimits() {
     <div class="grid gap-4 lg:grid-cols-12">
       <Card class="lg:col-span-8">
         <CardHeader class="pb-3">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle class="text-base">{{ t('qualitySizeLimits.strategyTitle') }}</CardTitle>
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <CardTitle class="text-base">{{ t('qualitySizeLimits.strategyTitle') }}</CardTitle>
+                <Badge
+                  variant="default"
+                  class="text-[11px] inline-flex items-center gap-1"
+                  data-testid="active-size-strategy"
+                >
+                  <Check class="h-3 w-3" />
+                  {{ t('qualitySizeLimits.activeStrategyLabel', { name: activePresetName }) }}
+                </Badge>
+                <Badge
+                  v-if="dirty"
+                  variant="outline"
+                  class="text-[11px] border-amber-500/50 text-amber-700 dark:text-amber-400"
+                >
+                  {{ t('qualitySizeLimits.unsavedBadge') }}
+                </Badge>
+              </div>
               <CardDescription>
                 {{ t('qualitySizeLimits.strategyDescription') }}
               </CardDescription>
             </div>
-            <label class="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
-              <input v-model="showMbMin" type="checkbox" class="accent-primary" />
-              {{ t('qualitySizeLimits.showRawMbMin') }}
-            </label>
+            <div class="flex flex-wrap items-center gap-3 shrink-0">
+              <label class="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none min-h-8">
+                <input v-model="showMbMin" type="checkbox" class="accent-primary" />
+                {{ t('qualitySizeLimits.showRawMbMin') }}
+              </label>
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-10 sm:h-8"
+                @click="showCustomTable = !showCustomTable"
+              >
+                <SlidersHorizontal class="mr-1.5 h-3.5 w-3.5" />
+                {{
+                  showCustomTable
+                    ? t('qualitySizeLimits.customEditorHide')
+                    : t('qualitySizeLimits.customEditorShow')
+                }}
+              </Button>
+            </div>
           </div>
         </CardHeader>
-        <CardContent>
-          <div class="grid gap-2.5 sm:grid-cols-3">
+        <CardContent class="space-y-4">
+          <div class="grid gap-2.5 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
             <button
               v-for="p in presetOptions"
               :key="p.key"
               type="button"
               :disabled="saving"
-              class="text-left rounded-lg border p-3 transition-colors"
+              :aria-pressed="draft.preset === p.key"
+              :data-preset-card="p.key"
+              class="text-left rounded-lg border p-3 transition-colors flex flex-col justify-between min-w-0"
               :class="
                 draft.preset === p.key
-                  ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                  ? 'border-primary bg-primary/10 ring-2 ring-primary/40'
                   : 'border-border hover:border-muted-foreground/50'
               "
-              @click="applyPreset(p.key)"
+              @click="selectStrategy(p.key)"
             >
-              <div class="flex items-center justify-between gap-1">
-                <span class="text-xs font-semibold">{{ p.name }}</span>
-                <Badge :variant="draft.preset === p.key ? 'default' : 'secondary'" class="text-[10px]">
-                  {{ p.badge }}
-                </Badge>
+              <div class="space-y-1.5">
+                <div class="flex items-start justify-between gap-1.5">
+                  <span class="text-xs font-semibold leading-snug">{{ p.name }}</span>
+                  <Badge
+                    v-if="draft.preset === p.key"
+                    variant="default"
+                    class="text-[10px] shrink-0 inline-flex items-center gap-0.5"
+                  >
+                    <Check class="h-2.5 w-2.5" />
+                    {{ t('qualitySizeLimits.activeBadge') }}
+                  </Badge>
+                  <Badge v-else variant="secondary" class="text-[10px] shrink-0">
+                    {{ p.badge }}
+                  </Badge>
+                </div>
+                <p class="text-xs text-muted-foreground leading-relaxed">{{ p.tagline }}</p>
               </div>
-              <p class="mt-1 text-xs text-muted-foreground">{{ p.tagline }}</p>
             </button>
+          </div>
+
+          <!-- Power User Exact MB/min Table -->
+          <div
+            v-if="showCustomTable"
+            class="rounded-lg border border-border bg-muted/20 p-3 sm:p-4 space-y-3"
+          >
+            <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div class="min-w-0">
+                <h3 class="text-xs font-semibold">{{ t('qualitySizeLimits.customEditorTitle') }}</h3>
+                <p class="text-xs text-muted-foreground">
+                  {{ t('qualitySizeLimits.customEditorDescription') }}
+                </p>
+              </div>
+              <div v-if="dirty" class="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-8"
+                  :disabled="saving"
+                  @click="discardCustomChanges"
+                >
+                  {{ t('qualitySizeLimits.discardChanges') }}
+                </Button>
+                <Button size="sm" class="h-10 sm:h-8" :disabled="saving" @click="saveLimits">
+                  <Save class="mr-1.5 h-3.5 w-3.5" />
+                  {{ t('qualitySizeLimits.saveCustomLimits') }}
+                </Button>
+              </div>
+            </div>
+
+            <div class="grid gap-2 sm:grid-cols-2">
+              <div
+                v-for="tier in draft.tiers"
+                :key="tier.name"
+                class="rounded-md border border-border bg-background/80 p-2.5 space-y-2 min-w-0"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold truncate">{{ qualityDisplayLabel(tier.name) }}</span>
+                  <span class="text-[11px] font-mono text-muted-foreground shrink-0">
+                    {{ formatSizeFromMbMin(tier.min_mb_per_min, activeRuntime.mins) }} –
+                    {{ formatSizeFromMbMin(tier.max_mb_per_min, activeRuntime.mins) }}
+                  </span>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-muted-foreground block">
+                      {{ t('qualitySizeLimits.minMbMinInput') }}
+                    </label>
+                    <Input
+                      :model-value="tier.min_mb_per_min"
+                      type="number"
+                      min="0"
+                      step="0.1"
+                      :aria-label="`${qualityDisplayLabel(tier.name)} ${t('qualitySizeLimits.minMbMinInput')}`"
+                      class="h-10 sm:h-8 text-base sm:text-xs font-mono"
+                      @update:model-value="updateTierExactMin(tier.name, String($event ?? ''))"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-muted-foreground block">
+                      {{ t('qualitySizeLimits.maxMbMinInput') }}
+                    </label>
+                    <Input
+                      :model-value="tier.max_mb_per_min ?? ''"
+                      type="number"
+                      min="0"
+                      step="0.1"
+                      :placeholder="t('qualitySizeLimits.unlimitedPlaceholder')"
+                      :aria-label="`${qualityDisplayLabel(tier.name)} ${t('qualitySizeLimits.maxMbMinInput')}`"
+                      class="h-10 sm:h-8 text-base sm:text-xs font-mono"
+                      @update:model-value="updateTierExactMax(tier.name, String($event ?? ''))"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -517,29 +718,40 @@ async function saveLimits() {
           </CardHeader>
           <CardContent class="space-y-4">
             <div class="rounded-lg border border-border bg-muted/20 p-3 space-y-3">
-              <div class="space-y-1">
-                <div class="flex items-center justify-between text-xs">
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2 text-xs">
                   <span class="text-muted-foreground">{{ t('qualitySizeLimits.minLabel') }}</span>
-                  <span class="font-mono font-semibold">
+                  <span class="font-mono font-semibold shrink-0">
                     {{ formatSizeFromMbMin(selectedLimit.min_mb_per_min, activeRuntime.mins) }}
                     <span v-if="showMbMin" class="text-muted-foreground">
-                      ({{ Math.round(selectedLimit.min_mb_per_min) }} MB/m)
+                      ({{ formatMbMin(selectedLimit.min_mb_per_min) }} MB/m)
                     </span>
                   </span>
                 </div>
-                <input
-                  type="range"
-                  min="0"
-                  :max="Math.round(selectedMeta.scaleMaxMbMin * 0.6)"
-                  step="1"
-                  :value="Math.round(selectedLimit.min_mb_per_min)"
-                  class="w-full accent-primary"
-                  @input="updateSelectedMin(Number(($event.target as HTMLInputElement).value))"
-                />
+                <div class="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min="0"
+                    :max="Math.round(selectedMeta.scaleMaxMbMin * 0.6)"
+                    step="1"
+                    :value="Math.min(Math.round(selectedMeta.scaleMaxMbMin * 0.6), Math.round(selectedLimit.min_mb_per_min))"
+                    class="flex-1 min-w-0 accent-primary"
+                    @input="updateSelectedMin(Number(($event.target as HTMLInputElement).value))"
+                  />
+                  <Input
+                    :model-value="selectedLimit.min_mb_per_min"
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    :aria-label="t('qualitySizeLimits.minMbMinInput')"
+                    class="w-24 shrink-0 h-10 sm:h-8 text-base sm:text-xs font-mono"
+                    @update:model-value="updateTierExactMin(selectedTierId, String($event ?? ''))"
+                  />
+                </div>
               </div>
 
-              <div class="space-y-1">
-                <div class="flex items-center justify-between text-xs">
+              <div class="space-y-1.5">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span class="text-muted-foreground">{{ t('qualitySizeLimits.maxLabel') }}</span>
                   <div class="flex items-center gap-2">
                     <label class="flex items-center gap-1 cursor-pointer text-muted-foreground">
@@ -556,24 +768,46 @@ async function saveLimits() {
                     </span>
                   </div>
                 </div>
-                <input
-                  type="range"
-                  min="10"
-                  :max="selectedMeta.scaleMaxMbMin"
-                  step="5"
-                  :disabled="selectedLimit.max_mb_per_min === null"
-                  :value="
-                    selectedLimit.max_mb_per_min === null
-                      ? selectedMeta.scaleMaxMbMin
-                      : Math.round(selectedLimit.max_mb_per_min)
-                  "
-                  class="w-full accent-primary disabled:opacity-40"
-                  @input="updateSelectedMax(Number(($event.target as HTMLInputElement).value))"
-                />
+                <div class="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min="10"
+                    :max="selectedMeta.scaleMaxMbMin"
+                    step="5"
+                    :disabled="selectedLimit.max_mb_per_min === null"
+                    :value="
+                      selectedLimit.max_mb_per_min === null
+                        ? selectedMeta.scaleMaxMbMin
+                        : Math.min(selectedMeta.scaleMaxMbMin, Math.round(selectedLimit.max_mb_per_min))
+                    "
+                    class="flex-1 min-w-0 accent-primary disabled:opacity-40"
+                    @input="updateSelectedMax(Number(($event.target as HTMLInputElement).value))"
+                  />
+                  <Input
+                    :model-value="selectedLimit.max_mb_per_min ?? ''"
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    :disabled="selectedLimit.max_mb_per_min === null"
+                    :placeholder="t('qualitySizeLimits.unlimitedPlaceholder')"
+                    :aria-label="t('qualitySizeLimits.maxMbMinInput')"
+                    class="w-24 shrink-0 h-10 sm:h-8 text-base sm:text-xs font-mono"
+                    @update:model-value="updateTierExactMax(selectedTierId, String($event ?? ''))"
+                  />
+                </div>
               </div>
 
-              <div v-if="dirty" class="pt-1 flex justify-end">
-                <Button size="sm" :disabled="saving" @click="saveLimits">
+              <div v-if="dirty" class="pt-1 flex flex-wrap justify-end gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  class="h-10 sm:h-8"
+                  :disabled="saving"
+                  @click="discardCustomChanges"
+                >
+                  {{ t('qualitySizeLimits.discardChanges') }}
+                </Button>
+                <Button size="sm" class="h-10 sm:h-8" :disabled="saving" @click="saveLimits">
                   <Save class="mr-1.5 h-3.5 w-3.5" />
                   {{ t('qualitySizeLimits.saveCustomLimits') }}
                 </Button>
@@ -603,11 +837,11 @@ async function saveLimits() {
                         selectedLimit.max_mb_per_min !== null &&
                         sample.mbMin > selectedLimit.max_mb_per_min
                       "
-                      class="text-amber-500"
+                      class="text-amber-700 dark:text-amber-400"
                     >
                       {{ t('qualitySizeLimits.tooLarge') }}
                     </span>
-                    <span v-else class="text-emerald-500">{{ t('qualitySizeLimits.withinWindow') }}</span>
+                    <span v-else class="text-emerald-700 dark:text-emerald-400">{{ t('qualitySizeLimits.withinWindow') }}</span>
                   </div>
                 </div>
                 <Badge
