@@ -749,15 +749,75 @@ async fn media_lifecycle_add_multi_version_profiles_monitoring_and_delete() {
         "monitor_new=false should leave scanned versions unmonitored"
     );
     assert!(
-        lotr_versions.iter().any(|v| (v["quality_profile_id"] == simple_1080 || v["quality_profile_id"] == profile_1080) && v["edition"].is_null()),
-        "1080p file should auto-match 1080p Movies / HD-1080p profile"
+        lotr_versions.iter().all(|v| v["quality_profile_id"].is_null() && v["cutoff_met"] == true),
+        "default Keep Existing scan mode should leave scanned versions without a quality profile and cutoff_met=true"
+    );
+    assert!(
+        lotr_versions.iter().any(|v| v["label"] == "1080p" && v["edition"].is_null()),
+        "1080p file should preserve detected 1080p label without forcing a profile"
     );
     assert!(
         lotr_versions
             .iter()
-            .any(|v| (v["quality_profile_id"] == simple_4k || v["quality_profile_id"] == profile_4k) && v["edition"] == "Extended Super Cut LaLa"),
-        "4K Extended file should auto-match 4K Movies / Ultra-HD (4K HDR) and parse custom Plex edition"
+            .any(|v| v["label"] == "2160p" && v["edition"] == "Extended Super Cut LaLa"),
+        "4K Extended file should preserve detected 2160p label and parse custom Plex edition"
     );
+
+    // Assigning a profile explicitly and then clearing it back to No Profile must both work.
+    let v0_id = lotr_versions[0]["id"].as_str().unwrap();
+    let lotr_id = lotr["id"].as_str().unwrap();
+    let assign_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/library/items/{lotr_id}/versions/{v0_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "quality_profile_id": profile_4k, "label": "Ultra-HD (4K HDR)" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(assign_res.status(), StatusCode::OK);
+    let assigned = body_json(assign_res).await;
+    assert!(
+        assigned["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == v0_id && v["quality_profile_id"] == profile_4k)
+    );
+
+    let clear_res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/library/items/{lotr_id}/versions/{v0_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "clear_quality_profile": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_res.status(), StatusCode::OK);
+    let cleared = body_json(clear_res).await;
+    assert!(
+        cleared["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == v0_id && v["quality_profile_id"].is_null() && v["cutoff_met"] == true)
+    );
+    let _ = (&simple_1080, &simple_4k);
 
     // 8. Edition matcher helper
     assert!(marquee::library::lifecycle::release_matches_edition(

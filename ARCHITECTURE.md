@@ -102,6 +102,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 18. `m20260118_000001_notification_events` — `notification_channels` (`on_rename`, `on_delete`, `on_download_failed`)
 19. `m20260119_000001_media_unique_indexes` — unique indexes on `seasons(media_item_id, season_number)`, `episodes(media_item_id, season_number, episode_number)`, and `media_files(version_target_id, relative_path)`
 20. `m20260120_000001_anime_foundation` — anime cross-IDs (`anilist_id`, `anidb_id`, `mal_id`), `episode_ordering`, `tmdb_episode_group_id`, and `aliases_json` on `media_items`; `scene_season_number`/`scene_episode_number`/`scene_absolute_number` on `episodes`; and cached `anime_id_mappings` table
+21. `m20260121_000001_library_scan_profile_mode` — `libraries` (`scan_quality_profile_mode`, `scan_quality_profile_id`) to keep scanned existing files unmanaged (`none`) by default until a user explicitly assigns a profile
 
 ### Frontend (`ui/src/`)
 

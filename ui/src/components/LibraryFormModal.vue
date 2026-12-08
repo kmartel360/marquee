@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown, ChevronRight, Folder, Plus, X } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Folder, Info, Plus, ShieldAlert, X } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import FolderBrowser from '@/components/FolderBrowser.vue'
@@ -40,6 +40,9 @@ export interface LibraryModalItem {
   default_tier?: string
   default_quality_profile_id?: string | null
   default_quality_profile_name?: string | null
+  scan_quality_profile_mode?: string
+  scan_quality_profile_id?: string | null
+  scan_quality_profile_name?: string | null
   default_monitor_preset?: string
   default_minimum_availability?: string
   default_use_season_folders?: boolean
@@ -101,6 +104,8 @@ function translateMonitorPreset(value: string, fallback: string): string {
 const formType = ref('movies')
 const formName = ref('')
 const formProfileId = ref('')
+const formScanProfileMode = ref<'none' | 'profile'>('none')
+const formScanProfileId = ref('')
 const formMonitorOnScan = ref(false)
 const formMonitorPreset = ref('all')
 const formMinAvailability = ref('released')
@@ -134,6 +139,12 @@ watch(activeMediaType, () => {
     !compatibleProfiles.value.some((p) => p.id === formProfileId.value)
   ) {
     formProfileId.value = ''
+  }
+  if (
+    formScanProfileId.value &&
+    !compatibleProfiles.value.some((p) => p.id === formScanProfileId.value)
+  ) {
+    formScanProfileId.value = ''
   }
 })
 
@@ -204,6 +215,9 @@ function initForm() {
     formType.value = props.library.media_type
     formName.value = props.library.name
     formProfileId.value = props.library.default_quality_profile_id ?? ''
+    formScanProfileMode.value =
+      props.library.scan_quality_profile_mode === 'profile' ? 'profile' : 'none'
+    formScanProfileId.value = props.library.scan_quality_profile_id ?? ''
     formMonitorOnScan.value = Boolean(props.library.monitor_on_scan)
     formMonitorPreset.value = props.library.default_monitor_preset || 'all'
     formMinAvailability.value = props.library.default_minimum_availability || 'released'
@@ -215,6 +229,8 @@ function initForm() {
     formType.value = props.preset?.media_type ?? 'movies'
     formName.value = props.preset?.name ?? ''
     formProfileId.value = ''
+    formScanProfileMode.value = 'none'
+    formScanProfileId.value = ''
     formMonitorOnScan.value = false
     formMonitorPreset.value = 'all'
     formMinAvailability.value = 'released'
@@ -348,6 +364,9 @@ async function submitModal() {
           name,
           media_type: formType.value,
           default_quality_profile_id: formProfileId.value || undefined,
+          scan_quality_profile_mode: formScanProfileMode.value,
+          scan_quality_profile_id:
+            formScanProfileMode.value === 'profile' ? formScanProfileId.value || undefined : undefined,
           default_monitor_preset: formMonitorPreset.value,
           default_minimum_availability: formMinAvailability.value,
           default_use_season_folders: formUseSeasonFolders.value,
@@ -382,6 +401,9 @@ async function submitModal() {
         body: JSON.stringify({
           name,
           default_quality_profile_id: formProfileId.value,
+          scan_quality_profile_mode: formScanProfileMode.value,
+          scan_quality_profile_id:
+            formScanProfileMode.value === 'profile' ? formScanProfileId.value : '',
           monitor_on_scan: formMonitorOnScan.value,
           default_monitor_preset: formMonitorPreset.value,
           default_minimum_availability: formMinAvailability.value,
@@ -486,6 +508,54 @@ async function submitModal() {
                 {{ p.name }}
               </option>
             </select>
+          </div>
+        </div>
+
+        <!-- ALWAYS VISIBLE: Existing Files on Scan Behavior -->
+        <div class="space-y-2.5 rounded-lg border bg-muted/20 p-3.5">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div class="space-y-1" :class="formScanProfileMode === 'profile' ? '' : 'sm:col-span-2'">
+              <Label class="text-xs">{{ t('libraryModal.scanProfileModeLabel') }}</Label>
+              <select
+                v-model="formScanProfileMode"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-9 sm:text-sm"
+              >
+                <option value="none">{{ t('libraryModal.scanProfileKeepExisting') }}</option>
+                <option value="profile">{{ t('libraryModal.scanProfileApplyProfile') }}</option>
+              </select>
+            </div>
+            <div v-if="formScanProfileMode === 'profile'" class="space-y-1">
+              <Label class="text-xs">{{ t('libraryModal.scanProfileSelectLabel') }}</Label>
+              <select
+                v-model="formScanProfileId"
+                class="flex h-10 w-full rounded-md border border-input bg-background px-2 text-base sm:h-9 sm:text-sm"
+              >
+                <option value="">{{ t('libraryModal.scanProfileUseDefault') }}</option>
+                <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
+                  {{ p.name }}
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div
+            v-if="formScanProfileMode === 'none'"
+            class="flex items-start gap-2 text-xs text-muted-foreground"
+          >
+            <Info class="mt-0.5 size-3.5 shrink-0 text-primary" />
+            <span>{{ t('libraryModal.scanProfileKeepExistingHint') }}</span>
+          </div>
+          <div
+            v-else
+            class="space-y-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            <div class="flex items-start gap-2">
+              <ShieldAlert class="mt-0.5 size-3.5 shrink-0" />
+              <span>{{ t('libraryModal.scanProfileWarning') }}</span>
+            </div>
+            <p v-if="formMonitorOnScan" class="pl-5.5 font-medium">
+              {{ t('libraryModal.scanProfileMonitorWarning') }}
+            </p>
           </div>
         </div>
 

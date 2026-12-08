@@ -745,6 +745,9 @@ function syncEditFieldsFromItem(loaded: MediaItemDetail) {
 }
 
 function buildProfilePatchPayload(vt: VersionTarget, nextProfileId: string): Record<string, unknown> {
+  if (!nextProfileId) {
+    return { clear_quality_profile: true }
+  }
   const payload: Record<string, unknown> = { quality_profile_id: nextProfileId }
   const nextProfile = compatibleProfiles.value.find((p) => p.id === nextProfileId)
   if (nextProfile) {
@@ -905,7 +908,6 @@ async function saveEdit() {
       item.value.versions.find((v) => v.id === activeVersionId.value) ?? item.value.versions[0] ?? null
     if (
       target &&
-      editQualityProfileId.value &&
       editQualityProfileId.value !== (target.quality_profile_id ?? '')
     ) {
       item.value = await apiFetch<MediaItemDetail>(
@@ -1647,7 +1649,7 @@ watch(activeVersionId, () => {
                   v-model="editQualityProfileId"
                   class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm"
                 >
-                  <option v-if="!editQualityProfileId" value="">{{ t('media.versions.selectProfile') }}</option>
+                  <option value="">{{ t('media.versions.noProfileOption') }}</option>
                   <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
                     {{ p.name }}
                   </option>
@@ -2041,11 +2043,25 @@ watch(activeVersionId, () => {
                         {{ activeVersion.monitored ? t('library.monitored') : t('library.unmonitored') }}
                       </Badge>
                       <Badge
-                        v-if="activeVersion.cutoff_met !== undefined"
-                        :variant="activeVersion.files.length === 0 ? 'outline' : activeVersion.cutoff_met ? 'success' : 'secondary'"
+                        v-if="activeVersion.files.length === 0"
+                        variant="outline"
                         class="text-[10px]"
                       >
-                        {{ activeVersion.files.length === 0 ? t('library.missing') : activeVersion.cutoff_met ? t('media.versions.cutoffMet') : t('media.versions.upgradeWanted') }}
+                        {{ t('library.missing') }}
+                      </Badge>
+                      <Badge
+                        v-else-if="activeVersion.quality_profile_id && activeVersion.cutoff_met !== undefined"
+                        :variant="activeVersion.cutoff_met ? 'success' : activeVersion.monitored ? 'secondary' : 'outline'"
+                        class="text-[10px]"
+                        :class="!activeVersion.cutoff_met && !activeVersion.monitored ? 'text-muted-foreground' : ''"
+                      >
+                        {{
+                          activeVersion.cutoff_met
+                            ? t('media.versions.cutoffMet')
+                            : activeVersion.monitored
+                              ? t('media.versions.upgradeWanted')
+                              : t('media.versions.belowCutoff')
+                        }}
                       </Badge>
                     </CardTitle>
 
@@ -2058,7 +2074,7 @@ watch(activeVersionId, () => {
                         :aria-label="t('media.versions.qualityProfileLabel')"
                         @change="patchVersion(activeVersion, buildProfilePatchPayload(activeVersion, ($event.target as HTMLSelectElement).value))"
                       >
-                        <option v-if="!activeVersion.quality_profile_id" value="">{{ t('media.versions.selectProfile') }}</option>
+                        <option value="">{{ t('media.versions.noProfileOption') }}</option>
                         <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
                           {{ p.name }}
                         </option>

@@ -492,7 +492,7 @@ pub async fn rescan_media_item(
                     );
 
                     let matched_profile = resolve_scan_profile(
-                        &library,
+                        library,
                         &all_profiles,
                         "movies",
                         tier.as_deref(),
@@ -1715,12 +1715,13 @@ async fn upsert_version_target(
         return Ok((existing.id.clone(), false));
     }
 
-    // 1c. For multi-bucket same-folder movies, match by folder + edition + (profile OR label).
+    // 1c. For multi-bucket same-folder movies, match by folder + edition + (non-null profile OR label).
     if !single_target_folder
         && let Some(existing) = existing_list.iter().find(|t| {
             t.folder_path == folder_path
                 && t.edition.as_deref().unwrap_or("").trim().to_ascii_lowercase() == ed_key
-                && (t.quality_profile_id.as_deref() == quality_profile_id
+                && ((quality_profile_id.is_some()
+                    && t.quality_profile_id.as_deref() == quality_profile_id)
                     || t.label.trim().to_ascii_lowercase() == label_key)
         })
     {
@@ -1740,7 +1741,8 @@ async fn upsert_version_target(
                 .trim()
                 .to_ascii_lowercase()
                 == ed_key
-                && (candidate.quality_profile_id.as_deref() == quality_profile_id
+                && ((quality_profile_id.is_some()
+                    && candidate.quality_profile_id.as_deref() == quality_profile_id)
                     || candidate.label.trim().to_ascii_lowercase() == label_key)
         };
         if !same_identity || Path::new(&candidate.folder_path).exists() {

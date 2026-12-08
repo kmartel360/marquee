@@ -5514,8 +5514,6 @@ struct BulkEditMediaRequest {
     #[serde(default)]
     quality_profile_id: Option<String>,
     #[serde(default)]
-    clear_quality_profile: bool,
-    #[serde(default)]
     root_folder_id: Option<String>,
     #[serde(default)]
     minimum_availability: Option<String>,
