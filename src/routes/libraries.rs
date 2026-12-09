@@ -579,6 +579,7 @@ pub fn library_items_router() -> Router<Arc<AppState>> {
         .route("/search", get(unified_search))
         .route("/tmdb/search", get(search_tmdb))
         .route("/unmatched", get(list_unmatched_media))
+        .route("/browse", get(crate::routes::library_browse::browse_library_items))
         .route("/items", get(list_media_items).post(add_media_item))
         .route("/items/bulk-edit", post(bulk_edit_media_items))
         .route(
@@ -1806,6 +1807,91 @@ async fn test_tvdb_key(
     Ok(Json(outcome))
 }
 
+/// Parses a TMDB ID from a search query.
+/// Returns `(tmdb_id, is_explicit)` where `is_explicit` is true for prefixed/URL inputs
+/// (`tmdb:101`, `tmdb#101`, `#101`, `https://www.themoviedb.org/movie/101-leon`) and false
+/// for a bare positive integer (`101`, `1917`) so numeric movie titles still get text results.
+fn parse_tmdb_id_query(raw: &str) -> Option<(i32, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Bare positive integer (e.g. "101" or "1917")
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return trimmed.parse::<i32>().ok().filter(|&id| id > 0).map(|id| (id, false));
+    }
+
+    // Leading "#101"
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let rest = rest.trim();
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<i32>().ok().filter(|&id| id > 0).map(|id| (id, true));
+        }
+    }
+
+    // "tmdb:101", "tmdb#101", "tmdb #101", "tmdb 101", "tmdb-101"
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("tmdb") {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '#' | '-'));
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<i32>().ok().filter(|&id| id > 0).map(|id| (id, true));
+        }
+    }
+
+    // TMDB URL: "https://www.themoviedb.org/movie/101-leon-the-professional" or "/tv/1396"
+    if let Some(domain_idx) = lower.find("themoviedb.org/") {
+        let after = &lower[domain_idx + "themoviedb.org/".len()..];
+        let seg = after
+            .strip_prefix("movie/")
+            .or_else(|| after.strip_prefix("tv/"));
+        if let Some(rest) = seg {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits.parse::<i32>().ok().filter(|&id| id > 0).map(|id| (id, true));
+            }
+        }
+    }
+
+    None
+}
+
+async fn lookup_tmdb_result_by_id(
+    http: &crate::http_client::HttpClientFactory,
+    base: &str,
+    api_key: &str,
+    mt: MediaType,
+    tmdb_id: i32,
+    prefs: &tmdb::TmdbPreferences,
+) -> Option<tmdb::TmdbSearchResult> {
+    match mt {
+        MediaType::Movies => tmdb::movie_details_with_prefs(http, base, api_key, tmdb_id, prefs)
+            .await
+            .ok()
+            .map(|d| tmdb::TmdbSearchResult {
+                tmdb_id: d.tmdb_id,
+                title: d.title,
+                year: d.year,
+                overview: d.overview,
+                poster_url: d.poster_url,
+                backdrop_url: d.backdrop_url,
+                vote_average: None,
+            }),
+        _ => tmdb::tv_details_with_prefs(http, base, api_key, tmdb_id, prefs)
+            .await
+            .ok()
+            .map(|d| tmdb::TmdbSearchResult {
+                tmdb_id: d.tmdb_id,
+                title: d.title,
+                year: d.year,
+                overview: d.overview,
+                poster_url: d.poster_url,
+                backdrop_url: d.backdrop_url,
+                vote_average: None,
+            }),
+    }
+}
+
 async fn search_tmdb(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -1831,6 +1917,51 @@ async fn search_tmdb(
         .await
         .unwrap_or_default();
     let mt = MediaType::parse(&query.media_type).unwrap_or(MediaType::Movies);
+
+    if let Some((tmdb_id, is_explicit)) = parse_tmdb_id_query(q) {
+        let exact =
+            lookup_tmdb_result_by_id(&state.http_client, &base, &api_key, mt, tmdb_id, &prefs)
+                .await;
+        if is_explicit {
+            return Ok(Json(exact.into_iter().collect()));
+        }
+
+        // Bare numeric query (e.g. "101" or "1917"): surface exact TMDB ID first,
+        // and still include text-search hits in case the user is searching for a numeric title.
+        let text_results = match mt {
+            MediaType::Movies => tmdb::search_movie_with_prefs(
+                &state.http_client,
+                &base,
+                &api_key,
+                q,
+                query.year,
+                &prefs,
+            )
+            .await
+            .unwrap_or_default(),
+            _ => tmdb::search_tv_with_prefs(
+                &state.http_client,
+                &base,
+                &api_key,
+                q,
+                query.year,
+                &prefs,
+            )
+            .await
+            .unwrap_or_default(),
+        };
+
+        let mut combined = Vec::with_capacity(text_results.len() + usize::from(exact.is_some()));
+        if let Some(hit) = exact {
+            let exact_id = hit.tmdb_id;
+            combined.push(hit);
+            combined.extend(text_results.into_iter().filter(|r| r.tmdb_id != exact_id));
+        } else {
+            combined = text_results;
+        }
+        return Ok(Json(combined));
+    }
+
     let results = match mt {
         MediaType::Movies => {
             tmdb::search_movie_with_prefs(&state.http_client, &base, &api_key, q, query.year, &prefs)

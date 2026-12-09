@@ -9,6 +9,7 @@ pub mod downloads;
 pub mod iam;
 pub mod indexers;
 pub mod libraries;
+pub mod library_browse;
 pub mod logs;
 pub mod media_management;
 pub mod media_servers;

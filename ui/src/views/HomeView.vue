@@ -2,8 +2,30 @@
 import type { LibraryMediaItem } from '@/lib/libraryView'
 import type { SearchLibraryOption } from '@/lib/search'
 
+interface BrowseScrubberBucket {
+  key: string
+  offset: number
+  count: number
+}
+
+interface LibraryBrowseResponse {
+  items: LibraryMediaItem[]
+  matching_ids?: string[]
+  total_items: number
+  library_total_items: number
+  library_missing_count: number
+  library_total_size_bytes: number
+  has_tv_items: boolean
+  page: number
+  page_size: number
+  has_more: boolean
+  available_genres: string[]
+  available_content_ratings: string[]
+  scrubber_buckets: BrowseScrubberBucket[]
+}
+
 // Module-scoped caches survive route unmounts (e.g., Dashboard -> Movies -> Dashboard -> Movies)
-const libraryItemsCache = new Map<string, LibraryMediaItem[]>()
+const libraryBrowseCache = new Map<string, LibraryBrowseResponse>()
 let cachedLibraries: SearchLibraryOption[] | null = null
 let cachedVirtualLibraries: { id: string; name: string; media_type: string }[] | null = null
 </script>
@@ -40,7 +62,6 @@ import { ApiError, apiFetch, getBasePath } from '@/lib/api'
 import { formatRelativeTime } from '@/lib/format'
 import {
   buildScrubberModel,
-  filterLibraryItems,
   formatBytes,
   getEpisodeProgressPct,
   getItemHdr,
@@ -49,7 +70,7 @@ import {
   groupLibraryItems,
   isItemMissing,
   isItemMonitored,
-  sortLibraryItems,
+  makeSectionAnchorId,
   type LibraryDisplayOptions,
   type LibraryFilterState,
   type LibrarySortKey,
@@ -68,14 +89,23 @@ const route = useRoute()
 const router = useRouter()
 const shell = useShellStore()
 
+const PAGE_SIZE = 60
 const items = shallowRef<LibraryMediaItem[]>([])
 const libraries = ref<SearchLibraryOption[]>(cachedLibraries ?? [])
 const search = ref('')
 const debouncedSearch = ref('')
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
-const INITIAL_RENDER_SIZE = 48
-const RENDER_BATCH_SIZE = 60
-const renderedLimit = ref(INITIAL_RENDER_SIZE)
+const currentPage = ref(1)
+const hasMore = ref(false)
+const loadingMore = ref(false)
+const totalMatchingItems = ref(0)
+const libraryTotalItems = ref(0)
+const libraryMissingCount = ref(0)
+const libraryTotalSizeBytes = ref(0)
+const serverHasTvItems = ref(false)
+const serverGenres = ref<string[]>([])
+const serverContentRatings = ref<string[]>([])
+const scrubberBuckets = ref<BrowseScrubberBucket[]>([])
 const loadMoreSentinel = ref<HTMLElement | null>(null)
 let loadMoreObserver: IntersectionObserver | null = null
 const loading = ref(false)
@@ -174,53 +204,70 @@ const activeMediaType = computed<'movies' | 'tv' | 'anime'>(() => {
 const hasTvItems = computed(() =>
   activeLibrary.value?.media_type === 'tv' ||
   activeLibrary.value?.media_type === 'anime' ||
-  items.value.some((i) => i.media_type !== 'movies'),
+  activeShellLibrary.value?.media_type === 'tv' ||
+  activeShellLibrary.value?.media_type === 'anime' ||
+  serverHasTvItems.value,
 )
 
-const availableGenres = computed(() => {
-  if (!showFilters.value) return []
-  const set = new Set<string>()
-  for (const item of items.value) {
-    for (const g of item.genres) set.add(g)
-  }
-  return Array.from(set).sort((a, b) => a.localeCompare(b))
-})
+const availableGenres = computed(() => serverGenres.value)
+const availableContentRatings = computed(() => serverContentRatings.value)
 
-const availableContentRatings = computed(() => {
-  if (!showFilters.value) return []
-  const set = new Set<string>()
-  for (const item of items.value) {
-    if (item.content_rating) set.add(item.content_rating.trim().toUpperCase())
-  }
-  return Array.from(set).sort()
-})
-
-const filteredItems = computed(() => filterLibraryItems(items.value, debouncedSearch.value, filters))
-const sortedItems = computed(() => sortLibraryItems(filteredItems.value, sortKey.value, sortDir.value))
+// Items arrive already filtered & sorted from GET /api/v1/library/browse
+const sortedItems = computed(() => items.value)
 const groupedItems = computed(() => groupLibraryItems(sortedItems.value, sortKey.value))
-const scrubberModel = computed(() => buildScrubberModel(sortKey.value, sortDir.value, groupedItems.value))
+const visibleGroupedItems = computed(() => groupedItems.value)
 
-const visibleGroupedItems = computed(() => {
-  let remaining = renderedLimit.value
-  const out: typeof groupedItems.value = []
-  for (const g of groupedItems.value) {
-    if (remaining <= 0) break
-    if (g.items.length <= remaining) {
-      out.push(g)
-      remaining -= g.items.length
-    } else {
-      out.push({ ...g, items: g.items.slice(0, remaining) })
-      remaining = 0
-    }
-  }
-  return out
+const scrubberModel = computed(() => {
+  const virtualGroups = scrubberBuckets.value.map((b) => ({
+    key: b.key,
+    anchorId: makeSectionAnchorId(b.key),
+    items: [] as LibraryMediaItem[],
+  }))
+  return buildScrubberModel(sortKey.value, sortDir.value, virtualGroups)
 })
 
-const hasMoreToRender = computed(() => renderedLimit.value < sortedItems.value.length)
+const hasMoreToRender = computed(() => hasMore.value)
 
-function loadMoreItems() {
-  if (renderedLimit.value < sortedItems.value.length) {
-    renderedLimit.value = Math.min(sortedItems.value.length, renderedLimit.value + RENDER_BATCH_SIZE)
+function buildBrowseParams(pageNum: number, idsOnly = false): URLSearchParams {
+  const params = new URLSearchParams()
+  if (activeLibraryId.value) params.set('library_id', activeLibraryId.value)
+  if (activeVirtualLibraryId.value) params.set('virtual_library_id', activeVirtualLibraryId.value)
+  if (debouncedSearch.value.trim()) params.set('q', debouncedSearch.value.trim())
+  if (filters.genre) params.set('genre', filters.genre)
+  if (filters.status) params.set('status', filters.status)
+  if (filters.quality) params.set('quality', filters.quality)
+  if (filters.contentRating) params.set('content_rating', filters.contentRating)
+  if (filters.multiVersion) params.set('multi_version', 'true')
+  if (filters.seriesStatus) params.set('series_status', filters.seriesStatus)
+  params.set('sort', sortKey.value)
+  params.set('order', sortDir.value)
+  if (idsOnly) {
+    params.set('ids_only', 'true')
+  } else {
+    params.set('page', String(pageNum))
+    params.set('page_size', String(PAGE_SIZE))
+  }
+  return params
+}
+
+async function loadMoreItems() {
+  if (!hasMore.value || loadingMore.value || loading.value) return
+  const nextPage = currentPage.value + 1
+  const seq = loadItemsSeq
+  loadingMore.value = true
+  try {
+    const params = buildBrowseParams(nextPage)
+    const res = await apiFetch<LibraryBrowseResponse>(`/api/v1/library/browse?${params.toString()}`)
+    if (seq !== loadItemsSeq) return
+    const existingIds = new Set(items.value.map((i) => i.id))
+    const appended = res.items.filter((i) => !existingIds.has(i.id))
+    items.value = [...items.value, ...appended]
+    currentPage.value = res.page
+    hasMore.value = res.has_more
+  } catch {
+    // non-fatal on scroll append
+  } finally {
+    loadingMore.value = false
   }
 }
 
@@ -236,7 +283,7 @@ watch(search, (val) => {
 })
 
 watch([debouncedSearch, sortKey, sortDir, filters], () => {
-  renderedLimit.value = INITIAL_RENDER_SIZE
+  void loadItems()
 })
 
 const activeFilterCount = computed(() => {
@@ -250,11 +297,9 @@ const activeFilterCount = computed(() => {
   return count
 })
 
-const totalFootprintBytes = computed(() =>
-  items.value.reduce((sum, item) => sum + getItemSizeBytes(item), 0),
-)
+const totalFootprintBytes = computed(() => libraryTotalSizeBytes.value)
 
-const missingCount = computed(() => items.value.filter((i) => isItemMissing(i)).length)
+const missingCount = computed(() => libraryMissingCount.value)
 
 const posterGridClass = computed(() => {
   switch (displayOpts.density) {
@@ -340,21 +385,32 @@ function clearAllFilters() {
 
 async function onScrubberJump(tick: ScrubberTick) {
   activeSectionKey.value = tick.key
-  // Ensure progressive rendering covers up through the target group before scrolling
-  let needed = 0
-  for (const g of groupedItems.value) {
-    needed += g.items.length
-    if (g.anchorId === tick.anchorId) {
-      break
-    }
+  const existing = document.getElementById(tick.anchorId)
+  if (existing) {
+    existing.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    return
   }
-  if (needed > renderedLimit.value) {
-    renderedLimit.value = Math.min(sortedItems.value.length, needed + RENDER_BATCH_SIZE)
+  const bucket = scrubberBuckets.value.find((b) => b.key === tick.key)
+  if (!bucket) return
+  const targetPage = Math.floor(bucket.offset / PAGE_SIZE) + 1
+  const seq = ++loadItemsSeq
+  loading.value = true
+  try {
+    const params = buildBrowseParams(targetPage)
+    const res = await apiFetch<LibraryBrowseResponse>(`/api/v1/library/browse?${params.toString()}`)
+    if (seq !== loadItemsSeq) return
+    applyBrowseResponse(res)
     await nextTick()
-  }
-  const el = document.getElementById(tick.anchorId)
-  if (el) {
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const el = document.getElementById(tick.anchorId)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  } finally {
+    if (seq === loadItemsSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -370,8 +426,18 @@ function toggleSelected(id: string) {
   selectedIds.value = next
 }
 
-function selectAllVisible() {
-  selectedIds.value = new Set(sortedItems.value.map((i) => i.id))
+async function selectAllVisible() {
+  if (totalMatchingItems.value <= items.value.length) {
+    selectedIds.value = new Set(items.value.map((i) => i.id))
+    return
+  }
+  try {
+    const params = buildBrowseParams(1, true)
+    const res = await apiFetch<LibraryBrowseResponse>(`/api/v1/library/browse?${params.toString()}`)
+    selectedIds.value = new Set(res.matching_ids ?? items.value.map((i) => i.id))
+  } catch {
+    selectedIds.value = new Set(items.value.map((i) => i.id))
+  }
 }
 
 function clearSelection() {
@@ -465,37 +531,42 @@ async function bulkRefreshMetadata() {
   }
 }
 
+function applyBrowseResponse(res: LibraryBrowseResponse) {
+  items.value = res.items
+  currentPage.value = res.page
+  hasMore.value = res.has_more
+  totalMatchingItems.value = res.total_items
+  libraryTotalItems.value = res.library_total_items
+  libraryMissingCount.value = res.library_missing_count
+  libraryTotalSizeBytes.value = res.library_total_size_bytes
+  serverHasTvItems.value = res.has_tv_items
+  serverGenres.value = res.available_genres
+  serverContentRatings.value = res.available_content_ratings
+  scrubberBuckets.value = res.scrubber_buckets
+}
+
 async function loadItems() {
   const seq = ++loadItemsSeq
-  const cacheKey = activeVirtualLibraryId.value
-    ? `vl:${activeVirtualLibraryId.value}`
-    : activeLibraryId.value
-      ? `lib:${activeLibraryId.value}`
-      : 'all'
-  const cached = libraryItemsCache.get(cacheKey)
+  const params = buildBrowseParams(1)
+  const qs = params.toString()
+  const cached = libraryBrowseCache.get(qs)
   if (cached) {
-    items.value = cached
-    renderedLimit.value = INITIAL_RENDER_SIZE
+    applyBrowseResponse(cached)
     loading.value = false
   } else {
     items.value = []
-    renderedLimit.value = INITIAL_RENDER_SIZE
+    totalMatchingItems.value = 0
+    libraryTotalItems.value = 0
+    hasMore.value = false
+    scrubberBuckets.value = []
     loading.value = true
   }
   error.value = null
   try {
-    const params = new URLSearchParams()
-    params.set('compact', 'true')
-    if (activeLibraryId.value) params.set('library_id', activeLibraryId.value)
-    if (activeVirtualLibraryId.value) params.set('virtual_library_id', activeVirtualLibraryId.value)
-    const qs = params.toString()
-    const loaded = await apiFetch<LibraryMediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
+    const res = await apiFetch<LibraryBrowseResponse>(`/api/v1/library/browse?${qs}`)
     if (seq !== loadItemsSeq) return
-    libraryItemsCache.set(cacheKey, loaded)
-    items.value = loaded
-    if (!cached) {
-      renderedLimit.value = INITIAL_RENDER_SIZE
-    }
+    libraryBrowseCache.set(qs, res)
+    applyBrowseResponse(res)
   } catch (err) {
     if (seq !== loadItemsSeq) return
     error.value = err instanceof ApiError ? formatApiError(err, 'library.loadFailed') : t('library.loadFailed')
@@ -507,6 +578,7 @@ async function loadItems() {
 }
 
 function scheduleSseReload() {
+  libraryBrowseCache.clear()
   if (sseRefreshTimer) clearTimeout(sseRefreshTimer)
   sseRefreshTimer = setTimeout(() => {
     void loadItems()
@@ -741,20 +813,9 @@ watch([sortKey, sortDir], () => {
   activeSectionKey.value = null
 })
 
-watch(sortedItems, (visible) => {
-  if (selectedIds.value.size === 0) return
-  const visibleSet = new Set(visible.map((i) => i.id))
-  let changed = false
-  const next = new Set<string>()
-  for (const id of selectedIds.value) {
-    if (visibleSet.has(id)) {
-      next.add(id)
-    } else {
-      changed = true
-    }
-  }
-  if (changed) {
-    selectedIds.value = next
+watch([debouncedSearch, filters], () => {
+  if (selectedIds.value.size > 0) {
+    selectedIds.value = new Set()
   }
 })
 </script>
@@ -767,7 +828,7 @@ watch(sortedItems, (visible) => {
           <div class="flex flex-wrap items-center gap-2">
             <h1 class="truncate text-xl font-semibold tracking-tight">{{ pageTitle }}</h1>
             <Badge variant="secondary" class="font-mono text-xs tabular-nums">
-              {{ sortedItems.length }}<span v-if="sortedItems.length !== items.length" class="text-muted-foreground"> / {{ items.length }}</span>
+              {{ totalMatchingItems }}<span v-if="totalMatchingItems !== libraryTotalItems" class="text-muted-foreground"> / {{ libraryTotalItems }}</span>
             </Badge>
           </div>
           <p class="mt-0.5 text-sm text-muted-foreground tabular-nums">
@@ -1181,7 +1242,7 @@ watch(sortedItems, (visible) => {
 
       <!-- Empty Library State -->
       <div
-        v-else-if="!loading && items.length === 0"
+        v-else-if="!loading && libraryTotalItems === 0"
         class="flex min-h-[50dvh] flex-col items-center justify-center rounded-xl border border-dashed p-6 sm:p-10 text-center"
       >
         <Film class="size-10 text-muted-foreground/60" />
@@ -1208,7 +1269,7 @@ watch(sortedItems, (visible) => {
 
       <!-- Empty Filter State -->
       <div
-        v-else-if="!loading && sortedItems.length === 0"
+        v-else-if="!loading && totalMatchingItems === 0"
         class="flex min-h-[36dvh] flex-col items-center justify-center rounded-xl border border-dashed p-6 sm:p-10 text-center"
       >
         <h2 class="text-sm font-medium">{{ t('library.noMatchesTitle') }}</h2>
@@ -1665,15 +1726,15 @@ watch(sortedItems, (visible) => {
             ref="loadMoreSentinel"
             class="flex items-center justify-center py-4"
           >
-            <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" @click="loadMoreItems">
-              {{ t('common.loading') }} ({{ Math.min(renderedLimit, sortedItems.length) }} / {{ sortedItems.length }})
+            <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" :disabled="loadingMore" @click="loadMoreItems">
+              {{ t('common.loading') }} ({{ items.length }} / {{ totalMatchingItems }})
             </Button>
           </div>
         </div>
 
         <!-- Dynamic Context-Aware Side Scrubber Rail -->
         <LibraryScrubber
-          v-if="displayOpts.showScrubber && groupedItems.length > 1"
+          v-if="displayOpts.showScrubber && scrubberBuckets.length > 1"
           :model="scrubberModel"
           :active-key="activeSectionKey"
           @jump="onScrubberJump"
@@ -1691,7 +1752,7 @@ watch(sortedItems, (visible) => {
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold">{{ t('library.bulk.selectedCount', { count: selectedIds.size }) }}</span>
           <Button size="sm" variant="ghost" class="h-10 sm:h-8 px-2 text-xs text-primary" @click="selectAllVisible">
-            {{ t('library.bulk.selectAll', { count: sortedItems.length }) }}
+            {{ t('library.bulk.selectAll', { count: totalMatchingItems }) }}
           </Button>
           <Button size="sm" variant="ghost" class="h-10 sm:h-8 px-2 text-xs text-muted-foreground" @click="clearSelection">
             {{ t('library.bulk.clear') }}

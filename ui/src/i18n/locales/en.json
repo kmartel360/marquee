@@ -894,9 +894,10 @@
     },
     "fixMatchDrawer": {
       "title": "Fix TMDB Match",
-      "description": "Search TMDB to re-link this title and refresh metadata/episodes.",
+      "description": "Search TMDB by title or TMDB ID to re-link this title and refresh metadata/episodes.",
       "closeAria": "Close fix match",
-      "searchAria": "Search TMDB title",
+      "searchAria": "Search TMDB by title or TMDB ID",
+      "searchPlaceholder": "Search by title or TMDB ID (e.g. 101, tmdb:101)…",
       "searchButton": "Search",
       "selectButton": "Select"
     },
@@ -3154,7 +3155,7 @@
     "hideSearch": "Hide Search",
     "openItem": "Open",
     "openShow": "Open Show",
-    "searchPlaceholder": "Search TMDB by title…",
+    "searchPlaceholder": "Search TMDB by title or TMDB ID (e.g. 101, tmdb:101)…",
     "searchTmdb": "Search TMDB",
     "searchingTmdb": "Searching TMDB…",
     "noTmdbResults": "No TMDB matches found. Try simplifying or editing the search query.",

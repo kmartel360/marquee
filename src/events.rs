@@ -81,6 +81,14 @@ impl EventBus {
     }
 
     pub fn publish(&self, event: AppEvent) {
+        if matches!(
+            event,
+            AppEvent::ScanCompleted { .. }
+                | AppEvent::MediaUpdated { .. }
+                | AppEvent::DownloadImported { .. }
+        ) {
+            crate::routes::library_browse::invalidate_browse_cache();
+        }
         let _ = self.tx.send(event);
     }
 

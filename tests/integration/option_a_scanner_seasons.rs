@@ -939,3 +939,125 @@ async fn fix_match_merges_unmatched_movie_into_existing_tmdb_title_as_version() 
     let unmatched_resp = body_json(res).await;
     assert_eq!(unmatched_resp["total_count"], 0);
 }
+
+#[tokio::test]
+async fn tmdb_search_supports_direct_tmdb_id_prefix_and_url() {
+    let app = TestApp::new().await;
+    let tmdb_mock = MockServer::start().await;
+    let cookie = setup_admin_with_tmdb(&app, &tmdb_mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 101,
+            "title": "Léon: The Professional",
+            "release_date": "1994-09-14",
+            "overview": "Hitman and apprentice.",
+            "runtime": 110,
+            "imdb_id": "tt0110413",
+            "status": "Released",
+            "genres": [],
+            "poster_path": "/leon.jpg",
+            "backdrop_path": null
+        })))
+        .mount(&tmdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .and(query_param("query", "101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{
+                "id": 11674,
+                "title": "101 Dalmatians",
+                "release_date": "1996-11-27",
+                "overview": "Puppies.",
+                "poster_path": null,
+                "backdrop_path": null
+            }]
+        })))
+        .mount(&tmdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tv/1396"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1396,
+            "name": "Breaking Bad",
+            "first_air_date": "2008-01-20",
+            "overview": "Chemistry teacher.",
+            "status": "Ended",
+            "genres": [],
+            "seasons": [],
+            "poster_path": "/bb.jpg",
+            "backdrop_path": null
+        })))
+        .mount(&tmdb_mock)
+        .await;
+
+    // 1. Bare numeric movie ID: puts exact TMDB #101 first AND keeps text hits ("101 Dalmatians")
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/library/tmdb/search?media_type=movies&q=101")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let hits = body_json(res).await;
+    let arr = hits.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["tmdb_id"], 101);
+    assert_eq!(arr[0]["title"], "Léon: The Professional");
+    assert_eq!(arr[1]["tmdb_id"], 11674);
+
+    // 2. Explicit formats: tmdb:101, #101, and full TMDB URL return only the exact match
+    for raw_q in [
+        "tmdb%3A101",
+        "%23101",
+        "https%3A%2F%2Fwww.themoviedb.org%2Fmovie%2F101-leon-the-professional",
+    ] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/library/tmdb/search?media_type=movies&q={raw_q}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let hits = body_json(res).await;
+        let arr = hits.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "query {raw_q} should return exact match");
+        assert_eq!(arr[0]["tmdb_id"], 101);
+    }
+
+    // 3. TV lookup by explicit TMDB ID
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/library/tmdb/search?media_type=tv&q=tmdb%3A1396")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let hits = body_json(res).await;
+    let arr = hits.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["tmdb_id"], 1396);
+    assert_eq!(arr[0]["title"], "Breaking Bad");
+}
