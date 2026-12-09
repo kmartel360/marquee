@@ -257,18 +257,22 @@ async function commitTitleMatch(item: UnmatchedItem, candidate: TmdbSearchResult
   itemErrors.value[item.id] = null
   notice.value = null
   try {
-    await apiFetch(`/api/v1/library/items/${encodeURIComponent(item.id)}/match`, {
-      method: 'POST',
-      body: JSON.stringify({ tmdb_id: candidate.tmdb_id }),
-    })
+    const matched = await apiFetch<{ id?: string }>(
+      `/api/v1/library/items/${encodeURIComponent(item.id)}/match`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ tmdb_id: candidate.tmdb_id }),
+      },
+    )
     unmatchedItems.value = unmatchedItems.value.filter((i) => i.id !== item.id)
     if (expandedItemId.value === item.id) {
       expandedItemId.value = null
     }
-    notice.value = t('unmatched.matchCommitted', {
-      source: item.title,
-      target: candidate.year ? `${candidate.title} (${candidate.year})` : candidate.title,
-    })
+    const targetLabel = candidate.year ? `${candidate.title} (${candidate.year})` : candidate.title
+    notice.value =
+      matched?.id && matched.id !== item.id
+        ? t('unmatched.matchMerged', { source: item.title, target: targetLabel })
+        : t('unmatched.matchCommitted', { source: item.title, target: targetLabel })
     // Refresh in case matching a TV show populated episodes for unmatched files
     if (item.media_type !== 'movies') {
       delete seasonsCache.value[item.id]

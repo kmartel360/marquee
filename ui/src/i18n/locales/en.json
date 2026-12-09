@@ -3112,6 +3112,7 @@
     "searchFailed": "TMDB search failed",
     "matchFailed": "Failed to commit TMDB match",
     "matchCommitted": "Matched \"{source}\" to {target}.",
+    "matchMerged": "Merged \"{source}\" into existing title {target} as a version.",
     "assignFailed": "Failed to assign episode",
     "fileAssigned": "Linked {path} to episode.",
     "deleteFailed": "Failed to delete file",

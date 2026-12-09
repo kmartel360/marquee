@@ -212,4 +212,88 @@ describe('UnmatchedView', () => {
 
     expect(wrapper.text()).toContain('All TV & anime files are linked to episodes')
   })
+
+  it('shows merged notice when matching an unmatched title into an existing TMDB item', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.endsWith('/api/v1/libraries')) {
+        return new Response(
+          JSON.stringify([{ id: 'lib-1', name: 'Movies', media_type: 'movies' }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.includes('/api/v1/library/unmatched')) {
+        return new Response(
+          JSON.stringify({
+            unmatched_items: [
+              {
+                id: 'item-leon-ext',
+                title: 'Leon Extended',
+                year: 1994,
+                media_type: 'movies',
+                library_id: 'lib-1',
+                library_name: 'Movies',
+                folder_path: '/movies/Leon Extended (1994)',
+                sample_file: 'Leon Extended (1994)/Leon.2160p.mkv',
+                file_count: 1,
+                total_size_bytes: 12_000_000_000,
+              },
+            ],
+            unmatched_files: [],
+            total_count: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.includes('/api/v1/library/tmdb/search')) {
+        return new Response(
+          JSON.stringify([
+            {
+              tmdb_id: 101,
+              title: 'Léon: The Professional',
+              year: 1994,
+              overview: 'Hitman and apprentice.',
+              poster_url: null,
+              media_type: 'movies',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.includes('/api/v1/library/items/item-leon-ext/match') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'item-leon-existing', tmdb_id: 101 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/unmatched', component: UnmatchedView },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/unmatched')
+    await router.isReady()
+
+    const wrapper = mount(UnmatchedView, { global: { plugins: [router] } })
+    await flushPromises()
+
+    const findBtn = wrapper.findAll('button').find((b) => b.text().includes('Find Match'))
+    await findBtn!.trigger('click')
+    await flushPromises()
+
+    const commitBtn = wrapper.findAll('button').find((b) => b.text().includes('Commit Match'))
+    await commitBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(
+      'Merged "Leon Extended" into existing title Léon: The Professional (1994) as a version.',
+    )
+    expect(wrapper.text()).toContain('All titles are matched to TMDB')
+  })
 })

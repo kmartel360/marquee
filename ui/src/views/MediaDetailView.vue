@@ -1292,12 +1292,17 @@ async function applyFixMatch(tmdbId: number) {
   matching.value = true
   error.value = null
   try {
-    item.value = await apiFetch<MediaItemDetail>(`/api/v1/library/items/${item.value.id}/match`, {
+    const previousId = item.value.id
+    const updated = await apiFetch<MediaItemDetail>(`/api/v1/library/items/${previousId}/match`, {
       method: 'POST',
       body: JSON.stringify({ tmdb_id: tmdbId }),
     })
+    item.value = updated
     showFixMatch.value = false
     matchResults.value = []
+    if (updated.id !== previousId) {
+      await router.replace(`/media/${updated.id}`)
+    }
   } catch (err) {
     error.value = err instanceof ApiError ? formatApiError(err, 'media.notices.fixMatchFailed') : t('media.notices.fixMatchFailed')
   } finally {

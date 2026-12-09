@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{method, path, query_param},
 };
 
 async fn setup_admin_with_tmdb(app: &TestApp, mock_tmdb: &MockServer) -> String {
@@ -736,4 +736,206 @@ async fn scanner_applies_library_defaults_for_availability_season_folders_and_mo
         ep2["version_status"][0]["monitored"], false,
         "pilot preset must unmonitor S01E02 on initial scan"
     );
+}
+
+#[tokio::test]
+async fn fix_match_merges_unmatched_movie_into_existing_tmdb_title_as_version() {
+    let app = TestApp::new().await;
+
+    // Mock TMDB: "Leon The Professional" matches TMDB #101, while "Leon Unmatched Cut" returns empty
+    let tmdb_mock = MockServer::start().await;
+    let cookie = setup_admin_with_tmdb(&app, &tmdb_mock).await;
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .and(query_param("query", "Leon The Professional"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{
+                "id": 101,
+                "title": "Léon: The Professional",
+                "release_date": "1994-09-14",
+                "overview": "Hitman and apprentice.",
+                "poster_path": "/leon.jpg",
+                "backdrop_path": null
+            }]
+        })))
+        .mount(&tmdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .and(query_param("query", "Leon Unmatched Cut"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": []
+        })))
+        .mount(&tmdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 101,
+            "title": "Léon: The Professional",
+            "release_date": "1994-09-14",
+            "overview": "Hitman and apprentice.",
+            "runtime": 110,
+            "imdb_id": "tt0110413",
+            "status": "Released",
+            "genres": [{"id": 80, "name": "Crime"}],
+            "poster_path": "/leon.jpg",
+            "backdrop_path": null
+        })))
+        .mount(&tmdb_mock)
+        .await;
+
+    // Create two movie folders on disk: one auto-matches TMDB #101, one stays unmatched
+    let media_dir = TempDir::new().unwrap();
+    let dir1 = media_dir.path().join("Leon The Professional (1994)");
+    let dir2 = media_dir.path().join("Leon Unmatched Cut");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(
+        dir1.join("Leon.The.Professional.1994.1080p.BluRay.mkv"),
+        b"1080p-bytes",
+    )
+    .unwrap();
+    std::fs::write(
+        dir2.join("Leon.Unmatched.Cut.2160p.Remux.mkv"),
+        b"2160p-bytes",
+    )
+    .unwrap();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/libraries")
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "name": "Movies",
+                        "media_type": "movies",
+                        "root_paths": [media_dir.path().to_string_lossy()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let lib_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/libraries/{lib_id}/scan"))
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Verify we have 1 matched item (TMDB #101) and 1 unmatched item
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/library/items?library_id={lib_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let items = body_json(res).await;
+    let items_arr = items.as_array().unwrap();
+    assert_eq!(items_arr.len(), 2);
+
+    let matched_item = items_arr.iter().find(|i| i["tmdb_id"] == 101).unwrap();
+    let unmatched_item = items_arr.iter().find(|i| i["tmdb_id"].is_null()).unwrap();
+    let matched_id = matched_item["id"].as_str().unwrap().to_string();
+    let unmatched_id = unmatched_item["id"].as_str().unwrap().to_string();
+
+    // Commit Match on the unmatched item to TMDB #101 -> should merge as a second version!
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/library/items/{unmatched_id}/match"))
+                .header("content-type", "application/json")
+                .header("x-requested-with", "Marquee")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "tmdb_id": 101 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let merged = body_json(res).await;
+    assert_eq!(merged["id"], matched_id);
+    assert_eq!(merged["tmdb_id"], 101);
+    assert_eq!(merged["title"], "Léon: The Professional");
+
+    let versions = merged["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "merged movie must keep both versions");
+    let labels: Vec<&str> = versions
+        .iter()
+        .map(|v| v["label"].as_str().unwrap())
+        .collect();
+    assert_ne!(labels[0], labels[1], "merged version labels must be disambiguated");
+    assert!(
+        labels.iter().any(|l| l.contains("2160p")),
+        "expected resolution hint in disambiguated label, got {labels:?}"
+    );
+    let total_files: usize = versions
+        .iter()
+        .map(|v| v["files"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(total_files, 2, "both movie files must be preserved after merge");
+
+    // Old unmatched media_item must be deleted
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/library/items/{unmatched_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Unmatched queue must now be empty
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/library/unmatched")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let unmatched_resp = body_json(res).await;
+    assert_eq!(unmatched_resp["total_count"], 0);
 }

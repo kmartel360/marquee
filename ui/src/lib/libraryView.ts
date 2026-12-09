@@ -25,6 +25,9 @@ export interface VersionTargetSummary {
   edition?: string | null
   cutoff_met?: boolean
   total_size_bytes: number
+  file_count?: number
+  best_resolution?: string | null
+  best_hdr?: string | null
   files: MediaFileSummary[]
 }
 
@@ -121,19 +124,23 @@ export function isItemMonitored(item: LibraryMediaItem): boolean {
   return item.versions.some((v) => v.monitored)
 }
 
+export function versionFileCount(v: VersionTargetSummary): number {
+  return typeof v.file_count === 'number' ? v.file_count : v.files.length
+}
+
 export function getMissingMonitoredVersions(item: LibraryMediaItem): VersionTargetSummary[] {
-  return item.versions.filter((v) => v.monitored && v.files.length === 0)
+  return item.versions.filter((v) => v.monitored && versionFileCount(v) === 0)
 }
 
 export function getCutoffUnmetVersions(item: LibraryMediaItem): VersionTargetSummary[] {
-  return item.versions.filter((v) => v.monitored && v.files.length > 0 && v.cutoff_met === false)
+  return item.versions.filter((v) => v.monitored && versionFileCount(v) > 0 && v.cutoff_met === false)
 }
 
 export function isItemMissing(item: LibraryMediaItem): boolean {
   if (item.media_type !== 'movies' && (item.episode_count ?? 0) > 0) {
     return (item.available_episode_count ?? 0) < (item.episode_count ?? 0)
   }
-  return item.versions.every((v) => v.files.length === 0)
+  return item.versions.every((v) => versionFileCount(v) === 0)
 }
 
 export function hasMissingMonitoredVersion(item: LibraryMediaItem): boolean {
@@ -150,37 +157,50 @@ export function isItemCutoffUnmet(item: LibraryMediaItem): boolean {
 export function getItemResolution(item: LibraryMediaItem): string | null {
   let rank = 0
   let best: string | null = null
+  const consider = (raw: string | null | undefined) => {
+    if (!raw) return
+    const r = raw.toLowerCase()
+    if ((r.includes('2160') || r.includes('4k')) && rank < 4) {
+      rank = 4
+      best = '4K'
+    } else if (r.includes('1080') && rank < 3) {
+      rank = 3
+      best = '1080p'
+    } else if (r.includes('720') && rank < 2) {
+      rank = 2
+      best = '720p'
+    } else if (r && rank < 1) {
+      rank = 1
+      best = raw
+    }
+  }
   for (const v of item.versions) {
+    if (v.best_resolution) {
+      consider(v.best_resolution)
+    }
     for (const f of v.files) {
-      const r = (f.resolution || '').toLowerCase()
-      if ((r.includes('2160') || r.includes('4k')) && rank < 4) {
-        rank = 4
-        best = '4K'
-      } else if (r.includes('1080') && rank < 3) {
-        rank = 3
-        best = '1080p'
-      } else if (r.includes('720') && rank < 2) {
-        rank = 2
-        best = '720p'
-      } else if (r && rank < 1) {
-        rank = 1
-        best = f.resolution
-      }
+      consider(f.resolution)
     }
   }
   return best
 }
 
 export function getItemHdr(item: LibraryMediaItem): string | null {
+  const formatHdr = (raw: string): string => {
+    const h = raw.toUpperCase()
+    if (h.includes('DOVI') || h.includes('DOLBY') || h === 'DV') return 'DV'
+    if (h.includes('HDR10+')) return 'HDR10+'
+    if (h.includes('HDR10')) return 'HDR10'
+    if (h.includes('HDR')) return 'HDR'
+    return raw
+  }
   for (const v of item.versions) {
+    if (v.best_hdr) {
+      return formatHdr(v.best_hdr)
+    }
     for (const f of v.files) {
       if (f.hdr_format) {
-        const h = f.hdr_format.toUpperCase()
-        if (h.includes('DOVI') || h.includes('DOLBY') || h === 'DV') return 'DV'
-        if (h.includes('HDR10+')) return 'HDR10+'
-        if (h.includes('HDR10')) return 'HDR10'
-        if (h.includes('HDR')) return 'HDR'
-        return f.hdr_format
+        return formatHdr(f.hdr_format)
       }
     }
   }
