@@ -53,6 +53,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useShellStore } from '@/stores/shell'
 
 const PREFS_STORAGE_KEY = 'marquee.library.viewPrefs.v1'
+const libraryItemsCache = new Map<string, LibraryMediaItem[]>()
 
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -64,8 +65,9 @@ const libraries = ref<SearchLibraryOption[]>([])
 const search = ref('')
 const debouncedSearch = ref('')
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
-const RENDER_BATCH_SIZE = 120
-const renderedLimit = ref(RENDER_BATCH_SIZE)
+const INITIAL_RENDER_SIZE = 48
+const RENDER_BATCH_SIZE = 60
+const renderedLimit = ref(INITIAL_RENDER_SIZE)
 const loadMoreSentinel = ref<HTMLElement | null>(null)
 let loadMoreObserver: IntersectionObserver | null = null
 const loading = ref(false)
@@ -126,12 +128,22 @@ const activeLibrary = computed(() =>
   libraries.value.find((l) => l.id === activeLibraryId.value) ?? null,
 )
 
+const activeShellLibrary = computed(() =>
+  shell.libraries.find((l) => l.id === activeLibraryId.value) ?? null,
+)
+
 const activeVirtualLibrary = computed(() =>
-  virtualLibraries.value.find((v) => v.id === activeVirtualLibraryId.value) ?? null,
+  virtualLibraries.value.find((v) => v.id === activeVirtualLibraryId.value) ??
+  shell.virtualLibraries.find((v) => v.id === activeVirtualLibraryId.value) ??
+  null,
 )
 
 const pageTitle = computed(
-  () => activeVirtualLibrary.value?.name || activeLibrary.value?.name || t('library.titleFallback'),
+  () =>
+    activeVirtualLibrary.value?.name ||
+    activeLibrary.value?.name ||
+    activeShellLibrary.value?.name ||
+    t('library.titleFallback'),
 )
 
 watch(
@@ -143,7 +155,10 @@ watch(
 )
 
 const activeMediaType = computed<'movies' | 'tv' | 'anime'>(() => {
-  const mt = activeVirtualLibrary.value?.media_type || activeLibrary.value?.media_type
+  const mt =
+    activeVirtualLibrary.value?.media_type ||
+    activeLibrary.value?.media_type ||
+    activeShellLibrary.value?.media_type
   if (mt === 'tv' || mt === 'anime' || mt === 'movies') return mt
   return 'movies'
 })
@@ -155,6 +170,7 @@ const hasTvItems = computed(() =>
 )
 
 const availableGenres = computed(() => {
+  if (!showFilters.value) return []
   const set = new Set<string>()
   for (const item of items.value) {
     for (const g of item.genres) set.add(g)
@@ -163,6 +179,7 @@ const availableGenres = computed(() => {
 })
 
 const availableContentRatings = computed(() => {
+  if (!showFilters.value) return []
   const set = new Set<string>()
   for (const item of items.value) {
     if (item.content_rating) set.add(item.content_rating.trim().toUpperCase())
@@ -211,7 +228,7 @@ watch(search, (val) => {
 })
 
 watch([debouncedSearch, sortKey, sortDir, filters], () => {
-  renderedLimit.value = RENDER_BATCH_SIZE
+  renderedLimit.value = INITIAL_RENDER_SIZE
 })
 
 const activeFilterCount = computed(() => {
@@ -442,7 +459,19 @@ async function bulkRefreshMetadata() {
 
 async function loadItems() {
   const seq = ++loadItemsSeq
-  loading.value = true
+  const cacheKey = activeVirtualLibraryId.value
+    ? `vl:${activeVirtualLibraryId.value}`
+    : activeLibraryId.value
+      ? `lib:${activeLibraryId.value}`
+      : 'all'
+  const cached = libraryItemsCache.get(cacheKey)
+  if (cached) {
+    items.value = cached
+    renderedLimit.value = INITIAL_RENDER_SIZE
+    loading.value = false
+  } else {
+    loading.value = true
+  }
   error.value = null
   try {
     const params = new URLSearchParams()
@@ -452,8 +481,11 @@ async function loadItems() {
     const qs = params.toString()
     const loaded = await apiFetch<LibraryMediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
     if (seq !== loadItemsSeq) return
+    libraryItemsCache.set(cacheKey, loaded)
     items.value = loaded
-    renderedLimit.value = RENDER_BATCH_SIZE
+    if (!cached) {
+      renderedLimit.value = INITIAL_RENDER_SIZE
+    }
   } catch (err) {
     if (seq !== loadItemsSeq) return
     error.value = err instanceof ApiError ? formatApiError(err, 'library.loadFailed') : t('library.loadFailed')
