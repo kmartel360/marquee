@@ -1372,3 +1372,216 @@ fn normalize_status(raw: Option<&str>) -> String {
         _ => "released".to_string(),
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbDiscoverEntry {
+    pub tmdb_id: i32,
+    /// `"movies"` | `"tv"`
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub release_date: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub vote_average: Option<f64>,
+    pub popularity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbDiscoverPaged {
+    #[serde(default)]
+    results: Vec<TmdbDiscoverRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbDiscoverRaw {
+    id: i32,
+    media_type: Option<String>,
+    title: Option<String>,
+    name: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    vote_average: Option<f64>,
+    #[serde(default)]
+    popularity: f64,
+}
+
+fn map_discover_raw(raw: TmdbDiscoverRaw, default_media_type: &str) -> Option<TmdbDiscoverEntry> {
+    let mt = match raw.media_type.as_deref() {
+        Some("movie") => "movies",
+        Some("tv") => "tv",
+        Some("person") => return None,
+        _ => default_media_type,
+    };
+    let title = raw
+        .title
+        .or(raw.name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let release_date = raw
+        .release_date
+        .or(raw.first_air_date)
+        .filter(|s| !s.trim().is_empty());
+    let year = parse_year(release_date.as_deref());
+    Some(TmdbDiscoverEntry {
+        tmdb_id: raw.id,
+        media_type: mt.to_string(),
+        title,
+        year,
+        release_date,
+        overview: raw.overview.filter(|s| !s.trim().is_empty()),
+        poster_url: raw.poster_path.map(|p| format!("{TMDB_IMAGE_BASE}{p}")),
+        backdrop_url: raw.backdrop_path.map(|p| format!("{TMDB_BACKDROP_BASE}{p}")),
+        vote_average: raw.vote_average.filter(|&v| v > 0.0),
+        popularity: raw.popularity,
+    })
+}
+
+/// Fetch a curated TMDB discovery shelf (`trending`, `digital`, `theaters`, `physical`, `upcoming`, `tv`).
+pub async fn fetch_discover_shelf(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    shelf: &str,
+    page: u32,
+    prefs: &TmdbPreferences,
+) -> Result<Vec<TmdbDiscoverEntry>> {
+    let client = http.default_client()?;
+    let base = base_url.trim_end_matches('/');
+    let today = chrono::Utc::now().date_naive();
+    let page_str = page.max(1).to_string();
+    let adult_str = if prefs.include_adult { "true" } else { "false" };
+
+    let (path, default_mt, extra_params): (&str, &str, Vec<(&str, String)>) = match shelf {
+        "trending" => ("/trending/all/week", "movies", vec![]),
+        "digital" => (
+            "/discover/movie",
+            "movies",
+            vec![
+                ("with_release_type", "4".to_string()),
+                ("release_date.lte", today.format("%Y-%m-%d").to_string()),
+                (
+                    "release_date.gte",
+                    (today - chrono::Duration::days(90))
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                ),
+                ("sort_by", "popularity.desc".to_string()),
+                ("vote_count.gte", "20".to_string()),
+            ],
+        ),
+        "theaters" => (
+            "/discover/movie",
+            "movies",
+            vec![
+                ("with_release_type", "3".to_string()),
+                ("release_date.lte", today.format("%Y-%m-%d").to_string()),
+                (
+                    "release_date.gte",
+                    (today - chrono::Duration::days(60))
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                ),
+                ("sort_by", "popularity.desc".to_string()),
+                ("vote_count.gte", "15".to_string()),
+            ],
+        ),
+        "physical" => (
+            "/discover/movie",
+            "movies",
+            vec![
+                ("with_release_type", "5".to_string()),
+                ("release_date.lte", today.format("%Y-%m-%d").to_string()),
+                (
+                    "release_date.gte",
+                    (today - chrono::Duration::days(120))
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                ),
+                ("sort_by", "popularity.desc".to_string()),
+                ("vote_count.gte", "20".to_string()),
+            ],
+        ),
+        "upcoming" => ("/movie/upcoming", "movies", vec![]),
+        "tv" => ("/trending/tv/week", "tv", vec![]),
+        _ => ("/trending/all/week", "movies", vec![]),
+    };
+
+    let url = format!("{base}{path}");
+    let res = send_tmdb_with_retry(|| {
+        let mut req = build_tmdb_get(&client, &url, api_key).query(&[
+            ("language", prefs.language.as_str()),
+            ("region", prefs.region.as_str()),
+            ("include_adult", adult_str),
+            ("page", page_str.as_str()),
+        ]);
+        for (k, v) in &extra_params {
+            req = req.query(&[(*k, v.as_str())]);
+        }
+        req
+    })
+    .await
+    .with_context(|| format!("TMDB discover shelf '{shelf}' failed"))?;
+
+    if !res.status().is_success() {
+        bail!("TMDB discover shelf '{shelf}' returned HTTP {}", res.status());
+    }
+    let data: TmdbDiscoverPaged = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB discover JSON")?;
+
+    Ok(data
+        .results
+        .into_iter()
+        .filter_map(|r| map_discover_raw(r, default_mt))
+        .collect())
+}
+
+/// Fetch TMDB recommendations for a single movie or TV show seed.
+pub async fn fetch_recommendations(
+    http: &HttpClientFactory,
+    base_url: &str,
+    api_key: &str,
+    media_type: &str,
+    tmdb_id: i32,
+    prefs: &TmdbPreferences,
+) -> Result<Vec<TmdbDiscoverEntry>> {
+    let client = http.default_client()?;
+    let base = base_url.trim_end_matches('/');
+    let kind = if media_type.eq_ignore_ascii_case("movies") {
+        "movie"
+    } else {
+        "tv"
+    };
+    let default_mt = if kind == "movie" { "movies" } else { "tv" };
+    let url = format!("{base}/{kind}/{tmdb_id}/recommendations");
+    let res = send_tmdb_with_retry(|| {
+        build_tmdb_get(&client, &url, api_key).query(&[
+            ("language", prefs.language.as_str()),
+            ("page", "1"),
+        ])
+    })
+    .await
+    .with_context(|| format!("TMDB recommendations for {kind}/{tmdb_id} failed"))?;
+
+    if !res.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let data: TmdbDiscoverPaged = res
+        .json()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Invalid TMDB recommendations JSON")?;
+
+    Ok(data
+        .results
+        .into_iter()
+        .filter_map(|r| map_discover_raw(r, default_mt))
+        .collect())
+}

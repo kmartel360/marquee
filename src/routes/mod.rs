@@ -4,6 +4,7 @@ pub mod arr_v3_write;
 pub mod auth;
 pub mod calendar;
 pub mod collections;
+pub mod discover;
 pub mod downloads;
 pub mod iam;
 pub mod indexers;
@@ -119,6 +120,7 @@ pub(crate) struct MountedBasePath(pub(crate) String);
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_v1_timed = Router::new()
         .route("/health", get(healthz))
+        .route("/dashboard", get(system::dashboard_overview))
         .route("/openapi.json", get(openapi::openapi_json))
         .nest("/auth", auth::router(state.clone()))
         .nest("/logs", logs::router(state.clone()))
@@ -133,6 +135,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/tags", native_api::tags_router())
         .nest("/calendar", calendar::router())
         .nest("/collections", collections::router())
+        .nest("/discover", discover::router())
         .nest("/media-management", media_management::router())
         .nest("/media-servers", media_servers::router())
         .nest("/notifications", notifications::router())

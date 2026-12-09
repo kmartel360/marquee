@@ -19,6 +19,12 @@ const router = createRouter({
           meta: { title: 'Dashboard' },
         },
         {
+          path: 'discover',
+          name: 'discover',
+          component: () => import('@/views/DiscoverView.vue'),
+          meta: { title: 'Discover', requiredPermission: 'library.view' },
+        },
+        {
           path: 'queue',
           name: 'queue',
           component: () => import('@/views/QueueView.vue'),

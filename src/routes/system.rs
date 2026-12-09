@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use futures::stream::Stream;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -31,8 +31,9 @@ use crate::{
     db::{
         DbEngine,
         entities::{
-            episodes, libraries, media_files, media_items, pending_delayed_grabs, root_folders,
-            tracked_downloads, version_target_episodes, version_targets,
+            activity_history, custom_formats, download_clients, episodes, indexers, libraries,
+            media_files, media_items, media_servers, pending_delayed_grabs, quality_profiles,
+            root_folders, tracked_downloads, version_target_episodes, version_targets,
         },
     },
     diagnostics::{ProxyDiagnostics, build_diagnostics},
@@ -1024,4 +1025,571 @@ fn latest_log_file(logs_dir: &std::path::Path) -> Option<PathBuf> {
         .collect();
     files.sort_by_key(|b| std::cmp::Reverse(b.0));
     files.into_iter().next().map(|(_, p)| p)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardKpi {
+    pub movies_total: u64,
+    pub movies_on_disk: u64,
+    pub movies_wanted: u64,
+    pub tv_shows_total: u64,
+    pub tv_episodes_total: u64,
+    pub tv_episodes_on_disk: u64,
+    pub total_files: u64,
+    pub total_size_bytes: i64,
+    pub free_disk_bytes: u64,
+    pub total_disk_bytes: u64,
+    pub unmatched_count: u64,
+    pub health_error_count: u64,
+    pub health_warning_count: u64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardRecentItem {
+    pub id: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub media_type: String,
+    pub poster_url: Option<String>,
+    pub status: String,
+    pub quality_badge: Option<String>,
+    pub has_file: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardTriageItem {
+    pub id: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub media_type: String,
+    pub tmdb_id: Option<i32>,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardTriage {
+    pub missing_total: u64,
+    pub missing: Vec<DashboardTriageItem>,
+    pub upgrades_total: u64,
+    pub upgrades: Vec<DashboardTriageItem>,
+    pub unmatched_total: u64,
+    pub unmatched: Vec<DashboardTriageItem>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardLibraryStorage {
+    pub id: String,
+    pub name: String,
+    pub media_type: String,
+    pub item_count: u64,
+    pub file_count: u64,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardActivityEntry {
+    pub id: String,
+    pub event_type: String,
+    pub media_item_id: Option<String>,
+    pub source_title: String,
+    pub quality: Option<String>,
+    pub indexer_name: Option<String>,
+    pub download_client_name: Option<String>,
+    pub reason: Option<String>,
+    pub transfer_method: Option<String>,
+    pub relative_path: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardServicesSummary {
+    pub download_clients_total: u64,
+    pub download_clients_enabled: u64,
+    pub download_clients_error: u64,
+    pub indexers_total: u64,
+    pub indexers_enabled: u64,
+    pub indexers_backoff: u64,
+    pub media_servers_total: u64,
+    pub media_servers_enabled: u64,
+    pub media_servers_error: u64,
+    pub health_issues: Vec<crate::health::HealthIssue>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DashboardOverviewResponse {
+    pub kpi: DashboardKpi,
+    pub recently_added: Vec<DashboardRecentItem>,
+    pub triage: DashboardTriage,
+    pub storage_libraries: Vec<DashboardLibraryStorage>,
+    pub disk_space: Vec<DiskSpaceEntry>,
+    pub recent_activity: Vec<DashboardActivityEntry>,
+    pub services: DashboardServicesSummary,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/dashboard",
+    tag = "System",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Aggregated dashboard overview", body = DashboardOverviewResponse),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+pub async fn dashboard_overview(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> Result<Json<DashboardOverviewResponse>, AppError> {
+    if !auth.has_permission("library.view") && !auth.has_permission("queue.view") {
+        return Err(AppError::Forbidden(
+            "Requires library.view or queue.view permission".to_string(),
+        ));
+    }
+
+    let now = Utc::now();
+    let libs = libraries::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let items = media_items::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let targets = version_targets::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let files = media_files::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let all_episodes = episodes::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let simple_cfgs =
+        crate::quality::simple::load_simple_profile_configs(&state.db, &state.secret_key)
+            .await
+            .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(&state.db, &state.secret_key)
+        .await
+        .unwrap_or_default();
+    let all_formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
+        .all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(crate::quality::CustomFormat::from_model)
+        .collect();
+    let profile_map: HashMap<String, crate::quality::QualityProfile> =
+        quality_profiles::Entity::find()
+            .all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let mut qp = crate::quality::QualityProfile::from_model(p);
+                let sc = simple_cfgs.get(&qp.id).cloned().unwrap_or_else(|| {
+                    crate::quality::simple::SimpleProfileConfig::for_profile(
+                        &qp.source,
+                        !qp.format_scores.is_empty(),
+                    )
+                });
+                qp.simple_config = Some(sc);
+                (qp.id.clone(), qp)
+            })
+            .collect();
+
+    let mut vt_to_item: HashMap<&str, &str> = HashMap::with_capacity(targets.len());
+    let mut vt_by_item: HashMap<&str, Vec<&version_targets::Model>> = HashMap::new();
+    let mut lib_items: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut lib_file_counts: HashMap<&str, (u64, i64)> = HashMap::new();
+
+    for vt in &targets {
+        vt_to_item.insert(vt.id.as_str(), vt.media_item_id.as_str());
+        vt_by_item
+            .entry(vt.media_item_id.as_str())
+            .or_default()
+            .push(vt);
+        lib_items
+            .entry(vt.library_id.as_str())
+            .or_default()
+            .insert(vt.media_item_id.as_str());
+    }
+
+    let vt_to_lib: HashMap<&str, &str> = targets
+        .iter()
+        .map(|vt| (vt.id.as_str(), vt.library_id.as_str()))
+        .collect();
+
+    let mut files_by_vt: HashMap<&str, Vec<&media_files::Model>> = HashMap::new();
+    let mut items_with_files: HashSet<&str> = HashSet::new();
+    let mut episodes_with_files: HashSet<&str> = HashSet::new();
+    let mut total_size_bytes: i64 = 0;
+
+    for f in &files {
+        total_size_bytes += f.size_bytes;
+        files_by_vt
+            .entry(f.version_target_id.as_str())
+            .or_default()
+            .push(f);
+        if let Some(&item_id) = vt_to_item.get(f.version_target_id.as_str()) {
+            items_with_files.insert(item_id);
+        }
+        if let Some(ep_id) = f.episode_id.as_deref() {
+            episodes_with_files.insert(ep_id);
+        }
+        if let Some(&lib_id) = vt_to_lib.get(f.version_target_id.as_str()) {
+            let entry = lib_file_counts.entry(lib_id).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += f.size_bytes;
+        }
+    }
+
+    let mut ep_counts_by_item: HashMap<&str, (u64, u64)> = HashMap::new();
+    for ep in &all_episodes {
+        if ep.season_number == 0 {
+            continue;
+        }
+        let entry = ep_counts_by_item
+            .entry(ep.media_item_id.as_str())
+            .or_insert((0, 0));
+        entry.0 += 1;
+        if episodes_with_files.contains(ep.id.as_str()) {
+            entry.1 += 1;
+        }
+    }
+
+    let mut movies_total: u64 = 0;
+    let mut movies_on_disk: u64 = 0;
+    let mut movies_wanted: u64 = 0;
+    let mut tv_shows_total: u64 = 0;
+    let mut tv_episodes_total: u64 = 0;
+    let mut tv_episodes_on_disk: u64 = 0;
+    let mut unmatched_items_count: u64 = 0;
+    let mut unmatched_tv_files_count: u64 = 0;
+
+    let mut missing_all: Vec<DashboardTriageItem> = Vec::new();
+    let mut upgrades_all: Vec<DashboardTriageItem> = Vec::new();
+    let mut unmatched_all: Vec<DashboardTriageItem> = Vec::new();
+
+    for item in &items {
+        let is_movie = item.media_type.eq_ignore_ascii_case("movies");
+        let vts = vt_by_item
+            .get(item.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_file = items_with_files.contains(item.id.as_str());
+        let is_monitored = vts.iter().any(|vt| vt.monitored);
+
+        if is_movie {
+            movies_total += 1;
+            if has_file {
+                movies_on_disk += 1;
+            } else if is_monitored {
+                movies_wanted += 1;
+            }
+        } else {
+            tv_shows_total += 1;
+            let (ep_tot, ep_avail) = ep_counts_by_item
+                .get(item.id.as_str())
+                .copied()
+                .unwrap_or((0, 0));
+            tv_episodes_total += ep_tot;
+            tv_episodes_on_disk += ep_avail;
+        }
+
+        // Missing triage
+        let missing_monitored_labels: Vec<String> = vts
+            .iter()
+            .filter(|vt| vt.monitored && !files_by_vt.contains_key(vt.id.as_str()))
+            .map(|vt| vt.label.clone())
+            .collect();
+        if !missing_monitored_labels.is_empty() || (!has_file && is_monitored) {
+            let subtitle = if !is_movie {
+                let (ep_tot, ep_avail) = ep_counts_by_item
+                    .get(item.id.as_str())
+                    .copied()
+                    .unwrap_or((0, 0));
+                if ep_tot > 0 {
+                    format!("{ep_avail}/{ep_tot} episodes")
+                } else {
+                    missing_monitored_labels.join(" · ")
+                }
+            } else {
+                missing_monitored_labels.join(" · ")
+            };
+            missing_all.push(DashboardTriageItem {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                year: item.year,
+                media_type: item.media_type.clone(),
+                tmdb_id: item.tmdb_id,
+                subtitle: if subtitle.is_empty() {
+                    item.media_type.clone()
+                } else {
+                    subtitle
+                },
+            });
+        }
+
+        // Upgrades (cutoff unmet) triage
+        let cutoff_unmet_labels: Vec<String> = vts
+            .iter()
+            .filter(|vt| {
+                if !vt.monitored {
+                    return false;
+                }
+                let Some(vt_files) = files_by_vt.get(vt.id.as_str()) else {
+                    return false;
+                };
+                if vt_files.is_empty() {
+                    return false;
+                }
+                let owned_files: Vec<media_files::Model> =
+                    vt_files.iter().map(|f| (*f).clone()).collect();
+                let profile = vt
+                    .quality_profile_id
+                    .as_deref()
+                    .and_then(|pid| profile_map.get(pid));
+                !crate::library::lifecycle::compute_target_cutoff_met_with_formats(
+                    profile,
+                    &owned_files,
+                    &all_formats,
+                    &bad_groups.groups,
+                    item.original_language.as_deref(),
+                    item.runtime_mins,
+                )
+            })
+            .map(|vt| vt.label.clone())
+            .collect();
+        if !cutoff_unmet_labels.is_empty() {
+            upgrades_all.push(DashboardTriageItem {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                year: item.year,
+                media_type: item.media_type.clone(),
+                tmdb_id: item.tmdb_id,
+                subtitle: cutoff_unmet_labels.join(" · "),
+            });
+        }
+
+        // Unmatched triage (tmdb_id IS NULL or non-movie files with episode_id IS NULL)
+        let mut item_unmatched_files = 0u64;
+        if !is_movie {
+            for vt in vts {
+                if let Some(fs) = files_by_vt.get(vt.id.as_str()) {
+                    item_unmatched_files += fs.iter().filter(|f| f.episode_id.is_none()).count() as u64;
+                }
+            }
+            unmatched_tv_files_count += item_unmatched_files;
+        }
+        if item.tmdb_id.is_none() {
+            unmatched_items_count += 1;
+            unmatched_all.push(DashboardTriageItem {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                year: item.year,
+                media_type: item.media_type.clone(),
+                tmdb_id: None,
+                subtitle: "Unmatched title (no TMDB ID)".to_string(),
+            });
+        } else if item_unmatched_files > 0 {
+            unmatched_all.push(DashboardTriageItem {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                year: item.year,
+                media_type: item.media_type.clone(),
+                tmdb_id: item.tmdb_id,
+                subtitle: format!("{item_unmatched_files} unmatched episode file(s)"),
+            });
+        }
+    }
+
+    // Recently added (top 14 by created_at desc)
+    let mut sorted_recent: Vec<&media_items::Model> = items.iter().collect();
+    sorted_recent.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let recently_added: Vec<DashboardRecentItem> = sorted_recent
+        .into_iter()
+        .take(14)
+        .map(|item| {
+            let vts = vt_by_item
+                .get(item.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let quality_badge = vts
+                .iter()
+                .filter_map(|vt| files_by_vt.get(vt.id.as_str()))
+                .flatten()
+                .find_map(|f| f.resolution.clone().or_else(|| f.quality_tier.clone()));
+            DashboardRecentItem {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                year: item.year,
+                media_type: item.media_type.clone(),
+                poster_url: item.poster_url.clone(),
+                status: item.status.clone(),
+                quality_badge,
+                has_file: items_with_files.contains(item.id.as_str()),
+                created_at: item.created_at.to_rfc3339(),
+            }
+        })
+        .collect();
+
+    // Per-library storage
+    let mut storage_libraries: Vec<DashboardLibraryStorage> = libs
+        .iter()
+        .map(|l| {
+            let item_count = lib_items
+                .get(l.id.as_str())
+                .map(|s| s.len() as u64)
+                .unwrap_or(0);
+            let (file_count, size_bytes) = lib_file_counts
+                .get(l.id.as_str())
+                .copied()
+                .unwrap_or((0, 0));
+            DashboardLibraryStorage {
+                id: l.id.clone(),
+                name: l.name.clone(),
+                media_type: l.media_type.clone(),
+                item_count,
+                file_count,
+                size_bytes,
+            }
+        })
+        .collect();
+    storage_libraries.sort_by_key(|b| std::cmp::Reverse(b.size_bytes));
+
+    let disk_space = collect_disk_space(&state).await?;
+    let free_disk_bytes: u64 = disk_space.iter().filter_map(|d| d.free_bytes).sum();
+    let total_disk_bytes: u64 = disk_space.iter().filter_map(|d| d.total_bytes).sum();
+
+    // Recent overnight activity (last 8 rows from activity_history)
+    let raw_activity = activity_history::Entity::find()
+        .order_by_desc(activity_history::Column::CreatedAt)
+        .limit(8)
+        .all(&state.db)
+        .await
+        .unwrap_or_default();
+    let recent_activity: Vec<DashboardActivityEntry> = raw_activity
+        .into_iter()
+        .map(|row| {
+            let parsed_details: serde_json::Value =
+                serde_json::from_str(&row.details_json).unwrap_or(serde_json::Value::Null);
+            let reason = parsed_details
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let transfer_method = parsed_details
+                .get("transfer_method")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let relative_path = parsed_details
+                .get("relative_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            DashboardActivityEntry {
+                id: row.id,
+                event_type: row.event_type,
+                media_item_id: row.media_item_id,
+                source_title: row.source_title,
+                quality: row.quality,
+                indexer_name: row.indexer_name,
+                download_client_name: row.download_client_name,
+                reason,
+                transfer_method,
+                relative_path,
+                created_at: row.created_at.to_rfc3339(),
+            }
+        })
+        .collect();
+
+    // Services & Health summary
+    let all_clients = download_clients::Entity::find()
+        .all(&state.db)
+        .await
+        .unwrap_or_default();
+    let all_indexers = indexers::Entity::find()
+        .all(&state.db)
+        .await
+        .unwrap_or_default();
+    let all_servers = media_servers::Entity::find()
+        .all(&state.db)
+        .await
+        .unwrap_or_default();
+
+    let health_issues =
+        crate::health::collect_health_issues(&state.db, &state.secret_key, &state.config)
+            .await
+            .unwrap_or_default();
+    let health_error_count = health_issues
+        .iter()
+        .filter(|i| i.severity == "error")
+        .count() as u64;
+    let health_warning_count = health_issues
+        .iter()
+        .filter(|i| i.severity == "warning")
+        .count() as u64;
+
+    let services = DashboardServicesSummary {
+        download_clients_total: all_clients.len() as u64,
+        download_clients_enabled: all_clients.iter().filter(|c| c.enabled).count() as u64,
+        download_clients_error: all_clients
+            .iter()
+            .filter(|c| c.enabled && c.last_error.is_some())
+            .count() as u64,
+        indexers_total: all_indexers.len() as u64,
+        indexers_enabled: all_indexers.iter().filter(|i| i.enabled).count() as u64,
+        indexers_backoff: all_indexers
+            .iter()
+            .filter(|i| {
+                i.enabled
+                    && i.backoff_until
+                        .is_some_and(|b| b.with_timezone(&Utc) > now)
+            })
+            .count() as u64,
+        media_servers_total: all_servers.len() as u64,
+        media_servers_enabled: all_servers.iter().filter(|s| s.enabled).count() as u64,
+        media_servers_error: all_servers
+            .iter()
+            .filter(|s| s.enabled && s.last_error.is_some())
+            .count() as u64,
+        health_issues,
+    };
+
+    let missing_total = missing_all.len() as u64;
+    let upgrades_total = upgrades_all.len() as u64;
+    let unmatched_total = unmatched_all.len() as u64;
+
+    Ok(Json(DashboardOverviewResponse {
+        kpi: DashboardKpi {
+            movies_total,
+            movies_on_disk,
+            movies_wanted,
+            tv_shows_total,
+            tv_episodes_total,
+            tv_episodes_on_disk,
+            total_files: files.len() as u64,
+            total_size_bytes,
+            free_disk_bytes,
+            total_disk_bytes,
+            unmatched_count: unmatched_items_count + unmatched_tv_files_count,
+            health_error_count,
+            health_warning_count,
+        },
+        recently_added,
+        triage: DashboardTriage {
+            missing_total,
+            missing: missing_all.into_iter().take(8).collect(),
+            upgrades_total,
+            upgrades: upgrades_all.into_iter().take(8).collect(),
+            unmatched_total,
+            unmatched: unmatched_all.into_iter().take(8).collect(),
+        },
+        storage_libraries,
+        disk_space,
+        recent_activity,
+        services,
+    }))
 }

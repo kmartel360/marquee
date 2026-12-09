@@ -26,42 +26,6 @@ function createMemoryStorage() {
   }
 }
 
-function makeMovieItem(id: string, title: string, missing: boolean) {
-  return {
-    id,
-    media_type: 'movies',
-    title,
-    year: 2024,
-    status: 'released',
-    poster_url: null,
-    created_at: '2026-12-01T12:00:00Z',
-    monitored: true,
-    versions: [
-      {
-        id: `v-${id}`,
-        library_id: 'lib-movies',
-        label: '1080p',
-        edition: null,
-        monitored: true,
-        cutoff_unmet: false,
-        total_size_bytes: missing ? 0 : 4_000_000_000,
-        files: missing
-          ? []
-          : [
-              {
-                id: `f-${id}`,
-                path: `/movies/${title}.mkv`,
-                size_bytes: 4_000_000_000,
-                resolution: '1080p',
-                hdr: null,
-                episode_id: null,
-              },
-            ],
-      },
-    ],
-  }
-}
-
 describe('DashboardView', () => {
   const fetchMock = vi.fn()
 
@@ -97,6 +61,7 @@ describe('DashboardView', () => {
         { path: '/', component: DashboardView },
         { path: '/queue', component: { template: '<div />' } },
         { path: '/calendar', component: { template: '<div />' } },
+        { path: '/unmatched', component: { template: '<div />' } },
         { path: '/setup', component: { template: '<div />' } },
         { path: '/library/:id', component: { template: '<div />' } },
         { path: '/media/:id', component: { template: '<div />' } },
@@ -113,15 +78,89 @@ describe('DashboardView', () => {
     return wrapper
   }
 
-  it('renders KPI metrics, real total triage counts, and accessible segmented tabs', async () => {
-    const items = [
-      makeMovieItem('m-ok', 'Available Movie', false),
-      ...Array.from({ length: 10 }, (_, idx) => makeMovieItem(`m-miss-${idx}`, `Missing Movie ${idx + 1}`, true)),
-    ]
+  it('renders KPI metrics, real total triage counts, overnight activity, and accessible segmented tabs', async () => {
+    const overviewPayload = {
+      kpi: {
+        movies_total: 11,
+        movies_on_disk: 1,
+        movies_wanted: 10,
+        tv_shows_total: 0,
+        tv_episodes_total: 0,
+        tv_episodes_on_disk: 0,
+        total_files: 1,
+        total_size_bytes: 4_000_000_000,
+        free_disk_bytes: 100_000_000_000,
+        total_disk_bytes: 200_000_000_000,
+        unmatched_count: 0,
+        health_error_count: 0,
+        health_warning_count: 0,
+      },
+      recently_added: [
+        {
+          id: 'm-ok',
+          title: 'Available Movie',
+          year: 2024,
+          media_type: 'movies',
+          poster_url: null,
+          status: 'released',
+          quality_badge: '1080p',
+          has_file: true,
+          created_at: '2026-12-01T12:00:00Z',
+        },
+      ],
+      triage: {
+        missing_total: 10,
+        missing: Array.from({ length: 8 }, (_, idx) => ({
+          id: `m-miss-${idx}`,
+          title: `Missing Movie ${idx + 1}`,
+          year: 2024,
+          media_type: 'movies',
+          tmdb_id: 1000 + idx,
+          subtitle: '1080p',
+        })),
+        upgrades_total: 0,
+        upgrades: [],
+        unmatched_total: 0,
+        unmatched: [],
+      },
+      storage_libraries: [
+        { id: 'lib-movies', name: 'Movies', media_type: 'movies', item_count: 11, file_count: 1, size_bytes: 4_000_000_000 },
+      ],
+      recent_activity: [
+        {
+          id: 'act-1',
+          event_type: 'imported',
+          media_item_id: 'm-ok',
+          source_title: 'Available.Movie.2024.1080p.WEB-DL-NTb',
+          quality: '1080p',
+          indexer_name: 'NZBgeek',
+          download_client_name: 'NZBGet',
+          reason: null,
+          transfer_method: 'hardlink',
+          relative_path: 'Available Movie (2024)/Available Movie (2024).mkv',
+          created_at: '2026-12-08T12:00:00Z',
+        },
+      ],
+      services: {
+        download_clients_total: 1,
+        download_clients_enabled: 1,
+        download_clients_error: 1,
+        indexers_total: 1,
+        indexers_enabled: 1,
+        indexers_backoff: 0,
+        media_servers_total: 1,
+        media_servers_enabled: 1,
+        media_servers_error: 0,
+        health_issues: [],
+      },
+    }
 
     fetchMock.mockImplementation((url: string) => {
-      if (url === '/api/v1/library/items') {
-        return Promise.resolve(new Response(JSON.stringify(items), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      if (url === '/api/v1/dashboard') {
+        return Promise.resolve(new Response(JSON.stringify(overviewPayload), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      }
+      if (url.startsWith('/api/v1/calendar')) {
+        return Promise.resolve(new Response(JSON.stringify({ events: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
       }
       if (url === '/api/v1/libraries') {
         return Promise.resolve(
@@ -168,6 +207,7 @@ describe('DashboardView', () => {
     expect(wrapper.text()).toContain('Missing (10)')
     expect(wrapper.text()).toContain('Showing 8 of 10')
     expect(wrapper.text()).toContain('Connection refused on port 8080')
+    expect(wrapper.text()).toContain('Available.Movie.2024.1080p.WEB-DL-NTb')
 
     // Filter Recently Added to TV (empty) and verify actionable filter reset instead of "No media indexed yet"
     const tvTab = wrapper.findAll('[role="tab"]').find((el) => el.text().trim() === 'TV')
