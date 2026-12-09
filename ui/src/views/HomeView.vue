@@ -1,3 +1,13 @@
+<script lang="ts">
+import type { LibraryMediaItem } from '@/lib/libraryView'
+import type { SearchLibraryOption } from '@/lib/search'
+
+// Module-scoped caches survive route unmounts (e.g., Dashboard -> Movies -> Dashboard -> Movies)
+const libraryItemsCache = new Map<string, LibraryMediaItem[]>()
+let cachedLibraries: SearchLibraryOption[] | null = null
+let cachedVirtualLibraries: { id: string; name: string; media_type: string }[] | null = null
+</script>
+
 <script setup lang="ts">
 import {
   ArrowDownWideNarrow,
@@ -42,18 +52,16 @@ import {
   sortLibraryItems,
   type LibraryDisplayOptions,
   type LibraryFilterState,
-  type LibraryMediaItem,
   type LibrarySortKey,
   type LibraryViewMode,
   type ScrubberTick,
   type SortDirection,
 } from '@/lib/libraryView'
-import type { SearchLibraryItem, SearchLibraryOption } from '@/lib/search'
+import type { SearchLibraryItem } from '@/lib/search'
 import { useAuthStore } from '@/stores/auth'
 import { useShellStore } from '@/stores/shell'
 
 const PREFS_STORAGE_KEY = 'marquee.library.viewPrefs.v1'
-const libraryItemsCache = new Map<string, LibraryMediaItem[]>()
 
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -61,7 +69,7 @@ const router = useRouter()
 const shell = useShellStore()
 
 const items = shallowRef<LibraryMediaItem[]>([])
-const libraries = ref<SearchLibraryOption[]>([])
+const libraries = ref<SearchLibraryOption[]>(cachedLibraries ?? [])
 const search = ref('')
 const debouncedSearch = ref('')
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -122,7 +130,7 @@ const activeVirtualLibraryId = computed(() =>
   typeof route.params.virtualLibraryId === 'string' ? route.params.virtualLibraryId : '',
 )
 
-const virtualLibraries = ref<{ id: string; name: string; media_type: string }[]>([])
+const virtualLibraries = ref<{ id: string; name: string; media_type: string }[]>(cachedVirtualLibraries ?? [])
 
 const activeLibrary = computed(() =>
   libraries.value.find((l) => l.id === activeLibraryId.value) ?? null,
@@ -470,6 +478,8 @@ async function loadItems() {
     renderedLimit.value = INITIAL_RENDER_SIZE
     loading.value = false
   } else {
+    items.value = []
+    renderedLimit.value = INITIAL_RENDER_SIZE
     loading.value = true
   }
   error.value = null
@@ -511,6 +521,8 @@ async function loadLibraries() {
         '/api/v1/libraries/virtual?enabled_only=true',
       ).catch(() => []),
     ])
+    cachedLibraries = libs
+    cachedVirtualLibraries = vlibs
     libraries.value = libs
     virtualLibraries.value = vlibs
   } catch {
@@ -518,7 +530,10 @@ async function loadLibraries() {
   }
 }
 
+let scanStatusInFlight = false
 async function syncScanStatus() {
+  if (scanStatusInFlight) return
+  scanStatusInFlight = true
   try {
     const jobs = await apiFetch<
       {
@@ -554,6 +569,8 @@ async function syncScanStatus() {
     }
   } catch {
     // Non-fatal
+  } finally {
+    scanStatusInFlight = false
   }
 }
 
@@ -671,8 +688,9 @@ function onDocumentClick(e: MouseEvent) {
 onMounted(() => {
   loadPrefs()
   loadItems()
-  loadLibraries()
-  void syncScanStatus()
+  if (!cachedLibraries) {
+    loadLibraries()
+  }
   connectEvents()
   document.addEventListener('click', onDocumentClick)
 })
