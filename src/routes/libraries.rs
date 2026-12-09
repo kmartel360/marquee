@@ -488,38 +488,61 @@ struct SeasonView {
 struct MediaItemView {
     id: String,
     media_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tmdb_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tvdb_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     imdb_id: Option<String>,
     title: String,
     sort_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     year: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     backdrop_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     runtime_mins: Option<i32>,
     genres: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     content_rating: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     original_language: Option<String>,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     in_cinemas_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     digital_release_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     physical_release_date: Option<String>,
     minimum_availability: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     collection_tmdb_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     collection_name: Option<String>,
     series_type: String,
     use_season_folders: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     broadcast_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     network_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tvmaze_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     anilist_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     anidb_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mal_id: Option<i32>,
     episode_ordering: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tmdb_episode_group_id: Option<String>,
     aliases: Vec<String>,
     tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_metadata_sync_at: Option<String>,
     created_at: String,
     season_count: usize,
@@ -528,6 +551,7 @@ struct MediaItemView {
     versions: Vec<VersionTargetView>,
     seasons: Vec<SeasonView>,
     /// Populated on detail views (`GET /api/v1/library/items/{id}`) when a Recycle Bin path is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
     recycle_bin_path: Option<String>,
 }
 
@@ -5241,42 +5265,65 @@ async fn list_media_items(
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
 
-        let view = MediaItemView {
+        let compact_requested = query.compact.unwrap_or(false);
+        let compact_overview = if compact_requested {
+            item.overview.map(|s| {
+                let mut chars = s.chars();
+                let prefix: String = chars.by_ref().take(200).collect();
+                if chars.next().is_some() {
+                    format!("{prefix}…")
+                } else {
+                    prefix
+                }
+            })
+        } else {
+            item.overview
+        };
+
+        let mut view = MediaItemView {
             id: item.id,
             media_type: item.media_type,
             tmdb_id: item.tmdb_id,
-            tvdb_id: item.tvdb_id,
-            imdb_id: item.imdb_id,
+            tvdb_id: if compact_requested { None } else { item.tvdb_id },
+            imdb_id: if compact_requested { None } else { item.imdb_id },
             title: item.title,
             sort_title: item.sort_title,
             year: item.year,
-            overview: item.overview,
+            overview: compact_overview,
             poster_url: item.poster_url,
-            backdrop_url: item.backdrop_url,
+            backdrop_url: if compact_requested { None } else { item.backdrop_url },
             runtime_mins: item.runtime_mins,
             genres,
             content_rating: item.content_rating,
-            original_language: item.original_language,
+            original_language: if compact_requested { None } else { item.original_language },
             status: item.status,
-            in_cinemas_date: item.in_cinemas_date,
-            digital_release_date: item.digital_release_date,
-            physical_release_date: item.physical_release_date,
+            in_cinemas_date: if compact_requested { None } else { item.in_cinemas_date },
+            digital_release_date: if compact_requested { None } else { item.digital_release_date },
+            physical_release_date: if compact_requested { None } else { item.physical_release_date },
             minimum_availability: item.minimum_availability,
-            collection_tmdb_id: item.collection_tmdb_id,
+            collection_tmdb_id: if compact_requested { None } else { item.collection_tmdb_id },
             collection_name: item.collection_name,
             series_type: item.series_type,
             use_season_folders: item.use_season_folders,
-            broadcast_type: item.broadcast_type,
-            network_name: item.network_name,
-            tvmaze_id: item.tvmaze_id,
-            anilist_id: item.anilist_id,
-            anidb_id: item.anidb_id,
-            mal_id: item.mal_id,
+            broadcast_type: if compact_requested { None } else { item.broadcast_type },
+            network_name: if compact_requested { None } else { item.network_name },
+            tvmaze_id: if compact_requested { None } else { item.tvmaze_id },
+            anilist_id: if compact_requested { None } else { item.anilist_id },
+            anidb_id: if compact_requested { None } else { item.anidb_id },
+            mal_id: if compact_requested { None } else { item.mal_id },
             episode_ordering: item.episode_ordering,
-            tmdb_episode_group_id: item.tmdb_episode_group_id,
-            aliases: crate::library::anime::parse_aliases_json(&item.aliases_json),
+            tmdb_episode_group_id: if compact_requested { None } else { item.tmdb_episode_group_id },
+            aliases: if compact_requested {
+                Vec::new()
+            } else {
+                crate::library::anime::parse_aliases_json(&item.aliases_json)
+            },
             tags: parse_tags_json(&item.tags_json),
-            last_metadata_sync_at: item.last_metadata_sync_at.map(|d| d.to_rfc3339()),
+            last_metadata_sync_at: if compact_requested {
+                None
+            } else {
+                item.last_metadata_sync_at.map(|d| d.to_rfc3339())
+            },
             created_at: item.created_at.to_rfc3339(),
             season_count,
             episode_count,
@@ -5290,6 +5337,13 @@ async fn list_media_items(
             && !view_matches_virtual_library(&view, vl_mt, vl_rules)
         {
             continue;
+        }
+        // Strip file arrays after virtual-library matching when compact=true
+        if compact_requested {
+            for v in &mut view.versions {
+                v.files.clear();
+                v.folder_path.clear();
+            }
         }
         if let Some(tag_filter) = query
             .tag
