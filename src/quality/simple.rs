@@ -261,7 +261,9 @@ pub async fn save_simple_profile_config(
     let mut map = load_simple_profile_configs(db, secret_key).await?;
     map.insert(profile_id.to_string(), cfg.clone());
     let raw = serde_json::to_string(&map)?;
-    settings_store::set_setting(db, secret_key, SETTING_SIMPLE_PROFILES, &raw, false).await
+    settings_store::set_setting(db, secret_key, SETTING_SIMPLE_PROFILES, &raw, false).await?;
+    crate::library::lifecycle::invalidate_cutoff_met_for_profile(db, profile_id).await;
+    Ok(())
 }
 
 pub async fn delete_simple_profile_config(
@@ -298,7 +300,9 @@ pub async fn save_bad_groups_feed(
     feed: &BadGroupsFeed,
 ) -> Result<()> {
     let raw = serde_json::to_string(feed)?;
-    settings_store::set_setting(db, secret_key, SETTING_BAD_GROUPS_FEED, &raw, false).await
+    settings_store::set_setting(db, secret_key, SETTING_BAD_GROUPS_FEED, &raw, false).await?;
+    crate::library::lifecycle::invalidate_all_cutoff_met(db).await;
+    Ok(())
 }
 
 /// Extract clean release group names from TRaSH Guides JSON (`specifications[].name` / `fields.value`).

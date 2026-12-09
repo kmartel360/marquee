@@ -149,6 +149,7 @@ async fn create_movie_fixture(app: &TestApp, title: &str, year: i32) -> MovieFix
         edition: Set(None),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -2322,6 +2323,7 @@ async fn create_tv_fixture(
         edition: Set(None),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

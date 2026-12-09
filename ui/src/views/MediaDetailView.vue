@@ -1908,7 +1908,7 @@ watch(activeVersionId, () => {
           </CardHeader>
           <CardContent class="space-y-3">
             <div class="flex flex-col sm:flex-row gap-2">
-              <Input v-model="matchQuery" class="h-10 sm:h-9 flex-1 text-base sm:text-sm" :aria-label="t('media.fixMatchDrawer.searchAria')" @keyup.enter="searchFixMatch" />
+              <Input v-model="matchQuery" class="h-10 sm:h-9 flex-1 text-base sm:text-sm" :placeholder="t('media.fixMatchDrawer.searchPlaceholder')" :aria-label="t('media.fixMatchDrawer.searchAria')" @keyup.enter="searchFixMatch" />
               <Button size="sm" class="h-10 sm:h-9 shrink-0" @click="searchFixMatch">
                 <Search class="size-3.5" />
                 {{ t('media.fixMatchDrawer.searchButton') }}

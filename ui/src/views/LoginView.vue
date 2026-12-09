@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import {
-  Clapperboard,
   ExternalLink,
   Eye,
   EyeOff,
@@ -14,6 +13,7 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
+import MarqueeLogo from '@/components/MarqueeLogo.vue'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -201,7 +201,7 @@ async function startPlexLogin() {
     <div class="w-full max-w-sm space-y-6">
       <div class="flex items-center justify-center gap-3">
         <div class="flex size-10 items-center justify-center rounded-lg border bg-card shadow-xs">
-          <Clapperboard class="size-5 text-foreground" />
+          <MarqueeLogo class="size-6 text-foreground" />
         </div>
         <div>
           <h1 class="text-xl font-semibold tracking-tight">{{ t('common.appName') }}</h1>

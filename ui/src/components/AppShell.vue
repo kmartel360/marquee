@@ -4,7 +4,7 @@ import {
   BookOpen,
   Calendar,
   ChevronDown,
-  Clapperboard,
+  Compass,
   Download,
   FileSearch,
   Film,
@@ -32,6 +32,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import GlobalSearch from '@/components/GlobalSearch.vue'
+import MarqueeLogo from '@/components/MarqueeLogo.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { apiFetch, getBasePath } from '@/lib/api'
@@ -125,6 +126,7 @@ const settingsFilterQuery = ref('')
 
 let queueEventSource: EventSource | null = null
 let queuePollTimer: ReturnType<typeof setInterval> | null = null
+let healthPollTimer: ReturnType<typeof setInterval> | null = null
 
 const isSettingsRoute = computed(() => route.path.startsWith('/settings'))
 
@@ -246,7 +248,7 @@ watch(
 async function refreshUnmatchedBadge() {
   if (!auth.hasPermission('library.view')) return
   try {
-    const res = await apiFetch<{ total_count: number }>('/api/v1/library/unmatched')
+    const res = await apiFetch<{ total_count: number }>('/api/v1/library/unmatched?count_only=true')
     unmatchedCount.value = res.total_count ?? 0
   } catch {
     // non-fatal
@@ -282,9 +284,13 @@ onMounted(async () => {
   queuePollTimer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void refreshQueueBadge()
-      void refreshHealthBadge()
     }
   }, 15_000)
+  healthPollTimer = setInterval(() => {
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      void refreshHealthBadge()
+    }
+  }, 60_000)
 })
 
 onBeforeUnmount(() => {
@@ -298,6 +304,10 @@ onBeforeUnmount(() => {
   if (queuePollTimer) {
     clearInterval(queuePollTimer)
     queuePollTimer = null
+  }
+  if (healthPollTimer) {
+    clearInterval(healthPollTimer)
+    healthPollTimer = null
   }
 })
 
@@ -373,7 +383,7 @@ async function handleLogout() {
               class="flex min-w-0 items-center gap-2.5"
             >
               <div class="flex size-8 shrink-0 items-center justify-center rounded-md border bg-card">
-                <Clapperboard class="size-4" />
+                <MarqueeLogo class="size-5 text-foreground" />
               </div>
               <span
                 class="truncate font-semibold tracking-tight"
@@ -617,6 +627,25 @@ async function handleLogout() {
                   <Calendar class="size-4 shrink-0" />
                   <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
                     {{ t('nav.calendar') }}
+                  </span>
+                </span>
+              </RouterLink>
+              <RouterLink
+                to="/discover"
+                :title="t('nav.discover')"
+                :aria-label="t('nav.discover')"
+                class="relative flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
+                :class="[
+                  route.path === '/discover'
+                    ? 'bg-accent font-medium text-accent-foreground'
+                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                  shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                ]"
+              >
+                <span class="flex min-w-0 items-center gap-2.5">
+                  <Compass class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    {{ t('nav.discover') }}
                   </span>
                 </span>
               </RouterLink>

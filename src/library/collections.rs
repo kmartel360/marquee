@@ -609,6 +609,7 @@ pub async fn add_missing_movies(
             edition: Set(None),
             minimum_availability: Set(Some(min_avail.clone())),
             tags_json: Set("[]".to_string()),
+            cutoff_met: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         }

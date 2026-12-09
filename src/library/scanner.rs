@@ -287,6 +287,8 @@ pub async fn scan_library(
         "completed library scan"
     );
 
+    crate::library::lifecycle::invalidate_cutoff_met_for_library(db, &library.id).await;
+
     Ok(summary)
 }
 
@@ -665,6 +667,16 @@ pub async fn rescan_media_item(
         files_pruned = summary.files_pruned,
         "completed single-item folder rescan"
     );
+
+    let target_ids: Vec<String> = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&item.id))
+        .all(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    crate::library::lifecycle::invalidate_cutoff_met_for_targets(db, &target_ids).await;
 
     Ok(summary)
 }
@@ -1832,6 +1844,7 @@ async fn upsert_version_target(
         edition: Set(edition.map(str::to_string)),
         minimum_availability: Set(None),
         tags_json: Set(library.default_tags_json.clone()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

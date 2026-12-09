@@ -24,30 +24,21 @@ import {
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
-import AddMediaModal from '@/components/AddMediaModal.vue'
+import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
-import { formatRelativeTime } from '@/lib/format'
+import { formatRelativeTime, posterThumbUrl } from '@/lib/format'
 import {
   formatBytes,
-  getCutoffUnmetVersions,
-  getItemHdr,
-  getItemResolution,
-  getItemSizeBytes,
-  getMissingMonitoredVersions,
-  hasMissingMonitoredVersion,
-  isItemCutoffUnmet,
-  isItemMissing,
   summarizeRootFolderSpace,
-  type LibraryMediaItem,
   type LibraryRootFolder,
-  type VersionTargetSummary,
 } from '@/lib/libraryView'
 import {
   useDashboardStore,
+  type DashboardPresetId,
   type DashboardWidgetId,
 } from '@/stores/dashboard'
 import type { SearchLibraryItem, SearchLibraryOption } from '@/lib/search'
@@ -199,7 +190,145 @@ async function dismissSetupChecklist() {
   }
 }
 
-const items = ref<LibraryMediaItem[]>([])
+interface DashboardKpi {
+  movies_total: number
+  movies_on_disk: number
+  movies_wanted: number
+  tv_shows_total: number
+  tv_episodes_total: number
+  tv_episodes_on_disk: number
+  total_files: number
+  total_size_bytes: number
+  free_disk_bytes: number
+  total_disk_bytes: number
+  unmatched_count: number
+  health_error_count: number
+  health_warning_count: number
+}
+
+interface DashboardRecentItem {
+  id: string
+  title: string
+  year: number | null
+  media_type: string
+  poster_url: string | null
+  status: string
+  quality_badge: string | null
+  has_file: boolean
+  created_at: string
+}
+
+interface DashboardTriageItem {
+  id: string
+  title: string
+  year: number | null
+  media_type: string
+  tmdb_id: number | null
+  subtitle: string
+}
+
+interface DashboardLibraryStorage {
+  id: string
+  name: string
+  media_type: string
+  item_count: number
+  file_count: number
+  size_bytes: number
+}
+
+interface DashboardActivityEntry {
+  id: string
+  event_type: string
+  media_item_id: string | null
+  source_title: string
+  quality: string | null
+  indexer_name: string | null
+  download_client_name: string | null
+  reason: string | null
+  transfer_method: string | null
+  relative_path: string | null
+  created_at: string
+}
+
+interface DashboardHealthIssue {
+  id: string
+  severity: string
+  source: string
+  message: string
+  action_url?: string | null
+}
+
+interface DashboardServicesSummary {
+  download_clients_total: number
+  download_clients_enabled: number
+  download_clients_error: number
+  indexers_total: number
+  indexers_enabled: number
+  indexers_backoff: number
+  media_servers_total: number
+  media_servers_enabled: number
+  media_servers_error: number
+  health_issues: DashboardHealthIssue[]
+}
+
+interface DashboardOverviewResponse {
+  kpi: DashboardKpi
+  recently_added: DashboardRecentItem[]
+  triage: {
+    missing_total: number
+    missing: DashboardTriageItem[]
+    upgrades_total: number
+    upgrades: DashboardTriageItem[]
+    unmatched_total: number
+    unmatched: DashboardTriageItem[]
+  }
+  storage_libraries: DashboardLibraryStorage[]
+  recent_activity: DashboardActivityEntry[]
+  services: DashboardServicesSummary
+}
+
+interface CalendarEventItem {
+  id: string
+  kind: string
+  media_type: string
+  release_kind: string
+  date: string
+  media_item_id: string
+  media_title: string
+  year: number | null
+  network_name: string | null
+  season_number: number | null
+  episode_number: number | null
+  episode_title: string | null
+}
+
+interface DiscoverItem {
+  tmdb_id: number
+  media_type: string
+  title: string
+  year: number | null
+  release_date: string | null
+  overview: string | null
+  poster_url: string | null
+  vote_average: number | null
+  in_library: boolean
+  media_item_id: string | null
+  has_file: boolean
+  reason: string | null
+}
+
+interface DiscoverShelvesResponse {
+  tmdb_configured: boolean
+  plex_synced: boolean
+  shelves: { key: string; items: DiscoverItem[] }[]
+}
+
+const overview = ref<DashboardOverviewResponse | null>(null)
+const calendarEvents = ref<CalendarEventItem[]>([])
+const discoverData = ref<DiscoverShelvesResponse | null>(null)
+const loadingDiscover = ref(false)
+const discoverTab = ref<'foryou' | 'digital' | 'theaters' | 'physical' | 'tv'>('foryou')
+const addModalTarget = ref<AddMediaCandidate | null>(null)
 const libraries = ref<LibraryInfo[]>([])
 const queue = ref<QueueResponse | null>(null)
 const indexers = ref<IndexerSummary[]>([])
@@ -223,21 +352,34 @@ const triageTab = ref<'missing' | 'upgrades' | 'unmatched'>('missing')
 
 let eventSource: EventSource | null = null
 
-const movieItems = computed(() => items.value.filter((i) => i.media_type === 'movies'))
-const tvItems = computed(() => items.value.filter((i) => i.media_type !== 'movies'))
-
-const movieMissingCount = computed(() => movieItems.value.filter(isItemMissing).length)
-const movieUpgradeCount = computed(() => movieItems.value.filter(isItemCutoffUnmet).length)
-
-const tvTotalEps = computed(() => tvItems.value.reduce((s, i) => s + (i.episode_count ?? 0), 0))
-const tvAvailEps = computed(() => tvItems.value.reduce((s, i) => s + (i.available_episode_count ?? 0), 0))
-const tvContinuingCount = computed(() => tvItems.value.filter((i) => i.status.toLowerCase() === 'continuing').length)
-
-const totalStorageBytes = computed(() => items.value.reduce((s, i) => s + getItemSizeBytes(i), 0))
-
-const diskSummary = computed(() =>
-  summarizeRootFolderSpace(libraries.value.flatMap((lib) => lib.root_folders ?? [])),
+const totalIndexedTitles = computed(() =>
+  (overview.value?.kpi?.movies_total ?? 0) + (overview.value?.kpi?.tv_shows_total ?? 0),
 )
+const movieTotalCount = computed(() => overview.value?.kpi?.movies_total ?? 0)
+const movieMissingCount = computed(() => overview.value?.kpi?.movies_wanted ?? 0)
+const movieOnDiskCount = computed(() => overview.value?.kpi?.movies_on_disk ?? 0)
+const tvShowsCount = computed(() => overview.value?.kpi?.tv_shows_total ?? 0)
+const tvTotalEps = computed(() => overview.value?.kpi?.tv_episodes_total ?? 0)
+const tvAvailEps = computed(() => overview.value?.kpi?.tv_episodes_on_disk ?? 0)
+const unmatchedTotalCount = computed(() => overview.value?.kpi?.unmatched_count ?? 0)
+
+const totalStorageBytes = computed(() => overview.value?.kpi?.total_size_bytes ?? 0)
+
+const diskSummary = computed(() => {
+  const kpi = overview.value?.kpi
+  if (kpi && kpi.total_disk_bytes > 0) {
+    const usedBytes = Math.max(0, kpi.total_disk_bytes - kpi.free_disk_bytes)
+    const usedPct = Math.min(100, Math.round((usedBytes / kpi.total_disk_bytes) * 100))
+    return {
+      freeBytes: kpi.free_disk_bytes,
+      totalBytes: kpi.total_disk_bytes,
+      usedBytes,
+      usedPct,
+      volumeCount: libraries.value.length || 1,
+    }
+  }
+  return summarizeRootFolderSpace(libraries.value.flatMap((lib) => lib.root_folders ?? []))
+})
 
 function diskUsageTextClass(usedPct: number): string {
   if (usedPct >= 90) return 'text-destructive'
@@ -270,8 +412,15 @@ interface HealthWarning {
 
 const healthWarnings = computed<HealthWarning[]>(() => {
   const list: HealthWarning[] = []
+  for (const issue of overview.value?.services.health_issues ?? []) {
+    list.push({
+      source: issue.source,
+      message: issue.message,
+      to: issue.action_url || '/settings/system',
+    })
+  }
   for (const c of queue.value?.clients ?? []) {
-    if (!c.ok) {
+    if (!c.ok && !list.some((w) => w.source === c.client_name)) {
       list.push({
         source: c.client_name,
         message: c.error || t('dashboard.clientUnreachable'),
@@ -280,7 +429,7 @@ const healthWarnings = computed<HealthWarning[]>(() => {
     }
   }
   for (const idx of indexers.value) {
-    if (idx.enabled && idx.last_error) {
+    if (idx.enabled && idx.last_error && !list.some((w) => w.source === idx.name)) {
       list.push({
         source: idx.name,
         message: idx.last_error,
@@ -292,112 +441,184 @@ const healthWarnings = computed<HealthWarning[]>(() => {
 })
 
 const unhealthyIndexersCount = computed(() =>
-  indexers.value.filter((idx) => idx.enabled && Boolean(idx.last_error)).length,
+  Math.max(
+    overview.value?.services.indexers_backoff ?? 0,
+    indexers.value.filter((idx) => idx.enabled && Boolean(idx.last_error)).length,
+  ),
 )
 
 const totalWarnings = computed(() => healthWarnings.value.length)
 
-const healthCardTarget = computed(() => healthWarnings.value[0]?.to ?? '/settings/system')
+const healthCardTarget = computed(() => {
+  if (healthWarnings.value[0]?.to) return healthWarnings.value[0].to
+  if (unmatchedTotalCount.value > 0) return '/unmatched'
+  return '/settings/system'
+})
 
 const recentlyAdded = computed(() => {
-  const filtered = items.value.filter((i) => {
+  const list = overview.value?.recently_added ?? []
+  return list.filter((i) => {
     if (recentTab.value === 'movies') return i.media_type === 'movies'
     if (recentTab.value === 'tv') return i.media_type !== 'movies'
     return true
   })
-  return [...filtered]
-    .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0))
-    .slice(0, 14)
 })
 
-const allMissingItems = computed(() =>
-  items.value.filter((i) => isItemMissing(i) || hasMissingMonitoredVersion(i)),
-)
-const allUpgradeItems = computed(() => items.value.filter(isItemCutoffUnmet))
-const allUnmatchedItems = computed(() =>
-  items.value.filter(
-    (i) =>
-      !i.tmdb_id ||
-      (i.media_type !== 'movies' && i.versions.some((v) => v.files.some((f) => !f.episode_id))),
-  ),
-)
-
-const missingItems = computed(() => allMissingItems.value.slice(0, 8))
-const upgradeItems = computed(() => allUpgradeItems.value.slice(0, 8))
-const unmatchedItems = computed(() => allUnmatchedItems.value.slice(0, 8))
+const missingTotal = computed(() => overview.value?.triage.missing_total ?? 0)
+const upgradesTotal = computed(() => overview.value?.triage.upgrades_total ?? 0)
+const unmatchedItemsTotal = computed(() => overview.value?.triage.unmatched_total ?? 0)
 
 const activeTriageTotal = computed(() => {
-  if (triageTab.value === 'missing') return allMissingItems.value.length
-  if (triageTab.value === 'upgrades') return allUpgradeItems.value.length
-  return allUnmatchedItems.value.length
+  if (triageTab.value === 'missing') return missingTotal.value
+  if (triageTab.value === 'upgrades') return upgradesTotal.value
+  return unmatchedItemsTotal.value
 })
 
-const activeTriageItems = computed(() => {
-  if (triageTab.value === 'missing') return missingItems.value
-  if (triageTab.value === 'upgrades') return upgradeItems.value
-  return unmatchedItems.value
+const activeTriageItems = computed<DashboardTriageItem[]>(() => {
+  if (!overview.value) return []
+  if (triageTab.value === 'missing') return overview.value.triage.missing
+  if (triageTab.value === 'upgrades') return overview.value.triage.upgrades
+  return overview.value.triage.unmatched
 })
 
-function formatVersionLabel(v: VersionTargetSummary): string {
-  if (v.edition && !v.label.toLowerCase().includes(v.edition.toLowerCase())) {
-    return `${v.label} (${v.edition})`
-  }
-  return v.label
+const overnightActivity = computed(() => overview.value?.recent_activity ?? [])
+
+function activityDotClass(eventType: string): string {
+  const e = eventType.toLowerCase()
+  if (e === 'imported' || e === 'relocated') return 'bg-emerald-500'
+  if (e === 'upgraded') return 'bg-primary'
+  if (e === 'grabbed') return 'bg-sky-500'
+  if (e === 'failed' || e === 'blocklisted' || e === 'import_failed') return 'bg-destructive'
+  return 'bg-muted-foreground'
 }
 
-function triageSubtitle(item: LibraryMediaItem): string {
-  if (triageTab.value === 'upgrades') {
-    const labels = getCutoffUnmetVersions(item).map(formatVersionLabel)
-    return labels.join(' · ') || item.media_type
+function activitySummary(entry: DashboardActivityEntry): string {
+  const parts: string[] = []
+  if (entry.reason) {
+    parts.push(entry.reason)
+  } else if (entry.transfer_method) {
+    parts.push(`${entry.event_type} (${entry.transfer_method})`)
+  } else {
+    parts.push(entry.event_type)
   }
-  if (triageTab.value === 'missing') {
-    if (item.media_type !== 'movies' && (item.episode_count ?? 0) > 0) {
-      return t('dashboard.triage.episodesRatio', {
-        available: item.available_episode_count ?? 0,
-        total: item.episode_count,
-      })
+  if (entry.quality) parts.push(entry.quality)
+  if (entry.download_client_name) parts.push(entry.download_client_name)
+  else if (entry.indexer_name) parts.push(entry.indexer_name)
+  return parts.join(' · ')
+}
+
+function upcomingDateBadge(dateStr: string): { label: string; cls: string } {
+  const today = new Date()
+  const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  const tmrw = new Date(today)
+  tmrw.setDate(today.getDate() + 1)
+  const tmrwIso = `${tmrw.getFullYear()}-${String(tmrw.getMonth() + 1).padStart(2, '0')}-${String(tmrw.getDate()).padStart(2, '0')}`
+
+  if (dateStr === todayIso) {
+    return {
+      label: t('dashboard.upcomingWidget.today'),
+      cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
     }
-    const missingMonitored = getMissingMonitoredVersions(item)
-    const missingVersions = missingMonitored.length > 0
-      ? missingMonitored
-      : item.versions.filter((v) => v.files.length === 0)
-    const labels = missingVersions.map(formatVersionLabel)
-    return labels.join(' · ') || item.media_type
   }
-  if (!item.tmdb_id) {
-    return t('dashboard.triage.unmatchedTitle')
+  if (dateStr === tmrwIso) {
+    return {
+      label: t('dashboard.upcomingWidget.tomorrow'),
+      cls: 'border-primary/40 bg-primary/15 text-primary',
+    }
   }
-  const unmatchedVersions = item.versions.filter((v) => v.files.some((f) => !f.episode_id))
-  const labels = unmatchedVersions.map(formatVersionLabel)
-  return labels.join(' · ') || item.media_type
+  const parsed = new Date(`${dateStr}T12:00:00`)
+  const label = Number.isNaN(parsed.getTime())
+    ? dateStr
+    : parsed.toLocaleDateString(locale.value || undefined, { weekday: 'short', month: 'short', day: 'numeric' })
+  return {
+    label,
+    cls: 'border-border bg-muted/60 text-muted-foreground',
+  }
 }
 
-const upcomingItems = computed(() =>
-  items.value
-    .filter((i) => i.status.toLowerCase() === 'continuing' || i.status.toLowerCase() === 'announced' || i.status.toLowerCase() === 'in cinemas')
-    .slice(0, 8),
-)
+function formatCalendarEventSubtitle(ev: CalendarEventItem): string {
+  if (ev.kind === 'episode' && ev.season_number != null && ev.episode_number != null) {
+    const code = `S${String(ev.season_number).padStart(2, '0')}E${String(ev.episode_number).padStart(2, '0')}`
+    const parts = [code]
+    if (ev.episode_title) parts.push(ev.episode_title)
+    if (ev.network_name) parts.push(ev.network_name)
+    return parts.join(' · ')
+  }
+  return ev.release_kind.replace(/_/g, ' ')
+}
+
+const upcomingCalendarItems = computed(() => calendarEvents.value.slice(0, 8))
 
 const libraryStorageRows = computed(() => {
   const total = Math.max(1, totalStorageBytes.value)
-  return libraries.value.map((lib) => {
-    const libItems = items.value.filter((item) => item.versions.some((v) => v.library_id === lib.id))
-    const bytes = libItems.reduce(
-      (sum, item) =>
-        sum +
-        item.versions
-          .filter((v) => v.library_id === lib.id)
-          .reduce((vs, v) => vs + (v.total_size_bytes || 0), 0),
-      0,
+  const storageById = new Map((overview.value?.storage_libraries ?? []).map((s) => [s.id, s]))
+  if (libraries.value.length > 0) {
+    return libraries.value.map((lib) => {
+      const s = storageById.get(lib.id)
+      const bytes = s?.size_bytes ?? 0
+      return {
+        ...lib,
+        count: s?.item_count ?? 0,
+        bytes,
+        pct: Math.round((bytes / total) * 100),
+        disk: summarizeRootFolderSpace(lib.root_folders ?? []),
+      }
+    })
+  }
+  return (overview.value?.storage_libraries ?? []).map((s) => ({
+    id: s.id,
+    name: s.name,
+    media_type: s.media_type,
+    count: s.item_count,
+    bytes: s.size_bytes,
+    pct: Math.round((s.size_bytes / total) * 100),
+    disk: null,
+  }))
+})
+
+function applyPreset(preset: DashboardPresetId) {
+  dashboard.applyPreset(preset)
+}
+
+const isDiscoverWidgetEnabled = computed(() =>
+  dashboard.widgets.some((w) => w.id === 'discover' && w.enabled),
+)
+
+const activeDiscoverItems = computed<DiscoverItem[]>(() => {
+  const shelf = discoverData.value?.shelves.find((s) => s.key === discoverTab.value)
+  return shelf?.items ?? []
+})
+
+async function loadDiscoverShelves() {
+  if (!isDiscoverWidgetEnabled.value) return
+  loadingDiscover.value = true
+  try {
+    discoverData.value = await apiFetch<DiscoverShelvesResponse>(
+      '/api/v1/discover/shelves?shelves=foryou,digital,theaters,physical,tv&limit=10',
     )
-    return {
-      ...lib,
-      count: libItems.length,
-      bytes,
-      pct: Math.round((bytes / total) * 100),
-      disk: summarizeRootFolderSpace(lib.root_folders ?? []),
-    }
-  })
+  } catch {
+    // non-fatal
+  } finally {
+    loadingDiscover.value = false
+  }
+}
+
+function openAddFromDiscover(item: DiscoverItem) {
+  addModalTarget.value = {
+    tmdb_id: item.tmdb_id,
+    media_type: item.media_type === 'movies' ? 'movies' : 'tv',
+    title: item.title,
+    year: item.year,
+    poster_url: item.poster_url,
+    overview: item.overview,
+  }
+  showAddModal.value = true
+}
+
+watch(isDiscoverWidgetEnabled, (enabled) => {
+  if (enabled && !discoverData.value && !loadingDiscover.value) {
+    void loadDiscoverShelves()
+  }
 })
 
 function widgetTitle(id: DashboardWidgetId): string {
@@ -453,7 +674,11 @@ let noticeTimer: ReturnType<typeof setTimeout> | null = null
 
 async function onMediaAdded(created: SearchLibraryItem) {
   showAddModal.value = false
+  addModalTarget.value = null
   await loadDashboard()
+  if (isDiscoverWidgetEnabled.value) {
+    void loadDiscoverShelves()
+  }
   notice.value = t('library.addedNotice', { title: created.title })
   if (noticeTimer) clearTimeout(noticeTimer)
   noticeTimer = setTimeout(() => {
@@ -466,26 +691,69 @@ async function loadDashboard() {
   const seq = ++loadDashboardSeq
   loading.value = true
   error.value = null
+  const today = new Date()
+  const end = new Date(today)
+  end.setDate(today.getDate() + 14)
+  const fmt = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+  // Fire secondary widgets in parallel without blocking primary KPI/overview paint
+  void apiFetch<LibraryInfo[]>('/api/v1/libraries')
+    .then((libsRes) => {
+      if (seq === loadDashboardSeq) libraries.value = libsRes
+    })
+    .catch(() => {
+      if (seq === loadDashboardSeq) libraries.value = []
+    })
+
+  if (canViewQueue.value) {
+    void apiFetch<QueueResponse>('/api/v1/downloads/queue')
+      .then((queueRes) => {
+        if (seq === loadDashboardSeq) queue.value = queueRes
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) queue.value = null
+      })
+  } else {
+    queue.value = null
+  }
+
+  if (canManageSystem.value) {
+    void apiFetch<IndexerSummary[]>('/api/v1/indexers')
+      .then((idxRes) => {
+        if (seq === loadDashboardSeq) indexers.value = idxRes
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) indexers.value = []
+      })
+    void apiFetch<TaskSummary[]>('/api/v1/system/tasks')
+      .then((taskRes) => {
+        if (seq === loadDashboardSeq) tasks.value = taskRes
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) tasks.value = []
+      })
+  } else {
+    indexers.value = []
+    tasks.value = []
+  }
+
+  if (canViewCalendar.value) {
+    void apiFetch<{ events: CalendarEventItem[] }>(`/api/v1/calendar?start=${fmt(today)}&end=${fmt(end)}`)
+      .then((calRes) => {
+        if (seq === loadDashboardSeq) calendarEvents.value = calRes.events ?? []
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) calendarEvents.value = []
+      })
+  } else {
+    calendarEvents.value = []
+  }
+
   try {
-    const [itemsRes, libsRes, queueRes, idxRes, taskRes] = await Promise.all([
-      apiFetch<LibraryMediaItem[]>('/api/v1/library/items').catch(() => []),
-      apiFetch<LibraryInfo[]>('/api/v1/libraries').catch(() => []),
-      canViewQueue.value
-        ? apiFetch<QueueResponse>('/api/v1/downloads/queue').catch(() => null)
-        : Promise.resolve(null),
-      canManageSystem.value
-        ? apiFetch<IndexerSummary[]>('/api/v1/indexers').catch(() => [])
-        : Promise.resolve([]),
-      canManageSystem.value
-        ? apiFetch<TaskSummary[]>('/api/v1/system/tasks').catch(() => [])
-        : Promise.resolve([]),
-    ])
+    const overviewRes = await apiFetch<DashboardOverviewResponse>('/api/v1/dashboard').catch(() => null)
     if (seq !== loadDashboardSeq) return
-    items.value = itemsRes
-    libraries.value = libsRes
-    queue.value = queueRes
-    indexers.value = idxRes
-    tasks.value = taskRes
+    overview.value = overviewRes && overviewRes.kpi ? overviewRes : null
   } catch (err) {
     if (seq !== loadDashboardSeq) return
     error.value = err instanceof ApiError ? formatApiError(err, 'dashboard.loadFailed') : t('dashboard.loadFailed')
@@ -527,7 +795,10 @@ async function runTaskNow(task: TaskSummary) {
   }
 }
 
+let lastScanStatusSyncAt = 0
+
 async function syncScanStatus() {
+  lastScanStatusSyncAt = Date.now()
   try {
     const jobs = await apiFetch<
       {
@@ -566,7 +837,9 @@ function connectEvents() {
   eventSource?.close()
   eventSource = new EventSource(`${getBasePath()}/api/v1/events`)
   eventSource.addEventListener('connected', () => {
-    void syncScanStatus()
+    if (Date.now() - lastScanStatusSyncAt > 5_000) {
+      void syncScanStatus()
+    }
   })
   eventSource.addEventListener('scan_started', (ev) => {
     try {
@@ -666,8 +939,9 @@ watch(recentlyAdded, () => {
 })
 
 onMounted(() => {
-  dashboard.init()
+  dashboard.init(auth.user?.preferences?.dashboard)
   loadDashboard()
+  void loadDiscoverShelves()
   loadOnboardingChecklist()
   void syncScanStatus()
   connectEvents()
@@ -691,7 +965,7 @@ onBeforeUnmount(() => {
           {{
             t('dashboard.overviewSummary', {
               libraries: t('dashboard.overviewLibraries', libraries.length),
-              titles: t('dashboard.overviewTitles', items.length),
+              titles: t('dashboard.overviewTitles', totalIndexedTitles),
             })
           }}
         </p>
@@ -830,7 +1104,22 @@ onBeforeUnmount(() => {
           </Button>
         </div>
       </CardHeader>
-      <CardContent>
+      <CardContent class="space-y-3">
+        <div class="flex flex-wrap items-center gap-2 border-b pb-3 text-xs">
+          <span class="font-medium text-muted-foreground">{{ t('dashboard.customizePanel.presetsLabel') }}</span>
+          <Button size="sm" variant="outline" class="h-9 sm:h-7 text-xs" @click="applyPreset('focused')">
+            {{ t('dashboard.customizePanel.presetFocused') }}
+          </Button>
+          <Button size="sm" variant="outline" class="h-9 sm:h-7 text-xs" @click="applyPreset('balanced')">
+            {{ t('dashboard.customizePanel.presetBalanced') }}
+          </Button>
+          <Button size="sm" variant="outline" class="h-9 sm:h-7 text-xs" @click="applyPreset('discover')">
+            {{ t('dashboard.customizePanel.presetDiscover') }}
+          </Button>
+          <Button size="sm" variant="outline" class="h-9 sm:h-7 text-xs" @click="applyPreset('complete')">
+            {{ t('dashboard.customizePanel.presetComplete') }}
+          </Button>
+        </div>
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
           <label
             v-for="w in dashboard.widgets"
@@ -906,7 +1195,7 @@ onBeforeUnmount(() => {
 
     <!-- Initial Skeleton Loading State -->
     <div
-      v-if="loading && items.length === 0 && libraries.length === 0"
+      v-if="loading && !overview && libraries.length === 0"
       aria-busy="true"
       class="space-y-5"
     >
@@ -1035,13 +1324,13 @@ onBeforeUnmount(() => {
                   <Film class="size-3.5 shrink-0" />
                   <span class="truncate">{{ t('common.movies') }}</span>
                 </span>
-                <span v-if="movieItems.length > 0" class="shrink-0 font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                  {{ Math.round(((movieItems.length - movieMissingCount) / movieItems.length) * 100) }}%
+                <span v-if="movieTotalCount > 0" class="shrink-0 font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {{ Math.round((movieOnDiskCount / movieTotalCount) * 100) }}%
                 </span>
               </div>
-              <div class="mt-1.5 font-mono text-xl font-bold tabular-nums">{{ movieItems.length }}</div>
+              <div class="mt-1.5 font-mono text-xl font-bold tabular-nums">{{ movieTotalCount }}</div>
               <p class="mt-1 truncate text-xs tabular-nums text-muted-foreground">
-                {{ t('dashboard.kpi.moviesSummary', { missing: movieMissingCount, upgrades: movieUpgradeCount }) }}
+                {{ t('dashboard.kpi.moviesSummary', { missing: movieMissingCount, upgrades: upgradesTotal }) }}
               </p>
             </Card>
           </component>
@@ -1064,9 +1353,9 @@ onBeforeUnmount(() => {
                   {{ Math.round((tvAvailEps / tvTotalEps) * 100) }}%
                 </span>
               </div>
-              <div class="mt-1.5 font-mono text-xl font-bold tabular-nums">{{ tvItems.length }}</div>
+              <div class="mt-1.5 font-mono text-xl font-bold tabular-nums">{{ tvShowsCount }}</div>
               <p class="mt-1 truncate text-xs tabular-nums text-muted-foreground">
-                {{ t('dashboard.kpi.tvSummary', { available: tvAvailEps, total: tvTotalEps, airing: tvContinuingCount }) }}
+                {{ t('dashboard.kpi.tvEpisodesSummary', { available: tvAvailEps, total: tvTotalEps }) }}
               </p>
             </Card>
           </component>
@@ -1120,6 +1409,13 @@ onBeforeUnmount(() => {
               <span v-else class="shrink-0 font-mono tabular-nums">{{ t('dashboard.kpi.libsShort', { count: libraries.length }) }}</span>
             </div>
             <div class="mt-1.5 font-mono text-xl font-bold tabular-nums">{{ formatBytes(totalStorageBytes) }}</div>
+            <div v-if="diskSummary" class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                class="h-full transition-all"
+                :class="diskUsageBarClass(diskSummary.usedPct)"
+                :style="{ width: `${diskSummary.usedPct}%` }"
+              />
+            </div>
             <p class="mt-1 truncate text-xs tabular-nums text-muted-foreground">
               <template v-if="diskSummary">
                 {{ t('dashboard.kpi.freeAndTotal', { free: formatBytes(diskSummary.freeBytes), total: formatBytes(diskSummary.totalBytes) }) }}
@@ -1129,41 +1425,185 @@ onBeforeUnmount(() => {
           </Card>
 
           <component
-            :is="canManageSystem ? RouterLink : 'div'"
-            :to="canManageSystem ? healthCardTarget : undefined"
+            :is="canManageSystem || unmatchedTotalCount > 0 ? RouterLink : 'div'"
+            :to="canManageSystem || unmatchedTotalCount > 0 ? healthCardTarget : undefined"
             class="col-span-2 block min-w-0 sm:col-span-1"
           >
             <Card
               class="h-full p-3.5 transition-colors"
-              :class="canManageSystem ? 'hover:border-primary/50' : ''"
+              :class="canManageSystem || unmatchedTotalCount > 0 ? 'hover:border-primary/50' : ''"
             >
               <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                 <span>{{ t('dashboard.kpi.health') }}</span>
                 <span
                   class="shrink-0 font-mono tabular-nums"
-                  :class="totalWarnings > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'"
+                  :class="totalWarnings > 0 || unmatchedTotalCount > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'"
                 >
-                  {{ totalWarnings > 0 ? t('dashboard.kpi.warnCount', { count: totalWarnings }) : t('dashboard.kpi.ok') }}
+                  {{
+                    totalWarnings > 0
+                      ? t('dashboard.kpi.warnCount', { count: totalWarnings })
+                      : unmatchedTotalCount > 0
+                        ? t('dashboard.kpi.unmatchedShort', { count: unmatchedTotalCount })
+                        : t('dashboard.kpi.ok')
+                  }}
                 </span>
               </div>
               <div class="mt-1.5 text-xl font-bold">
-                {{ totalWarnings > 0 ? t('dashboard.kpi.attention') : t('dashboard.kpi.healthy') }}
+                {{
+                  totalWarnings > 0
+                    ? t('dashboard.kpi.attention')
+                    : unmatchedTotalCount > 0
+                      ? t('dashboard.kpi.unmatchedHeading', { count: unmatchedTotalCount })
+                      : t('dashboard.kpi.healthy')
+                }}
               </div>
               <p
                 class="mt-1 truncate text-xs"
-                :class="totalWarnings > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'"
+                :class="totalWarnings > 0 || unmatchedTotalCount > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'"
               >
                 <template v-if="healthWarnings[0]">
                   {{ healthWarnings[0].source }}: {{ healthWarnings[0].message }}
                 </template>
+                <template v-else-if="unmatchedTotalCount > 0">
+                  {{ t('dashboard.triage.reviewUnmatched') }}
+                </template>
                 <template v-else-if="canManageSystem">
-                  {{ t('dashboard.kpi.activeIndexers', { count: indexers.filter((i) => i.enabled).length }) }}
+                  {{ t('dashboard.kpi.activeIndexers', { count: overview?.services.indexers_enabled ?? indexers.filter((i) => i.enabled).length }) }}
                 </template>
                 <template v-else>{{ t('dashboard.kpi.servicesOnline') }}</template>
               </p>
             </Card>
           </component>
         </div>
+
+        <!-- WIDGET: DISCOVER RAIL -->
+        <Card v-else-if="w.id === 'discover'">
+          <CardHeader class="flex flex-col gap-2.5 space-y-0 pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div class="flex flex-wrap items-center gap-2">
+              <CardTitle class="flex items-center gap-1.5 text-sm">
+                <Sparkles class="size-4 text-primary" />
+                {{ t('dashboard.widgets.discover.title') }}
+              </CardTitle>
+              <Badge
+                v-if="discoverData?.plex_synced"
+                variant="outline"
+                class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
+              >
+                {{ t('discover.plexSynced') }}
+              </Badge>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="scrollbar-none max-w-full overflow-x-auto">
+                <div
+                  role="tablist"
+                  :aria-label="t('discover.title')"
+                  class="flex w-max items-center rounded-md border bg-background p-0.5 text-xs whitespace-nowrap"
+                >
+                  <button
+                    v-for="tab in ([
+                      { id: 'foryou', label: t('discover.shelves.foryouShort') },
+                      { id: 'digital', label: t('discover.shelves.digitalShort') },
+                      { id: 'theaters', label: t('discover.shelves.theatersShort') },
+                      { id: 'physical', label: t('discover.shelves.physicalShort') },
+                      { id: 'tv', label: t('discover.shelves.tvShort') },
+                    ] as const)"
+                    :key="tab.id"
+                    type="button"
+                    role="tab"
+                    :aria-selected="discoverTab === tab.id"
+                    class="min-h-10 sm:min-h-7 cursor-pointer rounded px-2.5 py-1 transition-colors"
+                    :class="discoverTab === tab.id ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
+                    @click="discoverTab = tab.id"
+                  >
+                    {{ tab.label }}
+                  </button>
+                </div>
+              </div>
+              <RouterLink
+                to="/discover"
+                class="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                {{ t('discover.browseAll') }}
+              </RouterLink>
+            </div>
+          </CardHeader>
+          <CardContent>
+            <div v-if="loadingDiscover" class="py-6 text-center text-xs text-muted-foreground">
+              {{ t('common.loading') }}
+            </div>
+            <div
+              v-else-if="discoverData && !discoverData.tmdb_configured"
+              class="py-6 text-center text-xs text-muted-foreground"
+            >
+              {{ t('discover.tmdbRequired') }}
+            </div>
+            <div v-else-if="activeDiscoverItems.length === 0" class="py-6 text-center text-xs text-muted-foreground">
+              {{ t('discover.emptyShelf') }}
+            </div>
+            <div v-else class="scrollbar-none flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1">
+              <div
+                v-for="item in activeDiscoverItems"
+                :key="`${item.media_type}:${item.tmdb_id}`"
+                class="group w-28 shrink-0 snap-start overflow-hidden rounded-md border bg-background transition-colors hover:border-primary/60 sm:w-32 md:w-36"
+              >
+                <component
+                  :is="item.in_library && item.media_item_id ? RouterLink : 'button'"
+                  :to="item.in_library && item.media_item_id ? `/media/${item.media_item_id}` : undefined"
+                  :type="item.in_library && item.media_item_id ? undefined : 'button'"
+                  class="block w-full text-left cursor-pointer"
+                  @click="!item.in_library && canManageLibraries ? openAddFromDiscover(item) : undefined"
+                >
+                  <div class="relative aspect-[2/3] w-full bg-muted">
+                    <img
+                      v-if="item.poster_url"
+                      :src="posterThumbUrl(item.poster_url)"
+                      :alt="item.title"
+                      class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                    <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
+                      {{ item.title }}
+                    </div>
+                    <div class="absolute left-1.5 top-1.5">
+                      <Badge
+                        v-if="item.has_file"
+                        class="bg-emerald-600/90 px-1.5 py-0 text-[10px] text-white"
+                      >
+                        {{ t('discover.statusOnDisk') }}
+                      </Badge>
+                      <Badge
+                        v-else-if="item.in_library"
+                        class="bg-amber-500/90 px-1.5 py-0 text-[10px] text-amber-950"
+                      >
+                        {{ t('discover.statusWanted') }}
+                      </Badge>
+                      <Badge
+                        v-else-if="canManageLibraries"
+                        class="bg-primary/90 px-1.5 py-0 text-[10px] text-primary-foreground"
+                      >
+                        {{ t('discover.statusAdd') }}
+                      </Badge>
+                    </div>
+                    <Badge
+                      v-if="item.vote_average"
+                      variant="secondary"
+                      class="absolute right-1.5 top-1.5 bg-background/85 px-1.5 py-0 text-[10px] tabular-nums backdrop-blur-xs"
+                    >
+                      ★ {{ item.vote_average.toFixed(1) }}
+                    </Badge>
+                  </div>
+                  <div class="p-2">
+                    <p class="truncate text-xs font-medium">{{ item.title }}</p>
+                    <p class="mt-0.5 truncate text-[11px] text-muted-foreground">
+                      {{ item.reason || item.year || '—' }}
+                    </p>
+                  </div>
+                </component>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
 
         <!-- WIDGET: RECENTLY ADDED SHELF -->
         <Card v-else-if="w.id === 'recent'">
@@ -1230,7 +1670,7 @@ onBeforeUnmount(() => {
           </CardHeader>
           <CardContent>
             <div v-if="recentlyAdded.length === 0" class="flex flex-col items-center gap-2 py-6 text-center text-xs text-muted-foreground">
-              <template v-if="items.length === 0">
+              <template v-if="totalIndexedTitles === 0">
                 <p>{{ t('dashboard.recent.emptyNoMedia') }}</p>
                 <Button v-if="canManageLibraries" as-child size="sm" variant="outline" class="h-10 sm:h-8 text-xs">
                   <RouterLink to="/settings/libraries">{{ t('library.configureLibraries') }}</RouterLink>
@@ -1269,20 +1709,18 @@ onBeforeUnmount(() => {
                   <div class="relative aspect-[2/3] w-full bg-muted">
                     <img
                       v-if="item.poster_url"
-                      :src="item.poster_url"
+                      :src="posterThumbUrl(item.poster_url)"
                       :alt="item.title"
                       class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       loading="lazy"
+                      decoding="async"
                     />
                     <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
                       {{ item.title }}
                     </div>
                     <div class="absolute right-1.5 top-1.5 flex flex-col items-end gap-1">
-                      <Badge v-if="getItemResolution(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] backdrop-blur-xs">
-                        {{ getItemResolution(item) }}
-                      </Badge>
-                      <Badge v-if="getItemHdr(item)" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-400 backdrop-blur-xs">
-                        {{ getItemHdr(item) }}
+                      <Badge v-if="item.quality_badge" variant="secondary" class="bg-background/85 px-1.5 py-0 text-[10px] backdrop-blur-xs">
+                        {{ item.quality_badge }}
                       </Badge>
                     </div>
                   </div>
@@ -1295,6 +1733,46 @@ onBeforeUnmount(() => {
                 </RouterLink>
               </div>
             </div>
+          </CardContent>
+        </Card>
+
+        <!-- WIDGET: OVERNIGHT ACTIVITY -->
+        <Card v-else-if="w.id === 'overnight'">
+          <CardHeader class="flex flex-col gap-2 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
+            <CardTitle class="text-sm">{{ t('dashboard.widgets.overnight.title') }}</CardTitle>
+            <RouterLink
+              v-if="canViewQueue"
+              to="/queue"
+              class="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              {{ t('dashboard.overnightWidget.historyLink') }}
+            </RouterLink>
+          </CardHeader>
+          <CardContent class="space-y-1.5 text-xs">
+            <div v-if="overnightActivity.length === 0" class="py-6 text-center text-muted-foreground">
+              {{ t('dashboard.overnightWidget.empty') }}
+            </div>
+            <component
+              :is="entry.media_item_id ? RouterLink : 'div'"
+              v-for="entry in overnightActivity"
+              :key="entry.id"
+              :to="entry.media_item_id ? `/media/${entry.media_item_id}` : undefined"
+              class="flex min-h-11 sm:min-h-10 items-center justify-between gap-2.5 rounded-md px-2.5 py-2 transition-colors"
+              :class="entry.media_item_id ? 'hover:bg-accent/50' : ''"
+            >
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span class="size-2 shrink-0 rounded-full" :class="activityDotClass(entry.event_type)" />
+                <div class="min-w-0">
+                  <p class="truncate font-medium">{{ entry.source_title }}</p>
+                  <p class="truncate text-[11px] text-muted-foreground">
+                    {{ activitySummary(entry) }}
+                  </p>
+                </div>
+              </div>
+              <span class="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                {{ formatRelativeTime(entry.created_at, Date.now(), locale) }}
+              </span>
+            </component>
           </CardContent>
         </Card>
 
@@ -1369,7 +1847,7 @@ onBeforeUnmount(() => {
                   :class="triageTab === 'missing' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
                   @click="triageTab = 'missing'"
                 >
-                  {{ t('dashboard.triage.tabMissing', { count: allMissingItems.length }) }}
+                  {{ t('dashboard.triage.tabMissing', { count: missingTotal }) }}
                 </button>
                 <button
                   type="button"
@@ -1379,7 +1857,7 @@ onBeforeUnmount(() => {
                   :class="triageTab === 'upgrades' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
                   @click="triageTab = 'upgrades'"
                 >
-                  {{ t('dashboard.triage.tabUpgrades', { count: allUpgradeItems.length }) }}
+                  {{ t('dashboard.triage.tabUpgrades', { count: upgradesTotal }) }}
                 </button>
                 <button
                   type="button"
@@ -1389,7 +1867,7 @@ onBeforeUnmount(() => {
                   :class="triageTab === 'unmatched' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
                   @click="triageTab = 'unmatched'"
                 >
-                  {{ t('dashboard.triage.tabUnmatched', { count: allUnmatchedItems.length }) }}
+                  {{ t('dashboard.triage.tabUnmatched', { count: unmatchedItemsTotal }) }}
                 </button>
               </div>
             </div>
@@ -1413,13 +1891,13 @@ onBeforeUnmount(() => {
                     {{ item.title }} <span v-if="item.year" class="text-muted-foreground">({{ item.year }})</span>
                   </p>
                   <p class="truncate text-[11px] text-muted-foreground">
-                    {{ triageSubtitle(item) }}
+                    {{ item.subtitle }}
                   </p>
                 </div>
                 <Badge variant="outline" class="shrink-0 text-[10px]">{{ t('dashboard.triage.inspect') }}</Badge>
               </RouterLink>
               <div
-                v-if="triageTab === 'unmatched' && allUnmatchedItems.length > 0"
+                v-if="triageTab === 'unmatched' && unmatchedItemsTotal > 0"
                 class="flex items-center justify-between pt-2 text-[11px] text-muted-foreground tabular-nums"
               >
                 <span>{{ t('dashboard.triage.showingOf', { shown: activeTriageItems.length, total: activeTriageTotal }) }}</span>
@@ -1574,8 +2052,23 @@ onBeforeUnmount(() => {
                   {{ idx.name }}: {{ idx.last_error }}
                 </p>
               </div>
+              <div v-if="canManageSystem && (overview?.services.media_servers_total ?? 0) > 0" class="flex items-center justify-between gap-2 py-1">
+                <span class="flex min-w-0 items-center gap-2">
+                  <span
+                    class="size-2 shrink-0 rounded-full"
+                    :class="(overview?.services.media_servers_error ?? 0) > 0 ? 'bg-amber-400' : 'bg-emerald-400'"
+                  />
+                  <span class="truncate font-medium">{{ t('dashboard.servicesWidget.mediaServers') }}</span>
+                </span>
+                <RouterLink
+                  to="/settings/media-servers"
+                  class="shrink-0 font-mono tabular-nums text-muted-foreground hover:underline"
+                >
+                  {{ t('dashboard.servicesWidget.enabledCount', { count: overview?.services.media_servers_enabled ?? 0 }) }}
+                </RouterLink>
+              </div>
               <p
-                v-if="(queue?.clients ?? []).length === 0 && (!canManageSystem || indexers.length === 0)"
+                v-if="(queue?.clients ?? []).length === 0 && (!canManageSystem || (indexers.length === 0 && (overview?.services.media_servers_total ?? 0) === 0))"
                 class="py-3 text-center text-muted-foreground"
               >
                 {{ t('dashboard.servicesWidget.empty') }}
@@ -1584,7 +2077,7 @@ onBeforeUnmount(() => {
           </CardContent>
         </Card>
 
-        <!-- WIDGET: UPCOMING RELEASES -->
+        <!-- WIDGET: UPCOMING RELEASES (NEXT 14 DAYS) -->
         <Card v-else-if="w.id === 'upcoming'">
           <CardHeader class="flex flex-col gap-2 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
             <CardTitle class="text-sm">{{ t('dashboard.upcomingWidget.title') }}</CardTitle>
@@ -1596,18 +2089,33 @@ onBeforeUnmount(() => {
               {{ t('dashboard.upcomingWidget.calendarLink') }}
             </RouterLink>
           </CardHeader>
-          <CardContent class="space-y-1 text-xs">
-            <div v-if="upcomingItems.length === 0" class="py-4 text-center text-muted-foreground">
+          <CardContent class="space-y-1.5 text-xs">
+            <div v-if="upcomingCalendarItems.length === 0" class="py-4 text-center text-muted-foreground">
               {{ t('dashboard.upcomingWidget.empty') }}
             </div>
             <RouterLink
-              v-for="item in upcomingItems"
-              :key="item.id"
-              :to="`/media/${item.id}`"
-              class="flex min-h-11 sm:min-h-8 items-center justify-between gap-2 rounded-md px-2.5 py-2 sm:py-1.5 transition-colors hover:bg-accent/50"
+              v-for="ev in upcomingCalendarItems"
+              :key="ev.id"
+              :to="`/media/${ev.media_item_id}`"
+              class="flex min-h-11 sm:min-h-10 items-center justify-between gap-2.5 rounded-md px-2.5 py-2 transition-colors hover:bg-accent/50"
             >
-              <span class="min-w-0 truncate font-medium">{{ item.title }}</span>
-              <Badge variant="outline" class="shrink-0 text-[10px] capitalize">{{ item.status }}</Badge>
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span
+                  class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tabular-nums"
+                  :class="upcomingDateBadge(ev.date).cls"
+                >
+                  {{ upcomingDateBadge(ev.date).label }}
+                </span>
+                <div class="min-w-0">
+                  <p class="truncate font-medium">{{ ev.media_title }}</p>
+                  <p class="truncate text-[11px] text-muted-foreground capitalize">
+                    {{ formatCalendarEventSubtitle(ev) }}
+                  </p>
+                </div>
+              </div>
+              <Badge variant="outline" class="shrink-0 text-[10px] uppercase">
+                {{ ev.media_type === 'movies' ? t('common.mediaTypes.movies') : t('common.mediaTypes.tv') }}
+              </Badge>
             </RouterLink>
           </CardContent>
         </Card>
@@ -1663,8 +2171,9 @@ onBeforeUnmount(() => {
 
     <AddMediaModal
       :open="showAddModal"
+      :target="addModalTarget"
       :libraries="libraries"
-      @close="showAddModal = false"
+      @close="showAddModal = false; addModalTarget = null"
       @added="onMediaAdded"
     />
   </div>

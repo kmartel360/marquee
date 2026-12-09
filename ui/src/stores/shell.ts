@@ -56,18 +56,26 @@ export const useShellStore = defineStore('shell', () => {
     setSidebarCollapsed(!sidebarCollapsed.value)
   }
 
+  let pendingRefresh: Promise<void> | null = null
+
   async function refreshLibraries() {
-    try {
-      const [libs, vlibs] = await Promise.all([
-        apiFetch<SidebarLibrary[]>('/api/v1/libraries'),
-        apiFetch<SidebarVirtualLibrary[]>('/api/v1/libraries/virtual?enabled_only=true').catch(() => []),
-      ])
-      libraries.value = libs.filter((l) => l.enabled !== false)
-      virtualLibraries.value = vlibs.filter((v) => v.enabled)
-      librariesLoaded.value = true
-    } catch {
-      // Sidebar gracefully degrades if user lacks library.view
-    }
+    if (pendingRefresh) return pendingRefresh
+    pendingRefresh = (async () => {
+      try {
+        const [libs, vlibs] = await Promise.all([
+          apiFetch<SidebarLibrary[]>('/api/v1/libraries'),
+          apiFetch<SidebarVirtualLibrary[]>('/api/v1/libraries/virtual?enabled_only=true').catch(() => []),
+        ])
+        libraries.value = libs.filter((l) => l.enabled !== false)
+        virtualLibraries.value = vlibs.filter((v) => v.enabled)
+        librariesLoaded.value = true
+      } catch {
+        // Sidebar gracefully degrades if user lacks library.view
+      } finally {
+        pendingRefresh = null
+      }
+    })()
+    return pendingRefresh
   }
 
   return {

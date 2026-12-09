@@ -621,6 +621,7 @@ async fn step2_filters_pagination_lookup_files_wanted_and_tags_work() {
             edition: Set(None),
             minimum_availability: Set(None),
             tags_json: Set("[]".to_string()),
+            cutoff_met: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         }

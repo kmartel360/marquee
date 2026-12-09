@@ -185,6 +185,7 @@ async fn media_management_settings_import_hardlink_sidecars_recycle_and_organize
         edition: Set(Some("IMAX".to_string())),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -704,6 +705,7 @@ async fn simple_naming_template_disambiguates_multi_version_imports_and_organize
             edition: Set(edition),
             minimum_availability: Set(None),
             tags_json: Set("[]".to_string()),
+            cutoff_met: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         }
@@ -1042,6 +1044,7 @@ async fn obfuscated_import_and_reorganize_preserves_edition_and_original_filenam
         edition: Set(None),
         minimum_availability: Set(None),
         tags_json: Set("[]".into()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -1839,6 +1842,7 @@ async fn blast_radius_poisoned_relative_path_cannot_wipe_root_folder() {
         edition: Set(None),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

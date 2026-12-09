@@ -47,14 +47,18 @@ pub async fn connect_and_migrate(config: &Config) -> Result<DatabaseConnection> 
             })?;
         }
 
-        // Apply WAL, foreign_keys, synchronous, and busy_timeout to EVERY pooled SQLite connection.
+        // Apply WAL, foreign_keys, synchronous, busy_timeout, and read-performance pragmas
+        // to EVERY pooled SQLite connection.
         let sqlite_opts = SqliteConnectOptions::from_str(&url)
             .context("Invalid SQLite database URL")?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(10));
+            .busy_timeout(Duration::from_secs(10))
+            .pragma("cache_size", "-32000")
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "134217728");
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)

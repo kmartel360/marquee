@@ -1,4 +1,8 @@
-# Marquee
+<p align="center">
+  <img src="./ui/public/favicon.svg" alt="Marquee" width="72" height="72" />
+</p>
+
+<h1 align="center">Marquee</h1>
 
 **Marquee** is a single-binary, self-contained **Rust + embedded Vue 3** media management application designed to unify Movies & TV management (libraries, quality profiles, indexers, download clients, media servers, and notifications) on top of community-grade authentication and reverse-proxy reliability.
 

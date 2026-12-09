@@ -425,6 +425,7 @@ async fn update_profile(
             .map_err(AppError::Internal)?;
         profile.simple_config = Some(simple_cfg);
     } else {
+        crate::library::lifecycle::invalidate_cutoff_met_for_profile(&state.db, &profile.id).await;
         let simple_map = load_simple_profile_configs(&state.db, &state.secret_key)
             .await
             .unwrap_or_default();
@@ -451,6 +452,7 @@ async fn delete_profile(
         return Err(AppError::NotFound);
     }
     // Clear dangling references on version targets and libraries.
+    crate::library::lifecycle::invalidate_cutoff_met_for_profile(&state.db, &id).await;
     let _ = version_targets::Entity::update_many()
         .col_expr(
             version_targets::Column::QualityProfileId,
@@ -468,6 +470,7 @@ async fn delete_profile(
         .exec(&state.db)
         .await;
     let _ = delete_simple_profile_config(&state.db, &state.secret_key, &id).await;
+    crate::library::lifecycle::invalidate_all_cutoff_met(&state.db).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -586,6 +589,8 @@ async fn update_format(
         .await
         .map_err(|e| AppError::BadRequest(format!("Failed to update custom format: {e}")))?;
 
+    crate::library::lifecycle::invalidate_all_cutoff_met(&state.db).await;
+
     Ok(Json(CustomFormat::from_model(updated)))
 }
 
@@ -603,6 +608,7 @@ async fn delete_format(
         return Err(AppError::NotFound);
     }
     let _ = delete_simple_profile_config(&state.db, &state.secret_key, &id).await;
+    crate::library::lifecycle::invalidate_all_cutoff_met(&state.db).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1019,6 +1025,7 @@ async fn delete_sync_source(
         return Err(AppError::NotFound);
     }
     let _ = delete_simple_profile_config(&state.db, &state.secret_key, &id).await;
+    crate::library::lifecycle::invalidate_all_cutoff_met(&state.db).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1073,11 +1080,15 @@ async fn assign_version_target_profile(
 
     let mut active: version_targets::ActiveModel = target.into();
     active.quality_profile_id = Set(body.quality_profile_id.clone());
+    active.cutoff_met = Set(None);
     active.updated_at = Set(Utc::now().fixed_offset());
     active
         .update(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    crate::routes::library_browse::invalidate_browse_cache();
+    crate::routes::system::invalidate_dashboard_cache();
 
     Ok(Json(serde_json::json!({
         "id": id,

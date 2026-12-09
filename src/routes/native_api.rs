@@ -20,13 +20,13 @@ use crate::{
     auth::extractor::AuthUser,
     db::{
         entities::{
-            custom_formats, download_clients, episodes, indexers, libraries, media_files,
+            download_clients, episodes, indexers, libraries, media_files,
             media_items, quality_profiles, root_folders, version_target_episodes, version_targets,
         },
         settings_store::set_setting,
     },
     error::{AppError, ErrorEnvelope},
-    library::lifecycle::{compute_target_cutoff_met_with_formats, parse_tags_json},
+    library::lifecycle::{ensure_cutoff_met_populated, parse_tags_json},
     routes::{
         AppState,
         arr_v3_write::{SETTING_ARR_CUSTOM_TAGS, load_custom_arr_tags},
@@ -969,8 +969,13 @@ pub async fn list_wanted_cutoff(
 ) -> Result<Json<PaginatedResponse<WantedCutoffItem>>, AppError> {
     auth.require_permission("library.view")?;
 
-    let mut target_q =
-        version_targets::Entity::find().filter(version_targets::Column::Monitored.eq(true));
+    ensure_cutoff_met_populated(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let mut target_q = version_targets::Entity::find()
+        .filter(version_targets::Column::Monitored.eq(true))
+        .filter(version_targets::Column::CutoffMet.eq(false));
     if let Some(lib_id) = query
         .library_id
         .as_deref()
@@ -987,57 +992,43 @@ pub async fn list_wanted_cutoff(
         return Ok(Json(paginate_vec(Vec::new(), query.page, query.page_size)));
     }
 
-    let simple_cfgs =
-        crate::quality::simple::load_simple_profile_configs(&state.db, &state.secret_key)
-            .await
-            .unwrap_or_default();
-    let bad_groups = crate::quality::simple::load_bad_groups_feed(&state.db, &state.secret_key)
-        .await
-        .unwrap_or_default();
-    let formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
+    let profile_names: HashMap<String, String> = quality_profiles::Entity::find()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?
         .into_iter()
-        .map(crate::quality::CustomFormat::from_model)
+        .map(|p| (p.id, p.name))
         .collect();
-    let profile_map: HashMap<String, crate::quality::QualityProfile> =
-        quality_profiles::Entity::find()
+
+    let item_ids: Vec<String> = targets
+        .iter()
+        .map(|t| t.media_item_id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut items: HashMap<String, media_items::Model> = HashMap::with_capacity(item_ids.len());
+    for chunk in item_ids.chunks(500) {
+        for item in media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(chunk.iter().cloned()))
             .all(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?
-            .into_iter()
-            .map(|p| {
-                let mut qp = crate::quality::QualityProfile::from_model(p);
-                let sc = simple_cfgs.get(&qp.id).cloned().unwrap_or_else(|| {
-                    crate::quality::simple::SimpleProfileConfig::for_profile(
-                        &qp.source,
-                        !qp.format_scores.is_empty(),
-                    )
-                });
-                qp.simple_config = Some(sc);
-                (qp.id.clone(), qp)
-            })
-            .collect();
+        {
+            items.insert(item.id.clone(), item);
+        }
+    }
 
-    let items: HashMap<String, media_items::Model> = media_items::Entity::find()
-        .all(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?
-        .into_iter()
-        .map(|i| (i.id.clone(), i))
-        .collect();
-
-    let all_files = media_files::Entity::find()
-        .all(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-    let mut files_by_target: HashMap<String, Vec<media_files::Model>> = HashMap::new();
-    for f in all_files {
-        files_by_target
-            .entry(f.version_target_id.clone())
-            .or_default()
-            .push(f);
+    let target_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+    let mut file_counts_by_target: HashMap<String, usize> = HashMap::new();
+    for chunk in target_ids.chunks(500) {
+        for f in media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(chunk.iter().cloned()))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+        {
+            *file_counts_by_target.entry(f.version_target_id).or_insert(0) += 1;
+        }
     }
 
     let mt_filter = query
@@ -1056,36 +1047,26 @@ pub async fn list_wanted_cutoff(
         {
             continue;
         }
-        let target_files = files_by_target.remove(&vt.id).unwrap_or_default();
-        if target_files.is_empty() {
+        let file_count = file_counts_by_target.get(&vt.id).copied().unwrap_or(0);
+        if file_count == 0 {
             continue;
         }
-        let profile = vt
+        let quality_profile_name = vt
             .quality_profile_id
             .as_deref()
-            .and_then(|pid| profile_map.get(pid));
-        let cutoff_met = compute_target_cutoff_met_with_formats(
-            profile,
-            &target_files,
-            &formats,
-            &bad_groups.groups,
-            item.original_language.as_deref(),
-            item.runtime_mins,
-        );
-        if !cutoff_met {
-            out.push(WantedCutoffItem {
-                media_item_id: item.id.clone(),
-                version_target_id: vt.id,
-                library_id: vt.library_id,
-                media_type: item.media_type.clone(),
-                title: item.title.clone(),
-                year: item.year,
-                tmdb_id: item.tmdb_id,
-                quality_profile_id: vt.quality_profile_id,
-                quality_profile_name: profile.map(|p| p.name.clone()),
-                file_count: target_files.len(),
-            });
-        }
+            .and_then(|pid| profile_names.get(pid).cloned());
+        out.push(WantedCutoffItem {
+            media_item_id: item.id.clone(),
+            version_target_id: vt.id,
+            library_id: vt.library_id,
+            media_type: item.media_type.clone(),
+            title: item.title.clone(),
+            year: item.year,
+            tmdb_id: item.tmdb_id,
+            quality_profile_id: vt.quality_profile_id,
+            quality_profile_name,
+            file_count,
+        });
     }
 
     out.sort_by(|a, b| {

@@ -17,6 +17,7 @@ pub struct Model {
     pub edition: Option<String>,
     pub minimum_availability: Option<String>,
     pub tags_json: String,
+    pub cutoff_met: Option<bool>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

@@ -1,17 +1,21 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { apiFetch } from '@/lib/api'
 
 export type DashboardWidgetId =
   | 'kpi'
+  | 'discover'
   | 'recent'
-  | 'queue'
-  | 'triage'
+  | 'overnight'
   | 'upcoming'
+  | 'triage'
   | 'storage'
+  | 'queue'
   | 'services'
   | 'activity'
 
 export type WidgetWidth = 'full' | 'half'
+export type DashboardPresetId = 'focused' | 'balanced' | 'discover' | 'complete'
 
 export interface DashboardWidgetDef {
   id: DashboardWidgetId
@@ -38,6 +42,13 @@ export const DASHBOARD_WIDGET_DEFS: DashboardWidgetDef[] = [
     defaultWidth: 'full',
   },
   {
+    id: 'discover',
+    title: 'Discover',
+    description: 'For You (Plex), Digital / Streaming, In Theaters, 4K Blu-ray, and New TV poster rail.',
+    defaultEnabled: false,
+    defaultWidth: 'full',
+  },
+  {
     id: 'recent',
     title: 'Recently Added',
     description: 'Horizontal poster shelf of newly added movies and TV shows.',
@@ -45,9 +56,23 @@ export const DASHBOARD_WIDGET_DEFS: DashboardWidgetDef[] = [
     defaultWidth: 'full',
   },
   {
+    id: 'overnight',
+    title: 'Overnight Activity',
+    description: 'Recent grabs, hardlink imports, upgrades, and download failures.',
+    defaultEnabled: true,
+    defaultWidth: 'half',
+  },
+  {
+    id: 'upcoming',
+    title: 'Upcoming Releases',
+    description: 'Monitored movies and episodes releasing over the next 14 days.',
+    defaultEnabled: true,
+    defaultWidth: 'half',
+  },
+  {
     id: 'triage',
     title: 'Needs Attention',
-    description: 'Actionable tabs for Missing titles, Upgrades (cutoff unmet), and Unmatched files.',
+    description: 'Actionable tabs for Missing titles, Upgrades (cutoff unmet), and Unmatched items.',
     defaultEnabled: true,
     defaultWidth: 'half',
   },
@@ -61,22 +86,15 @@ export const DASHBOARD_WIDGET_DEFS: DashboardWidgetDef[] = [
   {
     id: 'queue',
     title: 'Active Downloads & Queue',
-    description: 'Optional compact live download progress widget linking to the full Queue page.',
+    description: 'Compact live download and unpacking progress linking to the full Queue page.',
     defaultEnabled: true,
     defaultWidth: 'half',
   },
   {
     id: 'services',
-    title: 'Services & Integrations',
-    description: 'Live status for configured download clients and indexers.',
+    title: 'Services & Health',
+    description: 'Live status for download clients, indexers, media servers, and health alerts.',
     defaultEnabled: true,
-    defaultWidth: 'half',
-  },
-  {
-    id: 'upcoming',
-    title: 'Upcoming Releases',
-    description: 'Monitored movies and series with upcoming release dates.',
-    defaultEnabled: false,
     defaultWidth: 'half',
   },
   {
@@ -88,82 +106,159 @@ export const DASHBOARD_WIDGET_DEFS: DashboardWidgetDef[] = [
   },
 ]
 
-function buildDefaultLayout(): DashboardWidgetConfig[] {
-  return DASHBOARD_WIDGET_DEFS.map((d) => ({
+const PRESET_LAYOUTS: Record<DashboardPresetId, DashboardWidgetConfig[]> = {
+  focused: [
+    { id: 'kpi', enabled: true, width: 'full' },
+    { id: 'queue', enabled: true, width: 'half' },
+    { id: 'triage', enabled: true, width: 'half' },
+    { id: 'overnight', enabled: true, width: 'half' },
+    { id: 'services', enabled: true, width: 'half' },
+    { id: 'storage', enabled: true, width: 'full' },
+    { id: 'upcoming', enabled: false, width: 'half' },
+    { id: 'recent', enabled: false, width: 'full' },
+    { id: 'discover', enabled: false, width: 'full' },
+    { id: 'activity', enabled: false, width: 'half' },
+  ],
+  balanced: DASHBOARD_WIDGET_DEFS.map((d) => ({
     id: d.id,
     enabled: d.defaultEnabled,
     width: d.defaultWidth,
-  }))
+  })),
+  discover: [
+    { id: 'kpi', enabled: true, width: 'full' },
+    { id: 'discover', enabled: true, width: 'full' },
+    { id: 'recent', enabled: true, width: 'full' },
+    { id: 'upcoming', enabled: true, width: 'half' },
+    { id: 'overnight', enabled: true, width: 'half' },
+    { id: 'triage', enabled: true, width: 'half' },
+    { id: 'queue', enabled: true, width: 'half' },
+    { id: 'storage', enabled: false, width: 'half' },
+    { id: 'services', enabled: false, width: 'half' },
+    { id: 'activity', enabled: false, width: 'half' },
+  ],
+  complete: DASHBOARD_WIDGET_DEFS.map((d) => ({
+    id: d.id,
+    enabled: true,
+    width: d.defaultWidth,
+  })),
+}
+
+function buildDefaultLayout(): DashboardWidgetConfig[] {
+  return PRESET_LAYOUTS.balanced.map((w) => ({ ...w }))
+}
+
+function normalizeLayout(raw: unknown): DashboardWidgetConfig[] | null {
+  if (!Array.isArray(raw)) return null
+  const validIds = new Set(DASHBOARD_WIDGET_DEFS.map((d) => d.id))
+  const seen = new Set<DashboardWidgetId>()
+  const merged: DashboardWidgetConfig[] = []
+
+  for (const entry of raw) {
+    if (entry && typeof entry === 'object' && validIds.has((entry as DashboardWidgetConfig).id)) {
+      const e = entry as DashboardWidgetConfig
+      if (!seen.has(e.id)) {
+        seen.add(e.id)
+        merged.push({
+          id: e.id,
+          enabled: Boolean(e.enabled),
+          width: e.width === 'full' || e.width === 'half' ? e.width : 'half',
+        })
+      }
+    }
+  }
+
+  for (const def of DASHBOARD_WIDGET_DEFS) {
+    if (!seen.has(def.id)) {
+      merged.push({
+        id: def.id,
+        enabled: def.defaultEnabled,
+        width: def.defaultWidth,
+      })
+    }
+  }
+
+  return merged
 }
 
 export const useDashboardStore = defineStore('dashboard', () => {
   const widgets = ref<DashboardWidgetConfig[]>(buildDefaultLayout())
   const initialized = ref(false)
+  let syncTimer: ReturnType<typeof setTimeout> | null = null
 
   const enabledWidgets = computed(() => widgets.value.filter((w) => w.enabled))
 
-  function persist() {
+  function persist(syncRemote = true) {
+    const plain = widgets.value.map((w) => ({ id: w.id, enabled: w.enabled, width: w.width }))
     try {
-      localStorage.setItem(DASHBOARD_STORAGE_KEY, JSON.stringify(widgets.value))
+      localStorage.setItem(DASHBOARD_STORAGE_KEY, JSON.stringify(plain))
     } catch {
       // ignore storage errors
     }
+    if (syncRemote) {
+      if (syncTimer) clearTimeout(syncTimer)
+      syncTimer = setTimeout(() => {
+        syncTimer = null
+        void apiFetch('/api/v1/auth/preferences', {
+          method: 'PATCH',
+          body: JSON.stringify({ dashboard: plain }),
+        }).catch(() => {
+          // non-fatal when offline or unauthenticated
+        })
+      }, 450)
+    }
   }
 
-  function init() {
+  function init(serverPref?: unknown) {
     if (initialized.value) return
     initialized.value = true
+
+    const fromServer = normalizeLayout(serverPref)
+    if (fromServer) {
+      widgets.value = fromServer
+      persist(false)
+      return
+    }
 
     try {
       const raw = localStorage.getItem(DASHBOARD_STORAGE_KEY)
       if (!raw) return
-      const parsed = JSON.parse(raw)
-      if (!Array.isArray(parsed)) return
-
-      const validIds = new Set(DASHBOARD_WIDGET_DEFS.map((d) => d.id))
-      const seen = new Set<DashboardWidgetId>()
-      const merged: DashboardWidgetConfig[] = []
-
-      for (const entry of parsed) {
-        if (entry && validIds.has(entry.id) && !seen.has(entry.id)) {
-          seen.add(entry.id)
-          merged.push({
-            id: entry.id,
-            enabled: Boolean(entry.enabled),
-            width: entry.width === 'full' || entry.width === 'half' ? entry.width : 'half',
-          })
-        }
+      const normalized = normalizeLayout(JSON.parse(raw))
+      if (normalized) {
+        widgets.value = normalized
       }
-
-      // Append any newly added widgets not yet in saved layout
-      for (const def of DASHBOARD_WIDGET_DEFS) {
-        if (!seen.has(def.id)) {
-          merged.push({
-            id: def.id,
-            enabled: def.defaultEnabled,
-            width: def.defaultWidth,
-          })
-        }
-      }
-
-      widgets.value = merged
     } catch {
       // ignore malformed storage
     }
+  }
+
+  function hydrateFromPreferences(serverPref: unknown) {
+    const normalized = normalizeLayout(serverPref)
+    if (normalized) {
+      widgets.value = normalized
+      initialized.value = true
+      persist(false)
+    }
+  }
+
+  function applyPreset(preset: DashboardPresetId) {
+    const template = PRESET_LAYOUTS[preset]
+    if (!template) return
+    widgets.value = template.map((w) => ({ ...w }))
+    persist(true)
   }
 
   function toggleWidget(id: DashboardWidgetId) {
     const target = widgets.value.find((w) => w.id === id)
     if (!target) return
     target.enabled = !target.enabled
-    persist()
+    persist(true)
   }
 
   function setWidgetWidth(id: DashboardWidgetId, width: WidgetWidth) {
     const target = widgets.value.find((w) => w.id === id)
     if (!target) return
     target.width = width
-    persist()
+    persist(true)
   }
 
   function moveWidget(id: DashboardWidgetId, delta: -1 | 1) {
@@ -175,7 +270,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     const [item] = list.splice(idx, 1)
     list.splice(nextIdx, 0, item)
     widgets.value = list
-    persist()
+    persist(true)
   }
 
   function reorderById(sourceId: DashboardWidgetId, targetId: DashboardWidgetId) {
@@ -187,12 +282,12 @@ export const useDashboardStore = defineStore('dashboard', () => {
     const [moved] = list.splice(fromIdx, 1)
     list.splice(toIdx, 0, moved)
     widgets.value = list
-    persist()
+    persist(true)
   }
 
   function resetDefaults() {
     widgets.value = buildDefaultLayout()
-    persist()
+    persist(true)
   }
 
   return {
@@ -200,6 +295,8 @@ export const useDashboardStore = defineStore('dashboard', () => {
     enabledWidgets,
     initialized,
     init,
+    hydrateFromPreferences,
+    applyPreset,
     toggleWidget,
     setWidgetWidth,
     moveWidget,

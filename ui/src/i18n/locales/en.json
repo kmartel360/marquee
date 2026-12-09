@@ -75,6 +75,7 @@
     "virtualLibraries": "Virtual Libraries",
     "activity": "Activity",
     "calendar": "Calendar",
+    "discover": "Discover",
     "wanted": "Wanted",
     "collections": "Collections",
     "unmatched": "Unmatched",
@@ -674,16 +675,29 @@
       "switchFullAria": "Switch {title} to full width",
       "moveEarlierAria": "Move {title} earlier",
       "moveLaterAria": "Move {title} later",
-      "hideAria": "Hide {title}"
+      "hideAria": "Hide {title}",
+      "presetsLabel": "Presets:",
+      "presetFocused": "Focused Ops",
+      "presetBalanced": "Balanced",
+      "presetDiscover": "Media & Discover",
+      "presetComplete": "Complete"
     },
     "widgets": {
       "kpi": {
         "title": "Library Summary",
         "description": "Compact KPI strip for Movies, TV Shows, Active Queue, Storage, and Health."
       },
+      "discover": {
+        "title": "Discover",
+        "description": "For You (Plex), Digital / Streaming, In Theaters, 4K Blu-ray, and New TV poster rail."
+      },
       "recent": {
         "title": "Recently Added",
         "description": "Horizontal poster shelf of newly added movies and TV shows."
+      },
+      "overnight": {
+        "title": "Overnight Activity",
+        "description": "Recent grabs, hardlink imports, upgrades, and download failures."
       },
       "triage": {
         "title": "Needs Attention",
@@ -714,6 +728,7 @@
       "moviesSummary": "{missing} missing · {upgrades} upgrades",
       "tvAndAnime": "TV & Anime",
       "tvSummary": "{available}/{total} eps · {airing} airing",
+      "tvEpisodesSummary": "{available}/{total} episodes on disk",
       "activeQueue": "Active Queue",
       "live": "Live",
       "connectedClients": "{count} connected client | {count} connected clients",
@@ -725,6 +740,8 @@
       "indexedOnDisk": "Indexed media on disk",
       "health": "Health",
       "warnCount": "{count} warn",
+      "unmatchedShort": "{count} unmatched",
+      "unmatchedHeading": "{count} Unmatched",
       "ok": "OK",
       "attention": "Attention",
       "healthy": "Healthy",
@@ -775,14 +792,21 @@
       "queuedCount": "{count} queued",
       "offline": "Offline",
       "indexers": "Indexers",
+      "mediaServers": "Media Servers",
       "warningCount": "{count} warning | {count} warnings",
       "enabledCount": "{count} enabled",
       "empty": "No download clients or indexers configured yet."
     },
+    "overnightWidget": {
+      "historyLink": "History →",
+      "empty": "No recent download or import activity yet."
+    },
     "upcomingWidget": {
-      "title": "Continuing & Upcoming",
+      "title": "Upcoming (Next 14 Days)",
       "calendarLink": "Calendar →",
-      "empty": "No continuing series or upcoming releases tracked."
+      "empty": "No upcoming releases or episodes in the next 14 days.",
+      "today": "Today",
+      "tomorrow": "Tomorrow"
     },
     "tasksWidget": {
       "systemLink": "System →",
@@ -870,9 +894,10 @@
     },
     "fixMatchDrawer": {
       "title": "Fix TMDB Match",
-      "description": "Search TMDB to re-link this title and refresh metadata/episodes.",
+      "description": "Search TMDB by title or TMDB ID to re-link this title and refresh metadata/episodes.",
       "closeAria": "Close fix match",
-      "searchAria": "Search TMDB title",
+      "searchAria": "Search TMDB by title or TMDB ID",
+      "searchPlaceholder": "Search by title or TMDB ID (e.g. 101, tmdb:101)…",
       "searchButton": "Search",
       "selectButton": "Select"
     },
@@ -3130,7 +3155,7 @@
     "hideSearch": "Hide Search",
     "openItem": "Open",
     "openShow": "Open Show",
-    "searchPlaceholder": "Search TMDB by title…",
+    "searchPlaceholder": "Search TMDB by title or TMDB ID (e.g. 101, tmdb:101)…",
     "searchTmdb": "Search TMDB",
     "searchingTmdb": "Searching TMDB…",
     "noTmdbResults": "No TMDB matches found. Try simplifying or editing the search query.",
@@ -3144,6 +3169,55 @@
     "assignEpisode": "Assign",
     "deleteFile": "Delete",
     "confirmDelete": "Confirm Delete"
+  },
+  "discover": {
+    "title": "Discover",
+    "subtitle": "Browse newly released Digital/Streaming, 4K Blu-ray, In Theaters, and personalized recommendations.",
+    "plexSynced": "Plex Synced",
+    "customizeShelves": "Customize Shelves",
+    "customizeHeading": "Choose Your Discover Shelves",
+    "customizeDesc": "Pick which release windows and categories appear on your Discover page.",
+    "filterPlaceholder": "Filter titles on this page…",
+    "hideOwned": "Hide titles already on disk",
+    "loadFailed": "Failed to load Discover shelves",
+    "tmdbRequired": "Configure a TMDB API key in Settings → Metadata Providers to enable Discover.",
+    "configureTmdb": "Configure TMDB",
+    "emptyShelf": "No titles found in this shelf right now.",
+    "browseAll": "Browse All →",
+    "statusOnDisk": "On Disk",
+    "statusWanted": "Wanted",
+    "statusAdd": "+ Add",
+    "shelves": {
+      "foryouShort": "★ For You",
+      "digitalShort": "Digital",
+      "theatersShort": "In Theaters",
+      "physicalShort": "Blu-ray / 4K",
+      "tvShort": "New TV",
+      "foryou": {
+        "title": "For You",
+        "desc": "Personalized recommendations weighted from your Plex watch history and library."
+      },
+      "digital": {
+        "title": "Newly Released on Digital / Streaming",
+        "desc": "TMDB Digital releases ready to grab in 1080p/4K WEB-DL."
+      },
+      "physical": {
+        "title": "New on 4K / Blu-ray (Physical)",
+        "desc": "Recent physical disc releases for Blu-ray & Remux quality profiles."
+      },
+      "theaters": {
+        "title": "In Theaters Now",
+        "desc": "Currently playing in theaters — add early with Minimum Availability set to Released."
+      },
+      "upcoming": {
+        "title": "Coming Soon",
+        "desc": "Upcoming theatrical and digital releases on TMDB."
+      },
+      "tv": {
+        "title": "Trending & New TV Shows",
+        "desc": "Trending and newly airing series this week."
+      }
+    }
   },
   "settingsLibraries": {
     "languages": {

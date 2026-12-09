@@ -1013,6 +1013,7 @@ pub(crate) async fn upsert_custom_format_row(
         active.external_id = Set(Some(external_id.to_string()));
         active.updated_at = Set(now);
         active.update(db).await?;
+        crate::library::lifecycle::invalidate_all_cutoff_met(db).await;
         return Ok(id);
     }
 
@@ -1030,6 +1031,7 @@ pub(crate) async fn upsert_custom_format_row(
     }
     .insert(db)
     .await?;
+    crate::library::lifecycle::invalidate_all_cutoff_met(db).await;
 
     Ok(id)
 }
@@ -1287,6 +1289,7 @@ pub(crate) async fn upsert_quality_profile_row(
         active.external_id = Set(Some(external_id.to_string()));
         active.updated_at = Set(now);
         active.update(db).await?;
+        crate::library::lifecycle::invalidate_cutoff_met_for_profile(db, &id).await;
         return Ok(id);
     }
 

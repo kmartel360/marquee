@@ -844,6 +844,7 @@ async fn update_custom_format(
         .update(&state.db)
         .await
         .map_err(|e| AppError::BadRequest(format!("Failed to update custom format: {e}")))?;
+    crate::library::lifecycle::invalidate_all_cutoff_met(&state.db).await;
     Ok(Json(cf_to_arr(&CustomFormat::from_model(updated), flavor)))
 }
 
@@ -865,6 +866,7 @@ async fn delete_custom_format(
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+    crate::library::lifecycle::invalidate_all_cutoff_met(&state.db).await;
     Ok(StatusCode::OK)
 }
 
@@ -1366,6 +1368,7 @@ async fn update_quality_profile(
         .update(&state.db)
         .await
         .map_err(|e| AppError::BadRequest(format!("Failed to update quality profile: {e}")))?;
+    crate::library::lifecycle::invalidate_cutoff_met_for_profile(&state.db, &updated.id).await;
     Ok(Json(profile_to_arr(
         &QualityProfile::from_model(updated),
         &all_cfs,
@@ -1386,10 +1389,12 @@ async fn delete_quality_profile(
         .into_iter()
         .find(|m| uuid_to_arr_id(&m.id) == id)
         .ok_or(AppError::NotFound)?;
+    let deleted_id = existing.id.clone();
     quality_profiles::Entity::delete_by_id(existing.id)
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+    crate::library::lifecycle::invalidate_cutoff_met_for_profile(&state.db, &deleted_id).await;
     Ok(StatusCode::OK)
 }
 

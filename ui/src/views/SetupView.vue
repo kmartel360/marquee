@@ -5,7 +5,6 @@ import {
   ArrowRight,
   Check,
   CircleCheck,
-  Clapperboard,
   Download,
   ExternalLink,
   Eye,
@@ -35,6 +34,7 @@ import LibraryFormModal, {
   type LibraryModalItem,
   type LibraryModalPreset,
 } from '@/components/LibraryFormModal.vue'
+import MarqueeLogo from '@/components/MarqueeLogo.vue'
 import MediaServerFormModal, {
   type MediaServerType,
 } from '@/components/MediaServerFormModal.vue'
@@ -657,7 +657,7 @@ async function completeWizard(triggerScan: boolean) {
       <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-3">
           <div class="flex size-10 shrink-0 items-center justify-center rounded-lg border bg-card shadow-xs">
-            <Clapperboard class="size-5 text-foreground" />
+            <MarqueeLogo class="size-6 text-foreground" />
           </div>
           <div class="min-w-0">
             <h1 class="text-xl font-semibold tracking-tight">{{ t('setup.title') }}</h1>
