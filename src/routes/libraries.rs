@@ -19,8 +19,9 @@ use uuid::Uuid;
 use crate::{
     auth::extractor::AuthUser,
     db::entities::{
-        custom_formats, episodes, import_exclusions, libraries, media_files, media_items,
-        quality_profiles, root_folders, seasons, version_target_episodes, version_targets,
+        activity_history, custom_formats, download_blocklist, episodes, import_exclusions,
+        libraries, media_files, media_items, pending_delayed_grabs, quality_profiles,
+        root_folders, seasons, tracked_downloads, version_target_episodes, version_targets,
         virtual_libraries,
     },
     error::AppError,
@@ -401,6 +402,9 @@ struct LibraryItemsQuery {
     order: Option<String>,
     page: Option<usize>,
     page_size: Option<usize>,
+    /// When `true`, omit per-file arrays (`files: []`) and send lightweight summary fields
+    /// (`file_count`, `best_resolution`, `best_hdr`) for fast large-library grid rendering.
+    compact: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -439,6 +443,9 @@ struct VersionTargetView {
     tags: Vec<String>,
     cutoff_met: bool,
     total_size_bytes: i64,
+    file_count: usize,
+    best_resolution: Option<String>,
+    best_hdr: Option<String>,
     files: Vec<MediaFileView>,
 }
 
@@ -4112,10 +4119,7 @@ async fn fix_match_media_item(
         .map_err(|e| AppError::Internal(e.into()))?
         && other.id != item.id
     {
-        return Err(AppError::Conflict(format!(
-            "Another title ('{}') is already matched to TMDB #{}",
-            other.title, body.tmdb_id
-        )));
+        return merge_media_item_into_existing(&state, item, other).await;
     }
 
     let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
@@ -4241,6 +4245,327 @@ async fn fix_match_media_item(
         .ok_or(AppError::NotFound)?;
 
     Ok(Json(build_media_item_view(&state, refreshed, true).await?))
+}
+
+fn format_unique_version_label(
+    base_label: &str,
+    edition_key: &str,
+    resolution_hint: Option<&str>,
+    used_keys: &HashSet<(String, String)>,
+) -> String {
+    const MAX_LABEL_CHARS: usize = 64;
+
+    let trim_to_limit = |base: &str, suffix: &str| -> String {
+        let suffix_chars = suffix.chars().count();
+        let max_base = MAX_LABEL_CHARS.saturating_sub(suffix_chars);
+        let truncated_base: String = base.trim().chars().take(max_base).collect();
+        format!("{}{}", truncated_base.trim_end(), suffix)
+    };
+
+    let base = base_label.trim();
+    if !used_keys.contains(&(base.to_ascii_lowercase(), edition_key.to_string())) {
+        return trim_to_limit(base, "");
+    }
+
+    if let Some(res) = resolution_hint.map(str::trim).filter(|s| !s.is_empty())
+        && !base.to_ascii_lowercase().contains(&res.to_ascii_lowercase())
+    {
+        let candidate = trim_to_limit(base, &format!(" ({res})"));
+        if !used_keys.contains(&(candidate.to_ascii_lowercase(), edition_key.to_string())) {
+            return candidate;
+        }
+    }
+
+    for n in 2..=999 {
+        let candidate = trim_to_limit(base, &format!(" ({n})"));
+        if !used_keys.contains(&(candidate.to_ascii_lowercase(), edition_key.to_string())) {
+            return candidate;
+        }
+    }
+
+    trim_to_limit(base, "")
+}
+
+async fn merge_media_item_into_existing(
+    state: &Arc<AppState>,
+    source: media_items::Model,
+    target: media_items::Model,
+) -> Result<Json<MediaItemView>, AppError> {
+    let now = Utc::now().fixed_offset();
+    let is_series = source.media_type != "movies";
+
+    let txn = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let source_targets = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&source.id))
+        .all(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let target_targets = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(&target.id))
+        .all(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    // For TV / Anime, remap episode_id on source's media_files to target's episodes
+    // by (season_number, episode_number) before deleting source's episodes.
+    let target_ep_by_num: HashMap<(i32, i32), String> = if is_series {
+        episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(&target.id))
+            .all(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .map(|ep| ((ep.season_number, ep.episode_number), ep.id))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let source_ep_num_by_id: HashMap<String, (i32, i32)> = if is_series {
+        episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(&source.id))
+            .all(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+            .into_iter()
+            .map(|ep| (ep.id, (ep.season_number, ep.episode_number)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut used_keys: HashSet<(String, String)> = target_targets
+        .iter()
+        .map(|t| {
+            (
+                t.label.trim().to_ascii_lowercase(),
+                t.edition.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+            )
+        })
+        .collect();
+
+    let mut moved_targets: Vec<(String, String)> = Vec::new();
+    let mut deduped_vt_map: HashMap<String, String> = HashMap::new();
+
+    for src_vt in source_targets {
+        let src_ed = src_vt
+            .edition
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        let src_files = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.eq(&src_vt.id))
+            .all(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        // Remap episode links for TV/Anime files before moving/merging.
+        let mut remapped_files: Vec<media_files::Model> = Vec::with_capacity(src_files.len());
+        for f in src_files {
+            if is_series && f.episode_id.is_some() {
+                let new_ep_id = f
+                    .episode_id
+                    .as_deref()
+                    .and_then(|old_ep_id| source_ep_num_by_id.get(old_ep_id))
+                    .and_then(|key| target_ep_by_num.get(key))
+                    .cloned();
+                let mut active_f: media_files::ActiveModel = f.into();
+                active_f.episode_id = Set(new_ep_id);
+                let updated = active_f
+                    .update(&txn)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?;
+                remapped_files.push(updated);
+            } else {
+                remapped_files.push(f);
+            }
+        }
+
+        let matching_existing = target_targets.iter().find(|t| {
+            t.library_id == src_vt.library_id
+                && t.root_folder_id == src_vt.root_folder_id
+                && t.folder_path == src_vt.folder_path
+                && t.edition.as_deref().unwrap_or("").trim().to_ascii_lowercase() == src_ed
+                && t.quality_profile_id == src_vt.quality_profile_id
+        });
+
+        if let Some(existing_vt) = matching_existing {
+            let existing_paths: HashSet<String> = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.eq(&existing_vt.id))
+                .all(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+                .into_iter()
+                .map(|f| f.relative_path)
+                .collect();
+
+            for f in remapped_files {
+                if existing_paths.contains(&f.relative_path) {
+                    media_files::Entity::delete_by_id(&f.id)
+                        .exec(&txn)
+                        .await
+                        .map_err(|e| AppError::Internal(e.into()))?;
+                } else {
+                    let mut active_f: media_files::ActiveModel = f.into();
+                    active_f.version_target_id = Set(existing_vt.id.clone());
+                    active_f
+                        .update(&txn)
+                        .await
+                        .map_err(|e| AppError::Internal(e.into()))?;
+                }
+            }
+
+            deduped_vt_map.insert(src_vt.id.clone(), existing_vt.id.clone());
+            version_targets::Entity::delete_by_id(&src_vt.id)
+                .exec(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+        } else {
+            let res_hint = remapped_files
+                .iter()
+                .find_map(|f| f.resolution.as_deref().filter(|r| !r.trim().is_empty()));
+            let final_label =
+                format_unique_version_label(&src_vt.label, &src_ed, res_hint, &used_keys);
+            used_keys.insert((final_label.to_ascii_lowercase(), src_ed));
+
+            if is_series {
+                version_target_episodes::Entity::delete_many()
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(&src_vt.id))
+                    .exec(&txn)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?;
+                moved_targets.push((src_vt.id.clone(), src_vt.monitor_preset.clone()));
+            }
+
+            let mut active_vt: version_targets::ActiveModel = src_vt.into();
+            active_vt.media_item_id = Set(target.id.clone());
+            active_vt.label = Set(final_label);
+            active_vt.updated_at = Set(now);
+            active_vt
+                .update(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+        }
+    }
+
+    // Re-point auxiliary references from `source` to `target`.
+    let hist_rows = activity_history::Entity::find()
+        .filter(activity_history::Column::MediaItemId.eq(&source.id))
+        .all(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    for row in hist_rows {
+        let new_vt = row
+            .version_target_id
+            .as_deref()
+            .and_then(|old| deduped_vt_map.get(old).cloned())
+            .or_else(|| row.version_target_id.clone());
+        let mut active: activity_history::ActiveModel = row.into();
+        active.media_item_id = Set(Some(target.id.clone()));
+        active.version_target_id = Set(new_vt);
+        active
+            .update(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+
+    let block_rows = download_blocklist::Entity::find()
+        .filter(download_blocklist::Column::MediaItemId.eq(&source.id))
+        .all(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    for row in block_rows {
+        let mut active: download_blocklist::ActiveModel = row.into();
+        active.media_item_id = Set(Some(target.id.clone()));
+        active
+            .update(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+
+    let dl_rows = tracked_downloads::Entity::find()
+        .filter(tracked_downloads::Column::MediaItemId.eq(&source.id))
+        .all(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    for row in dl_rows {
+        let new_vt = row
+            .version_target_id
+            .as_deref()
+            .and_then(|old| deduped_vt_map.get(old).cloned())
+            .or_else(|| row.version_target_id.clone());
+        let mut active: tracked_downloads::ActiveModel = row.into();
+        active.media_item_id = Set(Some(target.id.clone()));
+        active.version_target_id = Set(new_vt);
+        active
+            .update(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+
+    let delayed_rows = pending_delayed_grabs::Entity::find()
+        .filter(pending_delayed_grabs::Column::MediaItemId.eq(&source.id))
+        .all(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    for row in delayed_rows {
+        let new_vt = deduped_vt_map
+            .get(&row.version_target_id)
+            .cloned()
+            .unwrap_or_else(|| row.version_target_id.clone());
+        let mut active: pending_delayed_grabs::ActiveModel = row.into();
+        active.media_item_id = Set(target.id.clone());
+        active.version_target_id = Set(new_vt);
+        active
+            .update(&txn)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+
+    media_items::Entity::delete_by_id(&source.id)
+        .exec(&txn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    txn.commit()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    if is_series {
+        for (vt_id, preset) in moved_targets {
+            if let Err(err) =
+                apply_monitor_preset_to_target(&state.db, &target.id, &vt_id, &preset).await
+            {
+                tracing::warn!(
+                    media_item_id = %target.id,
+                    version_target_id = %vt_id,
+                    error = %err,
+                    "failed to apply monitor preset after merge fix-match"
+                );
+            }
+        }
+    }
+
+    state.events.publish(AppEvent::MediaUpdated {
+        media_item_id: target.id.clone(),
+        reason: "fix_match_merge".to_string(),
+    });
+
+    let refreshed = media_items::Entity::find_by_id(&target.id)
+        .one(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .ok_or(AppError::NotFound)?;
+
+    Ok(Json(build_media_item_view(state, refreshed, true).await?))
 }
 
 async fn list_virtual_libraries(
@@ -4557,6 +4882,32 @@ fn view_matches_virtual_library(
     true
 }
 
+fn resolution_rank(res: &str) -> u8 {
+    match res.to_ascii_lowercase().as_str() {
+        "2160p" | "4k" | "uhd" => 4,
+        "1080p" => 3,
+        "720p" => 2,
+        "576p" | "480p" | "sd" => 1,
+        _ => 0,
+    }
+}
+
+fn pick_best_resolution(files: &[media_files::Model]) -> Option<String> {
+    files
+        .iter()
+        .filter_map(|f| f.resolution.as_deref().filter(|s| !s.is_empty()))
+        .max_by_key(|r| resolution_rank(r))
+        .map(str::to_string)
+}
+
+fn pick_best_hdr(files: &[media_files::Model]) -> Option<String> {
+    files
+        .iter()
+        .filter_map(|f| f.hdr_format.as_deref().filter(|s| !s.is_empty()))
+        .next()
+        .map(str::to_string)
+}
+
 async fn list_media_items(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -4612,10 +4963,48 @@ async fn list_media_items(
         items_query = items_query.filter(media_items::Column::ImdbId.eq(imdb_id));
     }
 
-    let items = items_query
-        .all(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
+    // Early pre-filter by library_id so viewing a single library (e.g. TV Shows) never loads
+    // items, targets, or files from other libraries (e.g. 3,500+ movies).
+    let library_id_filter = query
+        .library_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let items = if let Some(lib_id) = library_id_filter {
+        let lib_targets = version_targets::Entity::find()
+            .filter(version_targets::Column::LibraryId.eq(lib_id))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let unique_ids: Vec<String> = lib_targets
+            .into_iter()
+            .map(|t| t.media_item_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut loaded = Vec::with_capacity(unique_ids.len());
+        for chunk in unique_ids.chunks(500) {
+            let mut q = items_query
+                .clone()
+                .filter(media_items::Column::Id.is_in(chunk.to_vec()));
+            if let Some(mt) = query.media_type.as_deref().filter(|s| !s.is_empty()) {
+                q = q.filter(media_items::Column::MediaType.eq(mt));
+            }
+            let batch = q
+                .all(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            loaded.extend(batch);
+        }
+        loaded.sort_by(|a, b| a.sort_title.cmp(&b.sort_title));
+        loaded
+    } else {
+        items_query
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+    };
 
     let search = query
         .q
@@ -4773,30 +5162,40 @@ async fn list_media_items(
                 item.runtime_mins,
             );
             let total_size_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
+            let file_count = files.len();
+            let best_resolution = pick_best_resolution(&files);
+            let best_hdr = pick_best_hdr(&files);
+            let is_compact = query.compact.unwrap_or(false) && virtual_lib.is_none();
 
-            let mut file_views = Vec::with_capacity(files.len());
+            let mut file_views = if is_compact {
+                Vec::new()
+            } else {
+                Vec::with_capacity(files.len())
+            };
             for f in files {
                 if let Some(ep_id) = &f.episode_id {
                     owned_episode_ids.insert(ep_id.clone());
                 }
-                file_views.push(MediaFileView {
-                    id: f.id,
-                    episode_id: f.episode_id,
-                    relative_path: f.relative_path,
-                    size_bytes: f.size_bytes,
-                    resolution: f.resolution,
-                    video_codec: f.video_codec,
-                    hdr_format: f.hdr_format,
-                    audio_codec: f.audio_codec,
-                    audio_channels: f.audio_channels,
-                    release_group: f.release_group,
-                    quality_source: f.quality_source,
-                    quality_tier: f.quality_tier,
-                    custom_format_score: f.custom_format_score,
-                    edition: f.edition,
-                    original_filename: f.original_filename,
-                    audio_languages: extract_audio_languages(f.media_info_json.as_deref()),
-                });
+                if !is_compact {
+                    file_views.push(MediaFileView {
+                        id: f.id,
+                        episode_id: f.episode_id,
+                        relative_path: f.relative_path,
+                        size_bytes: f.size_bytes,
+                        resolution: f.resolution,
+                        video_codec: f.video_codec,
+                        hdr_format: f.hdr_format,
+                        audio_codec: f.audio_codec,
+                        audio_channels: f.audio_channels,
+                        release_group: f.release_group,
+                        quality_source: f.quality_source,
+                        quality_tier: f.quality_tier,
+                        custom_format_score: f.custom_format_score,
+                        edition: f.edition,
+                        original_filename: f.original_filename,
+                        audio_languages: extract_audio_languages(f.media_info_json.as_deref()),
+                    });
+                }
             }
 
             versions.push(VersionTargetView {
@@ -4814,6 +5213,9 @@ async fn list_media_items(
                 tags: parse_tags_json(&t.tags_json),
                 cutoff_met,
                 total_size_bytes,
+                file_count,
+                best_resolution,
+                best_hdr,
                 files: file_views,
             });
         }
@@ -4911,7 +5313,7 @@ async fn list_media_items(
             }
         }
         if let Some(wanted_file) = query.has_file {
-            let item_has_file = view.versions.iter().any(|v| !v.files.is_empty());
+            let item_has_file = view.versions.iter().any(|v| v.file_count > 0);
             if item_has_file != wanted_file {
                 continue;
             }
@@ -5111,6 +5513,9 @@ async fn build_media_item_view(
             });
         }
 
+        let file_count = file_views.len();
+        let best_resolution = file_views.iter().find_map(|f| f.resolution.clone());
+        let best_hdr = file_views.iter().find_map(|f| f.hdr_format.clone());
         target_meta.push((t.id.clone(), t.label.clone(), t.monitored));
         versions.push(VersionTargetView {
             id: t.id,
@@ -5127,6 +5532,9 @@ async fn build_media_item_view(
             tags: parse_tags_json(&t.tags_json),
             cutoff_met,
             total_size_bytes,
+            file_count,
+            best_resolution,
+            best_hdr,
             files: file_views,
         });
     }

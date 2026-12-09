@@ -16,7 +16,7 @@ import {
   Table2,
   X,
 } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import AddMediaModal from '@/components/AddMediaModal.vue'
@@ -59,9 +59,15 @@ const route = useRoute()
 const router = useRouter()
 const shell = useShellStore()
 
-const items = ref<LibraryMediaItem[]>([])
+const items = shallowRef<LibraryMediaItem[]>([])
 const libraries = ref<SearchLibraryOption[]>([])
 const search = ref('')
+const debouncedSearch = ref('')
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+const RENDER_BATCH_SIZE = 120
+const renderedLimit = ref(RENDER_BATCH_SIZE)
+const loadMoreSentinel = ref<HTMLElement | null>(null)
+let loadMoreObserver: IntersectionObserver | null = null
 const loading = ref(false)
 const scanning = ref(false)
 const scanProgress = ref<{ library_name: string; processed: number; total: number; current_title: string } | null>(null)
@@ -164,10 +170,49 @@ const availableContentRatings = computed(() => {
   return Array.from(set).sort()
 })
 
-const filteredItems = computed(() => filterLibraryItems(items.value, search.value, filters))
+const filteredItems = computed(() => filterLibraryItems(items.value, debouncedSearch.value, filters))
 const sortedItems = computed(() => sortLibraryItems(filteredItems.value, sortKey.value, sortDir.value))
 const groupedItems = computed(() => groupLibraryItems(sortedItems.value, sortKey.value))
 const scrubberModel = computed(() => buildScrubberModel(sortKey.value, sortDir.value, groupedItems.value))
+
+const visibleGroupedItems = computed(() => {
+  let remaining = renderedLimit.value
+  const out: typeof groupedItems.value = []
+  for (const g of groupedItems.value) {
+    if (remaining <= 0) break
+    if (g.items.length <= remaining) {
+      out.push(g)
+      remaining -= g.items.length
+    } else {
+      out.push({ ...g, items: g.items.slice(0, remaining) })
+      remaining = 0
+    }
+  }
+  return out
+})
+
+const hasMoreToRender = computed(() => renderedLimit.value < sortedItems.value.length)
+
+function loadMoreItems() {
+  if (renderedLimit.value < sortedItems.value.length) {
+    renderedLimit.value = Math.min(sortedItems.value.length, renderedLimit.value + RENDER_BATCH_SIZE)
+  }
+}
+
+watch(search, (val) => {
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
+  if (!val) {
+    debouncedSearch.value = ''
+    return
+  }
+  searchDebounceTimer = setTimeout(() => {
+    debouncedSearch.value = val
+  }, 140)
+})
+
+watch([debouncedSearch, sortKey, sortDir, filters], () => {
+  renderedLimit.value = RENDER_BATCH_SIZE
+})
 
 const activeFilterCount = computed(() => {
   let count = 0
@@ -268,8 +313,20 @@ function clearAllFilters() {
   filters.seriesStatus = ''
 }
 
-function onScrubberJump(tick: ScrubberTick) {
+async function onScrubberJump(tick: ScrubberTick) {
   activeSectionKey.value = tick.key
+  // Ensure progressive rendering covers up through the target group before scrolling
+  let needed = 0
+  for (const g of groupedItems.value) {
+    needed += g.items.length
+    if (g.anchorId === tick.anchorId) {
+      break
+    }
+  }
+  if (needed > renderedLimit.value) {
+    renderedLimit.value = Math.min(sortedItems.value.length, needed + RENDER_BATCH_SIZE)
+    await nextTick()
+  }
   const el = document.getElementById(tick.anchorId)
   if (el) {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -389,12 +446,14 @@ async function loadItems() {
   error.value = null
   try {
     const params = new URLSearchParams()
+    params.set('compact', 'true')
     if (activeLibraryId.value) params.set('library_id', activeLibraryId.value)
     if (activeVirtualLibraryId.value) params.set('virtual_library_id', activeVirtualLibraryId.value)
     const qs = params.toString()
     const loaded = await apiFetch<LibraryMediaItem[]>(`/api/v1/library/items${qs ? `?${qs}` : ''}`)
     if (seq !== loadItemsSeq) return
     items.value = loaded
+    renderedLimit.value = RENDER_BATCH_SIZE
   } catch (err) {
     if (seq !== loadItemsSeq) return
     error.value = err instanceof ApiError ? formatApiError(err, 'library.loadFailed') : t('library.loadFailed')
@@ -586,11 +645,29 @@ onMounted(() => {
   document.addEventListener('click', onDocumentClick)
 })
 
+watch(loadMoreSentinel, (el) => {
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
+  if (!el || typeof IntersectionObserver === 'undefined') return
+  loadMoreObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        loadMoreItems()
+      }
+    },
+    { rootMargin: '600px' },
+  )
+  loadMoreObserver.observe(el)
+})
+
 onBeforeUnmount(() => {
   eventSource?.close()
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
   document.removeEventListener('click', onDocumentClick)
   if (noticeTimer) clearTimeout(noticeTimer)
   if (sseRefreshTimer) clearTimeout(sseRefreshTimer)
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
 })
 
 watch([activeLibraryId, activeVirtualLibraryId], () => {
@@ -1097,7 +1174,7 @@ watch(sortedItems, (visible) => {
       <div v-else class="flex items-start gap-1.5 sm:gap-4">
         <div class="min-w-0 flex-1 space-y-6 sm:space-y-7" :class="selectMode ? 'pb-32 sm:pb-20' : 'pb-16'">
           <section
-            v-for="(group, groupIdx) in groupedItems"
+            v-for="(group, groupIdx) in visibleGroupedItems"
             :id="group.anchorId"
             :key="group.key"
             class="scroll-mt-20 space-y-2.5 sm:space-y-3 [content-visibility:auto] [contain-intrinsic-size:auto_320px]"
@@ -1531,6 +1608,17 @@ watch(sortedItems, (visible) => {
               </component>
             </div>
           </section>
+
+          <!-- Progressive Load Sentinel for Large Libraries -->
+          <div
+            v-if="hasMoreToRender"
+            ref="loadMoreSentinel"
+            class="flex items-center justify-center py-4"
+          >
+            <Button size="sm" variant="outline" class="h-10 sm:h-8 text-xs" @click="loadMoreItems">
+              {{ t('common.loading') }} ({{ Math.min(renderedLimit, sortedItems.length) }} / {{ sortedItems.length }})
+            </Button>
+          </div>
         </div>
 
         <!-- Dynamic Context-Aware Side Scrubber Rail -->
