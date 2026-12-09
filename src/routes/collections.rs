@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -29,6 +30,24 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/{id}/add-missing", post(add_missing))
 }
 
+static COLLECTIONS_CACHE: OnceLock<moka::future::Cache<String, Arc<Vec<CollectionView>>>> =
+    OnceLock::new();
+
+fn collections_cache() -> &'static moka::future::Cache<String, Arc<Vec<CollectionView>>> {
+    COLLECTIONS_CACHE.get_or_init(|| {
+        moka::future::Cache::builder()
+            .max_capacity(32)
+            .time_to_live(Duration::from_secs(60))
+            .build()
+    })
+}
+
+pub fn invalidate_collections_cache() {
+    if let Some(cache) = COLLECTIONS_CACHE.get() {
+        cache.invalidate_all();
+    }
+}
+
 /// List all discovered movie collections/franchises with live library ownership counts.
 #[utoipa::path(
     get,
@@ -43,12 +62,24 @@ pub fn router() -> Router<Arc<AppState>> {
 pub(crate) async fn list_collections(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<Json<Vec<CollectionView>>, AppError> {
+) -> Result<Json<Arc<Vec<CollectionView>>>, AppError> {
     auth.require_permission("library.view")?;
+    let cache_key = state
+        .config
+        .database_url
+        .clone()
+        .unwrap_or_else(|| state.config.config_dir.display().to_string());
+    if let Some(cached) = collections_cache().get(&cache_key).await {
+        return Ok(Json(cached));
+    }
     let views = list_collections_enriched(&state.db)
         .await
         .map_err(AppError::Internal)?;
-    Ok(Json(views))
+    let shared = Arc::new(views);
+    collections_cache()
+        .insert(cache_key, Arc::clone(&shared))
+        .await;
+    Ok(Json(shared))
 }
 
 #[derive(Deserialize)]
@@ -104,6 +135,7 @@ async fn update_collection(
         .update(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+    invalidate_collections_cache();
 
     let all = list_collections_enriched(&state.db)
         .await
@@ -140,6 +172,7 @@ async fn sync_all(
     )
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    invalidate_collections_cache();
     Ok(Json(res))
 }
 
@@ -152,6 +185,7 @@ async fn sync_one(
     let res = sync_collection(&state.db, &state.secret_key, &state.http_client, &id)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    invalidate_collections_cache();
     if !res.added_movies.is_empty()
         && let Ok(Some(col)) = collections::Entity::find_by_id(&id).one(&state.db).await
         && col.search_on_add
@@ -196,6 +230,7 @@ async fn add_missing(
     )
     .await
     .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    invalidate_collections_cache();
     if should_search && !added.is_empty() {
         spawn_collection_search_on_add(state.clone(), added.clone());
     }

@@ -22,6 +22,25 @@ use crate::{
 static DISCOVER_CACHE: OnceLock<moka::future::Cache<String, Vec<TmdbDiscoverEntry>>> =
     OnceLock::new();
 
+static DISCOVER_RESPONSE_CACHE: OnceLock<
+    moka::future::Cache<String, Arc<DiscoverShelvesResponse>>,
+> = OnceLock::new();
+
+fn discover_response_cache() -> &'static moka::future::Cache<String, Arc<DiscoverShelvesResponse>> {
+    DISCOVER_RESPONSE_CACHE.get_or_init(|| {
+        moka::future::Cache::builder()
+            .max_capacity(32)
+            .time_to_live(Duration::from_secs(60))
+            .build()
+    })
+}
+
+pub fn invalidate_discover_cache() {
+    if let Some(cache) = DISCOVER_RESPONSE_CACHE.get() {
+        cache.invalidate_all();
+    }
+}
+
 fn discover_cache() -> &'static moka::future::Cache<String, Vec<TmdbDiscoverEntry>> {
     DISCOVER_CACHE.get_or_init(|| {
         moka::future::Cache::builder()
@@ -104,25 +123,41 @@ pub async fn get_discover_shelves(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Query(query): Query<DiscoverShelvesQuery>,
-) -> Result<Json<DiscoverShelvesResponse>, AppError> {
+) -> Result<Json<Arc<DiscoverShelvesResponse>>, AppError> {
     auth.require_permission("library.view")?;
+
+    let limit = query.limit.unwrap_or(14).clamp(1, 20);
+    let db_scope = state
+        .config
+        .database_url
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| state.config.config_dir.display().to_string());
+    let response_cache_key = format!(
+        "{}|{}|{}",
+        db_scope,
+        query.shelves.as_deref().unwrap_or(""),
+        limit
+    );
+    if let Some(cached) = discover_response_cache().get(&response_cache_key).await {
+        return Ok(Json(cached));
+    }
 
     let Some(api_key) = tmdb::load_api_key(&state.db, &state.secret_key)
         .await
         .map_err(AppError::Internal)?
     else {
-        return Ok(Json(DiscoverShelvesResponse {
+        return Ok(Json(Arc::new(DiscoverShelvesResponse {
             tmdb_configured: false,
             plex_synced: false,
             shelves: Vec::new(),
-        }));
+        })));
     };
 
     let tmdb_base = tmdb::load_base_url(&state.db, &state.secret_key).await;
     let prefs = tmdb::load_preferences(&state.db, &state.secret_key)
         .await
         .unwrap_or_default();
-    let limit = query.limit.unwrap_or(14).clamp(1, 20);
 
     let requested: Vec<String> = query
         .shelves
@@ -223,11 +258,15 @@ pub async fn get_discover_shelves(
         shelves.push(DiscoverShelfView { key, items });
     }
 
-    Ok(Json(DiscoverShelvesResponse {
+    let shared = Arc::new(DiscoverShelvesResponse {
         tmdb_configured: true,
         plex_synced,
         shelves,
-    }))
+    });
+    discover_response_cache()
+        .insert(response_cache_key, Arc::clone(&shared))
+        .await;
+    Ok(Json(shared))
 }
 
 fn annotate_discover_entry(

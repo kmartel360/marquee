@@ -11,7 +11,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import AddMediaModal, { type AddMediaCandidate } from '@/components/AddMediaModal.vue'
 import { Badge } from '@/components/ui/badge'
@@ -97,6 +97,53 @@ const filteredCollections = computed(() => {
     }
     return true
   })
+})
+
+const COLLECTIONS_PAGE_SIZE = 24
+const visibleCount = ref(COLLECTIONS_PAGE_SIZE)
+const loadMoreSentinel = ref<HTMLElement | null>(null)
+let sentinelObserver: IntersectionObserver | null = null
+
+const visibleCollections = computed(() =>
+  filteredCollections.value.slice(0, visibleCount.value),
+)
+const hasMoreCollections = computed(
+  () => visibleCount.value < filteredCollections.value.length,
+)
+
+function showMoreCollections() {
+  visibleCount.value = Math.min(
+    visibleCount.value + COLLECTIONS_PAGE_SIZE,
+    filteredCollections.value.length,
+  )
+}
+
+watch([filterMode, searchText], () => {
+  visibleCount.value = COLLECTIONS_PAGE_SIZE
+})
+
+watch(loadMoreSentinel, (el) => {
+  if (sentinelObserver) {
+    sentinelObserver.disconnect()
+    sentinelObserver = null
+  }
+  if (!el || typeof IntersectionObserver === 'undefined') return
+  sentinelObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting) && hasMoreCollections.value) {
+        showMoreCollections()
+      }
+    },
+    { rootMargin: '400px 0px' },
+  )
+  sentinelObserver.observe(el)
+})
+
+onBeforeUnmount(() => {
+  if (sentinelObserver) {
+    sentinelObserver.disconnect()
+    sentinelObserver = null
+  }
 })
 
 const totalMissingMovies = computed(() =>
@@ -352,7 +399,7 @@ async function addMissing(col: CollectionItem) {
 
     <!-- Option A: Always-Visible Poster Strip Cards -->
     <div v-else class="space-y-4">
-      <Card v-for="col in filteredCollections" :key="col.id" class="overflow-hidden">
+      <Card v-for="col in visibleCollections" :key="col.id" class="overflow-hidden">
         <CardContent class="space-y-3.5 p-4">
           <!-- Compact Collection Header -->
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -673,6 +720,21 @@ async function addMissing(col: CollectionItem) {
           </div>
         </CardContent>
       </Card>
+
+      <div
+        v-if="hasMoreCollections"
+        ref="loadMoreSentinel"
+        class="flex justify-center pt-2"
+      >
+        <Button
+          size="sm"
+          variant="outline"
+          class="h-10 sm:h-8 text-xs"
+          @click="showMoreCollections"
+        >
+          Show more ({{ filteredCollections.length - visibleCollections.length }} remaining)
+        </Button>
+      </div>
     </div>
 
     <!-- Per-Movie Add Modal (lets user pick Quality Profile, Library, Root Folder, Tags, etc.) -->

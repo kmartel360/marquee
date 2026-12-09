@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path as FsPath;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -630,11 +631,38 @@ async fn list_scan_jobs(
     Ok(Json(state.scan_jobs.list().await))
 }
 
+static LIBRARIES_LIST_CACHE: OnceLock<moka::future::Cache<String, Arc<Vec<LibraryView>>>> =
+    OnceLock::new();
+
+fn libraries_cache() -> &'static moka::future::Cache<String, Arc<Vec<LibraryView>>> {
+    LIBRARIES_LIST_CACHE.get_or_init(|| {
+        moka::future::Cache::builder()
+            .max_capacity(32)
+            .time_to_live(Duration::from_secs(30))
+            .build()
+    })
+}
+
+pub fn invalidate_libraries_cache() {
+    if let Some(cache) = LIBRARIES_LIST_CACHE.get() {
+        cache.invalidate_all();
+    }
+}
+
 async fn list_libraries(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<Json<Vec<LibraryView>>, AppError> {
+) -> Result<Json<Arc<Vec<LibraryView>>>, AppError> {
     auth.require_permission("library.view")?;
+
+    let cache_key = state
+        .config
+        .database_url
+        .clone()
+        .unwrap_or_else(|| state.config.config_dir.display().to_string());
+    if let Some(cached) = libraries_cache().get(&cache_key).await {
+        return Ok(Json(cached));
+    }
 
     let libs = libraries::Entity::find()
         .order_by_asc(libraries::Column::Name)
@@ -733,7 +761,9 @@ async fn list_libraries(
         });
     }
 
-    Ok(Json(views))
+    let shared = Arc::new(views);
+    libraries_cache().insert(cache_key, Arc::clone(&shared)).await;
+    Ok(Json(shared))
 }
 
 async fn create_library(
@@ -901,6 +931,7 @@ async fn create_library(
         tracing::warn!(error = ?e, "failed to seed default anime simple quality profiles");
     }
 
+    invalidate_libraries_cache();
     Ok((
         StatusCode::CREATED,
         Json(LibraryView {
@@ -1081,6 +1112,7 @@ async fn update_library(
         });
     }
 
+    invalidate_libraries_cache();
     Ok(Json(LibraryView {
         id: updated.id,
         name: updated.name,
@@ -1118,6 +1150,7 @@ async fn delete_library(
     }
     scanner::remove_library_scan_lock(&id);
     let _ = prune_orphaned_media_items(&state.db).await;
+    invalidate_libraries_cache();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1195,6 +1228,7 @@ async fn add_root_folder(
         .map_err(|e| AppError::Internal(e.into()))?;
 
     let health = inspect_path_async(rf.path.clone()).await;
+    invalidate_libraries_cache();
     Ok((
         StatusCode::CREATED,
         Json(RootFolderView {
@@ -1252,6 +1286,7 @@ async fn update_root_folder(
     };
 
     let health = inspect_path_async(updated.path.clone()).await;
+    invalidate_libraries_cache();
     Ok(Json(RootFolderView {
         id: updated.id,
         path: updated.path,
@@ -1297,6 +1332,7 @@ async fn delete_root_folder(
     }
 
     let _ = prune_orphaned_media_items(&state.db).await;
+    invalidate_libraries_cache();
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration as StdDuration;
 
 use axum::{
     Json, Router,
@@ -403,6 +404,24 @@ async fn query_calendar_events(
     Ok((start_str, end_str, events))
 }
 
+static CALENDAR_CACHE: OnceLock<moka::future::Cache<String, Arc<CalendarResponse>>> =
+    OnceLock::new();
+
+fn calendar_cache() -> &'static moka::future::Cache<String, Arc<CalendarResponse>> {
+    CALENDAR_CACHE.get_or_init(|| {
+        moka::future::Cache::builder()
+            .max_capacity(64)
+            .time_to_live(StdDuration::from_secs(30))
+            .build()
+    })
+}
+
+pub fn invalidate_calendar_cache() {
+    if let Some(cache) = CALENDAR_CACHE.get() {
+        cache.invalidate_all();
+    }
+}
+
 /// Unified movie release & episode air-date calendar (JSON).
 #[utoipa::path(
     get,
@@ -419,10 +438,30 @@ pub(crate) async fn list_calendar_events(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Query(query): Query<CalendarQuery>,
-) -> Result<Json<CalendarResponse>, AppError> {
+) -> Result<Json<Arc<CalendarResponse>>, AppError> {
     auth.require_permission("calendar.view")?;
+    let db_scope = state
+        .config
+        .database_url
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| state.config.config_dir.display().to_string());
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}|{}",
+        db_scope,
+        query.start.as_deref().unwrap_or(""),
+        query.end.as_deref().unwrap_or(""),
+        query.library_id.as_deref().unwrap_or(""),
+        query.media_type.as_deref().unwrap_or(""),
+        query.include_unmonitored.unwrap_or(false),
+    );
+    if let Some(cached) = calendar_cache().get(&cache_key).await {
+        return Ok(Json(cached));
+    }
     let (start, end, events) = query_calendar_events(&state, &query, 7, 35).await?;
-    Ok(Json(CalendarResponse { start, end, events }))
+    let shared = Arc::new(CalendarResponse { start, end, events });
+    calendar_cache().insert(cache_key, Arc::clone(&shared)).await;
+    Ok(Json(shared))
 }
 
 fn ical_escape(raw: &str) -> String {

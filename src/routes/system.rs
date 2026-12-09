@@ -1128,13 +1128,13 @@ pub struct DashboardOverviewResponse {
 }
 
 static DASHBOARD_CACHE: std::sync::OnceLock<
-    moka::future::Cache<&'static str, Arc<DashboardOverviewResponse>>,
+    moka::future::Cache<String, Arc<DashboardOverviewResponse>>,
 > = std::sync::OnceLock::new();
 
-fn dashboard_cache() -> &'static moka::future::Cache<&'static str, Arc<DashboardOverviewResponse>> {
+fn dashboard_cache() -> &'static moka::future::Cache<String, Arc<DashboardOverviewResponse>> {
     DASHBOARD_CACHE.get_or_init(|| {
         moka::future::Cache::builder()
-            .max_capacity(4)
+            .max_capacity(32)
             .time_to_live(Duration::from_secs(30))
             .build()
     })
@@ -1167,7 +1167,12 @@ pub async fn dashboard_overview(
         ));
     }
 
-    if let Some(cached) = dashboard_cache().get("overview").await {
+    let cache_key = state
+        .config
+        .database_url
+        .clone()
+        .unwrap_or_else(|| state.config.config_dir.display().to_string());
+    if let Some(cached) = dashboard_cache().get(&cache_key).await {
         return Ok(Json(cached));
     }
 
@@ -1571,6 +1576,6 @@ pub async fn dashboard_overview(
         recent_activity,
         services,
     });
-    dashboard_cache().insert("overview", payload.clone()).await;
+    dashboard_cache().insert(cache_key, payload.clone()).await;
     Ok(Json(payload))
 }

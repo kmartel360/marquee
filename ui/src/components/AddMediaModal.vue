@@ -462,6 +462,8 @@ function backToSearch() {
   })
 }
 
+let optionsLoaded = false
+
 async function loadOptions() {
   try {
     const [libsRes, profRes] = await Promise.all([
@@ -472,6 +474,7 @@ async function loadOptions() {
     ])
     localLibraries.value = libsRes
     profiles.value = profRes
+    optionsLoaded = true
     if (activeTarget.value && targets.value.length === 0) {
       initFromTarget()
     } else {
@@ -620,6 +623,9 @@ watch(
   (visible) => {
     if (visible) {
       lockBodyScroll()
+      if (!optionsLoaded) {
+        void loadOptions()
+      }
     } else {
       unlockBodyScroll()
     }
@@ -628,7 +634,6 @@ watch(
 )
 
 onMounted(() => {
-  loadOptions()
   window.addEventListener('keydown', onGlobalKeydown)
 })
 

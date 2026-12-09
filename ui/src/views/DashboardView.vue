@@ -691,36 +691,69 @@ async function loadDashboard() {
   const seq = ++loadDashboardSeq
   loading.value = true
   error.value = null
-  try {
-    const today = new Date()
-    const end = new Date(today)
-    end.setDate(today.getDate() + 14)
-    const fmt = (d: Date) =>
-      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  const today = new Date()
+  const end = new Date(today)
+  end.setDate(today.getDate() + 14)
+  const fmt = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 
-    const [overviewRes, libsRes, queueRes, idxRes, taskRes, calRes] = await Promise.all([
-      apiFetch<DashboardOverviewResponse>('/api/v1/dashboard').catch(() => null),
-      apiFetch<LibraryInfo[]>('/api/v1/libraries').catch(() => []),
-      canViewQueue.value
-        ? apiFetch<QueueResponse>('/api/v1/downloads/queue').catch(() => null)
-        : Promise.resolve(null),
-      canManageSystem.value
-        ? apiFetch<IndexerSummary[]>('/api/v1/indexers').catch(() => [])
-        : Promise.resolve([]),
-      canManageSystem.value
-        ? apiFetch<TaskSummary[]>('/api/v1/system/tasks').catch(() => [])
-        : Promise.resolve([]),
-      canViewCalendar.value
-        ? apiFetch<{ events: CalendarEventItem[] }>(`/api/v1/calendar?start=${fmt(today)}&end=${fmt(end)}`).catch(() => ({ events: [] }))
-        : Promise.resolve({ events: [] }),
-    ])
+  // Fire secondary widgets in parallel without blocking primary KPI/overview paint
+  void apiFetch<LibraryInfo[]>('/api/v1/libraries')
+    .then((libsRes) => {
+      if (seq === loadDashboardSeq) libraries.value = libsRes
+    })
+    .catch(() => {
+      if (seq === loadDashboardSeq) libraries.value = []
+    })
+
+  if (canViewQueue.value) {
+    void apiFetch<QueueResponse>('/api/v1/downloads/queue')
+      .then((queueRes) => {
+        if (seq === loadDashboardSeq) queue.value = queueRes
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) queue.value = null
+      })
+  } else {
+    queue.value = null
+  }
+
+  if (canManageSystem.value) {
+    void apiFetch<IndexerSummary[]>('/api/v1/indexers')
+      .then((idxRes) => {
+        if (seq === loadDashboardSeq) indexers.value = idxRes
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) indexers.value = []
+      })
+    void apiFetch<TaskSummary[]>('/api/v1/system/tasks')
+      .then((taskRes) => {
+        if (seq === loadDashboardSeq) tasks.value = taskRes
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) tasks.value = []
+      })
+  } else {
+    indexers.value = []
+    tasks.value = []
+  }
+
+  if (canViewCalendar.value) {
+    void apiFetch<{ events: CalendarEventItem[] }>(`/api/v1/calendar?start=${fmt(today)}&end=${fmt(end)}`)
+      .then((calRes) => {
+        if (seq === loadDashboardSeq) calendarEvents.value = calRes.events ?? []
+      })
+      .catch(() => {
+        if (seq === loadDashboardSeq) calendarEvents.value = []
+      })
+  } else {
+    calendarEvents.value = []
+  }
+
+  try {
+    const overviewRes = await apiFetch<DashboardOverviewResponse>('/api/v1/dashboard').catch(() => null)
     if (seq !== loadDashboardSeq) return
     overview.value = overviewRes && overviewRes.kpi ? overviewRes : null
-    libraries.value = libsRes
-    queue.value = queueRes
-    indexers.value = idxRes
-    tasks.value = taskRes
-    calendarEvents.value = calRes.events ?? []
   } catch (err) {
     if (seq !== loadDashboardSeq) return
     error.value = err instanceof ApiError ? formatApiError(err, 'dashboard.loadFailed') : t('dashboard.loadFailed')
@@ -762,7 +795,10 @@ async function runTaskNow(task: TaskSummary) {
   }
 }
 
+let lastScanStatusSyncAt = 0
+
 async function syncScanStatus() {
+  lastScanStatusSyncAt = Date.now()
   try {
     const jobs = await apiFetch<
       {
@@ -801,7 +837,9 @@ function connectEvents() {
   eventSource?.close()
   eventSource = new EventSource(`${getBasePath()}/api/v1/events`)
   eventSource.addEventListener('connected', () => {
-    void syncScanStatus()
+    if (Date.now() - lastScanStatusSyncAt > 5_000) {
+      void syncScanStatus()
+    }
   })
   eventSource.addEventListener('scan_started', (ev) => {
     try {
