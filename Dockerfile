@@ -59,8 +59,11 @@ LABEL org.opencontainers.image.title="Marquee" \
       org.opencontainers.image.source="https://github.com/kmartel360/marquee" \
       org.opencontainers.image.licenses="MIT"
 
-RUN apt-get update \
-    && apt-get upgrade -y \
+ARG RUNTIME_APT_CACHE_BUST=1
+RUN : "${RUNTIME_APT_CACHE_BUST}" \
+    && export DEBIAN_FRONTEND=noninteractive \
+    && apt-get update \
+    && apt-get dist-upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates tzdata gosu curl ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 marquee \

@@ -172,6 +172,8 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
+          pull: true
+          build-args: RUNTIME_APT_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
