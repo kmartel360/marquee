@@ -4,7 +4,6 @@ import {
   BookOpen,
   Calendar,
   ChevronDown,
-  Clapperboard,
   Compass,
   Download,
   FileSearch,
@@ -33,6 +32,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import GlobalSearch from '@/components/GlobalSearch.vue'
+import MarqueeLogo from '@/components/MarqueeLogo.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { apiFetch, getBasePath } from '@/lib/api'
@@ -383,7 +383,7 @@ async function handleLogout() {
               class="flex min-w-0 items-center gap-2.5"
             >
               <div class="flex size-8 shrink-0 items-center justify-center rounded-md border bg-card">
-                <Clapperboard class="size-4" />
+                <MarqueeLogo class="size-5 text-foreground" />
               </div>
               <span
                 class="truncate font-semibold tracking-tight"

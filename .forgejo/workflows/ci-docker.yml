@@ -38,7 +38,9 @@ jobs:
 
       - name: Security scan (dependencies & secrets)
         run: |
-          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.77.0
+          if ! command -v trivy >/dev/null 2>&1; then
+            curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.77.0
+          fi
           trivy fs . \
             --scanners vuln,secret \
             --severity CRITICAL,HIGH \
@@ -46,7 +48,10 @@ jobs:
             --exit-code 1
 
       - name: Install lld linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+          fi
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -98,7 +103,10 @@ jobs:
           npm run build
 
       - name: Install lld linker & psql client
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld postgresql-client
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends lld postgresql-client
+          fi
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -144,7 +152,9 @@ jobs:
 
       - name: Trivy container image vulnerability scan
         run: |
-          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.77.0
+          if ! command -v trivy >/dev/null 2>&1; then
+            curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.77.0
+          fi
           trivy image marquee:ci \
             --scanners vuln \
             --format table \
