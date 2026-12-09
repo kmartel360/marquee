@@ -349,7 +349,36 @@ async fn system_tasks_backups_diagnostics_and_sse_headers() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let backups = body_json(res).await;
-    let filename = backups[0]["filename"].as_str().unwrap().to_string();
+    let backup_list = backups.as_array().unwrap();
+    let config_backup = backup_list
+        .iter()
+        .find(|b| b["kind"] == "config")
+        .expect("expected config JSON backup in list");
+    let filename = config_backup["filename"].as_str().unwrap().to_string();
+
+    // On SQLite, the full DB snapshot should also be surfaced for download
+    if let Some(sqlite_backup) = backup_list.iter().find(|b| b["kind"] == "sqlite") {
+        let sqlite_name = sqlite_backup["filename"].as_str().unwrap().to_string();
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/system/backups/{sqlite_name}/download"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-sqlite3")
+        );
+    }
 
     let res = app
         .router
