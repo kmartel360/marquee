@@ -37,15 +37,13 @@ jobs:
           npm run build
 
       - name: Security scan (dependencies & secrets)
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          version: "v0.77.0"
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.77.0
+          trivy fs . \
+            --scanners vuln,secret \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --exit-code 1
 
       - name: Install lld linker
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
@@ -145,12 +143,11 @@ jobs:
           tags: marquee:ci
 
       - name: Trivy container image vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          version: "v0.77.0"
-          image-ref: marquee:ci
-          scanners: vuln
-          format: table
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.77.0
+          trivy image marquee:ci \
+            --scanners vuln \
+            --format table \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --exit-code 1
