@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Clapperboard,
   Download,
+  FileSearch,
   Film,
   Headphones,
   Layers,
@@ -84,6 +85,7 @@ const healthErrorCount = ref(0)
 const healthWarningCount = ref(0)
 const healthIssues = ref<HealthIssueSummary[]>([])
 const healthTotalCount = computed(() => healthErrorCount.value + healthWarningCount.value)
+const unmatchedCount = ref(0)
 
 const knownSettingsPaths = new Set(
   SETTINGS_NAV_GROUPS.flatMap((g) => g.items.map((item) => item.to)),
@@ -241,20 +243,41 @@ watch(
   { immediate: true },
 )
 
+async function refreshUnmatchedBadge() {
+  if (!auth.hasPermission('library.view')) return
+  try {
+    const res = await apiFetch<{ total_count: number }>('/api/v1/library/unmatched')
+    unmatchedCount.value = res.total_count ?? 0
+  } catch {
+    // non-fatal
+  }
+}
+
+function onUnmatchedChanged() {
+  void refreshUnmatchedBadge()
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('marquee:unmatched-changed', onUnmatchedChanged)
   document.addEventListener('click', onDocumentClick)
   void shell.refreshLibraries()
   void refreshQueueBadge()
   void refreshHealthBadge()
+  void refreshUnmatchedBadge()
   if (typeof EventSource !== 'undefined') {
     queueEventSource = new EventSource(`${getBasePath()}/api/v1/events`)
     const onQueueChange = () => {
       void refreshQueueBadge()
     }
+    const onLibraryChange = () => {
+      void refreshUnmatchedBadge()
+    }
     queueEventSource.addEventListener('queue_updated', onQueueChange)
     queueEventSource.addEventListener('download_imported', onQueueChange)
     queueEventSource.addEventListener('download_failed', onQueueChange)
+    queueEventSource.addEventListener('scan_completed', onLibraryChange)
+    queueEventSource.addEventListener('media_updated', onLibraryChange)
   }
   queuePollTimer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
@@ -266,6 +289,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('marquee:unmatched-changed', onUnmatchedChanged)
   document.removeEventListener('click', onDocumentClick)
   if (queueEventSource) {
     queueEventSource.close()
@@ -633,6 +657,37 @@ async function handleLogout() {
                     {{ t('nav.collections') }}
                   </span>
                 </span>
+              </RouterLink>
+              <RouterLink
+                to="/unmatched"
+                :title="t('nav.unmatched')"
+                :aria-label="t('nav.unmatched')"
+                class="relative flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-sm transition-colors"
+                :class="[
+                  route.path === '/unmatched'
+                    ? 'bg-accent font-medium text-accent-foreground'
+                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                  shell.sidebarCollapsed ? 'md:mx-auto md:size-10 md:justify-center md:p-0' : '',
+                ]"
+              >
+                <span class="flex min-w-0 items-center gap-2.5">
+                  <FileSearch class="size-4 shrink-0" />
+                  <span class="truncate" :class="shell.sidebarCollapsed ? 'md:hidden' : ''">
+                    {{ t('nav.unmatched') }}
+                  </span>
+                </span>
+                <span
+                  v-if="unmatchedCount > 0"
+                  class="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-amber-700 dark:text-amber-300"
+                  :class="shell.sidebarCollapsed ? 'md:hidden' : ''"
+                >
+                  {{ unmatchedCount }}
+                </span>
+                <span
+                  v-if="unmatchedCount > 0"
+                  class="hidden md:block"
+                  :class="shell.sidebarCollapsed ? 'absolute right-1.5 top-1.5 size-2 rounded-full bg-amber-500' : 'md:hidden'"
+                />
               </RouterLink>
               <RouterLink
                 v-if="canViewQueue"

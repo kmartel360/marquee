@@ -31,6 +31,7 @@ pub struct ScanSummary {
     pub files_indexed: usize,
     pub files_pruned: usize,
     pub tmdb_enriched: usize,
+    pub unmatched_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -272,16 +273,69 @@ pub async fn scan_library(
         cleanup_stale_duplicate_targets_for_root(db, &rf.id).await?;
     }
 
+    summary.unmatched_count = count_unmatched_for_library(db, &library.id, media_type)
+        .await
+        .unwrap_or(0);
+
     tracing::info!(
         library = %library.name,
         items = summary.items_discovered,
         files = summary.files_indexed,
         files_pruned = summary.files_pruned,
         tmdb_enriched = summary.tmdb_enriched,
+        unmatched = summary.unmatched_count,
         "completed library scan"
     );
 
     Ok(summary)
+}
+
+async fn count_unmatched_for_library(
+    db: &DatabaseConnection,
+    library_id: &str,
+    media_type: MediaType,
+) -> Result<usize> {
+    use sea_orm::PaginatorTrait;
+
+    let targets = version_targets::Entity::find()
+        .filter(version_targets::Column::LibraryId.eq(library_id))
+        .all(db)
+        .await?;
+    if targets.is_empty() {
+        return Ok(0);
+    }
+
+    let item_ids: Vec<String> = targets
+        .iter()
+        .map(|t| t.media_item_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let target_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+
+    let mut unmatched_items = 0usize;
+    for chunk in item_ids.chunks(500) {
+        let count = media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(chunk.iter().cloned()))
+            .filter(media_items::Column::TmdbId.is_null())
+            .count(db)
+            .await?;
+        unmatched_items += count as usize;
+    }
+
+    let mut unmatched_files = 0usize;
+    if !matches!(media_type, MediaType::Movies) {
+        for chunk in target_ids.chunks(500) {
+            let count = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.is_in(chunk.iter().cloned()))
+                .filter(media_files::Column::EpisodeId.is_null())
+                .count(db)
+                .await?;
+            unmatched_files += count as usize;
+        }
+    }
+
+    Ok(unmatched_items + unmatched_files)
 }
 
 async fn is_probe_enabled(db: &DatabaseConnection, secret_key: &SecretKey) -> bool {

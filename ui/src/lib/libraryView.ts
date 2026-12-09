@@ -31,6 +31,7 @@ export interface VersionTargetSummary {
 export interface LibraryMediaItem {
   id: string
   media_type: string
+  tmdb_id?: number | null
   title: string
   sort_title?: string
   year: number | null

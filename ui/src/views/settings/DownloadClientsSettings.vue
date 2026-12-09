@@ -1088,23 +1088,10 @@ function formatSpeed(bps: number): string {
             </div>
           </div>
 
-          <div class="grid gap-4 border-t pt-4 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <Label>{{ t('settingsDownloads.hybridProtocolLabel') }}</Label>
-              <select
-                v-model="protocolPreference"
-                class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
-              >
-                <option value="score_only">{{ t('settingsDownloads.protocolScoreOnly') }}</option>
-                <option value="usenet_first">{{ t('settingsDownloads.protocolUsenetFirst') }}</option>
-                <option value="torrent_first">{{ t('settingsDownloads.protocolTorrentFirst') }}</option>
-              </select>
-            </div>
-            <div class="flex items-end justify-end">
-              <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
-                {{ savingSeeding ? t('common.saving') : t('settingsDownloads.saveSeedingHygiene') }}
-              </Button>
-            </div>
+          <div class="flex justify-end border-t pt-4">
+            <Button size="sm" class="h-10 sm:h-8" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
+              {{ savingSeeding ? t('common.saving') : t('settingsDownloads.saveSeedingHygiene') }}
+            </Button>
           </div>
         </CardContent>
       </Card>
@@ -1196,6 +1183,66 @@ function formatSpeed(bps: number): string {
 
     <!-- TAB 1.75: DELAY PROFILES -->
     <div v-if="activeTab === 'delay'" class="space-y-4">
+      <Card>
+        <CardHeader class="p-4 sm:p-6">
+          <CardTitle class="text-base">{{ t('settingsDownloads.hybridProtocolLabel') }}</CardTitle>
+          <CardDescription>
+            {{ t('settingsDownloads.hybridProtocolDesc') }}
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-3 p-4 pt-0 sm:p-6 sm:pt-0">
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <select
+              v-model="protocolPreference"
+              :aria-label="t('settingsDownloads.hybridProtocolLabel')"
+              class="flex h-10 sm:h-9 w-full sm:max-w-md rounded-md border border-input bg-background px-3 py-1 text-base sm:text-xs"
+            >
+              <option value="score_only">{{ t('settingsDownloads.protocolScoreOnly') }}</option>
+              <option value="usenet_first">{{ t('settingsDownloads.protocolUsenetFirst') }}</option>
+              <option value="torrent_first">{{ t('settingsDownloads.protocolTorrentFirst') }}</option>
+            </select>
+            <Button
+              size="sm"
+              class="h-10 sm:h-9 shrink-0 self-start sm:self-auto"
+              :disabled="savingSeeding || !automationCfg"
+              @click="saveSeedingDefaults"
+            >
+              {{ savingSeeding ? t('common.saving') : t('settingsDownloads.saveProtocolPreference') }}
+            </Button>
+          </div>
+
+          <div class="grid grid-cols-1 gap-2 lg:grid-cols-3 text-xs">
+            <div
+              class="rounded-lg border p-3 transition-colors"
+              :class="protocolPreference === 'score_only' ? 'border-primary bg-primary/5' : 'bg-muted/30'"
+            >
+              <div class="font-semibold text-foreground">{{ t('settingsDownloads.protocolScoreOnly') }}</div>
+              <p class="mt-1 text-muted-foreground leading-relaxed">
+                {{ t('settingsDownloads.protocolScoreOnlyDesc') }}
+              </p>
+            </div>
+            <div
+              class="rounded-lg border p-3 transition-colors"
+              :class="protocolPreference === 'usenet_first' ? 'border-primary bg-primary/5' : 'bg-muted/30'"
+            >
+              <div class="font-semibold text-foreground">{{ t('settingsDownloads.protocolUsenetFirst') }}</div>
+              <p class="mt-1 text-muted-foreground leading-relaxed">
+                {{ t('settingsDownloads.protocolUsenetFirstDesc') }}
+              </p>
+            </div>
+            <div
+              class="rounded-lg border p-3 transition-colors"
+              :class="protocolPreference === 'torrent_first' ? 'border-primary bg-primary/5' : 'bg-muted/30'"
+            >
+              <div class="font-semibold text-foreground">{{ t('settingsDownloads.protocolTorrentFirst') }}</div>
+              <p class="mt-1 text-muted-foreground leading-relaxed">
+                {{ t('settingsDownloads.protocolTorrentFirstDesc') }}
+              </p>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap gap-1.5">
           <Button

@@ -547,6 +547,7 @@ pub fn library_items_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/search", get(unified_search))
         .route("/tmdb/search", get(search_tmdb))
+        .route("/unmatched", get(list_unmatched_media))
         .route("/items", get(list_media_items).post(add_media_item))
         .route("/items/bulk-edit", post(bulk_edit_media_items))
         .route(
@@ -1477,6 +1478,7 @@ async fn scan_all_libraries(
                         total.files_indexed += s.files_indexed;
                         total.files_pruned += s.files_pruned;
                         total.tmdb_enriched += s.tmdb_enriched;
+                        total.unmatched_count += s.unmatched_count;
                     }
                     Err(err) => {
                         tracing::error!(library = %lib.name, error = %err, "library scan failed during scan-all");
@@ -1547,6 +1549,7 @@ async fn scan_all_libraries(
                 total.files_indexed += s.files_indexed;
                 total.files_pruned += s.files_pruned;
                 total.tmdb_enriched += s.tmdb_enriched;
+                total.unmatched_count += s.unmatched_count;
             }
             Err(err) => {
                 tracing::error!(library = %lib.name, error = %err, "library scan failed during scan-all");
@@ -5800,5 +5803,279 @@ async fn bulk_edit_media_items(
         updated_items,
         updated_targets,
         deleted_items,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UnmatchedQuery {
+    library_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct UnmatchedItemView {
+    pub id: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub media_type: String,
+    pub library_id: Option<String>,
+    pub library_name: Option<String>,
+    pub folder_path: Option<String>,
+    pub sample_file: Option<String>,
+    pub file_count: usize,
+    pub total_size_bytes: i64,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct UnmatchedFileView {
+    pub file_id: String,
+    pub media_item_id: String,
+    pub media_title: String,
+    pub media_year: Option<i32>,
+    pub media_type: String,
+    pub tmdb_id: Option<i32>,
+    pub library_id: String,
+    pub library_name: String,
+    pub version_target_id: String,
+    pub version_label: String,
+    pub relative_path: String,
+    pub size_bytes: i64,
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct UnmatchedMediaResponse {
+    pub unmatched_items: Vec<UnmatchedItemView>,
+    pub unmatched_files: Vec<UnmatchedFileView>,
+    pub total_count: usize,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/library/unmatched",
+    tag = "Library",
+    params(
+        ("library_id" = Option<String>, Query, description = "Optional library ID filter")
+    ),
+    responses(
+        (status = 200, description = "Unmatched titles (no TMDB ID) and unmatched TV/anime episode files", body = UnmatchedMediaResponse)
+    ),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = []))
+)]
+pub(crate) async fn list_unmatched_media(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<UnmatchedQuery>,
+) -> Result<Json<UnmatchedMediaResponse>, AppError> {
+    auth.require_permission("library.view")?;
+
+    let filter_lib_id = query
+        .library_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let all_libs = libraries::Entity::find()
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let lib_map: HashMap<String, libraries::Model> =
+        all_libs.into_iter().map(|l| (l.id.clone(), l)).collect();
+
+    // 1. Unmatched titles: media_items with tmdb_id IS NULL
+    let raw_unmatched_items = media_items::Entity::find()
+        .filter(media_items::Column::TmdbId.is_null())
+        .order_by_asc(media_items::Column::SortTitle)
+        .all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let mut unmatched_items = Vec::new();
+    if !raw_unmatched_items.is_empty() {
+        let item_ids: Vec<String> = raw_unmatched_items.iter().map(|i| i.id.clone()).collect();
+        let mut item_targets: HashMap<String, Vec<version_targets::Model>> = HashMap::new();
+        let mut all_vt_ids: Vec<String> = Vec::new();
+        for chunk in item_ids.chunks(500) {
+            let vts = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.is_in(chunk.iter().cloned()))
+                .all(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            for vt in vts {
+                all_vt_ids.push(vt.id.clone());
+                item_targets
+                    .entry(vt.media_item_id.clone())
+                    .or_default()
+                    .push(vt);
+            }
+        }
+
+        let mut files_by_vt: HashMap<String, Vec<media_files::Model>> = HashMap::new();
+        for chunk in all_vt_ids.chunks(500) {
+            let files = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.is_in(chunk.iter().cloned()))
+                .all(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            for f in files {
+                files_by_vt
+                    .entry(f.version_target_id.clone())
+                    .or_default()
+                    .push(f);
+            }
+        }
+
+        for item in raw_unmatched_items {
+            let targets = item_targets.remove(&item.id).unwrap_or_default();
+            if let Some(lib_filter) = filter_lib_id
+                && !targets.iter().any(|t| t.library_id == lib_filter)
+            {
+                continue;
+            }
+            let primary_vt = filter_lib_id
+                .and_then(|lf| targets.iter().find(|t| t.library_id == lf))
+                .or_else(|| targets.first());
+            let library_id = primary_vt.map(|t| t.library_id.clone());
+            let library_name = library_id
+                .as_deref()
+                .and_then(|id| lib_map.get(id))
+                .map(|l| l.name.clone());
+            let folder_path = primary_vt.map(|t| t.folder_path.clone());
+
+            let mut file_count = 0usize;
+            let mut total_size_bytes = 0i64;
+            let mut sample_file: Option<String> = None;
+            for vt in &targets {
+                if let Some(files) = files_by_vt.get(&vt.id) {
+                    for f in files {
+                        file_count += 1;
+                        total_size_bytes += f.size_bytes;
+                        if sample_file.is_none() {
+                            sample_file = Some(f.relative_path.clone());
+                        }
+                    }
+                }
+            }
+
+            unmatched_items.push(UnmatchedItemView {
+                id: item.id,
+                title: item.title,
+                year: item.year,
+                media_type: item.media_type,
+                library_id,
+                library_name,
+                folder_path,
+                sample_file,
+                file_count,
+                total_size_bytes,
+            });
+        }
+    }
+
+    // 2. Unmatched episode files: media_files with episode_id IS NULL inside non-movie libraries
+    let non_movie_lib_ids: Vec<String> = lib_map
+        .values()
+        .filter(|l| !l.media_type.eq_ignore_ascii_case("movies"))
+        .filter(|l| filter_lib_id.is_none_or(|lf| l.id == lf))
+        .map(|l| l.id.clone())
+        .collect();
+
+    let mut unmatched_files = Vec::new();
+    if !non_movie_lib_ids.is_empty() {
+        let non_movie_targets = version_targets::Entity::find()
+            .filter(version_targets::Column::LibraryId.is_in(non_movie_lib_ids))
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        if !non_movie_targets.is_empty() {
+            let vt_map: HashMap<String, version_targets::Model> = non_movie_targets
+                .into_iter()
+                .map(|t| (t.id.clone(), t))
+                .collect();
+            let vt_ids: Vec<String> = vt_map.keys().cloned().collect();
+
+            let mut raw_unmatched_files = Vec::new();
+            for chunk in vt_ids.chunks(500) {
+                let files = media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.is_in(chunk.iter().cloned()))
+                    .filter(media_files::Column::EpisodeId.is_null())
+                    .all(&state.db)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?;
+                raw_unmatched_files.extend(files);
+            }
+
+            if !raw_unmatched_files.is_empty() {
+                let parent_item_ids: Vec<String> = raw_unmatched_files
+                    .iter()
+                    .filter_map(|f| vt_map.get(&f.version_target_id))
+                    .map(|vt| vt.media_item_id.clone())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+
+                let mut parent_items: HashMap<String, media_items::Model> = HashMap::new();
+                for chunk in parent_item_ids.chunks(500) {
+                    let items = media_items::Entity::find()
+                        .filter(media_items::Column::Id.is_in(chunk.iter().cloned()))
+                        .all(&state.db)
+                        .await
+                        .map_err(|e| AppError::Internal(e.into()))?;
+                    for item in items {
+                        parent_items.insert(item.id.clone(), item);
+                    }
+                }
+
+                for f in raw_unmatched_files {
+                    let Some(vt) = vt_map.get(&f.version_target_id) else {
+                        continue;
+                    };
+                    let Some(item) = parent_items.get(&vt.media_item_id) else {
+                        continue;
+                    };
+                    if item.media_type.eq_ignore_ascii_case("movies") {
+                        continue;
+                    }
+                    let library_name = lib_map
+                        .get(&vt.library_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_default();
+
+                    unmatched_files.push(UnmatchedFileView {
+                        file_id: f.id,
+                        media_item_id: item.id.clone(),
+                        media_title: item.title.clone(),
+                        media_year: item.year,
+                        media_type: item.media_type.clone(),
+                        tmdb_id: item.tmdb_id,
+                        library_id: vt.library_id.clone(),
+                        library_name,
+                        version_target_id: vt.id.clone(),
+                        version_label: vt.label.clone(),
+                        relative_path: f.relative_path,
+                        size_bytes: f.size_bytes,
+                        resolution: f.resolution,
+                        video_codec: f.video_codec,
+                        audio_codec: f.audio_codec,
+                    });
+                }
+
+                unmatched_files.sort_by(|a, b| {
+                    a.media_title
+                        .to_ascii_lowercase()
+                        .cmp(&b.media_title.to_ascii_lowercase())
+                        .then_with(|| a.relative_path.cmp(&b.relative_path))
+                });
+            }
+        }
+    }
+
+    let total_count = unmatched_items.len() + unmatched_files.len();
+    Ok(Json(UnmatchedMediaResponse {
+        unmatched_items,
+        unmatched_files,
+        total_count,
     }))
 }

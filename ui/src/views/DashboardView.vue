@@ -315,7 +315,11 @@ const allMissingItems = computed(() =>
 )
 const allUpgradeItems = computed(() => items.value.filter(isItemCutoffUnmet))
 const allUnmatchedItems = computed(() =>
-  items.value.filter((i) => i.media_type !== 'movies' && i.versions.some((v) => v.files.some((f) => !f.episode_id))),
+  items.value.filter(
+    (i) =>
+      !i.tmdb_id ||
+      (i.media_type !== 'movies' && i.versions.some((v) => v.files.some((f) => !f.episode_id))),
+  ),
 )
 
 const missingItems = computed(() => allMissingItems.value.slice(0, 8))
@@ -359,6 +363,9 @@ function triageSubtitle(item: LibraryMediaItem): string {
       : item.versions.filter((v) => v.files.length === 0)
     const labels = missingVersions.map(formatVersionLabel)
     return labels.join(' · ') || item.media_type
+  }
+  if (!item.tmdb_id) {
+    return t('dashboard.triage.unmatchedTitle')
   }
   const unmatchedVersions = item.versions.filter((v) => v.files.some((f) => !f.episode_id))
   const labels = unmatchedVersions.map(formatVersionLabel)
@@ -1412,7 +1419,19 @@ onBeforeUnmount(() => {
                 <Badge variant="outline" class="shrink-0 text-[10px]">{{ t('dashboard.triage.inspect') }}</Badge>
               </RouterLink>
               <div
-                v-if="activeTriageTotal > activeTriageItems.length"
+                v-if="triageTab === 'unmatched' && allUnmatchedItems.length > 0"
+                class="flex items-center justify-between pt-2 text-[11px] text-muted-foreground tabular-nums"
+              >
+                <span>{{ t('dashboard.triage.showingOf', { shown: activeTriageItems.length, total: activeTriageTotal }) }}</span>
+                <RouterLink
+                  to="/unmatched"
+                  class="font-medium text-amber-700 hover:underline dark:text-amber-300"
+                >
+                  {{ t('dashboard.triage.reviewUnmatched') }}
+                </RouterLink>
+              </div>
+              <div
+                v-else-if="activeTriageTotal > activeTriageItems.length"
                 class="flex items-center justify-between pt-2 text-[11px] text-muted-foreground tabular-nums"
               >
                 <span>{{ t('dashboard.triage.showingOf', { shown: activeTriageItems.length, total: activeTriageTotal }) }}</span>

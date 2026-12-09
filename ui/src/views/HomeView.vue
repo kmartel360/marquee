@@ -65,6 +65,7 @@ const search = ref('')
 const loading = ref(false)
 const scanning = ref(false)
 const scanProgress = ref<{ library_name: string; processed: number; total: number; current_title: string } | null>(null)
+const lastScanUnmatchedCount = ref(0)
 const error = ref<string | null>(null)
 const statusNotice = ref<string | null>(null)
 
@@ -507,14 +508,17 @@ function connectEvents() {
     }
   })
   eventSource.addEventListener('scan_completed', async (ev) => {
+    let completedUnmatched = 0
     try {
       const payload = JSON.parse((ev as MessageEvent).data)
       if (!isRelevantScanEvent(payload)) return
+      completedUnmatched = Number(payload?.summary?.unmatched_count ?? 0)
     } catch {
       // proceed
     }
     scanning.value = false
     scanProgress.value = null
+    lastScanUnmatchedCount.value = completedUnmatched
     await loadItems()
   })
   eventSource.addEventListener('scan_failed', (ev) => {
@@ -980,6 +984,31 @@ watch(sortedItems, (visible) => {
                   : '35%',
             }"
           />
+        </div>
+      </div>
+
+      <div
+        v-if="!scanning && lastScanUnmatchedCount > 0"
+        role="status"
+        class="flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-800 dark:text-amber-300 sm:flex-row sm:items-center sm:justify-between"
+      >
+        <span class="min-w-0 break-words">
+          {{ t('library.scanUnmatchedNotice', { count: lastScanUnmatchedCount }) }}
+        </span>
+        <div class="flex items-center gap-2 shrink-0">
+          <Button size="sm" variant="outline" class="h-10 sm:h-7" as-child>
+            <RouterLink :to="activeLibraryId ? `/unmatched?library_id=${activeLibraryId}` : '/unmatched'">
+              {{ t('library.reviewUnmatched') }}
+            </RouterLink>
+          </Button>
+          <button
+            type="button"
+            class="shrink-0 cursor-pointer rounded p-1 hover:bg-amber-500/20"
+            :aria-label="t('common.dismiss')"
+            @click="lastScanUnmatchedCount = 0"
+          >
+            <X class="size-4" />
+          </button>
         </div>
       </div>
 

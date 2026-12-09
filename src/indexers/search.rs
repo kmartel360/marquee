@@ -919,7 +919,7 @@ async fn run_search_internal(
             .map(|e| e.parsed.clone())
             .unwrap_or(pre_parsed);
 
-        if parsed.is_extra {
+        if is_anime_item && parsed.is_extra {
             rejection_reasons.push("Anime extra file (NCOP/NCED/PV/CM/Menu)".to_string());
         }
 

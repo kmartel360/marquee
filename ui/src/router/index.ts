@@ -43,6 +43,12 @@ const router = createRouter({
           meta: { title: 'Collections', requiredPermission: 'library.view' },
         },
         {
+          path: 'unmatched',
+          name: 'unmatched',
+          component: () => import('@/views/UnmatchedView.vue'),
+          meta: { title: 'Unmatched', requiredPermission: 'library.view' },
+        },
+        {
           path: 'library/:libraryId',
           name: 'library',
           component: () => import('@/views/HomeView.vue'),

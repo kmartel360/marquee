@@ -109,7 +109,8 @@ fn is_false(b: &bool) -> bool {
 /// Detect anime Blu-ray extras that should not be matched as numbered episodes
 /// (`NCOP`, `NCED`, `Creditless Opening/Ending`, `PV`, `CM`, `Menu`).
 pub fn is_anime_extra_filename(raw_name: &str) -> bool {
-    let stem = strip_known_extension(raw_name).to_ascii_lowercase();
+    let raw_stem = strip_known_extension(raw_name);
+    let stem = raw_stem.to_ascii_lowercase();
     let tokens: Vec<&str> = stem
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -119,20 +120,51 @@ pub fn is_anime_extra_filename(raw_name: &str) -> bool {
         return true;
     }
 
-    for tok in &tokens {
+    // Never treat a trailing `-GROUP` release group (e.g. `...x264-CM`) as an anime extra.
+    let trailing_group_lower = extract_release_group(raw_stem).map(|g| g.to_ascii_lowercase());
+    let last_idx = tokens.len().saturating_sub(1);
+
+    for (idx, tok) in tokens.iter().enumerate() {
         if *tok == "ncop"
             || *tok == "nced"
-            || tok.starts_with("ncop") && tok[4..].chars().all(|c| c.is_ascii_digit() || c == 'v')
-            || tok.starts_with("nced") && tok[4..].chars().all(|c| c.is_ascii_digit() || c == 'v')
-            || *tok == "menu"
-            || *tok == "menus"
+            || (tok.starts_with("ncop") && tok[4..].chars().all(|c| c.is_ascii_digit() || c == 'v'))
+            || (tok.starts_with("nced") && tok[4..].chars().all(|c| c.is_ascii_digit() || c == 'v'))
             || *tok == "bdmenu"
-            || *tok == "pv"
-            || (tok.starts_with("pv") && tok.len() <= 4 && tok[2..].chars().all(|c| c.is_ascii_digit()))
-            || *tok == "cm"
-            || (tok.starts_with("cm") && tok.len() <= 4 && tok[2..].chars().all(|c| c.is_ascii_digit()))
+            || *tok == "dvdmenu"
         {
             return true;
+        }
+
+        if idx == last_idx && trailing_group_lower.as_deref() == Some(*tok) {
+            continue;
+        }
+
+        if *tok == "pv"
+            || (tok.starts_with("pv")
+                && tok.len() <= 4
+                && tok[2..].chars().all(|c| c.is_ascii_digit()))
+            || *tok == "cm"
+            || (tok.starts_with("cm")
+                && tok.len() <= 4
+                && tok[2..].chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+
+        if *tok == "menu" || *tok == "menus" {
+            let prev = idx.checked_sub(1).and_then(|i| tokens.get(i)).copied();
+            let next = tokens.get(idx + 1).copied();
+            let is_standalone = tokens.len() == 1;
+            let has_disc_prefix = matches!(prev, Some("bd" | "dvd" | "disc" | "bluray" | "bdmv"));
+            let has_number_suffix = next
+                .map(|n| !n.is_empty() && n.len() <= 2 && n.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false);
+            let is_delimited_extra = stem.contains(" - menu")
+                || stem.contains("[menu]")
+                || stem.contains("(menu)");
+            if is_standalone || has_disc_prefix || has_number_suffix || is_delimited_extra {
+                return true;
+            }
         }
     }
 
@@ -1276,7 +1308,8 @@ fn extract_clean_title(
     {
         let inner = working[idx + 1..idx + 1 + rel_end].trim();
         let inner_upper = inner.to_ascii_uppercase();
-        if parse_ep_or_range_prefix(inner).is_some()
+        if inner.is_empty()
+            || parse_ep_or_range_prefix(inner).is_some()
             || find_first_technical_token(inner).is_some()
             || inner_upper.contains("DUAL")
             || inner_upper.contains("BATCH")
@@ -1569,5 +1602,40 @@ mod tests {
         assert_eq!(anime.release_group.as_deref(), Some("Judas"));
         assert_eq!(anime.absolute_episode, Some(1071));
         assert_eq!(anime.revision.version, 2);
+    }
+
+    #[test]
+    fn avoids_false_anime_extra_and_handles_empty_parens_and_replacement_chars() {
+        // Real movies / scene groups must not be flagged as anime extras
+        let the_menu = parse_release_name("The Menu (2022).mkv");
+        assert!(!the_menu.is_extra);
+        assert_eq!(the_menu.title, "The Menu");
+        assert_eq!(the_menu.year, Some(2022));
+
+        let cm_group = parse_release_name("The.Son.2022.1080p.WEBRip.DD5.1.x264-CM.mkv");
+        assert!(!cm_group.is_extra);
+        assert_eq!(cm_group.release_group.as_deref(), Some("CM"));
+
+        // Genuine anime extras still detected
+        assert!(is_anime_extra_filename("[Group] Frieren - NCOP01 (BD 1080p).mkv"));
+        assert!(is_anime_extra_filename("BD Menu.mkv"));
+        assert!(is_anime_extra_filename("[Group] Show - Menu 01.mkv"));
+        assert!(is_anime_extra_filename("PV01.mkv"));
+        assert!(is_anime_extra_filename("CM01.mkv"));
+
+        // Empty parentheses stripped cleanly from folder/file titles
+        let empty_parens = parse_release_name("Greenland Migration ()");
+        assert_eq!(empty_parens.title, "Greenland Migration");
+        assert_eq!(empty_parens.year, None);
+
+        // Corrupted UTF-8 replacement characters must never panic
+        for s in [
+            "Alien\u{FFFD} (1992)",
+            "D\u{FFFD}j\u{FFFD} Vu (2006)",
+            "L\u{FFFD}on The Professional (1994)",
+        ] {
+            let parsed = parse_release_name(s);
+            assert!(!parsed.title.is_empty());
+        }
     }
 }
