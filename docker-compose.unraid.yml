@@ -8,6 +8,7 @@ services:
     environment:
       - PUID=99
       - PGID=100
+      - UMASK=002
       - TZ=America/New_York
       - CONFIG_DIR=/config
       - MARQUEE_BIND=0.0.0.0:9898

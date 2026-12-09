@@ -186,22 +186,29 @@ pub async fn get_discover_shelves(
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let all_vts = version_targets::Entity::find()
+    let all_vts: Vec<(String, String)> = version_targets::Entity::find()
+        .select_only()
+        .column(version_targets::Column::Id)
+        .column(version_targets::Column::MediaItemId)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let all_files = media_files::Entity::find()
+    let all_file_vt_ids: Vec<String> = media_files::Entity::find()
+        .select_only()
+        .column(media_files::Column::VersionTargetId)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
     let vt_to_item: HashMap<&str, &str> = all_vts
         .iter()
-        .map(|vt| (vt.id.as_str(), vt.media_item_id.as_str()))
+        .map(|(id, item_id)| (id.as_str(), item_id.as_str()))
         .collect();
     let mut items_with_files: HashSet<&str> = HashSet::new();
-    for f in &all_files {
-        if let Some(&item_id) = vt_to_item.get(f.version_target_id.as_str()) {
+    for vt_id in &all_file_vt_ids {
+        if let Some(&item_id) = vt_to_item.get(vt_id.as_str()) {
             items_with_files.insert(item_id);
         }
     }

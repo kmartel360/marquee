@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, bail};
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -191,20 +192,29 @@ pub async fn list_collections_enriched(db: &DatabaseConnection) -> Result<Vec<Co
         }
     }
 
-    let vts = version_targets::Entity::find().all(db).await?;
-    let files = media_files::Entity::find().all(db).await?;
-    let vt_has_file: HashSet<String> = files
-        .into_iter()
-        .map(|f| f.version_target_id)
-        .collect();
+    let vts: Vec<(String, String, bool)> = version_targets::Entity::find()
+        .select_only()
+        .column(version_targets::Column::Id)
+        .column(version_targets::Column::MediaItemId)
+        .column(version_targets::Column::Monitored)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let file_vt_ids: Vec<String> = media_files::Entity::find()
+        .select_only()
+        .column(media_files::Column::VersionTargetId)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let vt_has_file: HashSet<String> = file_vt_ids.into_iter().collect();
     let mut item_has_file: HashSet<String> = HashSet::new();
     let mut item_monitored: HashSet<String> = HashSet::new();
-    for vt in vts {
-        if vt_has_file.contains(&vt.id) {
-            item_has_file.insert(vt.media_item_id.clone());
+    for (vt_id, item_id, monitored) in vts {
+        if vt_has_file.contains(&vt_id) {
+            item_has_file.insert(item_id.clone());
         }
-        if vt.monitored {
-            item_monitored.insert(vt.media_item_id.clone());
+        if monitored {
+            item_monitored.insert(item_id);
         }
     }
 

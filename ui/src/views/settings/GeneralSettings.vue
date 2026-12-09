@@ -4,7 +4,6 @@ import {
   Check,
   CircleCheck,
   Copy,
-  Database,
   Globe,
   Info,
   Link2,
@@ -12,7 +11,6 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
-  Shield,
   TriangleAlert,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
@@ -57,6 +55,13 @@ interface GeneralSettings {
   matched_trusted_proxy: boolean
   observed_headers: ObservedProxyHeaders
   outbound_proxy_configured: boolean
+}
+
+interface ProxyDiagnostics {
+  detected_forward_auth_headers: Record<string, string>
+  oidc_callback_url: string
+  plex_callback_url: string
+  suggestions: string[]
 }
 
 interface ProxyPreset {
@@ -130,12 +135,14 @@ const activeTab = ref<GeneralTabId>('proxy')
 const loading = ref(true)
 const refreshing = ref(false)
 const data = ref<GeneralSettings | null>(null)
+const diag = ref<ProxyDiagnostics | null>(null)
 const selectedPreset = ref<string>('custom')
 const publicUrlInput = ref('')
 const trustedProxiesInput = ref('')
 const frameAncestorsInput = ref("'none'")
 const saving = ref(false)
 const copiedSnippet = ref(false)
+const copiedCallbackKey = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const error = ref<string | null>(null)
 
@@ -204,8 +211,12 @@ async function load(isRefresh = false) {
   }
   error.value = null
   try {
-    const res = await apiFetch<GeneralSettings>('/api/v1/settings/general')
+    const [res, diagRes] = await Promise.all([
+      apiFetch<GeneralSettings>('/api/v1/settings/general'),
+      apiFetch<ProxyDiagnostics>('/api/v1/system/diagnostics').catch(() => null),
+    ])
     data.value = res
+    diag.value = diagRes
     if (!isRefresh || !isDirty.value) {
       syncFormFromData(res)
     }
@@ -268,6 +279,18 @@ async function copySnippet() {
     copiedSnippet.value = true
     setTimeout(() => {
       copiedSnippet.value = false
+    }, 2000)
+  } else {
+    error.value = t('settingsGeneral.copySnippetFailed')
+  }
+}
+
+async function copyCallback(key: string, value: string) {
+  const ok = await copyToClipboard(value)
+  if (ok) {
+    copiedCallbackKey.value = key
+    setTimeout(() => {
+      if (copiedCallbackKey.value === key) copiedCallbackKey.value = null
     }, 2000)
   } else {
     error.value = t('settingsGeneral.copySnippetFailed')
@@ -537,7 +560,7 @@ async function saveGeneral() {
         </CardContent>
       </Card>
 
-      <!-- TAB 2: Diagnostics & Storage -->
+      <!-- TAB 2: Proxy & Auth Diagnostics -->
       <div v-else-if="activeTab === 'diagnostics'" class="space-y-4">
         <Card>
           <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
@@ -564,6 +587,14 @@ async function saveGeneral() {
           </CardHeader>
 
           <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+            <div
+              v-for="(s, idx) in diag?.suggestions ?? []"
+              :key="idx"
+              class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
+            >
+              {{ s }}
+            </div>
+
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div class="rounded-lg border bg-background/50 p-3">
                 <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.tcpPeerIp') }}</div>
@@ -620,44 +651,57 @@ async function saveGeneral() {
                     {{ row.value ?? '—' }}
                   </code>
                 </div>
+                <div
+                  v-if="diag"
+                  class="flex flex-col gap-1 py-2 last:pb-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <span class="shrink-0 font-mono text-muted-foreground">{{ t('settingsSystem.forwardAuthHeadersLabel') }}</span>
+                  <code class="min-w-0 break-all font-mono text-foreground sm:text-right">
+                    {{
+                      Object.keys(diag.detected_forward_auth_headers || {}).length > 0
+                        ? Object.keys(diag.detected_forward_auth_headers).join(', ')
+                        : t('settingsSystem.none')
+                    }}
+                  </code>
+                </div>
               </div>
             </div>
-          </CardContent>
-        </Card>
 
-        <Card>
-          <CardHeader class="p-4 sm:p-6">
-            <CardTitle class="flex items-center gap-2 text-base">
-              <Database class="size-4 shrink-0 text-muted-foreground" />
-              {{ t('settingsGeneral.storageCardTitle') }}
-            </CardTitle>
-          </CardHeader>
-          <CardContent class="grid grid-cols-1 gap-4 p-4 pt-0 sm:grid-cols-2 sm:p-6 sm:pt-0 lg:grid-cols-4">
-            <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.databaseEngine') }}</div>
-              <div class="mt-1 font-mono text-sm uppercase">{{ data.database_engine }}</div>
-            </div>
-            <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.secretKeySource') }}</div>
-              <div class="mt-1 font-mono text-sm uppercase">{{ data.secret_key_source }}</div>
-            </div>
-            <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.outboundProxyEnv') }}</div>
-              <div class="mt-1 text-sm">
-                {{ data.outbound_proxy_configured ? t('settingsGeneral.outboundProxyActive') : t('settingsGeneral.outboundProxyDirect') }}
+            <div v-if="diag" class="space-y-2 text-xs">
+              <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
+                <div class="min-w-0 flex-1">
+                  <span class="text-muted-foreground">{{ t('settingsSystem.oidcCallbackLabel') }}</span>
+                  <code class="break-all font-mono">{{ diag.oidc_callback_url }}</code>
+                </div>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  class="size-10 shrink-0 sm:size-8"
+                  :aria-label="t('settingsSystem.copyOidcAria')"
+                  @click="copyCallback('oidc', diag.oidc_callback_url)"
+                >
+                  <Check v-if="copiedCallbackKey === 'oidc'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <Copy v-else class="size-3.5" />
+                </Button>
               </div>
-            </div>
-            <div class="rounded-lg border bg-background/50 p-3">
-              <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Shield class="size-3.5 shrink-0" />
-                {{ t('settingsGeneral.customCaCerts') }}
+              <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
+                <div class="min-w-0 flex-1">
+                  <span class="text-muted-foreground">{{ t('settingsSystem.plexForwardLabel') }}</span>
+                  <code class="break-all font-mono">{{ diag.plex_callback_url }}</code>
+                </div>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  class="size-10 shrink-0 sm:size-8"
+                  :aria-label="t('settingsSystem.copyPlexAria')"
+                  @click="copyCallback('plex', diag.plex_callback_url)"
+                >
+                  <Check v-if="copiedCallbackKey === 'plex'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <Copy v-else class="size-3.5" />
+                </Button>
               </div>
-              <div class="mt-1 break-all text-sm">
-                {{ data.loaded_ca_certs.length > 0 ? data.loaded_ca_certs.join(', ') : t('settingsGeneral.systemDefaults') }}
-              </div>
-              <p class="mt-1 text-[11px] text-muted-foreground">
-                {{ t('settingsGeneral.caCertsHintPrefix') }} <code class="font-mono">certs/</code> {{ t('settingsGeneral.caCertsHintSuffix') }}
-              </p>
             </div>
           </CardContent>
         </Card>

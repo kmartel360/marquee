@@ -2,19 +2,24 @@
 import {
   Activity,
   Archive,
+  ArrowRight,
   Check,
   CircleCheck,
   Copy,
+  Database,
   Download,
   FileText,
+  HardDrive,
   Play,
   Radio,
   RefreshCw,
   RotateCcw,
   Search,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  TriangleAlert,
   Upload,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
@@ -63,6 +68,16 @@ interface AutomationConfig {
   default_seed_ratio_limit: number | null
   default_seed_time_limit_mins: number | null
   warn_on_copy_fallback: boolean
+  malware_blocker_enabled?: boolean
+  blocked_extensions?: string[]
+  block_no_video_torrents?: boolean
+  stalled_cleanup_enabled?: boolean
+  max_stalled_mins?: number
+  max_metadata_mins?: number
+  protocol_preference?: string
+  broadcast_pre_air_guard_enabled?: boolean
+  cross_seed_webhook_url?: string | null
+  has_cross_seed_api_key?: boolean
 }
 
 interface BackupItem {
@@ -72,23 +87,51 @@ interface BackupItem {
   created_at: string
 }
 
-interface DiagnosticsPayload {
-  configured_public_url: string | null
-  configured_trusted_proxies: string[]
-  observed_peer_ip: string
-  resolved_client_ip: string
-  matched_trusted_proxy: boolean
-  observed_host: string | null
-  observed_x_forwarded_host: string | null
-  observed_x_forwarded_proto: string | null
-  observed_x_forwarded_for: string | null
-  observed_cf_connecting_ip?: string | null
-  effective_scheme: string
-  effective_origin: string | null
-  detected_forward_auth_headers: Record<string, string>
-  oidc_callback_url: string
-  plex_callback_url: string
-  suggestions: string[]
+interface SystemStatusPayload {
+  app: string
+  version: string
+  api_version: string
+  database_engine: string
+  read_only: boolean
+  started_at: string
+  uptime_seconds: number
+  base_path: string
+  openapi_url: string
+}
+
+interface HealthIssue {
+  id: string
+  source: string
+  type: 'error' | 'warning' | string
+  message: string
+  action_url?: string | null
+}
+
+interface SystemHealthPayload {
+  issues: HealthIssue[]
+  error_count: number
+  warning_count: number
+}
+
+interface DiskSpaceEntry {
+  root_folder_id: string
+  library_id: string
+  library_name: string
+  path: string
+  label: string
+  exists: boolean
+  writable: boolean
+  free_bytes: number | null
+  total_bytes: number | null
+}
+
+interface RuntimeStorageInfo {
+  config_dir: string
+  database_engine: string
+  secret_key_source: string
+  postgres_key_warning: boolean
+  loaded_ca_certs: string[]
+  outbound_proxy_configured: boolean
 }
 
 const auth = useAuthStore()
@@ -120,7 +163,10 @@ const logLineCount = ref(100)
 const logFilter = ref('')
 const refreshingLogs = ref(false)
 
-const diag = ref<DiagnosticsPayload | null>(null)
+const sysStatus = ref<SystemStatusPayload | null>(null)
+const sysHealth = ref<SystemHealthPayload | null>(null)
+const diskSpace = ref<DiskSpaceEntry[]>([])
+const storageInfo = ref<RuntimeStorageInfo | null>(null)
 const refreshingDiag = ref(false)
 const sseStatus = ref<'idle' | 'connected' | 'error'>('idle')
 const copiedKey = ref<string | null>(null)
@@ -137,7 +183,12 @@ const tabs = computed<PageTabItem<SystemTabId>[]>(() => [
   { id: 'tasks', label: t('settingsSystem.tabTasks'), icon: SlidersHorizontal, count: tasks.value.length },
   { id: 'backups', label: t('settingsSystem.tabBackups'), icon: Archive, count: backups.value.length },
   { id: 'logs', label: t('settingsSystem.tabLogs'), icon: FileText },
-  { id: 'diagnostics', label: t('settingsSystem.tabDiagnostics'), icon: Activity },
+  {
+    id: 'diagnostics',
+    label: t('settingsSystem.tabHealthStatus'),
+    icon: Activity,
+    count: sysHealth.value && sysHealth.value.issues.length > 0 ? sysHealth.value.issues.length : undefined,
+  },
 ])
 
 const filteredLogLines = computed(() => {
@@ -153,10 +204,28 @@ function formatInterval(secs: number): string {
   return `${secs}s`
 }
 
-function formatBytes(bytes: number): string {
+function formatBytes(bytes: number | null | undefined): string {
+  if (bytes == null || bytes < 0) return '—'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes < 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
+  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`
+}
+
+function formatUptime(secs: number): string {
+  const days = Math.floor(secs / 86400)
+  const hours = Math.floor((secs % 86400) / 3600)
+  const mins = Math.floor((secs % 3600) / 60)
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${mins}m`
+  return `${mins}m`
+}
+
+function diskUsedPct(entry: DiskSpaceEntry): number | null {
+  if (entry.free_bytes == null || entry.total_bytes == null || entry.total_bytes <= 0) return null
+  const used = Math.max(0, entry.total_bytes - entry.free_bytes)
+  return Math.min(100, Math.round((used / entry.total_bytes) * 100))
 }
 
 function flash(msg: string) {
@@ -212,10 +281,13 @@ async function loadAll() {
   loading.value = true
   error.value = null
   try {
-    const [taskList, b, d, auto, lvl] = await Promise.all([
+    const [taskList, b, statusRes, healthRes, diskRes, genRes, auto, lvl] = await Promise.all([
       apiFetch<TaskItem[]>('/api/v1/system/tasks'),
       apiFetch<BackupItem[]>('/api/v1/system/backups'),
-      apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics'),
+      apiFetch<SystemStatusPayload>('/api/v1/system/status').catch(() => null),
+      apiFetch<SystemHealthPayload>('/api/v1/system/health').catch(() => null),
+      apiFetch<DiskSpaceEntry[]>('/api/v1/system/diskspace').catch(() => []),
+      apiFetch<RuntimeStorageInfo>('/api/v1/settings/general').catch(() => null),
       apiFetch<AutomationConfig>('/api/v1/settings/automation').catch(() => null),
       canViewLogs.value
         ? apiFetch<{ level: string }>('/api/v1/system/logs/level').catch(() => null)
@@ -225,7 +297,10 @@ async function loadAll() {
     if (seq !== loadSeq) return
     tasks.value = taskList
     backups.value = b
-    diag.value = d
+    sysStatus.value = statusRes
+    sysHealth.value = healthRes
+    diskSpace.value = Array.isArray(diskRes) ? diskRes : []
+    storageInfo.value = genRes
     if (auto) automation.value = auto
     if (lvl?.level) {
       logLevel.value = lvl.level
@@ -425,7 +500,16 @@ async function refreshDiagnostics() {
   refreshingDiag.value = true
   error.value = null
   try {
-    diag.value = await apiFetch<DiagnosticsPayload>('/api/v1/system/diagnostics')
+    const [statusRes, healthRes, diskRes, genRes] = await Promise.all([
+      apiFetch<SystemStatusPayload>('/api/v1/system/status').catch(() => null),
+      apiFetch<SystemHealthPayload>('/api/v1/system/health').catch(() => null),
+      apiFetch<DiskSpaceEntry[]>('/api/v1/system/diskspace').catch(() => []),
+      apiFetch<RuntimeStorageInfo>('/api/v1/settings/general').catch(() => null),
+    ])
+    sysStatus.value = statusRes
+    sysHealth.value = healthRes
+    diskSpace.value = Array.isArray(diskRes) ? diskRes : []
+    storageInfo.value = genRes
   } catch (err) {
     error.value = formatApiError(err, t('settingsSystem.diagnosticsRefreshFailed'))
   } finally {
@@ -1027,135 +1111,219 @@ async function copyText(key: string, text: string) {
         </CardContent>
       </Card>
 
-      <!-- TAB 4: Diagnostics -->
-      <Card v-else-if="activeTab === 'diagnostics' && diag">
-        <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
-          <div class="min-w-0 space-y-1">
-            <CardTitle class="flex items-center gap-2 text-base">
-              <Activity class="size-4 text-muted-foreground" />
-              {{ t('settingsSystem.diagnosticsTitle') }}
-            </CardTitle>
-            <CardDescription>{{ t('settingsSystem.diagnosticsDesc') }}</CardDescription>
-          </div>
-          <div class="flex shrink-0 flex-wrap gap-2">
-            <Button size="sm" variant="outline" class="h-10 sm:h-8" @click="testSse">
-              <Radio class="size-3.5" />
-              {{ t('settingsSystem.testSse') }}
-              <Badge
-                v-if="sseStatus === 'connected'"
-                variant="secondary"
-                class="ml-1 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400"
-              >
-                {{ t('settingsSystem.sseOk') }}
-              </Badge>
-              <Badge v-else-if="sseStatus === 'error'" variant="destructive" class="ml-1 text-[10px]">
-                {{ t('settingsSystem.sseErr') }}
-              </Badge>
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              class="h-10 sm:h-8"
-              :disabled="refreshingDiag"
-              @click="refreshDiagnostics"
-            >
-              <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingDiag }" />
-              {{ t('common.refresh') }}
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
-          <div
-            v-for="(s, idx) in diag.suggestions"
-            :key="idx"
-            class="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300"
-          >
-            {{ s }}
-          </div>
-
-          <div class="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
-            <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-muted-foreground">{{ t('settingsSystem.tcpPeerIp') }}</div>
-              <div class="mt-1 flex flex-wrap items-center gap-2 font-mono">
-                <span class="break-all">{{ diag.observed_peer_ip }}</span>
+      <!-- TAB 4: Health & Status -->
+      <div v-else-if="activeTab === 'diagnostics'" class="space-y-4">
+        <Card>
+          <CardHeader class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-6 space-y-0">
+            <div class="min-w-0 space-y-1">
+              <CardTitle class="flex items-center gap-2 text-base">
+                <Activity class="size-4 text-muted-foreground" />
+                {{ t('settingsSystem.healthStatusTitle') }}
+              </CardTitle>
+              <CardDescription>{{ t('settingsSystem.healthStatusDesc') }}</CardDescription>
+            </div>
+            <div class="flex shrink-0 flex-wrap gap-2">
+              <Button size="sm" variant="outline" class="h-10 sm:h-8" @click="testSse">
+                <Radio class="size-3.5" />
+                {{ t('settingsSystem.testSse') }}
                 <Badge
-                  :variant="diag.matched_trusted_proxy ? 'secondary' : 'outline'"
-                  class="text-[10px]"
-                  :class="
-                    diag.matched_trusted_proxy
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                      : 'text-muted-foreground'
-                  "
+                  v-if="sseStatus === 'connected'"
+                  variant="secondary"
+                  class="ml-1 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400"
                 >
-                  {{ diag.matched_trusted_proxy ? t('settingsSystem.trustedProxy') : t('settingsSystem.directUntrusted') }}
+                  {{ t('settingsSystem.sseOk') }}
+                </Badge>
+                <Badge v-else-if="sseStatus === 'error'" variant="destructive" class="ml-1 text-[10px]">
+                  {{ t('settingsSystem.sseErr') }}
+                </Badge>
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-10 sm:h-8"
+                :disabled="refreshingDiag"
+                @click="refreshDiagnostics"
+              >
+                <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingDiag }" />
+                {{ t('common.refresh') }}
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+            <div v-if="sysStatus" class="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
+              <div class="rounded-lg border bg-background/50 p-3">
+                <div class="text-muted-foreground">{{ t('settingsSystem.versionLabel') }}</div>
+                <div class="mt-1 font-mono text-sm font-medium">v{{ sysStatus.version }}</div>
+              </div>
+              <div class="rounded-lg border bg-background/50 p-3">
+                <div class="text-muted-foreground">{{ t('settingsSystem.uptimeLabel') }}</div>
+                <div class="mt-1 font-mono text-sm tabular-nums">{{ formatUptime(sysStatus.uptime_seconds) }}</div>
+              </div>
+              <div class="rounded-lg border bg-background/50 p-3 sm:col-span-2 lg:col-span-1">
+                <div class="text-muted-foreground">{{ t('settingsSystem.writeModeLabel') }}</div>
+                <div class="mt-1 flex items-center gap-2">
+                  <Badge
+                    :variant="sysStatus.read_only ? 'outline' : 'secondary'"
+                    class="text-[10px]"
+                    :class="
+                      sysStatus.read_only
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                    "
+                  >
+                    {{ sysStatus.read_only ? t('settingsSystem.modeReadOnly') : t('settingsSystem.modeReadWrite') }}
+                  </Badge>
+                </div>
+              </div>
+            </div>
+
+            <!-- Health Issues -->
+            <div v-if="sysHealth" class="space-y-2">
+              <div class="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+                <span>{{ t('settingsSystem.healthChecksHeading') }}</span>
+                <Badge
+                  v-if="sysHealth.issues.length === 0"
+                  variant="secondary"
+                  class="bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400"
+                >
+                  <CircleCheck class="mr-1 size-3" />
+                  {{ t('settingsSystem.healthAllClear') }}
                 </Badge>
               </div>
+              <div v-if="sysHealth.issues.length > 0" class="divide-y rounded-md border text-xs">
+                <div
+                  v-for="issue in sysHealth.issues"
+                  :key="issue.id"
+                  class="flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        :variant="issue.type === 'error' ? 'destructive' : 'outline'"
+                        class="text-[10px] uppercase"
+                        :class="
+                          issue.type !== 'error'
+                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                            : ''
+                        "
+                      >
+                        <TriangleAlert class="mr-1 size-3" />
+                        {{ issue.type }}
+                      </Badge>
+                      <span class="font-mono text-[11px] text-muted-foreground">{{ issue.source }}</span>
+                    </div>
+                    <p class="wrap-anywhere text-foreground">{{ issue.message }}</p>
+                  </div>
+                  <Button
+                    v-if="issue.action_url"
+                    as-child
+                    size="sm"
+                    variant="outline"
+                    class="h-9 shrink-0 self-start sm:h-7 sm:self-auto"
+                  >
+                    <RouterLink :to="issue.action_url">
+                      {{ t('settingsSystem.inspectIssue') }}
+                      <ArrowRight class="size-3" />
+                    </RouterLink>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <!-- Runtime & Storage (moved from Network & URLs) -->
+        <Card v-if="storageInfo">
+          <CardHeader class="p-4 sm:p-6">
+            <CardTitle class="flex items-center gap-2 text-base">
+              <Database class="size-4 shrink-0 text-muted-foreground" />
+              {{ t('settingsGeneral.storageCardTitle') }}
+            </CardTitle>
+          </CardHeader>
+          <CardContent class="grid grid-cols-1 gap-4 p-4 pt-0 sm:grid-cols-2 sm:p-6 sm:pt-0 lg:grid-cols-4">
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.databaseEngine') }}</div>
+              <div class="mt-1 font-mono text-sm uppercase">{{ storageInfo.database_engine }}</div>
             </div>
             <div class="rounded-lg border bg-background/50 p-3">
-              <div class="text-muted-foreground">{{ t('settingsSystem.resolvedClientIp') }}</div>
-              <div class="mt-1 break-all font-mono">{{ diag.resolved_client_ip }}</div>
+              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.secretKeySource') }}</div>
+              <div class="mt-1 font-mono text-sm uppercase">{{ storageInfo.secret_key_source }}</div>
             </div>
-            <div class="rounded-lg border bg-background/50 p-3 sm:col-span-2 lg:col-span-1">
-              <div class="text-muted-foreground">{{ t('settingsSystem.effectiveOrigin', { scheme: diag.effective_scheme }) }}</div>
-              <div class="mt-1 break-all font-mono">{{ diag.effective_origin || t('settingsSystem.unknownOrigin') }}</div>
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="text-xs text-muted-foreground">{{ t('settingsGeneral.outboundProxyEnv') }}</div>
+              <div class="mt-1 text-sm">
+                {{ storageInfo.outbound_proxy_configured ? t('settingsGeneral.outboundProxyActive') : t('settingsGeneral.outboundProxyDirect') }}
+              </div>
             </div>
-          </div>
+            <div class="rounded-lg border bg-background/50 p-3">
+              <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Shield class="size-3.5 shrink-0" />
+                {{ t('settingsGeneral.customCaCerts') }}
+              </div>
+              <div class="mt-1 break-all text-sm">
+                {{ storageInfo.loaded_ca_certs.length > 0 ? storageInfo.loaded_ca_certs.join(', ') : t('settingsGeneral.systemDefaults') }}
+              </div>
+              <p class="mt-1 text-[11px] text-muted-foreground">
+                {{ t('settingsGeneral.caCertsHintPrefix') }} <code class="font-mono">certs/</code> {{ t('settingsGeneral.caCertsHintSuffix') }}
+              </p>
+            </div>
+          </CardContent>
+        </Card>
 
-          <div class="space-y-1.5 rounded-lg border bg-background/50 p-3 text-xs">
-            <div class="font-medium text-muted-foreground">{{ t('settingsSystem.observedHeadersTitle') }}</div>
-            <div class="grid grid-cols-1 gap-x-4 gap-y-1 font-mono text-[11px] sm:grid-cols-2">
-              <div class="break-all"><span class="text-muted-foreground">Host:</span> {{ diag.observed_host || '—' }}</div>
-              <div class="break-all"><span class="text-muted-foreground">X-Forwarded-Host:</span> {{ diag.observed_x_forwarded_host || '—' }}</div>
-              <div class="break-all"><span class="text-muted-foreground">X-Forwarded-Proto:</span> {{ diag.observed_x_forwarded_proto || '—' }}</div>
-              <div class="break-all"><span class="text-muted-foreground">X-Forwarded-For:</span> {{ diag.observed_x_forwarded_for || '—' }}</div>
-              <div class="break-all"><span class="text-muted-foreground">CF-Connecting-IP:</span> {{ diag.observed_cf_connecting_ip || '—' }}</div>
-              <div class="break-all">
-                <span class="text-muted-foreground">{{ t('settingsSystem.forwardAuthHeadersLabel') }}</span>
-                {{
-                  Object.keys(diag.detected_forward_auth_headers || {}).length > 0
-                    ? Object.keys(diag.detected_forward_auth_headers).join(', ')
-                    : t('settingsSystem.none')
-                }}
+        <!-- Disk Space -->
+        <Card>
+          <CardHeader class="p-4 sm:p-6">
+            <CardTitle class="flex items-center gap-2 text-base">
+              <HardDrive class="size-4 shrink-0 text-muted-foreground" />
+              {{ t('settingsSystem.diskSpaceTitle') }}
+            </CardTitle>
+            <CardDescription>{{ t('settingsSystem.diskSpaceDesc') }}</CardDescription>
+          </CardHeader>
+          <CardContent class="p-4 pt-0 sm:p-6 sm:pt-0">
+            <div v-if="diskSpace.length === 0" class="rounded-md border border-dashed p-5 text-center text-xs text-muted-foreground">
+              {{ t('settingsSystem.noDiskFolders') }}
+            </div>
+            <div v-else class="divide-y rounded-md border text-xs">
+              <div v-for="entry in diskSpace" :key="entry.root_folder_id" class="space-y-2 p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="font-medium text-foreground">{{ entry.library_name }}</span>
+                      <Badge v-if="!entry.exists" variant="destructive" class="text-[10px]">
+                        {{ t('settingsSystem.diskMissing') }}
+                      </Badge>
+                      <Badge
+                        v-else-if="!entry.writable"
+                        variant="outline"
+                        class="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-800 dark:text-amber-300"
+                      >
+                        {{ t('settingsSystem.diskReadOnly') }}
+                      </Badge>
+                      <Badge v-else variant="secondary" class="bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-400">
+                        {{ t('settingsSystem.diskWritable') }}
+                      </Badge>
+                    </div>
+                    <code class="mt-0.5 block break-all font-mono text-[11px] text-muted-foreground">{{ entry.path }}</code>
+                  </div>
+                  <div class="shrink-0 font-mono tabular-nums text-muted-foreground">
+                    <template v-if="entry.free_bytes != null && entry.total_bytes != null">
+                      {{ t('settingsSystem.diskFreeOfTotal', { free: formatBytes(entry.free_bytes), total: formatBytes(entry.total_bytes) }) }}
+                    </template>
+                    <template v-else>—</template>
+                  </div>
+                </div>
+                <div v-if="diskUsedPct(entry) != null" class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    class="h-full rounded-full transition-all"
+                    :class="(diskUsedPct(entry) ?? 0) >= 90 ? 'bg-amber-500' : 'bg-emerald-500'"
+                    :style="{ width: `${diskUsedPct(entry)}%` }"
+                  />
+                </div>
               </div>
             </div>
-          </div>
-
-          <div class="space-y-2 text-xs">
-            <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
-              <div class="min-w-0 flex-1">
-                <span class="text-muted-foreground">{{ t('settingsSystem.oidcCallbackLabel') }}</span>
-                <code class="break-all font-mono">{{ diag.oidc_callback_url }}</code>
-              </div>
-              <Button
-                size="icon"
-                variant="ghost"
-                class="size-10 shrink-0 sm:size-8"
-                :aria-label="t('settingsSystem.copyOidcAria')"
-                @click="copyText('oidc', diag.oidc_callback_url)"
-              >
-                <Check v-if="copiedKey === 'oidc'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                <Copy v-else class="size-3.5" />
-              </Button>
-            </div>
-            <div class="flex items-start justify-between gap-2 rounded-md border bg-background/50 px-3 py-2">
-              <div class="min-w-0 flex-1">
-                <span class="text-muted-foreground">{{ t('settingsSystem.plexForwardLabel') }}</span>
-                <code class="break-all font-mono">{{ diag.plex_callback_url }}</code>
-              </div>
-              <Button
-                size="icon"
-                variant="ghost"
-                class="size-10 shrink-0 sm:size-8"
-                :aria-label="t('settingsSystem.copyPlexAria')"
-                @click="copyText('plex', diag.plex_callback_url)"
-              >
-                <Check v-if="copiedKey === 'plex'" class="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                <Copy v-else class="size-3.5" />
-              </Button>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+          </CardContent>
+        </Card>
+      </div>
     </template>
   </div>
 </template>

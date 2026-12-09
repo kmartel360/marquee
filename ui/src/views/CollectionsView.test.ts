@@ -115,7 +115,7 @@ describe('CollectionsView', () => {
 
   async function mountView() {
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
-      if (url === '/api/v1/collections' && (!init?.method || init.method === 'GET')) {
+      if (url.startsWith('/api/v1/collections') && (!init?.method || init.method === 'GET')) {
         return Promise.resolve(
           new Response(JSON.stringify(sampleCollections), {
             status: 200,

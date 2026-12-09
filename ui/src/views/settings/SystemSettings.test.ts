@@ -35,23 +35,42 @@ function mockSystemResponses() {
       created_at: '2026-01-01T12:00:00Z',
     },
   ]
-  const diagnostics = {
-    configured_public_url: 'https://marquee.example.com',
-    configured_trusted_proxies: ['172.16.0.0/12'],
-    observed_peer_ip: '172.18.0.2',
-    resolved_client_ip: '203.0.113.9',
-    matched_trusted_proxy: true,
-    observed_host: 'marquee.example.com',
-    observed_x_forwarded_host: 'marquee.example.com',
-    observed_x_forwarded_proto: 'https',
-    observed_x_forwarded_for: '203.0.113.9',
-    observed_cf_connecting_ip: null,
-    effective_scheme: 'https',
-    effective_origin: 'https://marquee.example.com',
-    detected_forward_auth_headers: {},
-    oidc_callback_url: 'https://marquee.example.com/api/v1/auth/oidc/callback',
-    plex_callback_url: 'https://marquee.example.com/login',
-    suggestions: [],
+  const status = {
+    app: 'marquee',
+    version: '0.5.0',
+    api_version: 'v1',
+    database_engine: 'sqlite',
+    read_only: false,
+    started_at: '2026-01-01T10:00:00Z',
+    uptime_seconds: 7200,
+    base_path: '',
+    openapi_url: '/api/v1/openapi.json',
+  }
+  const health = {
+    issues: [],
+    error_count: 0,
+    warning_count: 0,
+  }
+  const diskspace = [
+    {
+      root_folder_id: 'rf1',
+      library_id: 'lib1',
+      library_name: 'Movies',
+      path: '/media/movies',
+      label: 'Movies',
+      exists: true,
+      writable: true,
+      free_bytes: 500 * 1024 * 1024 * 1024,
+      total_bytes: 1000 * 1024 * 1024 * 1024,
+    },
+  ]
+  const general = {
+    config_dir: '/config',
+    database_engine: 'sqlite',
+    secret_key_source: 'file',
+    postgres_key_warning: false,
+    loaded_ca_certs: ['homelab-ca.crt'],
+    outbound_proxy_configured: false,
   }
   const automation = {
     cdh_enabled: true,
@@ -76,7 +95,7 @@ function mockSystemResponses() {
     lines: ['2026-01-01 INFO server started', '2026-01-01 WARN slow indexer response'],
   }
 
-  return [tasks, backups, diagnostics, automation, logLevel, logs].map(
+  return [tasks, backups, status, health, diskspace, general, automation, logLevel, logs].map(
     (payload) =>
       new Response(JSON.stringify(payload), {
         status: 200,
@@ -136,7 +155,7 @@ describe('SystemSettings', () => {
 
     const delBtn = wrapper.find('button[aria-label="Delete backup marquee-backup-20260101.json"]')
     await delBtn.trigger('click')
-    expect(fetchMock).toHaveBeenCalledTimes(6)
+    expect(fetchMock).toHaveBeenCalledTimes(9)
     expect(wrapper.text()).toContain('Delete?')
 
     // Switch to Logs tab and filter lines
@@ -147,10 +166,13 @@ describe('SystemSettings', () => {
     expect(wrapper.text()).toContain('slow indexer response')
     expect(wrapper.text()).not.toContain('server started')
 
-    // Switch to Diagnostics tab
-    const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Diagnostics'))
+    // Switch to Health & Status tab
+    const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Health'))
     await diagTab!.trigger('click')
-    expect(wrapper.text()).toContain('Proxy & Auth Diagnostics')
-    expect(wrapper.text()).toContain('https://marquee.example.com/api/v1/auth/oidc/callback')
+    expect(wrapper.text()).toContain('System Health & Status')
+    expect(wrapper.text()).toContain('v0.5.0')
+    expect(wrapper.text()).toContain('All checks passing')
+    expect(wrapper.text()).toContain('homelab-ca.crt')
+    expect(wrapper.text()).toContain('/media/movies')
   })
 })

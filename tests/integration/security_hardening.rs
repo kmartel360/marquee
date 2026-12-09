@@ -2764,8 +2764,8 @@ async fn plex_fail_closed_defaults_and_authenticated_account_linking() {
         .and(mock_header("X-Plex-Token", "plex-owner-tok"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 555123,
-            "username": "plex_kevin",
-            "email": "kevin@plex.test"
+            "username": "plex_alex",
+            "email": "alex@plex.test"
         })))
         .mount(&mock_plex)
         .await;
@@ -2817,7 +2817,7 @@ async fn plex_fail_closed_defaults_and_authenticated_account_linking() {
     let linked_body = body_json(link_cb_res).await;
     assert_eq!(linked_body["pending"], false);
     assert_eq!(linked_body["identity"]["provider"], "plex");
-    assert_eq!(linked_body["identity"]["username"], "plex_kevin");
+    assert_eq!(linked_body["identity"]["username"], "plex_alex");
 
     // 5. GET /api/v1/auth/identities lists the linked Plex identity.
     let list_res = app
@@ -2947,8 +2947,8 @@ async fn plex_explicit_server_user_discovery_grant_and_revoke() {
         .and(mock_header("X-Plex-Token", "admin-plex-tok"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 1001,
-            "username": "owner_kevin",
-            "email": "kevin@plex.test"
+            "username": "owner_alex",
+            "email": "alex@plex.test"
         })))
         .mount(&mock_plex)
         .await;

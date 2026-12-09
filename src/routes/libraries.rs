@@ -12,8 +12,8 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -677,28 +677,34 @@ async fn list_libraries(
     let profile_names: HashMap<String, String> =
         profiles.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
 
-    let all_targets = version_targets::Entity::find()
+    let all_targets: Vec<(String, String, String)> = version_targets::Entity::find()
+        .select_only()
+        .column(version_targets::Column::Id)
+        .column(version_targets::Column::LibraryId)
+        .column(version_targets::Column::MediaItemId)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let all_files = media_files::Entity::find()
+    let all_files: Vec<(String, i64)> = media_files::Entity::find()
+        .select_only()
+        .column(media_files::Column::VersionTargetId)
+        .column(media_files::Column::SizeBytes)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
     let mut target_lib_map: HashMap<String, String> = HashMap::with_capacity(all_targets.len());
     let mut lib_item_sets: HashMap<String, HashSet<String>> = HashMap::new();
-    for t in &all_targets {
-        target_lib_map.insert(t.id.clone(), t.library_id.clone());
-        lib_item_sets
-            .entry(t.library_id.clone())
-            .or_default()
-            .insert(t.media_item_id.clone());
+    for (vt_id, lib_id, item_id) in all_targets {
+        target_lib_map.insert(vt_id, lib_id.clone());
+        lib_item_sets.entry(lib_id).or_default().insert(item_id);
     }
     let mut lib_sizes: HashMap<String, i64> = HashMap::new();
-    for f in &all_files {
-        if let Some(lib_id) = target_lib_map.get(&f.version_target_id) {
-            *lib_sizes.entry(lib_id.clone()).or_insert(0) += f.size_bytes;
+    for (vt_id, size_bytes) in all_files {
+        if let Some(lib_id) = target_lib_map.get(&vt_id) {
+            *lib_sizes.entry(lib_id.clone()).or_insert(0) += size_bytes;
         }
     }
 
@@ -2045,42 +2051,57 @@ async fn unified_search(
         }));
     }
 
-    let all_items = media_items::Entity::find()
+    let q_lower = q.to_lowercase();
+    let escaped_q = q_lower
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like_pattern = format!("%{escaped_q}%");
+
+    let mut local_q = media_items::Entity::find()
+        .filter(
+            sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+                sea_orm::sea_query::Expr::col(media_items::Column::Title),
+            ))
+            .like(like_pattern),
+        )
         .order_by_asc(media_items::Column::SortTitle)
+        .limit(limit as u64);
+    if let Some(ref mt) = media_filter {
+        local_q = local_q.filter(media_items::Column::MediaType.eq(mt.as_str()));
+    }
+    let matched_items = local_q
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    // Build lookup for matching TMDB results to existing local library items.
-    // Anime items use TMDB TV IDs, so map both "tv" and "anime" under "tv".
-    let mut tmdb_to_local: HashMap<(&'static str, i32), String> = HashMap::new();
-    for item in &all_items {
-        if let Some(tid) = item.tmdb_id {
-            let key_type = if item.media_type == "movies" {
-                "movies"
-            } else {
-                "tv"
-            };
-            tmdb_to_local
-                .entry((key_type, tid))
-                .or_insert_with(|| item.id.clone());
-        }
+    let mut library_views = Vec::with_capacity(matched_items.len());
+    for item in matched_items {
+        library_views.push(build_media_item_view(&state, item, false).await?);
     }
 
-    let q_lower = q.to_lowercase();
-    let mut library_views = Vec::new();
-    for item in all_items {
-        if let Some(ref mt) = media_filter
-            && item.media_type != *mt
-        {
-            continue;
-        }
-        if !item.title.to_lowercase().contains(&q_lower) {
-            continue;
-        }
-        library_views.push(build_media_item_view(&state, item, false).await?);
-        if library_views.len() >= limit {
-            break;
+    // Build lightweight TMDB -> local item lookup only when TMDB discovery is active.
+    let mut tmdb_to_local: HashMap<(&'static str, i32), String> = HashMap::new();
+    if tmdb_configured {
+        let tmdb_rows: Vec<(String, String, Option<i32>)> = media_items::Entity::find()
+            .select_only()
+            .column(media_items::Column::Id)
+            .column(media_items::Column::MediaType)
+            .column(media_items::Column::TmdbId)
+            .filter(media_items::Column::TmdbId.is_not_null())
+            .into_tuple()
+            .all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        for (id, media_type, tmdb_id) in tmdb_rows {
+            if let Some(tid) = tmdb_id {
+                let key_type = if media_type == "movies" {
+                    "movies"
+                } else {
+                    "tv"
+                };
+                tmdb_to_local.entry((key_type, tid)).or_insert(id);
+            }
         }
     }
 

@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::extractor::AuthUser,
@@ -48,7 +49,28 @@ pub fn invalidate_collections_cache() {
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct CollectionsListQuery {
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+    pub filter: Option<String>,
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PaginatedCollectionsResponse {
+    items: Vec<CollectionView>,
+    total_count: usize,
+    filtered_count: usize,
+    monitored_count: usize,
+    total_missing_movies: usize,
+    page: usize,
+    page_size: usize,
+    has_more: bool,
+}
+
 /// List all discovered movie collections/franchises with live library ownership counts.
+/// Pass `?page=1&page_size=24&filter=all|monitored|missing&q=...` for server-side pagination.
 #[utoipa::path(
     get,
     path = "/api/v1/collections",
@@ -62,24 +84,90 @@ pub fn invalidate_collections_cache() {
 pub(crate) async fn list_collections(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<Json<Arc<Vec<CollectionView>>>, AppError> {
+    Query(query): Query<CollectionsListQuery>,
+) -> Result<Response, AppError> {
     auth.require_permission("library.view")?;
     let cache_key = state
         .config
         .database_url
         .clone()
         .unwrap_or_else(|| state.config.config_dir.display().to_string());
-    if let Some(cached) = collections_cache().get(&cache_key).await {
-        return Ok(Json(cached));
-    }
-    let views = list_collections_enriched(&state.db)
-        .await
-        .map_err(AppError::Internal)?;
-    let shared = Arc::new(views);
-    collections_cache()
-        .insert(cache_key, Arc::clone(&shared))
-        .await;
-    Ok(Json(shared))
+    let shared = if let Some(cached) = collections_cache().get(&cache_key).await {
+        cached
+    } else {
+        let views = list_collections_enriched(&state.db)
+            .await
+            .map_err(AppError::Internal)?;
+        let arc = Arc::new(views);
+        collections_cache()
+            .insert(cache_key, Arc::clone(&arc))
+            .await;
+        arc
+    };
+
+    let Some(raw_page) = query.page else {
+        return Ok(Json(shared).into_response());
+    };
+
+    let page = raw_page.max(1);
+    let page_size = query.page_size.unwrap_or(24).clamp(1, 100);
+    let filter = query
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let total_count = shared.len();
+    let monitored_count = shared.iter().filter(|c| c.monitored).count();
+    let total_missing_movies: usize = shared.iter().map(|c| c.missing_count).sum();
+
+    let filtered: Vec<&CollectionView> = shared
+        .iter()
+        .filter(|col| {
+            if filter == "monitored" && !col.monitored {
+                return false;
+            }
+            if filter == "missing" && col.missing_count == 0 {
+                return false;
+            }
+            if !q.is_empty() {
+                let title_hit = col.title.to_ascii_lowercase().contains(&q);
+                let part_hit = col
+                    .parts
+                    .iter()
+                    .any(|p| p.title.to_ascii_lowercase().contains(&q));
+                if !title_hit && !part_hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let filtered_count = filtered.len();
+    let start = (page - 1).saturating_mul(page_size).min(filtered_count);
+    let end = (start + page_size).min(filtered_count);
+    let items: Vec<CollectionView> = filtered[start..end].iter().map(|c| (*c).clone()).collect();
+    let has_more = end < filtered_count;
+
+    Ok(Json(PaginatedCollectionsResponse {
+        items,
+        total_count,
+        filtered_count,
+        monitored_count,
+        total_missing_movies,
+        page,
+        page_size,
+        has_more,
+    })
+    .into_response())
 }
 
 #[derive(Deserialize)]

@@ -502,7 +502,7 @@ async fn forward_auth_guardrail_authelia_tailscale_and_cloudflare_jwks() {
 
     let mut ts_req = Request::builder()
         .uri("/api/v1/auth/me")
-        .header("tailscale-user-login", "kevin@tailnet.ts.net")
+        .header("tailscale-user-login", "alex@tailnet.ts.net")
         .body(Body::empty())
         .unwrap();
     ts_req.extensions_mut().insert(ConnectInfo(SocketAddr::from((
@@ -511,7 +511,7 @@ async fn forward_auth_guardrail_authelia_tailscale_and_cloudflare_jwks() {
     ))));
     let res = app.router.clone().oneshot(ts_req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(body_json(res).await["username"], "kevin");
+    assert_eq!(body_json(res).await["username"], "alex");
 
     // 4. Cloudflare Access preset with JWKS signature verification
     let mock_cf = MockServer::start().await;

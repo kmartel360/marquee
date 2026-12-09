@@ -31,6 +31,15 @@ describe('ExternalAppsSettings', () => {
         ),
       )
       .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            cross_seed_webhook_url: 'http://cross-seed:2468/api/webhook',
+            has_cross_seed_api_key: true,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
         new Response(JSON.stringify({ removed_indexers: 2 }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
@@ -68,10 +77,16 @@ describe('ExternalAppsSettings', () => {
     await confirmBtn!.trigger('click')
     await flushPromises()
 
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/indexers/prowlarr')
-    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: 'DELETE' })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/indexers/prowlarr')
+    expect(fetchMock.mock.calls[2][1]).toMatchObject({ method: 'DELETE' })
     expect(wrapper.text()).toContain('Prowlarr integration deleted and removed 2 synced indexers.')
     expect(wrapper.findAll('button').find((b) => b.text().includes('Delete Integration'))).toBeUndefined()
+
+    // Switch to Cross-Seed tab
+    const crossSeedTab = wrapper.findAll('button').find((b) => b.text().includes('Cross-Seed'))
+    expect(crossSeedTab).toBeDefined()
+    await crossSeedTab!.trigger('click')
+    expect(wrapper.text()).toContain('Cross-Seed Webhook')
   })
 })

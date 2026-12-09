@@ -69,7 +69,7 @@ async fn settings_general_and_local_lockout_guardrail() {
                 .header(header::COOKIE, &cookie)
                 .body(Body::from(
                     json!({
-                        "public_url": "https://marquee.kmartel.com",
+                        "public_url": "https://marquee.example.com",
                         "trusted_proxies": "127.0.0.1/32,172.16.0.0/12",
                         "frame_ancestors": "'self'"
                     })
@@ -81,10 +81,10 @@ async fn settings_general_and_local_lockout_guardrail() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let updated = body_json(res).await;
-    assert_eq!(updated["public_url"], "https://marquee.kmartel.com");
+    assert_eq!(updated["public_url"], "https://marquee.example.com");
     assert_eq!(updated["frame_ancestors"], "'self'");
 
-    // Immediately verify new Origin https://marquee.kmartel.com passes CSRF guard!
+    // Immediately verify new Origin https://marquee.example.com passes CSRF guard!
     let res = app
         .router
         .clone()
@@ -94,7 +94,7 @@ async fn settings_general_and_local_lockout_guardrail() {
                 .uri("/api/v1/logs/client")
                 .header("content-type", "application/json")
                 .header("x-requested-with", "Marquee")
-                .header("origin", "https://marquee.kmartel.com")
+                .header("origin", "https://marquee.example.com")
                 .header(header::COOKIE, &cookie)
                 .body(Body::from(json!({ "message": "pangolin origin ok" }).to_string()))
                 .unwrap(),

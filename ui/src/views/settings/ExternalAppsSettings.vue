@@ -9,6 +9,7 @@ import {
   EyeOff,
   Info,
   KeyRound,
+  Link2,
   Plug,
   Radio,
   RefreshCw,
@@ -59,11 +60,18 @@ interface ProwlarrDeleteResult {
   removed_indexers: number
 }
 
+interface AutomationSettingsSubset {
+  cross_seed_webhook_url: string | null
+  has_cross_seed_api_key?: boolean
+  [key: string]: unknown
+}
+
 const activeTab = ref('native-api')
 const tabs = computed(() => [
   { id: 'native-api', label: t('settingsExternalApps.tabNativeApi'), icon: BookOpen },
   { id: 'prowlarr', label: t('settingsExternalApps.tabProwlarr'), icon: Plug },
   { id: 'arr-v3', label: t('settingsExternalApps.tabArrV3'), icon: KeyRound },
+  { id: 'cross-seed', label: t('settingsExternalApps.tabCrossSeed'), icon: Link2 },
 ])
 
 const companionApps = computed(() => [
@@ -119,6 +127,14 @@ const deletingProwlarr = ref(false)
 const savedProwlarrConfigured = ref(false)
 const confirmDeleteProwlarr = ref(false)
 const removeSyncedIndexersOnDelete = ref(true)
+
+// Cross-Seed Webhook state (stored in /api/v1/settings/automation)
+const automationCfg = ref<AutomationSettingsSubset | null>(null)
+const crossSeedWebhookUrl = ref('')
+const crossSeedApiKey = ref('')
+const hasCrossSeedApiKey = ref(false)
+const clearCrossSeedApiKey = ref(false)
+const savingCrossSeed = ref(false)
 
 // Snapshot of last saved config for dirty tracking
 const savedSnapshot = ref({
@@ -270,12 +286,52 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    const pw = await apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr')
+    const [pw, autoCfg] = await Promise.all([
+      apiFetch<ProwlarrConfig>('/api/v1/indexers/prowlarr'),
+      apiFetch<AutomationSettingsSubset>('/api/v1/settings/automation').catch(() => null),
+    ])
     applyProwlarrConfig(pw)
+    if (autoCfg) {
+      automationCfg.value = autoCfg
+      crossSeedWebhookUrl.value = autoCfg.cross_seed_webhook_url ?? ''
+      hasCrossSeedApiKey.value = Boolean(autoCfg.has_cross_seed_api_key)
+      clearCrossSeedApiKey.value = false
+    }
   } catch (err) {
     error.value = formatApiError(err, 'settingsExternalApps.loadFailed')
   } finally {
     loading.value = false
+  }
+}
+
+async function saveCrossSeed() {
+  if (!automationCfg.value || savingCrossSeed.value) return
+  savingCrossSeed.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const updated = await apiFetch<AutomationSettingsSubset>('/api/v1/settings/automation', {
+      method: 'PUT',
+      body: JSON.stringify({
+        ...automationCfg.value,
+        cross_seed_webhook_url: crossSeedWebhookUrl.value.trim() || null,
+        cross_seed_api_key: clearCrossSeedApiKey.value
+          ? ''
+          : crossSeedApiKey.value.trim()
+            ? crossSeedApiKey.value.trim()
+            : null,
+      }),
+    })
+    automationCfg.value = updated
+    crossSeedWebhookUrl.value = updated.cross_seed_webhook_url ?? ''
+    hasCrossSeedApiKey.value = Boolean(updated.has_cross_seed_api_key)
+    crossSeedApiKey.value = ''
+    clearCrossSeedApiKey.value = false
+    notice.value = t('settingsExternalApps.crossSeedSavedNotice')
+  } catch (err) {
+    error.value = formatApiError(err, 'settingsExternalApps.crossSeedSaveFailed')
+  } finally {
+    savingCrossSeed.value = false
   }
 }
 
@@ -989,6 +1045,91 @@ onBeforeUnmount(() => {
           <pre
             class="overflow-x-auto rounded-md border bg-muted/30 p-3 font-mono text-xs text-foreground"
           >{{ recyclarrSnippet }}</pre>
+        </CardContent>
+      </Card>
+    </template>
+
+    <!-- Cross-Seed Webhook Tab -->
+    <template v-else-if="activeTab === 'cross-seed'">
+      <div
+        v-if="error"
+        role="alert"
+        class="rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive break-words"
+      >
+        {{ error }}
+      </div>
+      <div
+        v-if="notice"
+        role="status"
+        class="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300 break-words"
+      >
+        {{ notice }}
+      </div>
+
+      <Card>
+        <CardHeader class="p-4 sm:p-6">
+          <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+            <Link2 class="size-4" />
+            {{ t('settingsDownloads.crossSeedTitle') }}
+            <Badge v-if="crossSeedWebhookUrl.trim()" variant="success">
+              {{ t('settingsExternalApps.configuredBadge') }}
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            {{ t('settingsDownloads.crossSeedDescPrefix') }} <code class="font-mono">infoHash</code> {{ t('settingsDownloads.crossSeedDescAnd') }} <code class="font-mono">path</code> {{ t('settingsDownloads.crossSeedDescSuffix') }}
+          </CardDescription>
+        </CardHeader>
+        <CardContent class="space-y-4 p-4 pt-0 sm:p-6 sm:pt-0">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label for="cross-seed-url">{{ t('settingsDownloads.webhookUrlLabel') }}</Label>
+              <Input
+                id="cross-seed-url"
+                v-model="crossSeedWebhookUrl"
+                class="text-base sm:text-sm"
+                placeholder="http://cross-seed:2468/api/webhook"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="cross-seed-key">{{ t('settingsDownloads.apiKeyOptionalLabel') }}</Label>
+              <div class="flex items-center gap-2">
+                <Input
+                  id="cross-seed-key"
+                  v-model="crossSeedApiKey"
+                  type="password"
+                  class="min-w-0 flex-1 text-base sm:text-sm"
+                  :placeholder="
+                    clearCrossSeedApiKey
+                      ? t('settingsDownloads.crossSeedKeyPlaceholderClear')
+                      : hasCrossSeedApiKey
+                        ? t('settingsDownloads.crossSeedKeyPlaceholderSaved')
+                        : t('settingsDownloads.crossSeedKeyPlaceholderNew')
+                  "
+                  @input="clearCrossSeedApiKey = false"
+                />
+                <Button
+                  v-if="hasCrossSeedApiKey && !clearCrossSeedApiKey"
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-10 shrink-0 sm:h-9"
+                  @click="clearCrossSeedApiKey = true; crossSeedApiKey = ''"
+                >
+                  {{ t('settingsDownloads.clear') }}
+                </Button>
+              </div>
+            </div>
+          </div>
+          <div class="flex justify-end">
+            <Button
+              size="sm"
+              class="h-10 sm:h-8"
+              :disabled="savingCrossSeed || !automationCfg"
+              @click="saveCrossSeed"
+            >
+              {{ savingCrossSeed ? t('common.saving') : t('settingsDownloads.saveCrossSeed') }}
+            </Button>
+          </div>
         </CardContent>
       </Card>
     </template>

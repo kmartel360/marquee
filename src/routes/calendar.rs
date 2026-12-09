@@ -10,7 +10,7 @@ use axum::{
     routing::get,
 };
 use chrono::{Duration, NaiveDate, Utc};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -166,21 +166,25 @@ async fn query_calendar_events(
         return Ok((start_str, end_str, Vec::new()));
     }
 
-    // Load existing files to compute `has_file`
-    let all_files = media_files::Entity::find()
+    // Load existing files (projected columns only — skips media_info_json blobs)
+    let all_files: Vec<(String, Option<String>)> = media_files::Entity::find()
+        .select_only()
+        .column(media_files::Column::VersionTargetId)
+        .column(media_files::Column::EpisodeId)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
     let mut movie_targets_with_file: HashSet<String> = HashSet::new();
     let mut ep_files_by_vt: HashSet<(String, String)> = HashSet::new();
-    for f in all_files {
-        if !allowed_vt_ids.contains(&f.version_target_id) {
+    for (vt_id, ep_id) in all_files {
+        if !allowed_vt_ids.contains(&vt_id) {
             continue;
         }
-        if let Some(ep_id) = f.episode_id {
-            ep_files_by_vt.insert((f.version_target_id, ep_id));
+        if let Some(ep_id) = ep_id {
+            ep_files_by_vt.insert((vt_id, ep_id));
         } else {
-            movie_targets_with_file.insert(f.version_target_id);
+            movie_targets_with_file.insert(vt_id);
         }
     }
 

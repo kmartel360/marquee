@@ -80,7 +80,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         labelKey: 'nav.settingsItems.downloads.label',
         descriptionKey: 'nav.settingsItems.downloads.description',
         icon: Download,
-        keywords: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget', 'queue', 'blocklist', 'mappings'],
+        keywords: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget', 'blocklist', 'mappings', 'delay', 'seeding'],
         permission: 'system.settings',
       },
     ],
@@ -102,7 +102,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         labelKey: 'nav.settingsItems.integrations.label',
         descriptionKey: 'nav.settingsItems.integrations.description',
         icon: Plug,
-        keywords: ['prowlarr', 'recyclarr', 'profilarr', 'radarr', 'sonarr', 'sync', 'apps'],
+        keywords: ['prowlarr', 'recyclarr', 'profilarr', 'radarr', 'sonarr', 'sync', 'apps', 'cross-seed', 'webhook'],
         permission: 'system.settings',
       },
       {
@@ -150,14 +150,6 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         icon: Lock,
         keywords: ['sessions', 'api keys', 'audit', 'tokens'],
       },
-      {
-        to: '/settings/general',
-        labelKey: 'nav.settingsItems.general.label',
-        descriptionKey: 'nav.settingsItems.general.description',
-        icon: Globe,
-        keywords: ['general', 'network', 'proxy', 'url', 'domain', 'tunnel', 'tailscale', 'cloudflare', 'trusted', 'tls', 'ca', 'headers'],
-        permission: 'system.settings',
-      },
     ],
   },
   {
@@ -165,11 +157,19 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
     labelKey: 'nav.settingsGroups.system',
     items: [
       {
+        to: '/settings/general',
+        labelKey: 'nav.settingsItems.general.label',
+        descriptionKey: 'nav.settingsItems.general.description',
+        icon: Globe,
+        keywords: ['general', 'network', 'proxy', 'url', 'domain', 'tunnel', 'tailscale', 'cloudflare', 'trusted', 'headers', 'iframe'],
+        permission: 'system.settings',
+      },
+      {
         to: '/settings/system',
         labelKey: 'nav.settingsItems.system.label',
         descriptionKey: 'nav.settingsItems.system.description',
         icon: Activity,
-        keywords: ['logs', 'backups', 'tasks', 'health', 'diagnostics'],
+        keywords: ['logs', 'backups', 'tasks', 'health', 'diagnostics', 'disk', 'storage', 'tls', 'ca', 'database'],
         permission: 'system.settings',
       },
     ],

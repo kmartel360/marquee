@@ -39,7 +39,7 @@ function mockSecurityResponses() {
     {
       id: 'a-1',
       user_id: 'u-1',
-      username: 'kevin',
+      username: 'alex',
       event_type: 'auth.login.success',
       provider: 'local',
       ip_address: '192.168.1.10',
@@ -121,10 +121,10 @@ describe('SecuritySettings', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(wrapper.text()).toContain('Confirm Log Out All')
 
-    // Switch to Audit Log tab -> shows resolved username 'kevin' and search filters results
+    // Switch to Audit Log tab -> shows resolved username 'alex' and search filters results
     const auditTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Audit Log'))
     await auditTab!.trigger('click')
-    expect(wrapper.text()).toContain('kevin')
+    expect(wrapper.text()).toContain('alex')
     expect(wrapper.text()).toContain('auth.login.failed')
 
     const searchInput = wrapper.find('input[placeholder*="Filter events"]')

@@ -7,11 +7,12 @@ import {
   Key,
   Plus,
   RefreshCw,
+  ShieldAlert,
   Trash2,
   Upload,
   X,
 } from 'lucide-vue-next'
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
@@ -22,10 +23,11 @@ import { Label } from '@/components/ui/label'
 import { formatApiError } from '@/i18n/errors'
 import { apiFetch, getBasePath } from '@/lib/api'
 import { copyToClipboard } from '@/lib/clipboard'
-import type { CatalogProfileEntry, SyncSource, SyncSummary } from '@/lib/quality'
+import { formatDateTime } from '@/lib/format'
+import type { BadGroupsFeed, CatalogProfileEntry, SyncSource, SyncSummary } from '@/lib/quality'
 import { useAuthStore } from '@/stores/auth'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const props = defineProps<{
   syncSources: SyncSource[]
@@ -187,6 +189,67 @@ const syncRepoUrl = ref('https://github.com/Dictionarry-Hub/database')
 const syncBranch = ref('main')
 const syncMediaType = ref('movies')
 const syncingId = ref<string | null>(null)
+
+// Community Bad Groups Feed
+const badGroupsFeed = ref<BadGroupsFeed | null>(null)
+const badGroupsSource = ref<'trash' | 'dictionarry' | 'both' | 'custom'>('trash')
+const badGroupsCustomUrl = ref('')
+const savingBadGroups = ref(false)
+const refreshingBadGroups = ref(false)
+const showBadGroupsList = ref(false)
+
+async function loadBadGroupsFeed() {
+  try {
+    const feed = await apiFetch<BadGroupsFeed>('/api/v1/quality/bad-groups')
+    badGroupsFeed.value = feed
+    badGroupsSource.value =
+      feed.source === 'dictionarry' || feed.source === 'both' || feed.source === 'custom'
+        ? feed.source
+        : 'trash'
+    badGroupsCustomUrl.value = feed.custom_url ?? ''
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function saveBadGroupsFeed() {
+  savingBadGroups.value = true
+  try {
+    const updated = await apiFetch<BadGroupsFeed>('/api/v1/quality/bad-groups', {
+      method: 'PUT',
+      body: JSON.stringify({
+        source: badGroupsSource.value,
+        custom_url: badGroupsSource.value === 'custom' ? badGroupsCustomUrl.value.trim() || null : null,
+        refresh: true,
+      }),
+    })
+    badGroupsFeed.value = updated
+    emit('notify', t('qualityCommunity.badGroupsSavedNotice', { count: updated.groups.length }))
+  } catch (err) {
+    emit('error', formatApiError(err, 'qualityCommunity.badGroupsSaveFailed'))
+  } finally {
+    savingBadGroups.value = false
+  }
+}
+
+async function refreshBadGroupsNow() {
+  refreshingBadGroups.value = true
+  try {
+    const updated = await apiFetch<BadGroupsFeed>('/api/v1/quality/bad-groups/refresh', {
+      method: 'POST',
+    })
+    badGroupsFeed.value = updated
+    emit('notify', t('qualityCommunity.badGroupsRefreshedNotice', { count: updated.groups.length }))
+  } catch (err) {
+    emit('error', formatApiError(err, 'qualityCommunity.badGroupsRefreshFailed'))
+  } finally {
+    refreshingBadGroups.value = false
+  }
+}
+
+onMounted(() => {
+  void loadBadGroupsFeed()
+})
 
 function onSyncKindChange() {
   if (syncKind.value === 'profilarr') {
@@ -718,5 +781,112 @@ async function importRaw() {
         </CardContent>
       </Card>
     </div>
+
+    <!-- Community Bad Release Groups Feed -->
+    <Card v-if="badGroupsFeed">
+      <CardHeader class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between space-y-0">
+        <div class="min-w-0 space-y-1">
+          <CardTitle class="flex flex-wrap items-center gap-2 text-base">
+            <ShieldAlert class="size-4 text-muted-foreground" />
+            {{ t('qualityCommunity.badGroupsTitle') }}
+            <Badge variant="secondary" class="text-[11px] tabular-nums">
+              {{ t('qualityCommunity.badGroupsCount', { count: badGroupsFeed.groups.length }) }}
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            {{ t('qualityCommunity.badGroupsDesc') }}
+          </CardDescription>
+        </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-10 sm:h-8"
+            :disabled="refreshingBadGroups || savingBadGroups"
+            @click="refreshBadGroupsNow"
+          >
+            <RefreshCw class="size-3.5" :class="{ 'animate-spin': refreshingBadGroups }" />
+            {{ refreshingBadGroups ? t('qualityCommunity.refreshing') : t('qualityCommunity.refreshFeed') }}
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent class="space-y-4">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <Label for="bad-groups-source">{{ t('qualityCommunity.badGroupsSourceLabel') }}</Label>
+            <select
+              id="bad-groups-source"
+              v-model="badGroupsSource"
+              class="flex h-10 sm:h-9 w-full rounded-md border border-input bg-background px-3 text-base sm:text-sm"
+            >
+              <option value="trash">{{ t('qualityCommunity.badGroupsSourceTrash') }}</option>
+              <option value="dictionarry">{{ t('qualityCommunity.badGroupsSourceDictionarry') }}</option>
+              <option value="both">{{ t('qualityCommunity.badGroupsSourceBoth') }}</option>
+              <option value="custom">{{ t('qualityCommunity.badGroupsSourceCustom') }}</option>
+            </select>
+          </div>
+          <div v-if="badGroupsSource === 'custom'" class="space-y-1.5">
+            <Label for="bad-groups-url">{{ t('qualityCommunity.badGroupsCustomUrlLabel') }}</Label>
+            <Input
+              id="bad-groups-url"
+              v-model="badGroupsCustomUrl"
+              placeholder="https://raw.githubusercontent.com/..."
+              class="h-10 sm:h-9 font-mono text-base sm:text-xs"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>
+            {{
+              badGroupsFeed.last_synced_at
+                ? t('qualityCommunity.badGroupsLastSynced', { date: formatDateTime(badGroupsFeed.last_synced_at, undefined, locale) })
+                : t('qualityCommunity.badGroupsNeverSynced')
+            }}
+          </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              v-if="badGroupsFeed.groups.length > 0"
+              size="sm"
+              variant="ghost"
+              class="h-9 sm:h-7 text-xs"
+              @click="showBadGroupsList = !showBadGroupsList"
+            >
+              {{ showBadGroupsList ? t('qualityCommunity.hideGroups') : t('qualityCommunity.showGroups') }}
+            </Button>
+            <Button
+              size="sm"
+              class="h-10 sm:h-8"
+              :disabled="savingBadGroups || (badGroupsSource === 'custom' && !badGroupsCustomUrl.trim())"
+              @click="saveBadGroupsFeed"
+            >
+              {{ savingBadGroups ? t('common.saving') : t('qualityCommunity.saveAndSyncFeed') }}
+            </Button>
+          </div>
+        </div>
+
+        <div
+          v-if="badGroupsFeed.last_error"
+          role="alert"
+          class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words"
+        >
+          {{ badGroupsFeed.last_error }}
+        </div>
+
+        <div
+          v-if="showBadGroupsList && badGroupsFeed.groups.length > 0"
+          class="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-md border bg-muted/20 p-3"
+        >
+          <Badge
+            v-for="group in badGroupsFeed.groups"
+            :key="group"
+            variant="outline"
+            class="font-mono text-[11px]"
+          >
+            {{ group }}
+          </Badge>
+        </div>
+      </CardContent>
+    </Card>
   </div>
 </template>

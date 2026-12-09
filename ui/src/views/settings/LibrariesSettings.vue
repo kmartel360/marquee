@@ -51,7 +51,6 @@ interface LibraryItem {
   id: string
   name: string
   media_type: string
-  default_tier: string
   default_quality_profile_id: string | null
   default_quality_profile_name: string | null
   default_monitor_preset: string

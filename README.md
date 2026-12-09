@@ -13,20 +13,20 @@
 ## Current Capabilities
 
 - **Single Self-Contained Package:** Rust (`axum`, `tokio`, `sea-orm`, 100% `rustls` — no OpenSSL) with the Vue 3 + TypeScript + Tailwind CSS + shadcn-vue frontend compiled into `ui/dist/` and embedded via `rust-embed`. One binary, one port (`9898`), no external Node/Redis/Nginx runtime required.
-- **Dual Database Support:** SQLite (default, zero-config at `$CONFIG_DIR/marquee.db` in WAL mode) or PostgreSQL (`DATABASE_URL=postgres://...`), sharing unified SeaORM entities and migrations.
+- **Dual Database Support & Large-Library Performance:** SQLite (default, zero-config at `$CONFIG_DIR/marquee.db` in WAL mode with tuned page cache & mmap pragmas) or PostgreSQL (`DATABASE_URL=postgres://...`), sharing 25 unified SeaORM migrations, server-paginated library browsing (`/api/v1/library/browse`), persisted quality-cutoff tracking, and event-invalidated in-memory `moka` caches.
 - **Authentication & IAM:**
   - Local accounts (Argon2id) with guided First-Run Setup.
   - External providers: OIDC (PKCE + discovery + group mapping), Plex PIN OAuth, Jellyfin/Emby login, and Trusted Header / Forward-Auth (Authelia, Authentik, Pangolin, Cloudflare Access with optional JWKS verification).
   - Role-Based Access Control (built-in `Admin`, `Moderator`, `User`, `Viewer` + custom roles, per-user policy overrides, scoped API keys, session management, and security audit logs).
 - **Reverse Proxy Hardening:** Trusted proxy CIDR matching (`TRUSTED_PROXIES`), `PUBLIC_URL` + subpath routing, CSRF protection, security headers, per-IP rate limiting, outbound HTTP/SOCKS5 proxy + custom CA certificates (`$CONFIG_DIR/certs/`), and live Proxy & Auth Diagnostics.
 - **Media Management Core:**
-  - Libraries (per-library default tags, item/size stats, switchable default root folders with disk capacity & read-only health checks, Scan All, Mass Edit & Season Pass bulk editing), virtual libraries, TMDB movie Collections (`/collections` franchise tracking, monitoring, and auto-adding missing sequels), filesystem scanner, filename parser (including fansub/anime batch, `v2`/`v3`, CRC32, Dual Audio, 10-bit, and `NCOP`/`NCED` extra filtering), `ffprobe`/mediainfo inspection, TMDB metadata & Episode Groups, optional TVDB v4 User-Supported PIN, AniList/Fribb/TheXEM anime enrichment, franchise watch-order links & alias mapping, naming templates, importer, and media lifecycle tracking.
+  - Libraries (per-library default tags, item/size stats, switchable default root folders with disk capacity & read-only health checks, Scan All, Mass Edit & Season Pass bulk editing), virtual libraries, dedicated **Unmatched Media** review queue (`/unmatched` to search TMDB and fix or merge unmatched movies/episodes), TMDB movie **Collections** (`/collections` franchise tracking, monitoring, and auto-adding missing sequels), **Discover** (`/discover` TMDB release-window shelves — Digital, Physical, In Theaters, Upcoming, TV — plus Plex watch-history / library-seeded *For You* recommendations), filesystem scanner, filename parser (including fansub/anime batch, `v2`/`v3`, CRC32, Dual Audio, 10-bit, and `NCOP`/`NCED` extra filtering), `ffprobe`/mediainfo inspection, TMDB metadata & Episode Groups, optional TVDB v4 User-Supported PIN, AniList/Fribb/TheXEM anime enrichment, franchise watch-order links & alias mapping, naming templates, importer, and media lifecycle tracking.
   - Quality profiles, custom formats, TRaSH/Profilarr-compatible profile/format sync, Simple Lifecycle Mode with Dictionarry/Custom file size controls, curated anime Simple Lifecycle presets (Subbed Fast, Subbed → Dual Audio upgrade, Archival / SeaDex Best), community bad-groups feed, native SeaDex release badges & scoring, global/per-profile size limits, Release Profiles (Must Contain / Must Not Contain keyword & regex rules scoped by tag or indexer), and multi-version targets.
   - Indexers (native Newznab/Torznab/Torrent RSS + built-in presets, `?t=caps` category discovery, custom API path & additional params, Usenet retention filtering, per-indexer Download Client override, sliding-window rate limiting, self-signed TLS, and Prowlarr integration), per-indexer torrent seed ratio/time & season-pack limits, freeleech filtering/preference, private-tracker stalled-strike exemption, hybrid Usenet/Torrent protocol preference, blocklist-aware release search, and tracked grabbing.
   - Download clients: qBittorrent (WebUI login + v5.2+ API key), Transmission, Deluge, rTorrent / ruTorrent (XML-RPC), Torrent & Usenet Blackhole (watch/completed folders), SABnzbd, and NZBGet, plus remote path mappings, blocklists, tag-based Delay Profiles (Paid NZB priority, quality patience with cutoff bypass, Usenet propagation buffer, TVMaze broadcast vs. streaming pre-air guard, and Queue "Delayed · Waiting" overrides), built-in mid-download & pre-import malware/extension blocking (`.rar`-safe), optional stalled/metadata-stuck cleanup, optional Cache → Array torrent seed relocation (`seed_relocate_path`), optional Cross-Seed webhook, and autonomous Completed/Failed Download Handling (hardlink-first import, private-tracker post-seed cleanup, manual import fallback, and 1× automatic failure fallback search).
   - Media server integrations (Plex/Jellyfin/Emby refresh), notification channels, and a unified Release Calendar (`/calendar` with Month/Week/Agenda views and `.ics` iCal feed).
   - Native `/api/v1` REST API with scoped `Authorization: Bearer` / `X-Api-Key` auth, auto-generated OpenAPI 3.1 spec (`/api/v1/openapi.json` across Health, System, Library, Wanted, Tags, Calendar, Quality, Indexers, Downloads, Media Servers & Notifications), self-contained interactive explorer (`/api/docs`), single-call dashboard summary (`/api/v1/system/summary`), external-ID lookup & pagination (`/api/v1/library/lookup`, `/api/v1/library/files`, `/api/v1/wanted/{missing,cutoff}`, `/api/v1/tags`), HMAC-signed webhooks, and copy-paste setup snippets in **Settings → External Apps**, alongside an optional Legacy Sonarr/Radarr v3 compatibility bridge (`/api/v3`, `/radarr/api/v3`, `/sonarr/api/v3`).
-- **Operations & Realtime:** Server-Sent Events (`/api/v1/events`), background task scheduler (`session_cleanup`, `audit_log_pruning`, `config_backup`, `recycle_bin_cleanup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep` with queue backpressure & hourly caps, `profile_sync`, `prowlarr_sync`, `anime_mapping_sync`, `metadata_refresh`, `library_rescan`, `collection_sync`), activity history timeline, encrypted settings backups, and live log viewer.
+- **Dashboard, Operations & Realtime:** Customizable Dashboard (`/` with Focused Ops, Balanced, Media & Discover, and Complete presets, per-user persisted widget layouts, Overnight Activity, and 14-day Upcoming Calendar), Server-Sent Events (`/api/v1/events`), background task scheduler (`session_cleanup`, `audit_log_pruning`, `config_backup`, `recycle_bin_cleanup`, `completed_download_handling`, `rss_sync`, `missing_upgrade_sweep` with queue backpressure & hourly caps, `profile_sync`, `prowlarr_sync`, `anime_mapping_sync`, `metadata_refresh`, `library_rescan`, `collection_sync`), activity history timeline, encrypted v2 JSON settings backups + downloadable atomic SQLite DB snapshots, and live log viewer.
 
 ---
 
@@ -47,6 +47,8 @@ docker run -d \
 ```
 
 Open `http://localhost:9898` to complete the First-Run Setup wizard.
+
+> **Image tags:** `:latest` tracks `main` (recommended). `:develop` tracks the `develop` branch for early testing.
 
 ---
 
@@ -145,3 +147,9 @@ In Docker: `docker exec -it marquee marquee reset-auth`.
 - [`ui/UI_GUIDELINES.md`](./ui/UI_GUIDELINES.md) — Responsive, mobile-first, and accessibility guidelines for the Vue 3 UI.
 - [`AGENTS.md`](./AGENTS.md) — Engineering invariants, verification commands, and documentation maintenance rules for AI coding agents.
 - [`SPEC.md`](./SPEC.md) — Original Phase 0 foundation specification and long-term product vision (historical reference; defer to `ARCHITECTURE.md` and code for current behavior).
+
+---
+
+## License
+
+Marquee is licensed under the [MIT License](./LICENSE).

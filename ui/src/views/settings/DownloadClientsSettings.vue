@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import {
-  Ban,
   Clock,
   Download,
   FolderSync,
@@ -23,10 +22,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { formatApiError } from '@/i18n/errors'
 import { apiFetch } from '@/lib/api'
-import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
-const auth = useAuthStore()
 
 interface DownloadClientItem {
   id: string
@@ -110,25 +107,6 @@ interface BlocklistItem {
   created_at: string
 }
 
-interface QueueItem {
-  client_id: string
-  client_name: string
-  client_type: string
-  protocol: string
-  external_id: string
-  title: string
-  category: string | null
-  status: string
-  size_bytes: number
-  remaining_bytes: number
-  progress_pct: number
-  download_speed_bps: number
-  eta_seconds: number | null
-  remote_output_path: string | null
-  mapped_output_path: string | null
-  error_message: string | null
-}
-
 interface QueueResponse {
   clients: {
     client_id: string
@@ -137,16 +115,14 @@ interface QueueResponse {
     items_count: number
     error: string | null
   }[]
-  items: QueueItem[]
 }
 
-type DownloadClientsTab = 'clients' | 'seeding' | 'delay' | 'queue' | 'mappings'
+type DownloadClientsTab = 'clients' | 'seeding' | 'delay' | 'mappings'
 const activeTab = ref<DownloadClientsTab>('clients')
 const downloadClientTabs = computed<PageTabItem<DownloadClientsTab>[]>(() => [
   { id: 'clients', label: t('settingsDownloads.tabClients'), icon: Download, count: clients.value.length },
   { id: 'seeding', label: t('settingsDownloads.tabSeeding'), icon: HardDrive },
   { id: 'delay', label: t('settingsDownloads.tabDelay'), icon: Clock, count: delayProfiles.value.length },
-  { id: 'queue', label: t('settingsDownloads.tabQueue'), icon: RefreshCw },
   { id: 'mappings', label: t('settingsDownloads.tabMappings'), icon: FolderSync },
 ])
 
@@ -154,9 +130,6 @@ function selectTab(next: DownloadClientsTab) {
   activeTab.value = next
   error.value = null
   notice.value = null
-  if (next === 'queue') {
-    refreshQueue()
-  }
 }
 const clients = ref<DownloadClientItem[]>([])
 const mappings = ref<RemoteMapping[]>([])
@@ -177,10 +150,6 @@ const maxStalledMins = ref(120)
 const maxMetadataMins = ref(20)
 const protocolPreference = ref<'score_only' | 'usenet_first' | 'torrent_first'>('score_only')
 const broadcastPreAirGuard = ref(true)
-const crossSeedWebhookUrl = ref('')
-const crossSeedApiKey = ref('')
-const hasCrossSeedApiKey = ref(false)
-const clearCrossSeedApiKey = ref(false)
 const clientStatusOverrides = ref<Record<string, { ok: boolean; error: string | null }>>({})
 const testingClients = ref<Record<string, boolean>>({})
 const savingMapping = ref(false)
@@ -434,7 +403,6 @@ async function deleteDelayProfile(p: DelayProfileItem) {
   }
 }
 const loadingQueue = ref(false)
-const deleteQueueFiles = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const prowlarrConfigured = ref(false)
@@ -503,9 +471,6 @@ async function loadAll() {
       maxStalledMins.value = autoCfg.max_stalled_mins
       maxMetadataMins.value = autoCfg.max_metadata_mins
       broadcastPreAirGuard.value = autoCfg.broadcast_pre_air_guard_enabled
-      crossSeedWebhookUrl.value = autoCfg.cross_seed_webhook_url ?? ''
-      hasCrossSeedApiKey.value = Boolean(autoCfg.has_cross_seed_api_key)
-      clearCrossSeedApiKey.value = false
       protocolPreference.value =
         autoCfg.protocol_preference === 'usenet_first' || autoCfg.protocol_preference === 'torrent_first'
           ? autoCfg.protocol_preference
@@ -675,58 +640,6 @@ async function removeMapping(id: string) {
   }
 }
 
-function requestRemoveQueue(item: QueueItem, blocklistItem: boolean) {
-  const willDeleteFiles = deleteQueueFiles.value && !auth.readOnlyMode
-  const fileNote = willDeleteFiles
-    ? t('settingsDownloads.queueFileNoteDelete')
-    : t('settingsDownloads.queueFileNoteKeep')
-  openConfirm({
-    title: blocklistItem
-      ? t('settingsDownloads.removeBlocklistQueueTitle')
-      : t('settingsDownloads.removeQueueTitle'),
-    description: blocklistItem
-      ? t('settingsDownloads.removeBlocklistQueueDesc', {
-          title: item.title,
-          client: item.client_name,
-          fileNote,
-        })
-      : t('settingsDownloads.removeQueueDesc', {
-          title: item.title,
-          client: item.client_name,
-          fileNote,
-        }),
-    confirmLabel: blocklistItem
-      ? t('settingsDownloads.removeBlocklistQueueConfirm')
-      : t('settingsDownloads.removeQueueConfirm'),
-    onConfirm: () => removeQueue(item, blocklistItem),
-  })
-}
-
-async function removeQueue(item: QueueItem, blocklistItem: boolean) {
-  error.value = null
-  notice.value = null
-  const willDeleteFiles = deleteQueueFiles.value && !auth.readOnlyMode
-  const params = new URLSearchParams({
-    delete_files: willDeleteFiles ? 'true' : 'false',
-    blocklist: blocklistItem ? 'true' : 'false',
-    release_title: item.title,
-    reason: item.error_message || 'manual_blocklist',
-  })
-  try {
-    await apiFetch(
-      `/api/v1/downloads/queue/${encodeURIComponent(item.client_id)}/${encodeURIComponent(item.external_id)}?${params}`,
-      { method: 'DELETE' },
-    )
-    deleteQueueFiles.value = false
-    notice.value = blocklistItem
-      ? t('settingsDownloads.queueRemovedBlocklisted')
-      : t('settingsDownloads.queueRemoved')
-    await Promise.all([refreshQueue(), loadAll()])
-  } catch (err) {
-    error.value = formatApiError(err, t('settingsDownloads.queueRemoveFailed'))
-  }
-}
-
 function requestRemoveBlocklistEntry(b: BlocklistItem) {
   openConfirm({
     title: t('settingsDownloads.removeBlocklistTitle'),
@@ -785,39 +698,16 @@ async function saveSeedingDefaults() {
         max_metadata_mins: Number(maxMetadataMins.value) || 20,
         protocol_preference: protocolPreference.value,
         broadcast_pre_air_guard_enabled: broadcastPreAirGuard.value,
-        cross_seed_webhook_url: crossSeedWebhookUrl.value.trim() || null,
-        cross_seed_api_key: clearCrossSeedApiKey.value
-          ? ''
-          : crossSeedApiKey.value.trim()
-            ? crossSeedApiKey.value.trim()
-            : null,
       }),
     })
     automationCfg.value = updated
     blockedExtensions.value = [...updated.blocked_extensions]
-    hasCrossSeedApiKey.value = Boolean(updated.has_cross_seed_api_key)
-    crossSeedApiKey.value = ''
-    clearCrossSeedApiKey.value = false
     notice.value = t('settingsDownloads.seedingSavedNotice')
   } catch (err) {
     error.value = formatApiError(err, t('settingsDownloads.seedingSaveFailed'))
   } finally {
     savingSeeding.value = false
   }
-}
-
-function formatSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return '—'
-  const gb = bytes / (1024 * 1024 * 1024)
-  if (gb >= 1) return `${gb.toFixed(2)} GB`
-  return `${(bytes / (1024 * 1024)).toFixed(0)} MB`
-}
-
-function formatSpeed(bps: number): string {
-  if (!bps || bps <= 0) return '—'
-  const mb = bps / (1024 * 1024)
-  if (mb >= 1) return `${mb.toFixed(1)} MB/s`
-  return `${(bps / 1024).toFixed(0)} KB/s`
 }
 </script>
 
@@ -1125,60 +1015,6 @@ function formatSpeed(bps: number): string {
           </p>
         </CardContent>
       </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle class="text-base">{{ t('settingsDownloads.crossSeedTitle') }}</CardTitle>
-          <CardDescription>
-            {{ t('settingsDownloads.crossSeedDescPrefix') }} <code>infoHash</code> {{ t('settingsDownloads.crossSeedDescAnd') }} <code>path</code> {{ t('settingsDownloads.crossSeedDescSuffix') }}
-          </CardDescription>
-        </CardHeader>
-        <CardContent class="space-y-4">
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <Label>{{ t('settingsDownloads.webhookUrlLabel') }}</Label>
-              <Input
-                v-model="crossSeedWebhookUrl"
-                class="text-base sm:text-sm"
-                placeholder="http://cross-seed:2468/api/webhook"
-              />
-            </div>
-            <div class="space-y-1.5">
-              <Label>{{ t('settingsDownloads.apiKeyOptionalLabel') }}</Label>
-              <div class="flex items-center gap-2">
-                <Input
-                  v-model="crossSeedApiKey"
-                  type="password"
-                  class="text-base sm:text-sm"
-                  :placeholder="
-                    clearCrossSeedApiKey
-                      ? t('settingsDownloads.crossSeedKeyPlaceholderClear')
-                      : hasCrossSeedApiKey
-                        ? t('settingsDownloads.crossSeedKeyPlaceholderSaved')
-                        : t('settingsDownloads.crossSeedKeyPlaceholderNew')
-                  "
-                  @input="clearCrossSeedApiKey = false"
-                />
-                <Button
-                  v-if="hasCrossSeedApiKey && !clearCrossSeedApiKey"
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  class="shrink-0"
-                  @click="clearCrossSeedApiKey = true; crossSeedApiKey = ''"
-                >
-                  {{ t('settingsDownloads.clear') }}
-                </Button>
-              </div>
-            </div>
-          </div>
-          <div class="flex justify-end">
-            <Button size="sm" :disabled="savingSeeding || !automationCfg" @click="saveSeedingDefaults">
-              {{ savingSeeding ? t('common.saving') : t('settingsDownloads.saveCrossSeed') }}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
     </div>
 
     <!-- TAB 1.75: DELAY PROFILES -->
@@ -1240,6 +1076,12 @@ function formatSpeed(bps: number): string {
               </p>
             </div>
           </div>
+          <p
+            v-if="protocolPreference !== 'score_only'"
+            class="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            {{ t('settingsDownloads.protocolOverrideHint') }}
+          </p>
         </CardContent>
       </Card>
 
@@ -1423,169 +1265,6 @@ function formatSpeed(bps: number): string {
           </div>
         </CardContent>
       </Card>
-    </div>
-
-    <!-- TAB 2: LIVE QUEUE -->
-    <div v-if="activeTab === 'queue'" class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap gap-2">
-          <Badge
-            v-for="ch in queue?.clients || []"
-            :key="ch.client_id"
-            :variant="ch.ok ? 'secondary' : 'destructive'"
-          >
-            {{
-              ch.ok
-                ? t('settingsDownloads.clientQueueItems', { name: ch.client_name, count: ch.items_count })
-                : t('settingsDownloads.clientQueueError', { name: ch.client_name, error: ch.error })
-            }}
-          </Badge>
-        </div>
-        <div class="flex flex-wrap items-center gap-3">
-          <label
-            class="flex items-center gap-1.5 text-xs text-muted-foreground"
-            :class="auth.readOnlyMode ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'"
-          >
-            <input
-              v-model="deleteQueueFiles"
-              type="checkbox"
-              :disabled="auth.readOnlyMode"
-              class="accent-destructive"
-            />
-            <span>{{ t('settingsDownloads.deleteFilesOnRemove') }}</span>
-          </label>
-          <Button size="sm" variant="outline" :disabled="loadingQueue" @click="refreshQueue">
-            <RefreshCw class="mr-1.5 size-3.5" :class="{ 'animate-spin': loadingQueue }" />
-            {{ t('common.refresh') }}
-          </Button>
-        </div>
-      </div>
-
-      <div
-        v-if="!queue || queue.items.length === 0"
-        class="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground"
-      >
-        {{ t('settingsDownloads.queueEmpty') }}
-      </div>
-
-      <template v-else>
-        <!-- Mobile stacked queue cards -->
-        <div class="space-y-2 md:hidden">
-          <div
-            v-for="item in queue.items"
-            :key="`${item.client_id}-${item.external_id}`"
-            class="rounded-md border p-3 space-y-2 text-xs"
-          >
-            <div class="flex items-start justify-between gap-2">
-              <div class="min-w-0 flex-1 font-medium break-all">{{ item.title }}</div>
-              <Badge
-                :variant="item.status === 'failed' ? 'destructive' : 'secondary'"
-                class="shrink-0 uppercase text-[10px]"
-              >
-                {{ item.status }}
-              </Badge>
-            </div>
-            <div v-if="item.mapped_output_path" class="font-mono text-[11px] text-muted-foreground break-all">
-              {{ item.mapped_output_path }}
-            </div>
-            <div v-if="item.error_message" class="text-[11px] text-destructive break-all">
-              {{ item.error_message }}
-            </div>
-            <div class="flex flex-wrap items-center gap-2 text-muted-foreground">
-              <span>{{ item.client_name }}</span>
-              <span>· {{ item.progress_pct.toFixed(1) }}%</span>
-              <span>· {{ formatSize(item.size_bytes) }}</span>
-              <span>· {{ formatSpeed(item.download_speed_bps) }}</span>
-            </div>
-            <div class="flex items-center gap-2 pt-1">
-              <Button
-                size="sm"
-                variant="outline"
-                class="flex-1 min-h-10"
-                @click="requestRemoveQueue(item, false)"
-              >
-                <Trash2 class="mr-1.5 size-3.5" />
-                {{ t('settingsDownloads.removeQueueConfirm') }}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                class="flex-1 min-h-10 text-destructive"
-                @click="requestRemoveQueue(item, true)"
-              >
-                <Ban class="mr-1.5 size-3.5" />
-                {{ t('settingsDownloads.blocklistAction') }}
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Desktop table -->
-        <div class="hidden md:block overflow-x-auto rounded-md border">
-          <table class="w-full text-left text-xs">
-            <thead class="border-b bg-muted/40 text-muted-foreground">
-              <tr>
-                <th class="px-3 py-2">{{ t('settingsDownloads.colStatus') }}</th>
-                <th class="px-3 py-2">{{ t('settingsDownloads.colTitleOutput') }}</th>
-                <th class="px-3 py-2">{{ t('settingsDownloads.colClient') }}</th>
-                <th class="px-3 py-2">{{ t('settingsDownloads.colProgress') }}</th>
-                <th class="px-3 py-2">{{ t('settingsDownloads.colSize') }}</th>
-                <th class="px-3 py-2">{{ t('settingsDownloads.colSpeed') }}</th>
-                <th class="px-3 py-2">{{ t('settingsDownloads.colActions') }}</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y">
-              <tr v-for="item in queue.items" :key="`${item.client_id}-${item.external_id}`">
-                <td class="px-3 py-2 whitespace-nowrap">
-                  <Badge
-                    :variant="item.status === 'failed' ? 'destructive' : 'secondary'"
-                    class="uppercase text-[10px]"
-                  >
-                    {{ item.status }}
-                  </Badge>
-                </td>
-                <td class="px-3 py-2 max-w-md">
-                  <div class="font-medium truncate" :title="item.title">{{ item.title }}</div>
-                  <div v-if="item.mapped_output_path" class="font-mono text-[11px] text-muted-foreground truncate">
-                    {{ item.mapped_output_path }}
-                  </div>
-                  <div v-if="item.error_message" class="text-[11px] text-destructive">
-                    {{ item.error_message }}
-                  </div>
-                </td>
-                <td class="px-3 py-2 whitespace-nowrap">{{ item.client_name }}</td>
-                <td class="px-3 py-2 whitespace-nowrap">{{ item.progress_pct.toFixed(1) }}%</td>
-                <td class="px-3 py-2 whitespace-nowrap">{{ formatSize(item.size_bytes) }}</td>
-                <td class="px-3 py-2 whitespace-nowrap">{{ formatSpeed(item.download_speed_bps) }}</td>
-                <td class="px-3 py-2 whitespace-nowrap">
-                  <div class="flex gap-1">
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      class="size-8"
-                      :title="t('settingsDownloads.removeQueueConfirm')"
-                      :aria-label="t('settingsDownloads.removeAria', { title: item.title })"
-                      @click="requestRemoveQueue(item, false)"
-                    >
-                      <Trash2 class="size-3.5" />
-                    </Button>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      class="size-8"
-                      :title="t('settingsDownloads.removeBlocklistQueueConfirm')"
-                      :aria-label="t('settingsDownloads.removeBlocklistAria', { title: item.title })"
-                      @click="requestRemoveQueue(item, true)"
-                    >
-                      <Ban class="size-3.5 text-destructive" />
-                    </Button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </template>
     </div>
 
     <!-- TAB 3: REMOTE PATH MAPPINGS & BLOCKLIST -->

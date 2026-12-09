@@ -331,11 +331,21 @@ pub async fn system_summary(
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let files = media_files::Entity::find()
+    let files: Vec<(String, Option<String>)> = media_files::Entity::find()
+        .select_only()
+        .column(media_files::Column::VersionTargetId)
+        .column(media_files::Column::EpisodeId)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let all_episodes = episodes::Entity::find()
+    let all_episodes: Vec<(String, String, i32, Option<String>)> = episodes::Entity::find()
+        .select_only()
+        .column(episodes::Column::Id)
+        .column(episodes::Column::MediaItemId)
+        .column(episodes::Column::SeasonNumber)
+        .column(episodes::Column::AirDate)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -369,11 +379,11 @@ pub async fn system_summary(
 
     let mut items_with_files: HashSet<&str> = HashSet::new();
     let mut episodes_with_files: HashSet<&str> = HashSet::new();
-    for mf in &files {
-        if let Some(&item_id) = vt_to_item.get(mf.version_target_id.as_str()) {
+    for (vt_id, ep_id) in &files {
+        if let Some(&item_id) = vt_to_item.get(vt_id.as_str()) {
             items_with_files.insert(item_id);
         }
-        if let Some(ep_id) = mf.episode_id.as_deref() {
+        if let Some(ep_id) = ep_id.as_deref() {
             episodes_with_files.insert(ep_id);
         }
     }
@@ -411,13 +421,12 @@ pub async fn system_summary(
     let episodes_total = all_episodes.len() as u64;
     let mut ep_with_file_count: u64 = 0;
     let mut ep_missing_count: u64 = 0;
-    for ep in &all_episodes {
-        if episodes_with_files.contains(ep.id.as_str()) {
+    for (ep_id, item_id, season_number, air_date) in &all_episodes {
+        if episodes_with_files.contains(ep_id.as_str()) {
             ep_with_file_count += 1;
             continue;
         }
-        let aired = ep
-            .air_date
+        let aired = air_date
             .as_deref()
             .and_then(|s| s.trim().get(0..10))
             .is_some_and(|d| d <= today.as_str());
@@ -425,13 +434,13 @@ pub async fn system_summary(
             continue;
         }
         let is_ep_monitored = monitored_targets_by_item
-            .get(ep.media_item_id.as_str())
+            .get(item_id.as_str())
             .is_some_and(|tids| {
                 tids.iter().any(|tid| {
                     vte_map
-                        .get(&(*tid, ep.id.as_str()))
+                        .get(&(*tid, ep_id.as_str()))
                         .copied()
-                        .unwrap_or(ep.season_number > 0)
+                        .unwrap_or(*season_number > 0)
                 })
             });
         if is_ep_monitored {
@@ -1192,11 +1201,24 @@ pub async fn dashboard_overview(
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let files = media_files::Entity::find()
+    type DashFileRow = (String, Option<String>, i64, Option<String>, Option<String>);
+    let files: Vec<DashFileRow> = media_files::Entity::find()
+        .select_only()
+        .column(media_files::Column::VersionTargetId)
+        .column(media_files::Column::EpisodeId)
+        .column(media_files::Column::SizeBytes)
+        .column(media_files::Column::Resolution)
+        .column(media_files::Column::QualityTier)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let all_episodes = episodes::Entity::find()
+    let all_episodes: Vec<(String, String, i32)> = episodes::Entity::find()
+        .select_only()
+        .column(episodes::Column::Id)
+        .column(episodes::Column::MediaItemId)
+        .column(episodes::Column::SeasonNumber)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -1223,40 +1245,37 @@ pub async fn dashboard_overview(
         .map(|vt| (vt.id.as_str(), vt.library_id.as_str()))
         .collect();
 
-    let mut files_by_vt: HashMap<&str, Vec<&media_files::Model>> = HashMap::new();
+    let mut files_by_vt: HashMap<&str, Vec<&DashFileRow>> = HashMap::new();
     let mut items_with_files: HashSet<&str> = HashSet::new();
     let mut episodes_with_files: HashSet<&str> = HashSet::new();
     let mut total_size_bytes: i64 = 0;
 
     for f in &files {
-        total_size_bytes += f.size_bytes;
-        files_by_vt
-            .entry(f.version_target_id.as_str())
-            .or_default()
-            .push(f);
-        if let Some(&item_id) = vt_to_item.get(f.version_target_id.as_str()) {
+        total_size_bytes += f.2;
+        files_by_vt.entry(f.0.as_str()).or_default().push(f);
+        if let Some(&item_id) = vt_to_item.get(f.0.as_str()) {
             items_with_files.insert(item_id);
         }
-        if let Some(ep_id) = f.episode_id.as_deref() {
+        if let Some(ep_id) = f.1.as_deref() {
             episodes_with_files.insert(ep_id);
         }
-        if let Some(&lib_id) = vt_to_lib.get(f.version_target_id.as_str()) {
+        if let Some(&lib_id) = vt_to_lib.get(f.0.as_str()) {
             let entry = lib_file_counts.entry(lib_id).or_insert((0, 0));
             entry.0 += 1;
-            entry.1 += f.size_bytes;
+            entry.1 += f.2;
         }
     }
 
     let mut ep_counts_by_item: HashMap<&str, (u64, u64)> = HashMap::new();
-    for ep in &all_episodes {
-        if ep.season_number == 0 {
+    for (ep_id, item_id, season_number) in &all_episodes {
+        if *season_number == 0 {
             continue;
         }
         let entry = ep_counts_by_item
-            .entry(ep.media_item_id.as_str())
+            .entry(item_id.as_str())
             .or_insert((0, 0));
         entry.0 += 1;
-        if episodes_with_files.contains(ep.id.as_str()) {
+        if episodes_with_files.contains(ep_id.as_str()) {
             entry.1 += 1;
         }
     }
@@ -1364,7 +1383,7 @@ pub async fn dashboard_overview(
         if !is_movie {
             for vt in vts {
                 if let Some(fs) = files_by_vt.get(vt.id.as_str()) {
-                    item_unmatched_files += fs.iter().filter(|f| f.episode_id.is_none()).count() as u64;
+                    item_unmatched_files += fs.iter().filter(|f| f.1.is_none()).count() as u64;
                 }
             }
             unmatched_tv_files_count += item_unmatched_files;
@@ -1406,7 +1425,7 @@ pub async fn dashboard_overview(
                 .iter()
                 .filter_map(|vt| files_by_vt.get(vt.id.as_str()))
                 .flatten()
-                .find_map(|f| f.resolution.clone().or_else(|| f.quality_tier.clone()));
+                .find_map(|f| f.3.clone().or_else(|| f.4.clone()));
             DashboardRecentItem {
                 id: item.id.clone(),
                 title: item.title.clone(),

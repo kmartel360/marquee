@@ -10,7 +10,8 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -824,7 +825,11 @@ pub async fn list_wanted_missing(
         .into_iter()
         .map(|i| (i.id.clone(), i))
         .collect();
-    let files = media_files::Entity::find()
+    let files: Vec<(String, Option<String>)> = media_files::Entity::find()
+        .select_only()
+        .column(media_files::Column::VersionTargetId)
+        .column(media_files::Column::EpisodeId)
+        .into_tuple()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -841,10 +846,10 @@ pub async fn list_wanted_missing(
 
     let mut targets_with_files: HashSet<&str> = HashSet::new();
     let mut target_eps_with_files: HashSet<(&str, &str)> = HashSet::new();
-    for f in &files {
-        targets_with_files.insert(f.version_target_id.as_str());
-        if let Some(eid) = f.episode_id.as_deref() {
-            target_eps_with_files.insert((f.version_target_id.as_str(), eid));
+    for (vt_id, ep_id) in &files {
+        targets_with_files.insert(vt_id.as_str());
+        if let Some(eid) = ep_id.as_deref() {
+            target_eps_with_files.insert((vt_id.as_str(), eid));
         }
     }
     let vte_map: HashMap<(&str, &str), bool> = vte_rows

@@ -10,7 +10,7 @@ Marquee is a **monolithic single-binary web application**:
 
 - **Backend (`src/`, `migration/`):** Rust (edition 2024) using `axum` 0.8, `tokio`, `tower`/`tower-http`, and `sea-orm` 2.0 (`sqlx-sqlite` + `sqlx-postgres` with `runtime-tokio-rustls`). Zero OpenSSL dependencies.
 - **Frontend (`ui/`):** Vue 3 (`<script setup lang="ts">`), TypeScript, Vue Router, Pinia, Tailwind CSS v4, and shadcn-vue (`reka-ui` + `lucide-vue-next`). Compiled to `ui/dist/` and embedded into the Rust binary via `rust-embed` (`src/routes/mod.rs`).
-- **State & Caching:** All persistent state lives in SQLite or PostgreSQL. No Redis is used — sessions are stored as SHA-256 hashes in the `sessions` table with an in-memory `moka` TTL cache (`SessionStore`); rate limiting uses `governor`; short-lived OIDC/Plex/release flows live in in-memory stores on `AppState`.
+- **State & Caching:** All persistent state lives in SQLite (WAL mode with tuned `cache_size`, `temp_store = MEMORY`, and `mmap_size` pragmas) or PostgreSQL. No Redis is used — sessions are stored as SHA-256 hashes in the `sessions` table with an in-memory `moka` TTL cache (`SessionStore`); hot read endpoints (`/library/browse`, `/dashboard`, `/libraries`, `/collections`, `/calendar`, `/discover/shelves`) use short-TTL event-invalidated `moka` caches; rate limiting uses `governor`; short-lived OIDC/Plex/release flows live in in-memory stores on `AppState`.
 - **Realtime:** Server-Sent Events (`GET /api/v1/events`) backed by a `tokio::sync::broadcast` `EventBus` (`src/events.rs`), mounted outside the 30-second HTTP timeout layer.
 - **Runtime Packaging (`Dockerfile`, `docker/entrypoint.sh`):** Multi-stage Docker build (Node 24 → `cargo-chef` Rust trixie dependency cache + release build → Debian trixie-slim with `ffmpeg`, `ca-certificates`, `tzdata`, `gosu`, `curl`).
 
@@ -69,7 +69,7 @@ Incoming HTTP Request
 | `src/diagnostics.rs` | Live proxy & auth diagnostic payload |
 | `src/auth/` | `extractor.rs`, `permissions.rs`, `session.rs`, `oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`, `provisioning.rs`, `audit.rs`, `recovery.rs` |
 | `src/middleware/` | `proxy.rs`, `security.rs`, `rate_limit.rs`, `request_id.rs` |
-| `src/db/` | `mod.rs` (pool + SQLite WAL + migrations), `seed.rs` (built-in roles/default delay profile), `settings_store.rs`, `entities/` (34 SeaORM entity modules) |
+| `src/db/` | `mod.rs` (pool + SQLite WAL/performance pragmas + migrations), `seed.rs` (built-in roles/default delay profile), `settings_store.rs`, `entities/` (33 SeaORM entity modules) |
 | `src/library/` | `anime.rs` (AniList GraphQL client, Fribb `anime-lists` ETag-cached mapping sync, TheXEM scene-number mapping, TMDB Episode Group application), `collections.rs` (TMDB movie collection & franchise tracking, monitoring, and auto-adding missing sequels), `scanner.rs`, `parser.rs` (including fansub/batch/CRC32/Dual Audio/10-bit/NCOP/NCED parsing), `importer.rs`, `lifecycle.rs`, `media_management.rs`, `mediainfo.rs`, `naming.rs`, `tmdb.rs` (including TMDB Episode Groups), `tvdb.rs` (optional TVDB v4 User-Supported PIN client), `tvmaze.rs`, `fs.rs` |
 | `src/quality/` | `mod.rs`, `release_profiles.rs` (Must Contain / Must Not Contain keyword & regex release filters scoped by tag or indexer), `scorer.rs` (custom format & quality scoring), `seadex.rs` (native SeaDex PocketBase API client & 6h `moka` cache), `simple.rs` (Simple Lifecycle Mode rules, curated anime presets, Dictionarry/Custom size controls, & auto-updating TRaSH/Dictionarry/custom bad-groups feed), `sync.rs` (TRaSH/Profilarr profile & format sync) |
 | `src/indexers/` | `client.rs` (Newznab/Torznab), `prowlarr.rs`, `search.rs`, `ReleaseTokenStore` |
@@ -106,16 +106,17 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 22. `m20260122_000001_release_profiles` — `release_profiles` table for Must Contain / Must Not Contain keyword & regex rules scoped by tag and/or indexer
 23. `m20260123_000001_collections` — `collections` table for TMDB movie franchise tracking, monitoring, and auto-adding missing sequels
 24. `m20260124_000001_version_target_cutoff_met` — nullable `cutoff_met` column and `(monitored, cutoff_met)` index on `version_targets` for lazily backfilled, persisted quality-cutoff evaluation
+25. `m20260125_000001_perf_indexes` — secondary lookup indexes on `version_targets(media_item_id, library_id)`, `media_files(episode_id)`, `episodes(air_date)`, and `media_items(sort_title, tvdb_id, imdb_id)`
 
 ### Frontend (`ui/src/`)
 
 | Path | Responsibility |
 | :--- | :--- |
 | `ui/src/main.ts`, `App.vue` | Vue 3 app bootstrap, Pinia, Vue Router |
-| `ui/src/router/index.ts` | Client-side routes (`/`, `/queue`, `/calendar`, `/wanted`, `/collections`, `/library/:libraryId`, `/virtual-library/:virtualLibraryId`, `/media/:id`, `/search`, `/account/*`, `/settings/*`, `/setup`, `/login`) and auth/setup navigation guards |
+| `ui/src/router/index.ts` | Client-side routes (`/`, `/queue`, `/calendar`, `/discover`, `/wanted`, `/collections`, `/unmatched`, `/library/:libraryId`, `/virtual-library/:virtualLibraryId`, `/media/:id`, `/search`, `/account/*`, `/settings/*`, `/setup`, `/login`), stale-chunk auto-reload guard, and auth/setup navigation guards |
 | `ui/src/i18n/` | `vue-i18n` v11 bootstrap (`index.ts`), locale registry & browser-language resolver (`locales.ts`), and canonical English catalog (`locales/en.json`) with lazy-loaded non-default locale support |
 | `ui/src/stores/` | Pinia stores: `auth.ts`, `dashboard.ts`, `appearance.ts`, `locale.ts`, `shell.ts` (+ Vitest specs) |
-| `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `clipboard.ts` (HTTPS + plain-HTTP clipboard fallback), `format.ts` (locale-aware `Intl` date/number/relative-time helpers), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
+| `ui/src/lib/` | `api.ts` (fetch wrapper adding `X-Requested-With: Marquee` and base-path handling), `clipboard.ts` (HTTPS + plain-HTTP clipboard fallback), `format.ts` (locale-aware `Intl` date/number/relative-time helpers + `posterThumbUrl` TMDB thumbnail sizing), `libraryView.ts`, `quality.ts`, `search.ts`, `settingsNav.ts`, `themes.ts`, `logger.ts`, `utils.ts` |
 | `ui/src/components/` | `AppShell.vue`, `AddMediaModal.vue`, `AnimeMetadataPanel.vue`, `DownloadClientFormModal.vue`, `FolderBrowser.vue`, `GlobalSearch.vue`, `IndexerFormModal.vue`, `LibraryFormModal.vue`, `LibraryScrubber.vue`, `MarqueeLogo.vue`, `MassEditModal.vue`, `MediaServerFormModal.vue`, `PageTabs.vue`, `ReleaseProfileModal.vue`, `quality/*`, and owned shadcn-vue primitives in `ui/*` |
 | `ui/src/views/` | Top-level pages (`DashboardView`, `HomeView`, `MediaDetailView`, `QueueView`, `CalendarView`, `DiscoverView`, `WantedView`, `CollectionsView`, `UnmatchedView`, `SearchView`, `AccountView`, `LoginView`, `SetupView`) and `settings/*` (14 settings panels under `SettingsLayout`, including the dedicated `Integrations` group: `MediaServersSettings`, `ExternalAppsSettings`, `MetadataProvidersSettings`, `NotificationsSettings`) |
 | `ui/vite.config.ts` | Custom Vite plugins (`lucideDirectImports`, `rekaDirectImports`) to avoid Rollup traversing unused barrel modules, plus dev proxy to `127.0.0.1:9898` |

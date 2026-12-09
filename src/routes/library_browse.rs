@@ -7,7 +7,7 @@ use axum::{
     extract::{Query, State},
 };
 use chrono::{Datelike, Utc};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -422,18 +422,26 @@ async fn build_library_index(
         }
     }
 
-    let mut files_by_target: HashMap<String, Vec<media_files::Model>> = HashMap::new();
+    type BrowseFileRow = (String, Option<String>, i64, Option<String>, Option<String>);
+    let mut files_by_target: HashMap<String, Vec<BrowseFileRow>> = HashMap::new();
     for chunk in all_target_ids.chunks(500) {
-        let rows = media_files::Entity::find()
+        let rows: Vec<BrowseFileRow> = media_files::Entity::find()
+            .select_only()
+            .column(media_files::Column::VersionTargetId)
+            .column(media_files::Column::EpisodeId)
+            .column(media_files::Column::SizeBytes)
+            .column(media_files::Column::Resolution)
+            .column(media_files::Column::HdrFormat)
             .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+            .into_tuple()
             .all(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-        for f in rows {
+        for row in rows {
             files_by_target
-                .entry(f.version_target_id.clone())
+                .entry(row.0.clone())
                 .or_default()
-                .push(f);
+                .push(row);
         }
     }
 
@@ -444,19 +452,24 @@ async fn build_library_index(
         .collect();
     let mut episodes_by_item: HashMap<String, Vec<(String, i32)>> = HashMap::new();
     for chunk in non_movie_ids.chunks(500) {
-        let rows = episodes::Entity::find()
+        let rows: Vec<(String, String, i32)> = episodes::Entity::find()
+            .select_only()
+            .column(episodes::Column::Id)
+            .column(episodes::Column::MediaItemId)
+            .column(episodes::Column::SeasonNumber)
             .filter(episodes::Column::MediaItemId.is_in(chunk.to_vec()))
+            .into_tuple()
             .all(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-        for ep in rows {
-            if ep.season_number == 0 {
+        for (ep_id, item_id, season_number) in rows {
+            if season_number == 0 {
                 continue;
             }
             episodes_by_item
-                .entry(ep.media_item_id)
+                .entry(item_id)
                 .or_default()
-                .push((ep.id, ep.season_number));
+                .push((ep_id, season_number));
         }
     }
 
@@ -493,17 +506,17 @@ async fn build_library_index(
             } else {
                 t.cutoff_met.unwrap_or(false)
             };
-            let total_size_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
+            let total_size_bytes: i64 = files.iter().map(|f| f.2).sum();
             item_size += total_size_bytes;
             let file_count = files.len();
 
             let mut v_best_res: Option<String> = None;
             let mut v_best_hdr: Option<String> = None;
             for f in &files {
-                if let Some(ep_id) = &f.episode_id {
+                if let Some(ep_id) = &f.1 {
                     owned_episode_ids.insert(ep_id.clone());
                 }
-                if let Some(res) = format_resolution(f.resolution.as_deref()) {
+                if let Some(res) = format_resolution(f.3.as_deref()) {
                     all_file_res.push(res.clone());
                     if v_best_res
                         .as_deref()
@@ -518,7 +531,7 @@ async fn build_library_index(
                         item_best_res = Some(res);
                     }
                 }
-                if let Some(hdr) = format_hdr(f.hdr_format.as_deref()) {
+                if let Some(hdr) = format_hdr(f.4.as_deref()) {
                     all_file_hdr.push(hdr.clone());
                     if v_best_hdr.is_none() {
                         v_best_hdr = Some(hdr.clone());

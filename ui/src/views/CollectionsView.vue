@@ -85,7 +85,33 @@ const notice = ref<string | null>(null)
 const addModalTarget = ref<AddMediaCandidate | null>(null)
 const addModalCollection = ref<CollectionItem | null>(null)
 
+interface PaginatedCollectionsResponse {
+  items: CollectionItem[]
+  total_count: number
+  filtered_count: number
+  monitored_count: number
+  total_missing_movies: number
+  page: number
+  page_size: number
+  has_more: boolean
+}
+
+const COLLECTIONS_PAGE_SIZE = 24
+const currentPage = ref(1)
+const totalCollectionsCount = ref(0)
+const filteredCollectionsCount = ref(0)
+const monitoredCollectionsCount = ref(0)
+const serverMissingMoviesCount = ref<number | null>(null)
+const hasMoreServer = ref(false)
+const loadingMore = ref(false)
+const isServerPaginated = ref(false)
+const loadMoreSentinel = ref<HTMLElement | null>(null)
+let sentinelObserver: IntersectionObserver | null = null
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let loadSeq = 0
+
 const filteredCollections = computed(() => {
+  if (isServerPaginated.value) return collections.value
   const q = searchText.value.trim().toLowerCase()
   return collections.value.filter((col) => {
     if (filterMode.value === 'monitored' && !col.monitored) return false
@@ -99,27 +125,93 @@ const filteredCollections = computed(() => {
   })
 })
 
-const COLLECTIONS_PAGE_SIZE = 24
-const visibleCount = ref(COLLECTIONS_PAGE_SIZE)
-const loadMoreSentinel = ref<HTMLElement | null>(null)
-let sentinelObserver: IntersectionObserver | null = null
-
-const visibleCollections = computed(() =>
-  filteredCollections.value.slice(0, visibleCount.value),
+const visibleCollections = computed(() => filteredCollections.value)
+const hasMoreCollections = computed(() =>
+  isServerPaginated.value ? hasMoreServer.value : false,
 )
-const hasMoreCollections = computed(
-  () => visibleCount.value < filteredCollections.value.length,
+const remainingCollectionsCount = computed(() =>
+  Math.max(0, filteredCollectionsCount.value - visibleCollections.value.length),
+)
+const allCountDisplay = computed(() =>
+  isServerPaginated.value ? totalCollectionsCount.value : collections.value.length,
+)
+const monitoredCountDisplay = computed(() =>
+  isServerPaginated.value
+    ? monitoredCollectionsCount.value
+    : collections.value.filter((c) => c.monitored).length,
+)
+const totalMissingMovies = computed(() =>
+  serverMissingMoviesCount.value !== null
+    ? serverMissingMoviesCount.value
+    : collections.value.reduce((acc, c) => acc + c.missing_count, 0),
 )
 
-function showMoreCollections() {
-  visibleCount.value = Math.min(
-    visibleCount.value + COLLECTIONS_PAGE_SIZE,
-    filteredCollections.value.length,
-  )
+async function loadCollectionsPage(pageNum: number, append: boolean) {
+  const seq = ++loadSeq
+  if (append) {
+    loadingMore.value = true
+  } else {
+    loading.value = true
+  }
+  error.value = null
+  try {
+    const params = new URLSearchParams({
+      page: String(pageNum),
+      page_size: String(COLLECTIONS_PAGE_SIZE),
+      filter: filterMode.value,
+    })
+    const q = searchText.value.trim()
+    if (q) params.set('q', q)
+    const res = await apiFetch<CollectionItem[] | PaginatedCollectionsResponse>(
+      `/api/v1/collections?${params.toString()}`,
+    )
+    if (seq !== loadSeq) return
+    if (Array.isArray(res)) {
+      isServerPaginated.value = false
+      collections.value = res
+      totalCollectionsCount.value = res.length
+      filteredCollectionsCount.value = res.length
+      monitoredCollectionsCount.value = res.filter((c) => c.monitored).length
+      serverMissingMoviesCount.value = null
+      hasMoreServer.value = false
+    } else {
+      isServerPaginated.value = true
+      collections.value = append ? [...collections.value, ...res.items] : res.items
+      currentPage.value = res.page
+      totalCollectionsCount.value = res.total_count
+      filteredCollectionsCount.value = res.filtered_count
+      monitoredCollectionsCount.value = res.monitored_count
+      serverMissingMoviesCount.value = res.total_missing_movies
+      hasMoreServer.value = res.has_more
+    }
+  } catch (err) {
+    if (seq !== loadSeq) return
+    error.value = err instanceof Error ? err.message : 'Failed to load collections'
+  } finally {
+    if (seq === loadSeq) {
+      loading.value = false
+      loadingMore.value = false
+    }
+  }
 }
 
-watch([filterMode, searchText], () => {
-  visibleCount.value = COLLECTIONS_PAGE_SIZE
+function showMoreCollections() {
+  if (!hasMoreCollections.value || loadingMore.value) return
+  void loadCollectionsPage(currentPage.value + 1, true)
+}
+
+watch(filterMode, () => {
+  if (isServerPaginated.value) {
+    void loadCollectionsPage(1, false)
+  }
+})
+
+watch(searchText, () => {
+  if (!isServerPaginated.value) return
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
+  searchDebounceTimer = setTimeout(() => {
+    void loadCollectionsPage(1, false)
+  }, 200)
 })
 
 watch(loadMoreSentinel, (el) => {
@@ -144,33 +236,30 @@ onBeforeUnmount(() => {
     sentinelObserver.disconnect()
     sentinelObserver = null
   }
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
 })
 
-const totalMissingMovies = computed(() =>
-  collections.value.reduce((acc, c) => acc + c.missing_count, 0),
-)
+let optionsLoaded = false
 
 async function load() {
-  loading.value = true
-  error.value = null
-  try {
-    const [cols, libs, profs] = await Promise.all([
-      apiFetch<CollectionItem[]>('/api/v1/collections'),
+  if (!optionsLoaded) {
+    optionsLoaded = true
+    void Promise.all([
       apiFetch<LibraryOption[]>('/api/v1/libraries').catch(() => []),
       apiFetch<QualityProfileOption[]>('/api/v1/quality/profiles').catch(() => []),
-    ])
-    collections.value = Array.isArray(cols) ? cols : []
-    movieLibraries.value = (Array.isArray(libs) ? libs : []).filter(
-      (l) => l.media_type === 'movies',
-    )
-    movieProfiles.value = (Array.isArray(profs) ? profs : []).filter(
-      (p) => p.media_type === 'movies' || p.media_type === 'any',
-    )
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : 'Failed to load collections'
-  } finally {
-    loading.value = false
+    ]).then(([libs, profs]) => {
+      movieLibraries.value = (Array.isArray(libs) ? libs : []).filter(
+        (l) => l.media_type === 'movies',
+      )
+      movieProfiles.value = (Array.isArray(profs) ? profs : []).filter(
+        (p) => p.media_type === 'movies' || p.media_type === 'any',
+      )
+    })
   }
+  await loadCollectionsPage(1, false)
 }
 
 onMounted(load)
@@ -356,7 +445,7 @@ async function addMissing(col: CollectionItem) {
           class="h-10 sm:h-8 text-xs"
           @click="filterMode = 'all'"
         >
-          All ({{ collections.length }})
+          All ({{ allCountDisplay }})
         </Button>
         <Button
           size="sm"
@@ -364,7 +453,7 @@ async function addMissing(col: CollectionItem) {
           class="h-10 sm:h-8 text-xs"
           @click="filterMode = 'monitored'"
         >
-          Monitored ({{ collections.filter((c) => c.monitored).length }})
+          Monitored ({{ monitoredCountDisplay }})
         </Button>
         <Button
           size="sm"
@@ -389,7 +478,7 @@ async function addMissing(col: CollectionItem) {
     </div>
     <Card v-else-if="filteredCollections.length === 0">
       <CardContent class="py-10 text-center text-sm text-muted-foreground">
-        <p v-if="collections.length === 0">
+        <p v-if="allCountDisplay === 0">
           No movie collections discovered yet. Scan or add TMDB-matched movies, then click
           <span class="font-medium text-foreground">Sync Collections</span>.
         </p>
@@ -730,9 +819,11 @@ async function addMissing(col: CollectionItem) {
           size="sm"
           variant="outline"
           class="h-10 sm:h-8 text-xs"
+          :disabled="loadingMore"
           @click="showMoreCollections"
         >
-          Show more ({{ filteredCollections.length - visibleCollections.length }} remaining)
+          <LoaderCircle v-if="loadingMore" class="mr-1.5 size-3.5 animate-spin" />
+          Show more ({{ remainingCollectionsCount }} remaining)
         </Button>
       </div>
     </div>

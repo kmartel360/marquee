@@ -56,8 +56,6 @@ struct UpsertIndexerRequest {
     #[serde(default = "default_min_seeders")]
     minimum_seeders: i32,
     #[serde(default)]
-    use_proxy: bool,
-    #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
     download_client_id: Option<String>,
@@ -323,7 +321,7 @@ async fn create_indexer(
         priority: Set(body.priority.clamp(1, 50)),
         rate_limit_per_min: Set(body.rate_limit_per_min.max(1)),
         minimum_seeders: Set(body.minimum_seeders.max(0)),
-        use_proxy: Set(body.use_proxy),
+        use_proxy: Set(false),
         tags_json: Set(
             serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?
         ),
@@ -408,7 +406,7 @@ async fn update_indexer(
     active.priority = Set(body.priority.clamp(1, 50));
     active.rate_limit_per_min = Set(body.rate_limit_per_min.max(1));
     active.minimum_seeders = Set(body.minimum_seeders.max(0));
-    active.use_proxy = Set(body.use_proxy);
+    active.use_proxy = Set(false);
     active.tags_json =
         Set(serde_json::to_string(&body.tags).map_err(|e| AppError::Internal(e.into()))?);
     active.download_client_id = Set(body

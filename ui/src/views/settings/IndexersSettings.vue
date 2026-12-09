@@ -40,7 +40,6 @@ interface IndexerItem {
   priority: number
   rate_limit_per_min: number
   minimum_seeders: number
-  use_proxy?: boolean
   tags?: string[]
   download_client_id?: string | null
   api_path?: string
@@ -202,7 +201,7 @@ function closeReleaseProfileModal() {
 async function onReleaseProfileSaved() {
   closeReleaseProfileModal()
   await load()
-  notice.value = 'Release profile saved.'
+  notice.value = t('settingsIndexers.rpSavedNotice')
 }
 
 async function toggleReleaseProfile(rp: ReleaseProfileItem) {
@@ -222,7 +221,7 @@ async function toggleReleaseProfile(rp: ReleaseProfileItem) {
     })
     await load()
   } catch (err) {
-    error.value = formatApiError(err, 'Failed to update release profile')
+    error.value = formatApiError(err, t('settingsIndexers.rpUpdateFailed'))
   } finally {
     busyRpId.value = null
   }
@@ -234,17 +233,17 @@ async function deleteReleaseProfile(rp: ReleaseProfileItem) {
   try {
     await apiFetch(`/api/v1/indexers/release-profiles/${rp.id}`, { method: 'DELETE' })
     await load()
-    notice.value = `Deleted release profile "${rp.name}".`
+    notice.value = t('settingsIndexers.rpDeletedNotice', { name: rp.name })
   } catch (err) {
-    error.value = formatApiError(err, 'Failed to delete release profile')
+    error.value = formatApiError(err, t('settingsIndexers.rpDeleteFailed'))
   } finally {
     busyRpId.value = null
   }
 }
 
 function indexerNameById(id: string | null): string {
-  if (!id) return 'Any Indexer'
-  return indexers.value.find((i) => i.id === id)?.name ?? 'Unknown Indexer'
+  if (!id) return t('settingsIndexers.rpAnyIndexer')
+  return indexers.value.find((i) => i.id === id)?.name ?? t('settingsIndexers.rpUnknownIndexer')
 }
 
 async function onIndexerModalSaved(msg: string) {
@@ -293,7 +292,6 @@ async function toggleIndexerEnabled(idx: IndexerItem) {
         priority: idx.priority,
         rate_limit_per_min: idx.rate_limit_per_min,
         minimum_seeders: idx.minimum_seeders,
-        use_proxy: idx.use_proxy ?? false,
         tags: idx.tags ?? [],
         download_client_id: idx.download_client_id ?? null,
         api_path: idx.api_path ?? '/api',
@@ -577,15 +575,15 @@ async function grabRelease(row: ScoredRelease) {
         <div class="min-w-0 space-y-1">
           <CardTitle class="flex items-center gap-2 text-base">
             <SlidersHorizontal class="size-4 shrink-0 text-primary" />
-            Release Profiles
+            {{ t('settingsIndexers.rpTitle') }}
           </CardTitle>
           <CardDescription>
-            Hard Must Contain / Must Not Contain keyword &amp; regex rules scoped globally, by tag, or per indexer.
+            {{ t('settingsIndexers.rpDesc') }}
           </CardDescription>
         </div>
         <Button size="sm" variant="outline" class="h-10 sm:h-8 shrink-0 self-start sm:self-auto" @click="openAddReleaseProfile">
           <Plus class="mr-1.5 size-3.5" />
-          Add Release Profile
+          {{ t('settingsIndexers.rpAdd') }}
         </Button>
       </CardHeader>
       <CardContent>
@@ -593,7 +591,7 @@ async function grabRelease(row: ScoredRelease) {
           v-if="releaseProfiles.length === 0"
           class="rounded-md border border-dashed p-5 text-center text-xs text-muted-foreground"
         >
-          No release profiles configured. Add one to require or ignore specific release terms or regex patterns.
+          {{ t('settingsIndexers.rpEmpty') }}
         </div>
         <div v-else class="space-y-2.5">
           <div
@@ -604,9 +602,9 @@ async function grabRelease(row: ScoredRelease) {
             <div class="min-w-0 flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-medium text-sm text-foreground wrap-anywhere">{{ rp.name }}</span>
-                <Badge v-if="!rp.enabled" variant="secondary" class="text-[10px]">Disabled</Badge>
+                <Badge v-if="!rp.enabled" variant="secondary" class="text-[10px]">{{ t('settingsIndexers.disabledBadge') }}</Badge>
                 <Badge v-if="rp.indexer_id" variant="outline" class="text-[10px]">
-                  Indexer: {{ indexerNameById(rp.indexer_id) }}
+                  {{ t('settingsIndexers.rpIndexerBadge', { name: indexerNameById(rp.indexer_id) }) }}
                 </Badge>
                 <Badge v-for="tag in rp.tags" :key="tag" variant="outline" class="text-[10px]">
                   #{{ tag }}
@@ -638,7 +636,7 @@ async function grabRelease(row: ScoredRelease) {
                 @click="openEditReleaseProfile(rp)"
               >
                 <Pencil class="mr-1 size-3.5" />
-                Edit
+                {{ t('common.edit') }}
               </Button>
               <Button
                 size="sm"
@@ -647,14 +645,14 @@ async function grabRelease(row: ScoredRelease) {
                 :disabled="busyRpId !== null"
                 @click="toggleReleaseProfile(rp)"
               >
-                {{ rp.enabled ? 'Disable' : 'Enable' }}
+                {{ rp.enabled ? t('settingsIndexers.disable') : t('settingsIndexers.enable') }}
               </Button>
               <Button
                 size="icon"
                 variant="ghost"
                 class="size-10 sm:size-8"
                 :disabled="busyRpId !== null"
-                :aria-label="`Delete release profile ${rp.name}`"
+                :aria-label="t('settingsIndexers.rpDeleteAria', { name: rp.name })"
                 @click="deleteReleaseProfile(rp)"
               >
                 <Trash2 class="size-4 text-muted-foreground" />

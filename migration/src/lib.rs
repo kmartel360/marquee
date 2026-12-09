@@ -24,6 +24,7 @@ mod m20260121_000001_library_scan_profile_mode;
 mod m20260122_000001_release_profiles;
 mod m20260123_000001_collections;
 mod m20260124_000001_version_target_cutoff_met;
+mod m20260125_000001_perf_indexes;
 
 pub struct Migrator;
 
@@ -55,6 +56,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260122_000001_release_profiles::Migration),
             Box::new(m20260123_000001_collections::Migration),
             Box::new(m20260124_000001_version_target_cutoff_met::Migration),
+            Box::new(m20260125_000001_perf_indexes::Migration),
         ]
     }
 }
