@@ -19,6 +19,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch } from '@/lib/api'
+import { posterThumbUrl } from '@/lib/format'
 import type { SearchLibraryItem, SearchLibraryOption } from '@/lib/search'
 import { useAuthStore } from '@/stores/auth'
 
@@ -344,10 +345,11 @@ onMounted(() => {
                 <div class="relative aspect-[2/3] w-full bg-muted">
                   <img
                     v-if="item.poster_url"
-                    :src="item.poster_url"
+                    :src="posterThumbUrl(item.poster_url)"
                     :alt="item.title"
                     class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                     loading="lazy"
+                    decoding="async"
                   />
                   <div v-else class="flex h-full flex-col items-center justify-center gap-1.5 p-2 text-center text-[11px] text-muted-foreground">
                     <Film v-if="item.media_type === 'movies'" class="size-5 opacity-50" />

@@ -126,6 +126,7 @@ const settingsFilterQuery = ref('')
 
 let queueEventSource: EventSource | null = null
 let queuePollTimer: ReturnType<typeof setInterval> | null = null
+let healthPollTimer: ReturnType<typeof setInterval> | null = null
 
 const isSettingsRoute = computed(() => route.path.startsWith('/settings'))
 
@@ -247,7 +248,7 @@ watch(
 async function refreshUnmatchedBadge() {
   if (!auth.hasPermission('library.view')) return
   try {
-    const res = await apiFetch<{ total_count: number }>('/api/v1/library/unmatched')
+    const res = await apiFetch<{ total_count: number }>('/api/v1/library/unmatched?count_only=true')
     unmatchedCount.value = res.total_count ?? 0
   } catch {
     // non-fatal
@@ -283,9 +284,13 @@ onMounted(async () => {
   queuePollTimer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void refreshQueueBadge()
-      void refreshHealthBadge()
     }
   }, 15_000)
+  healthPollTimer = setInterval(() => {
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      void refreshHealthBadge()
+    }
+  }, 60_000)
 })
 
 onBeforeUnmount(() => {
@@ -299,6 +304,10 @@ onBeforeUnmount(() => {
   if (queuePollTimer) {
     clearInterval(queuePollTimer)
     queuePollTimer = null
+  }
+  if (healthPollTimer) {
+    clearInterval(healthPollTimer)
+    healthPollTimer = null
   }
 })
 

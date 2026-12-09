@@ -31,8 +31,8 @@ use crate::{
     db::{
         DbEngine,
         entities::{
-            activity_history, custom_formats, download_clients, episodes, indexers, libraries,
-            media_files, media_items, media_servers, pending_delayed_grabs, quality_profiles,
+            activity_history, download_clients, episodes, indexers, libraries,
+            media_files, media_items, media_servers, pending_delayed_grabs,
             root_folders, tracked_downloads, version_target_episodes, version_targets,
         },
     },
@@ -1127,6 +1127,26 @@ pub struct DashboardOverviewResponse {
     pub services: DashboardServicesSummary,
 }
 
+static DASHBOARD_CACHE: std::sync::OnceLock<
+    moka::future::Cache<&'static str, Arc<DashboardOverviewResponse>>,
+> = std::sync::OnceLock::new();
+
+fn dashboard_cache() -> &'static moka::future::Cache<&'static str, Arc<DashboardOverviewResponse>> {
+    DASHBOARD_CACHE.get_or_init(|| {
+        moka::future::Cache::builder()
+            .max_capacity(4)
+            .time_to_live(Duration::from_secs(30))
+            .build()
+    })
+}
+
+/// Invalidate cached dashboard overview (called on scans, imports, and media updates).
+pub fn invalidate_dashboard_cache() {
+    if let Some(cache) = DASHBOARD_CACHE.get() {
+        cache.invalidate_all();
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/dashboard",
@@ -1140,14 +1160,21 @@ pub struct DashboardOverviewResponse {
 pub async fn dashboard_overview(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<Json<DashboardOverviewResponse>, AppError> {
+) -> Result<Json<Arc<DashboardOverviewResponse>>, AppError> {
     if !auth.has_permission("library.view") && !auth.has_permission("queue.view") {
         return Err(AppError::Forbidden(
             "Requires library.view or queue.view permission".to_string(),
         ));
     }
 
+    if let Some(cached) = dashboard_cache().get("overview").await {
+        return Ok(Json(cached));
+    }
+
     let now = Utc::now();
+    crate::library::lifecycle::ensure_cutoff_met_populated(&state.db, &state.secret_key)
+        .await
+        .map_err(AppError::Internal)?;
     let libs = libraries::Entity::find()
         .all(&state.db)
         .await
@@ -1168,38 +1195,6 @@ pub async fn dashboard_overview(
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    let simple_cfgs =
-        crate::quality::simple::load_simple_profile_configs(&state.db, &state.secret_key)
-            .await
-            .unwrap_or_default();
-    let bad_groups = crate::quality::simple::load_bad_groups_feed(&state.db, &state.secret_key)
-        .await
-        .unwrap_or_default();
-    let all_formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
-        .all(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(crate::quality::CustomFormat::from_model)
-        .collect();
-    let profile_map: HashMap<String, crate::quality::QualityProfile> =
-        quality_profiles::Entity::find()
-            .all(&state.db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| {
-                let mut qp = crate::quality::QualityProfile::from_model(p);
-                let sc = simple_cfgs.get(&qp.id).cloned().unwrap_or_else(|| {
-                    crate::quality::simple::SimpleProfileConfig::for_profile(
-                        &qp.source,
-                        !qp.format_scores.is_empty(),
-                    )
-                });
-                qp.simple_config = Some(sc);
-                (qp.id.clone(), qp)
-            })
-            .collect();
 
     let mut vt_to_item: HashMap<&str, &str> = HashMap::with_capacity(targets.len());
     let mut vt_by_item: HashMap<&str, Vec<&version_targets::Model>> = HashMap::new();
@@ -1344,23 +1339,7 @@ pub async fn dashboard_overview(
                 let Some(vt_files) = files_by_vt.get(vt.id.as_str()) else {
                     return false;
                 };
-                if vt_files.is_empty() {
-                    return false;
-                }
-                let owned_files: Vec<media_files::Model> =
-                    vt_files.iter().map(|f| (*f).clone()).collect();
-                let profile = vt
-                    .quality_profile_id
-                    .as_deref()
-                    .and_then(|pid| profile_map.get(pid));
-                !crate::library::lifecycle::compute_target_cutoff_met_with_formats(
-                    profile,
-                    &owned_files,
-                    &all_formats,
-                    &bad_groups.groups,
-                    item.original_language.as_deref(),
-                    item.runtime_mins,
-                )
+                !vt_files.is_empty() && !vt.cutoff_met.unwrap_or(false)
             })
             .map(|vt| vt.label.clone())
             .collect();
@@ -1562,7 +1541,7 @@ pub async fn dashboard_overview(
     let upgrades_total = upgrades_all.len() as u64;
     let unmatched_total = unmatched_all.len() as u64;
 
-    Ok(Json(DashboardOverviewResponse {
+    let payload = Arc::new(DashboardOverviewResponse {
         kpi: DashboardKpi {
             movies_total,
             movies_on_disk,
@@ -1591,5 +1570,7 @@ pub async fn dashboard_overview(
         disk_space,
         recent_activity,
         services,
-    }))
+    });
+    dashboard_cache().insert("overview", payload.clone()).await;
+    Ok(Json(payload))
 }

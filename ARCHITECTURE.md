@@ -105,6 +105,7 @@ Migrations run automatically on startup via `db::connect_and_migrate` and **must
 21. `m20260121_000001_library_scan_profile_mode` — `libraries` (`scan_quality_profile_mode`, `scan_quality_profile_id`) to keep scanned existing files unmanaged (`none`) by default until a user explicitly assigns a profile
 22. `m20260122_000001_release_profiles` — `release_profiles` table for Must Contain / Must Not Contain keyword & regex rules scoped by tag and/or indexer
 23. `m20260123_000001_collections` — `collections` table for TMDB movie franchise tracking, monitoring, and auto-adding missing sequels
+24. `m20260124_000001_version_target_cutoff_met` — nullable `cutoff_met` column and `(monitored, cutoff_met)` index on `version_targets` for lazily backfilled, persisted quality-cutoff evaluation
 
 ### Frontend (`ui/src/`)
 

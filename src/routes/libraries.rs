@@ -11,7 +11,8 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -33,7 +34,8 @@ use crate::{
         importer::recycle_or_remove,
         lifecycle::{
             VirtualLibraryRules, apply_monitor_preset_to_target,
-            compute_target_cutoff_met_with_formats, derive_version_label, extract_audio_languages,
+            compute_target_cutoff_met_with_formats, derive_version_label,
+            ensure_cutoff_met_populated, extract_audio_languages,
             init_new_episodes_for_target, language_aliases, normalize_min_availability,
             normalize_monitor_preset, normalize_series_type, normalize_tags, parse_tags_json,
             prune_orphaned_media_items, render_target_folder_path, resolve_quality_profile_id,
@@ -2319,6 +2321,7 @@ async fn create_version_target_for_item(
         edition: Set(edition),
         minimum_availability: Set(min_avail),
         tags_json: Set(tags_json),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -3625,9 +3628,11 @@ async fn update_version_target(
     }
     if body.clear_quality_profile {
         active.quality_profile_id = Set(None);
+        active.cutoff_met = Set(None);
     } else if let Some(pid) = body.quality_profile_id.as_deref().map(str::trim) {
         if pid.is_empty() {
             active.quality_profile_id = Set(None);
+            active.cutoff_met = Set(None);
         } else {
             let exists = quality_profiles::Entity::find_by_id(pid)
                 .one(&state.db)
@@ -3639,6 +3644,7 @@ async fn update_version_target(
                 ));
             }
             active.quality_profile_id = Set(Some(pid.to_string()));
+            active.cutoff_met = Set(None);
         }
     }
     let mut effective_rf_id = target.root_folder_id.clone();
@@ -4048,6 +4054,11 @@ async fn delete_media_file(
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+    crate::library::lifecycle::invalidate_cutoff_met_for_targets(
+        &state.db,
+        std::slice::from_ref(&target.id),
+    )
+    .await;
 
     if mm_config.unmonitor_deleted_media {
         if let Some(ep_id) = file.episode_id.as_deref() {
@@ -5202,39 +5213,18 @@ async fn list_media_items(
         return Ok(res);
     }
 
-    // Batch-load quality profiles (with Simple Mode configs), custom formats, version targets,
-    // media files, and episode summaries once for the entire listing instead of N+1 queries.
-    let simple_cfgs =
-        crate::quality::simple::load_simple_profile_configs(&state.db, &state.secret_key)
-            .await
-            .unwrap_or_default();
-    let bad_groups = crate::quality::simple::load_bad_groups_feed(&state.db, &state.secret_key)
+    ensure_cutoff_met_populated(&state.db, &state.secret_key)
         .await
-        .unwrap_or_default();
-    let formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
+        .map_err(AppError::Internal)?;
+
+    // Batch-load quality profile names, version targets, media files, and episode summaries
+    // once for the entire listing instead of N+1 queries.
+    let profile_names: HashMap<String, String> = quality_profiles::Entity::find()
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?
         .into_iter()
-        .map(crate::quality::CustomFormat::from_model)
-        .collect();
-    let profiles = quality_profiles::Entity::find()
-        .all(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-    let profile_map: HashMap<String, crate::quality::QualityProfile> = profiles
-        .into_iter()
-        .map(|p| {
-            let mut qp = crate::quality::QualityProfile::from_model(p);
-            let sc = simple_cfgs.get(&qp.id).cloned().unwrap_or_else(|| {
-                crate::quality::simple::SimpleProfileConfig::for_profile(
-                    &qp.source,
-                    !qp.format_scores.is_empty(),
-                )
-            });
-            qp.simple_config = Some(sc);
-            (qp.id.clone(), qp)
-        })
+        .map(|p| (p.id, p.name))
         .collect();
 
     let item_ids: Vec<String> = filtered_items.iter().map(|i| i.id.clone()).collect();
@@ -5304,18 +5294,15 @@ async fn list_media_items(
         let mut owned_episode_ids: HashSet<String> = HashSet::new();
         for t in targets {
             let files = files_by_target.remove(&t.id).unwrap_or_default();
-            let profile_ref = t
+            let quality_profile_name = t
                 .quality_profile_id
                 .as_ref()
-                .and_then(|pid| profile_map.get(pid));
-            let cutoff_met = compute_target_cutoff_met_with_formats(
-                profile_ref,
-                &files,
-                &formats,
-                &bad_groups.groups,
-                item.original_language.as_deref(),
-                item.runtime_mins,
-            );
+                .and_then(|pid| profile_names.get(pid).cloned());
+            let cutoff_met = if files.is_empty() {
+                false
+            } else {
+                t.cutoff_met.unwrap_or(false)
+            };
             let total_size_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
             let file_count = files.len();
             let best_resolution = pick_best_resolution(&files);
@@ -5360,7 +5347,7 @@ async fn list_media_items(
                 label: t.label,
                 folder_path: t.folder_path,
                 quality_profile_id: t.quality_profile_id,
-                quality_profile_name: profile_ref.map(|p| p.name.clone()),
+                quality_profile_name,
                 monitored: t.monitored,
                 monitor_preset: t.monitor_preset,
                 edition: t.edition,
@@ -6356,6 +6343,7 @@ async fn bulk_edit_media_items(
                 && !qp_id.trim().is_empty()
             {
                 active.quality_profile_id = Set(Some(qp_id.trim().to_string()));
+                active.cutoff_met = Set(None);
                 vt_changed = true;
             }
             if let Some(ref rf) = validated_rf
@@ -6402,6 +6390,7 @@ async fn bulk_edit_media_items(
 #[derive(Debug, Deserialize)]
 pub(crate) struct UnmatchedQuery {
     library_id: Option<String>,
+    count_only: Option<bool>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -6475,6 +6464,48 @@ pub(crate) async fn list_unmatched_media(
         .map_err(|e| AppError::Internal(e.into()))?;
     let lib_map: HashMap<String, libraries::Model> =
         all_libs.into_iter().map(|l| (l.id.clone(), l)).collect();
+
+    // Fast path for sidebar badge polling (`?count_only=true`): count via SQL without loading full rows
+    if query.count_only.unwrap_or(false) && filter_lib_id.is_none() {
+        let unmatched_items_count = media_items::Entity::find()
+            .filter(media_items::Column::TmdbId.is_null())
+            .count(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))? as usize;
+
+        let non_movie_lib_ids: Vec<String> = lib_map
+            .values()
+            .filter(|l| !l.media_type.eq_ignore_ascii_case("movies"))
+            .map(|l| l.id.clone())
+            .collect();
+
+        let mut unmatched_files_count = 0usize;
+        if !non_movie_lib_ids.is_empty() {
+            let non_movie_vt_ids: Vec<String> = version_targets::Entity::find()
+                .filter(version_targets::Column::LibraryId.is_in(non_movie_lib_ids))
+                .all(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            for chunk in non_movie_vt_ids.chunks(500) {
+                let c = media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.is_in(chunk.iter().cloned()))
+                    .filter(media_files::Column::EpisodeId.is_null())
+                    .count(&state.db)
+                    .await
+                    .map_err(|e| AppError::Internal(e.into()))?;
+                unmatched_files_count += c as usize;
+            }
+        }
+
+        return Ok(Json(UnmatchedMediaResponse {
+            unmatched_items: Vec::new(),
+            unmatched_files: Vec::new(),
+            total_count: unmatched_items_count + unmatched_files_count,
+        }));
+    }
 
     // 1. Unmatched titles: media_items with tmdb_id IS NULL
     let raw_unmatched_items = media_items::Entity::find()

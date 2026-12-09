@@ -30,7 +30,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { formatApiError } from '@/i18n/errors'
 import { ApiError, apiFetch, getBasePath } from '@/lib/api'
-import { formatRelativeTime } from '@/lib/format'
+import { formatRelativeTime, posterThumbUrl } from '@/lib/format'
 import {
   formatBytes,
   summarizeRootFolderSpace,
@@ -1518,10 +1518,11 @@ onBeforeUnmount(() => {
                   <div class="relative aspect-[2/3] w-full bg-muted">
                     <img
                       v-if="item.poster_url"
-                      :src="item.poster_url"
+                      :src="posterThumbUrl(item.poster_url)"
                       :alt="item.title"
                       class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       loading="lazy"
+                      decoding="async"
                     />
                     <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
                       {{ item.title }}
@@ -1670,10 +1671,11 @@ onBeforeUnmount(() => {
                   <div class="relative aspect-[2/3] w-full bg-muted">
                     <img
                       v-if="item.poster_url"
-                      :src="item.poster_url"
+                      :src="posterThumbUrl(item.poster_url)"
                       :alt="item.title"
                       class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       loading="lazy"
+                      decoding="async"
                     />
                     <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] text-muted-foreground">
                       {{ item.title }}

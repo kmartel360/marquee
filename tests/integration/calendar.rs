@@ -171,6 +171,7 @@ async fn calendar_returns_episodes_movies_and_ical_feed() {
         monitor_preset: Set("all".to_string()),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -295,6 +296,7 @@ async fn calendar_returns_episodes_movies_and_ical_feed() {
         monitor_preset: Set("all".to_string()),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

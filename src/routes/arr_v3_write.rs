@@ -1047,6 +1047,7 @@ pub async fn add_movie(
             edition: Set(None),
             minimum_availability: Set(Some(min_avail.clone())),
             tags_json: Set(tags_json),
+            cutoff_met: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         }
@@ -1241,6 +1242,7 @@ pub async fn add_series(
             edition: Set(None),
             minimum_availability: Set(None),
             tags_json: Set(tags_json),
+            cutoff_met: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         }
@@ -1908,6 +1910,7 @@ pub async fn update_movie(
         && let Some(qp_uuid) = find_quality_profile_uuid_by_arr_id(&state, qp_arr_id).await?
     {
         active.quality_profile_id = Set(Some(qp_uuid));
+        active.cutoff_met = Set(None);
     }
     if let Some(min_avail) = body.minimum_availability.filter(|s| !s.trim().is_empty()) {
         let normalized =
@@ -2091,6 +2094,7 @@ pub async fn update_series(
         && let Some(qp_uuid) = find_quality_profile_uuid_by_arr_id(&state, qp_arr_id).await?
     {
         active.quality_profile_id = Set(Some(qp_uuid));
+        active.cutoff_met = Set(None);
     }
     if let Some(tag_ids) = body.tags {
         let tag_map = resolve_tag_id_map(&state).await?;
@@ -2343,6 +2347,11 @@ async fn delete_arr_media_file(
         .exec(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+    crate::library::lifecycle::invalidate_cutoff_met_for_targets(
+        &state.db,
+        std::slice::from_ref(&file.version_target_id),
+    )
+    .await;
 
     Ok(StatusCode::OK)
 }

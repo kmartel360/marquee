@@ -14,11 +14,11 @@ use utoipa::ToSchema;
 use crate::{
     auth::extractor::AuthUser,
     db::entities::{
-        custom_formats, episodes, media_files, media_items, quality_profiles, version_targets,
+        episodes, media_files, media_items, version_targets,
         virtual_libraries,
     },
     error::{AppError, ErrorEnvelope},
-    library::lifecycle::{VirtualLibraryRules, compute_target_cutoff_met_with_formats, parse_tags_json},
+    library::lifecycle::{VirtualLibraryRules, ensure_cutoff_met_populated, parse_tags_json},
     routes::AppState,
 };
 
@@ -400,38 +400,9 @@ async fn build_library_index(
         });
     }
 
-    let simple_cfgs =
-        crate::quality::simple::load_simple_profile_configs(&state.db, &state.secret_key)
-            .await
-            .unwrap_or_default();
-    let bad_groups = crate::quality::simple::load_bad_groups_feed(&state.db, &state.secret_key)
+    ensure_cutoff_met_populated(&state.db, &state.secret_key)
         .await
-        .unwrap_or_default();
-    let formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
-        .all(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(crate::quality::CustomFormat::from_model)
-        .collect();
-    let profile_map: HashMap<String, crate::quality::QualityProfile> =
-        quality_profiles::Entity::find()
-            .all(&state.db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| {
-                let mut qp = crate::quality::QualityProfile::from_model(p);
-                let sc = simple_cfgs.get(&qp.id).cloned().unwrap_or_else(|| {
-                    crate::quality::simple::SimpleProfileConfig::for_profile(
-                        &qp.source,
-                        !qp.format_scores.is_empty(),
-                    )
-                });
-                qp.simple_config = Some(sc);
-                (qp.id.clone(), qp)
-            })
-            .collect();
+        .map_err(AppError::Internal)?;
 
     let item_ids: Vec<String> = raw_items.iter().map(|i| i.id.clone()).collect();
     let mut targets_by_item: HashMap<String, Vec<version_targets::Model>> = HashMap::new();
@@ -517,21 +488,10 @@ async fn build_library_index(
 
         for t in targets {
             let files = files_by_target.remove(&t.id).unwrap_or_default();
-            let profile_ref = t
-                .quality_profile_id
-                .as_ref()
-                .and_then(|pid| profile_map.get(pid));
             let cutoff_met = if files.is_empty() {
                 false
             } else {
-                compute_target_cutoff_met_with_formats(
-                    profile_ref,
-                    &files,
-                    &formats,
-                    &bad_groups.groups,
-                    item.original_language.as_deref(),
-                    item.runtime_mins,
-                )
+                t.cutoff_met.unwrap_or(false)
             };
             let total_size_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
             item_size += total_size_bytes;

@@ -88,6 +88,7 @@ impl EventBus {
                 | AppEvent::DownloadImported { .. }
         ) {
             crate::routes::library_browse::invalidate_browse_cache();
+            crate::routes::system::invalidate_dashboard_cache();
         }
         let _ = self.tx.send(event);
     }

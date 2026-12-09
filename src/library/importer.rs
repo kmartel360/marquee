@@ -576,6 +576,12 @@ pub async fn import_downloaded_file(
         }
     }
 
+    crate::library::lifecycle::invalidate_cutoff_met_for_targets(
+        db,
+        std::slice::from_ref(&req.version_target_id),
+    )
+    .await;
+
     Ok(ImportFileResult {
         media_file_id,
         source_path: source.to_string_lossy().to_string(),

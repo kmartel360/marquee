@@ -1048,6 +1048,7 @@ async fn arr_v3_wave1_bazarr_and_dashboard_read_endpoints() {
         edition: Set(None),
         minimum_availability: Set(None),
         tags_json: Set(json!(["4k"]).to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -1208,6 +1209,7 @@ async fn arr_v3_wave1_bazarr_and_dashboard_read_endpoints() {
         edition: Set(None),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

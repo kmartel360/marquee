@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { apiFetch } from '@/lib/api'
+import { posterThumbUrl } from '@/lib/format'
 import type { SearchLibraryItem } from '@/lib/search'
 
 interface CollectionPart {
@@ -537,10 +538,11 @@ async function addMissing(col: CollectionItem) {
                   >
                     <img
                       v-if="part.poster_url"
-                      :src="part.poster_url"
+                      :src="posterThumbUrl(part.poster_url)"
                       :alt="part.title"
                       class="h-full w-full object-cover"
                       loading="lazy"
+                      decoding="async"
                     />
                     <div
                       v-else
@@ -593,10 +595,11 @@ async function addMissing(col: CollectionItem) {
                   <div class="relative aspect-[2/3] w-full overflow-hidden rounded-lg border bg-muted opacity-55 grayscale">
                     <img
                       v-if="part.poster_url"
-                      :src="part.poster_url"
+                      :src="posterThumbUrl(part.poster_url)"
                       :alt="part.title"
                       class="h-full w-full object-cover"
                       loading="lazy"
+                      decoding="async"
                     />
                     <div
                       v-else
@@ -632,10 +635,11 @@ async function addMissing(col: CollectionItem) {
                 >
                   <img
                     v-if="part.poster_url"
-                    :src="part.poster_url"
+                    :src="posterThumbUrl(part.poster_url)"
                     :alt="part.title"
                     class="h-full w-full object-cover opacity-75 grayscale-[55%] transition-all group-hover:opacity-100 group-hover:grayscale-0"
                     loading="lazy"
+                    decoding="async"
                   />
                   <div
                     v-else

@@ -946,6 +946,7 @@ async fn anime_phase2_seadex_badges_scoring_and_batch_pack_import() {
         edition: Set(None),
         minimum_availability: Set(None),
         tags_json: Set("[]".to_string()),
+        cutoff_met: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

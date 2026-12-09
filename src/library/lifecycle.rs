@@ -2,13 +2,16 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
+    TransactionTrait, sea_query::Expr,
+};
 
 use crate::{
     crypto::SecretKey,
     db::entities::{
-        episodes, libraries, media_files, media_items, quality_profiles, version_target_episodes,
-        version_targets,
+        custom_formats, episodes, libraries, media_files, media_items, quality_profiles,
+        version_target_episodes, version_targets,
     },
     library::{
         MediaType,
@@ -494,6 +497,232 @@ pub fn compute_target_cutoff_met_with_formats(
         let meets_cf = eval.custom_format_score >= profile.effective_cutoff_format_score();
         meets_quality && meets_cf
     })
+}
+
+/// Clear persisted `cutoff_met` across all version targets (e.g. after custom format or
+/// bad-groups changes) and invalidate the in-memory browse and dashboard caches.
+pub async fn invalidate_all_cutoff_met(db: &DatabaseConnection) {
+    if let Err(err) = version_targets::Entity::update_many()
+        .col_expr(
+            version_targets::Column::CutoffMet,
+            Expr::value(Option::<bool>::None),
+        )
+        .exec(db)
+        .await
+    {
+        tracing::warn!(error = %err, "failed to invalidate version_targets.cutoff_met");
+    }
+    crate::routes::library_browse::invalidate_browse_cache();
+    crate::routes::system::invalidate_dashboard_cache();
+}
+
+/// Clear persisted `cutoff_met` for targets assigned to a specific quality profile.
+pub async fn invalidate_cutoff_met_for_profile(db: &DatabaseConnection, profile_id: &str) {
+    if let Err(err) = version_targets::Entity::update_many()
+        .col_expr(
+            version_targets::Column::CutoffMet,
+            Expr::value(Option::<bool>::None),
+        )
+        .filter(version_targets::Column::QualityProfileId.eq(profile_id))
+        .exec(db)
+        .await
+    {
+        tracing::warn!(
+            profile_id = %profile_id,
+            error = %err,
+            "failed to invalidate version_targets.cutoff_met for profile"
+        );
+    }
+    crate::routes::library_browse::invalidate_browse_cache();
+    crate::routes::system::invalidate_dashboard_cache();
+}
+
+/// Clear persisted `cutoff_met` for all targets in a library (e.g. after a library scan).
+pub async fn invalidate_cutoff_met_for_library(db: &DatabaseConnection, library_id: &str) {
+    if let Err(err) = version_targets::Entity::update_many()
+        .col_expr(
+            version_targets::Column::CutoffMet,
+            Expr::value(Option::<bool>::None),
+        )
+        .filter(version_targets::Column::LibraryId.eq(library_id))
+        .exec(db)
+        .await
+    {
+        tracing::warn!(
+            library_id = %library_id,
+            error = %err,
+            "failed to invalidate version_targets.cutoff_met for library"
+        );
+    }
+    crate::routes::library_browse::invalidate_browse_cache();
+    crate::routes::system::invalidate_dashboard_cache();
+}
+
+/// Clear persisted `cutoff_met` for a specific set of version target IDs.
+pub async fn invalidate_cutoff_met_for_targets(db: &DatabaseConnection, target_ids: &[String]) {
+    if target_ids.is_empty() {
+        return;
+    }
+    for chunk in target_ids.chunks(500) {
+        if let Err(err) = version_targets::Entity::update_many()
+            .col_expr(
+                version_targets::Column::CutoffMet,
+                Expr::value(Option::<bool>::None),
+            )
+            .filter(version_targets::Column::Id.is_in(chunk.iter().cloned()))
+            .exec(db)
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to invalidate version_targets.cutoff_met for targets"
+            );
+        }
+    }
+    crate::routes::library_browse::invalidate_browse_cache();
+    crate::routes::system::invalidate_dashboard_cache();
+}
+
+/// Lazily backfill any `version_targets` rows whose `cutoff_met` column is `NULL`.
+///
+/// When all rows are already populated, this executes a single `LIMIT 1` query and
+/// returns `Ok(0)` immediately without loading profiles, custom formats, or media files.
+pub async fn ensure_cutoff_met_populated(
+    db: &DatabaseConnection,
+    secret_key: &SecretKey,
+) -> Result<usize> {
+    let has_pending = version_targets::Entity::find()
+        .filter(version_targets::Column::CutoffMet.is_null())
+        .limit(1)
+        .one(db)
+        .await?
+        .is_some();
+    if !has_pending {
+        return Ok(0);
+    }
+
+    let pending_targets = version_targets::Entity::find()
+        .filter(version_targets::Column::CutoffMet.is_null())
+        .all(db)
+        .await?;
+    if pending_targets.is_empty() {
+        return Ok(0);
+    }
+
+    let item_ids: Vec<String> = pending_targets
+        .iter()
+        .map(|t| t.media_item_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let target_ids: Vec<String> = pending_targets.iter().map(|t| t.id.clone()).collect();
+
+    let mut items_by_id: HashMap<String, media_items::Model> =
+        HashMap::with_capacity(item_ids.len());
+    for chunk in item_ids.chunks(500) {
+        for item in media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?
+        {
+            items_by_id.insert(item.id.clone(), item);
+        }
+    }
+
+    let mut files_by_target: HashMap<String, Vec<media_files::Model>> = HashMap::new();
+    for chunk in target_ids.chunks(500) {
+        for f in media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await?
+        {
+            files_by_target
+                .entry(f.version_target_id.clone())
+                .or_default()
+                .push(f);
+        }
+    }
+
+    let simple_configs = crate::quality::simple::load_simple_profile_configs(db, secret_key)
+        .await
+        .unwrap_or_default();
+    let bad_groups = crate::quality::simple::load_bad_groups_feed(db, secret_key)
+        .await
+        .unwrap_or_default();
+    let formats: Vec<crate::quality::CustomFormat> = custom_formats::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(crate::quality::CustomFormat::from_model)
+        .collect();
+    let profile_map: HashMap<String, crate::quality::QualityProfile> =
+        quality_profiles::Entity::find()
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|m| {
+                let mut p = crate::quality::QualityProfile::from_model(m);
+                let sc = simple_configs.get(&p.id).cloned().unwrap_or_else(|| {
+                    crate::quality::simple::SimpleProfileConfig::for_profile(
+                        &p.source,
+                        !p.format_scores.is_empty(),
+                    )
+                });
+                p.simple_config = Some(sc);
+                (p.id.clone(), p)
+            })
+            .collect();
+
+    let mut met_ids: Vec<String> = Vec::new();
+    let mut unmet_ids: Vec<String> = Vec::new();
+    for vt in &pending_targets {
+        let files = files_by_target
+            .get(&vt.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let met = if files.is_empty() {
+            false
+        } else {
+            let profile = vt
+                .quality_profile_id
+                .as_deref()
+                .and_then(|pid| profile_map.get(pid));
+            let item = items_by_id.get(&vt.media_item_id);
+            compute_target_cutoff_met_with_formats(
+                profile,
+                files,
+                &formats,
+                &bad_groups.groups,
+                item.and_then(|i| i.original_language.as_deref()),
+                item.and_then(|i| i.runtime_mins),
+            )
+        };
+        if met {
+            met_ids.push(vt.id.clone());
+        } else {
+            unmet_ids.push(vt.id.clone());
+        }
+    }
+
+    let updated = pending_targets.len();
+    let txn = db.begin().await?;
+    for chunk in met_ids.chunks(500) {
+        version_targets::Entity::update_many()
+            .col_expr(version_targets::Column::CutoffMet, Expr::value(Some(true)))
+            .filter(version_targets::Column::Id.is_in(chunk.iter().cloned()))
+            .exec(&txn)
+            .await?;
+    }
+    for chunk in unmet_ids.chunks(500) {
+        version_targets::Entity::update_many()
+            .col_expr(version_targets::Column::CutoffMet, Expr::value(Some(false)))
+            .filter(version_targets::Column::Id.is_in(chunk.iter().cloned()))
+            .exec(&txn)
+            .await?;
+    }
+    txn.commit().await?;
+
+    Ok(updated)
 }
 
 /// Match a detected on-disk file's canonical quality tier (e.g. `Bluray-2160p`, `WEBDL-1080p`)

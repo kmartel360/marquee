@@ -84,3 +84,20 @@ export function formatRelativeTime(
   }
   return ''
 }
+
+const TMDB_POSTER_W500_PREFIX = 'https://image.tmdb.org/t/p/w500/'
+
+/**
+ * Downsize TMDB `w500` poster URLs for dense grids and thumbnails to reduce
+ * image decode and bandwidth overhead while leaving non-TMDB URLs untouched.
+ */
+export function posterThumbUrl(
+  url: string | null | undefined,
+  size: 'w342' | 'w185' = 'w342',
+): string | undefined {
+  if (!url) return undefined
+  if (url.startsWith(TMDB_POSTER_W500_PREFIX)) {
+    return `https://image.tmdb.org/t/p/${size}/${url.slice(TMDB_POSTER_W500_PREFIX.length)}`
+  }
+  return url
+}

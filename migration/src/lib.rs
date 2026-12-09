@@ -23,6 +23,7 @@ mod m20260120_000001_anime_foundation;
 mod m20260121_000001_library_scan_profile_mode;
 mod m20260122_000001_release_profiles;
 mod m20260123_000001_collections;
+mod m20260124_000001_version_target_cutoff_met;
 
 pub struct Migrator;
 
@@ -53,6 +54,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260121_000001_library_scan_profile_mode::Migration),
             Box::new(m20260122_000001_release_profiles::Migration),
             Box::new(m20260123_000001_collections::Migration),
+            Box::new(m20260124_000001_version_target_cutoff_met::Migration),
         ]
     }
 }
