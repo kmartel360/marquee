@@ -257,42 +257,57 @@ export function filterLibraryItems(
   })
 }
 
+const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' })
+
 export function sortLibraryItems(
   items: LibraryMediaItem[],
   sortKey: LibrarySortKey,
   dir: SortDirection,
 ): LibraryMediaItem[] {
+  if (items.length <= 1) return [...items]
   const mult = dir === 'asc' ? 1 : -1
-  return [...items].sort((a, b) => {
-    const titleCmp = normalizeSortTitle(a).localeCompare(normalizeSortTitle(b))
+
+  // Pre-compute sort keys once in O(N) (Schwartzian transform) and reuse a single
+  // Intl.Collator instead of calling regex + localeCompare ~40,000 times on 3,500+ items.
+  const decorated = items.map((item) => {
+    const normTitle = normalizeSortTitle(item)
+    let primary = 0
     switch (sortKey) {
-      case 'title':
-        return titleCmp * mult
-      case 'year': {
-        const ya = a.year ?? -1
-        const yb = b.year ?? -1
-        return (ya - yb || titleCmp) * mult
-      }
-      case 'rating': {
-        const ra = CONTENT_RATING_ORDER[(a.content_rating || '').trim().toUpperCase()] ?? 99
-        const rb = CONTENT_RATING_ORDER[(b.content_rating || '').trim().toUpperCase()] ?? 99
-        return (ra - rb || titleCmp) * mult
-      }
-      case 'added': {
-        const da = a.created_at ? Date.parse(a.created_at) : 0
-        const db = b.created_at ? Date.parse(b.created_at) : 0
-        return (da - db || titleCmp) * mult
-      }
+      case 'year':
+        primary = item.year ?? -1
+        break
+      case 'rating':
+        primary = CONTENT_RATING_ORDER[(item.content_rating || '').trim().toUpperCase()] ?? 99
+        break
+      case 'added':
+        primary = item.created_at ? Date.parse(item.created_at) : 0
+        break
       case 'size':
-        return (getItemSizeBytes(a) - getItemSizeBytes(b) || titleCmp) * mult
+        primary = getItemSizeBytes(item)
+        break
       case 'runtime':
-        return ((a.runtime_mins ?? 0) - (b.runtime_mins ?? 0) || titleCmp) * mult
+        primary = item.runtime_mins ?? 0
+        break
       case 'progress':
-        return (getEpisodeProgressPct(a) - getEpisodeProgressPct(b) || titleCmp) * mult
+        primary = getEpisodeProgressPct(item)
+        break
       default:
-        return titleCmp * mult
+        primary = 0
     }
+    return { item, normTitle, primary }
   })
+
+  if (sortKey === 'title') {
+    decorated.sort((a, b) => TITLE_COLLATOR.compare(a.normTitle, b.normTitle) * mult)
+  } else {
+    decorated.sort((a, b) => {
+      const diff = a.primary - b.primary
+      if (diff !== 0) return diff * mult
+      return TITLE_COLLATOR.compare(a.normTitle, b.normTitle) * mult
+    })
+  }
+
+  return decorated.map((d) => d.item)
 }
 
 export function makeSectionAnchorId(key: string): string {
