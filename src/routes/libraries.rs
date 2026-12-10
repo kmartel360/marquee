@@ -3742,6 +3742,9 @@ async fn update_version_target(
     }
     if let Some(preset) = body.monitor_preset.as_deref() {
         let normalized = normalize_monitor_preset(Some(preset), "all");
+        if body.monitored.is_none() && normalized != "none" && !target.monitored {
+            active.monitored = Set(true);
+        }
         active.monitor_preset = Set(normalized.clone());
         new_preset = Some(normalized);
     }
@@ -3797,6 +3800,10 @@ async fn update_version_target(
         let _ = apply_monitor_preset_to_target(&state.db, &item.id, &updated.id, preset_to_apply)
             .await;
     }
+
+    crate::routes::calendar::invalidate_calendar_cache();
+    crate::routes::system::invalidate_dashboard_cache();
+    crate::routes::library_browse::invalidate_browse_cache();
 
     Ok(Json(build_media_item_view(&state, item, true).await?))
 }
@@ -4223,17 +4230,22 @@ async fn update_target_monitoring(
         }
     }
 
+    let mut target_model = target;
+
     if let Some(preset) = body.preset.as_deref() {
         let normalized = normalize_monitor_preset(Some(preset), "all");
-        let mut active: version_targets::ActiveModel = target.clone().into();
+        let mut active: version_targets::ActiveModel = target_model.clone().into();
         active.monitor_preset = Set(normalized.clone());
+        if normalized != "none" && !target_model.monitored {
+            active.monitored = Set(true);
+        }
         active.updated_at = Set(Utc::now().fixed_offset());
-        active
+        target_model = active
             .update(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
-        apply_monitor_preset_to_target(&state.db, &item.id, &target.id, &normalized)
+        apply_monitor_preset_to_target(&state.db, &item.id, &target_model.id, &normalized)
             .await
             .map_err(AppError::Internal)?;
     }
@@ -4243,10 +4255,10 @@ async fn update_target_monitoring(
         && body.episode_ids.as_ref().is_none_or(Vec::is_empty)
         && let Some(monitored) = body.monitored
     {
-        let mut active: version_targets::ActiveModel = target.clone().into();
+        let mut active: version_targets::ActiveModel = target_model.clone().into();
         active.monitored = Set(monitored);
         active.updated_at = Set(Utc::now().fixed_offset());
-        active
+        target_model = active
             .update(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
@@ -4261,6 +4273,8 @@ async fn update_target_monitoring(
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
+        let mut newly_monitored_ep_ids: HashSet<String> = HashSet::new();
+
         if let Some(season_num) = body.season_number {
             let eps = episodes::Entity::find()
                 .filter(episodes::Column::MediaItemId.eq(&item.id))
@@ -4270,14 +4284,38 @@ async fn update_target_monitoring(
                 .map_err(|e| AppError::Internal(e.into()))?;
 
             for ep in eps {
-                upsert_target_episode_monitored(&txn, &target.id, &ep.id, monitored).await?;
+                upsert_target_episode_monitored(&txn, &target_model.id, &ep.id, monitored).await?;
+                if monitored {
+                    newly_monitored_ep_ids.insert(ep.id);
+                }
             }
         }
 
         if let Some(ep_ids) = body.episode_ids.as_deref() {
             for ep_id in ep_ids {
-                upsert_target_episode_monitored(&txn, &target.id, ep_id, monitored).await?;
+                upsert_target_episode_monitored(&txn, &target_model.id, ep_id, monitored).await?;
+                if monitored {
+                    newly_monitored_ep_ids.insert(ep_id.clone());
+                }
             }
+        }
+
+        if monitored && !target_model.monitored && !newly_monitored_ep_ids.is_empty() {
+            backfill_unmonitored_sibling_episodes(
+                &txn,
+                &item.id,
+                &target_model.id,
+                &newly_monitored_ep_ids,
+            )
+            .await?;
+
+            let mut active: version_targets::ActiveModel = target_model.clone().into();
+            active.monitored = Set(true);
+            active.updated_at = Set(Utc::now().fixed_offset());
+            active
+                .update(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
         }
 
         txn.commit()
@@ -4285,7 +4323,45 @@ async fn update_target_monitoring(
             .map_err(|e| AppError::Internal(e.into()))?;
     }
 
+    crate::routes::calendar::invalidate_calendar_cache();
+    crate::routes::system::invalidate_dashboard_cache();
+    crate::routes::library_browse::invalidate_browse_cache();
+
     Ok(Json(build_media_item_view(&state, item, true).await?))
+}
+
+/// Before promoting an unmonitored `version_target` to `monitored = true`, ensure every sibling
+/// episode that lacks an explicit `version_target_episodes` row is recorded as `monitored = false`
+/// so untouched seasons/episodes never flip to monitored via the default fallback.
+pub(crate) async fn backfill_unmonitored_sibling_episodes<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    media_item_id: &str,
+    vt_id: &str,
+    newly_monitored_ep_ids: &HashSet<String>,
+) -> Result<(), AppError> {
+    let all_item_eps = episodes::Entity::find()
+        .filter(episodes::Column::MediaItemId.eq(media_item_id))
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    let existing_vte_ep_ids: HashSet<String> = version_target_episodes::Entity::find()
+        .filter(version_target_episodes::Column::VersionTargetId.eq(vt_id))
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .into_iter()
+        .map(|row| row.episode_id)
+        .collect();
+
+    for ep in all_item_eps {
+        if newly_monitored_ep_ids.contains(&ep.id) || existing_vte_ep_ids.contains(&ep.id) {
+            continue;
+        }
+        upsert_target_episode_monitored(db, vt_id, &ep.id, false).await?;
+    }
+
+    Ok(())
 }
 
 async fn upsert_target_episode_monitored<C: sea_orm::ConnectionTrait>(

@@ -697,6 +697,7 @@ pub async fn bulk_update_episode_monitoring(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
     let mut updated = 0usize;
+    let mut newly_monitored_by_target: HashMap<String, HashSet<String>> = HashMap::new();
     for ep in &ep_rows {
         for vt in targets.iter().filter(|t| t.media_item_id == ep.media_item_id) {
             if let Some(row) = existing.get(&(vt.id.clone(), ep.id.clone())) {
@@ -729,11 +730,45 @@ pub async fn bulk_update_episode_monitoring(
                     .map_err(|e| AppError::Internal(e.into()))?;
                 updated += 1;
             }
+            if body.monitored && !vt.monitored {
+                newly_monitored_by_target
+                    .entry(vt.id.clone())
+                    .or_default()
+                    .insert(ep.id.clone());
+            }
         }
     }
+
+    if body.monitored && !newly_monitored_by_target.is_empty() {
+        for vt in &targets {
+            let Some(monitored_ep_ids) = newly_monitored_by_target.get(&vt.id) else {
+                continue;
+            };
+            crate::routes::libraries::backfill_unmonitored_sibling_episodes(
+                &txn,
+                &vt.media_item_id,
+                &vt.id,
+                monitored_ep_ids,
+            )
+            .await?;
+
+            let mut active: version_targets::ActiveModel = vt.clone().into();
+            active.monitored = Set(true);
+            active.updated_at = Set(Utc::now().fixed_offset());
+            active
+                .update(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+        }
+    }
+
     txn.commit()
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
+
+    crate::routes::calendar::invalidate_calendar_cache();
+    crate::routes::system::invalidate_dashboard_cache();
+    crate::routes::library_browse::invalidate_browse_cache();
 
     Ok(Json(BulkEpisodeMonitoringResponse { updated }))
 }

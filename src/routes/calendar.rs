@@ -262,7 +262,7 @@ async fn query_calendar_events(
                     && vte_map
                         .get(&(vt.id.clone(), ep.id.clone()))
                         .copied()
-                        .unwrap_or(true)
+                        .unwrap_or(ep.season_number > 0)
             });
             let has_file = vts
                 .iter()
