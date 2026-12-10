@@ -311,7 +311,7 @@ async fn calendar_returns_episodes_movies_and_ical_feed() {
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/api/v1/calendar?start=2025-12-01&end=2025-12-31")
+                .uri("/api/v1/calendar?start=2026-12-01&end=2026-12-31")
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
